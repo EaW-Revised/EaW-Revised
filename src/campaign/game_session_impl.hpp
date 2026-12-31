@@ -80,7 +80,7 @@ public:
     core::Result<void> play_story_mission_won(const std::string& winner_faction, const std::string& file); // WST-116
     bool request_story_battle(galactic::story::Triggered& record, bool replaying); // WST-50
     core::Result<std::optional<StoryBattleHooks>> story_battle_hooks(const ConflictRecord& record); // WST-45/55
-    core::Result<void> finish_story_battle(const BattleResult& result); // WST-51/62
+    core::Result<void> finish_story_battle(const BattleResult& result, const BattleAiTypes& controllers); // WST-51/62
     StoryBattleService story_battle_service;
     std::shared_ptr<StoryBattleRuntime> child_story; // the plot of the story battle child, made with the child
     std::vector<GameStoryNotice> story_notices; // current publication only, never saved/hashed
@@ -92,10 +92,15 @@ public:
         std::int64_t tech{};
         std::optional<galactic::GalacticSession::LandingStoryNotice> landing{};
     };
-    std::map<std::uint64_t, std::vector<HeldStoryNotice>> reward_notices;
+    struct RewardNotices {
+        std::vector<HeldStoryNotice> replayed;
+        std::vector<galactic::PoliticalControlEffect> conquests; // live and replay, after the reward's base losses
+        std::shared_ptr<const galactic::GalacticSnapshot> at_count, at_balance;
+    };
+    std::map<std::uint64_t, RewardNotices> reward_notices;
     std::map<galactic::PlayerId, std::int64_t> starting_tech; // a replay's levels before the rewards of the first story service
     [[nodiscard]] std::optional<std::uint64_t> replayed_reward() const; // the reward whose world effect a replay is repeating now
-    core::Result<void> tell_reward_notices(std::uint64_t sequence);
+    core::Result<void> tell_reward_notices(std::span<HeldStoryNotice> notices);
     // WST-57: a replay lands a script's Invade from the journal before its scripts run. The landing waits here, and the plots hear it
     // at the script's own Invade, among its Story_Events. The order came at the frontier the landing carries: from the scripts that
     // run at the end of the step reaching it, or from a resident script at the start of the next step (GFS-02). A landing that
@@ -152,6 +157,7 @@ public:
     std::map<sim::EntityId, std::uint64_t> entry_fallback; // conflict -> the tick of the decision
     StoryRewardApplier story_rewards;
     DebugVerbApplier debug_verbs; // DC-5 #8378
+    std::function<BattleAiTypes()> battle_ai_types;
     std::shared_ptr<AiControlSwitch> ai_control_switch = std::make_shared<AiControlSwitch>();
     const sim::PartitionExecutor* executor{}; // the running step's, for rewards applied inside it
     std::set<std::string> story_reported;     // refusal texts already published (diagnostics only, never saved)
@@ -217,7 +223,7 @@ public:
     [[nodiscard]] core::Result<void> call_scoring_notices();
     core::Result<void> tech_assigned(galactic::PlayerId player, std::int64_t level, std::int64_t previous);
     // WST-33/34: the balances and starbases when a step began, kept only while a plot holds STORY_ACCUMULATE or
-    // STORY_DESTROY_BASE. Both events read the difference in the story service of the same step, so nothing of it is saved.
+    // STORY_DESTROY_BASE. Control can consume a base loss before the story service compares the remaining changes.
     struct StoryStepStart {
         std::map<galactic::PlayerId, sim::math::Fixed> credits;
         struct Starbase { galactic::PlayerId owner{}; std::uint32_t level{}; };
@@ -228,15 +234,17 @@ public:
         std::vector<std::pair<galactic::PlayerId, std::int64_t>> balances;             // whole credits
     };
     std::map<std::pair<std::uint64_t, std::uint64_t>, StoryStepChanges> story_step_journal; // by tick and round; replay only
-    StoryStepStart* story_step{}; // the running story service's, for the rewards that change an account or a starbase inside it
+    StoryStepStart* story_step{}; // shared by control notifications and the story service until this step ends
     static constexpr std::uint64_t reward_telling = std::uint64_t{1} << 63; // marks a reward's sequence as a telling's round
     StoryStepStart story_step_start();
     StoryStepChanges take_story_step_changes(StoryStepStart& start);
     core::Result<void> tell_story_step_changes(const StoryStepChanges& changed);
-    core::Result<bool> story_step_changes(StoryStepStart& start, std::uint64_t round);
+    core::Result<bool> story_step_changes(StoryStepStart& start, std::uint64_t round,
+        const RewardNotices* reward = nullptr);
     core::Result<void> replay_story_step_changes(std::span<const std::uint8_t> payload);
     core::Result<void> service_story(StoryStepStart& start);
     static std::string with_story(const std::string& base, const std::string& story);
+    core::Result<void> conquest_notices(std::span<const galactic::PoliticalControlEffect> effects);
     core::Result<void> control_notices(std::span<const galactic::PoliticalControlEffect> effects,
         std::span<const galactic::Planet> planets);
     core::Result<void> battle_story(galactic::PlanetId planet, BattleLayer layer,
@@ -244,6 +252,7 @@ public:
     GalacticAiServices native_ai;
     core::Result<void> battle_notice(GalacticAiBattleKind kind, const ConflictRecord& conflict,
         const BattleResult* result = nullptr, bool automatic = false);
+    core::Result<void> bind_battle_galaxy(); // GalacticAiServices::bind_battle_galaxy; nothing without a battle or its service
     mutable std::optional<std::uint64_t> native_oracle_session;
     core::Result<std::string> native_hash() const;
     static std::string with_native(const std::string& base, const std::string& native);
@@ -316,8 +325,48 @@ public:
     std::optional<BattleResult> latest_result;
     std::optional<ConflictRecord> latest_context;
     AutoResolver auto_resolver;
+    ForecastService forecast_service;
+    std::map<galactic::CommandOrderKey, ForecastTicket> forecast_orders;
+    // #14121: the local forecast of a networked battle prompt, with everything that can change its solve while the prompt is
+    // open. Presentation only: never saved, hashed or sent.
+    struct RoomPrompt {
+        struct Fleet {
+            galactic::FleetId id{};
+            galactic::PlayerId owner{};
+            std::vector<galactic::FleetMember> members;
+            friend bool operator==(const Fleet&, const Fleet&) = default;
+        };
+        struct Control { // who commands the two sides: the difficulty bonus and the retreat rule follow it
+            sim::EntityId conflict{};
+            galactic::AutoResolveSelection rule;
+            std::array<bool, 2> human{};
+            BattleAiTypes ai;
+            friend bool operator==(const Control&, const Control&) = default;
+        };
+        Control control;
+        std::vector<ConflictForce> forces;
+        std::vector<Fleet> fleets;
+        std::shared_ptr<const RoomForecast> solve; // null while it waits for an earlier solve to end
+        std::map<galactic::PlayerId, ForecastPoll> cards;
+    };
+    RoomForecastService room_forecast_service;
+    static std::function<void(const std::string&)> default_room_forecast_check(); // a debug build reports, others compare nothing
+    std::function<void(const std::string&)> room_forecast_check{default_room_forecast_check()};
+    std::optional<RoomPrompt> room_prompt;
+    // The last solve started, kept until it ends: releasing a running one would wait for it. No second one starts beside it.
+    std::shared_ptr<const RoomForecast> room_solve;
+    RoomPrompt::Control room_control(const ConflictRecord&, const galactic::AutoResolveSelection&) const;
+    ForecastPoll room_forecast(const ConflictRecord&, const galactic::AutoResolveSelection&, galactic::PlayerId);
+    void close_room_forecast();
+    void check_room_forecast(const ConflictRecord&, const galactic::AutoResolveSelection&, const AutoResolveOutcomeApplication&) const;
     ConflictViability conflict_viability; // #9636 follow-up: unset in sessions without the live adapters
+    // A recorded solo change leaves the replay header and any admitted battle alone.
+    std::optional<galactic::AutoResolveSelection> solver_override;
+    std::map<sim::EntityId, galactic::AutoResolveSelection> pinned_rules;
     AutoResolveStateWriter auto_state_writer;
+    std::shared_ptr<const AutoResolverInputs> resolver_inputs;
+    // #14030: a switch during play asked for the modern profiles; their notes are handed out once (presentation only).
+    bool resolver_notes_wanted{}, resolver_notes_reported{};
     AutoResolveStateReader auto_state_reader;
     AutoResolveProgressReader auto_progress;
     AutoResolveWithdrawal auto_withdraw;
@@ -385,6 +434,17 @@ public:
     [[nodiscard]] std::map<sim::EntityId, bool> squadron_refill() const;
     // DEV-43 (#9634): whether `seat`'s side may retreat from the open prompt now; the same decision for the view and the command.
     [[nodiscard]] bool pending_retreat_room_off() const;
+    // WAR-01: the room chose "always" and no campaign gate forces the waiting battle to be fought (WAR-03).
+    [[nodiscard]] bool room_auto_resolves() const;
+    // The auto-resolve rules of an admitted conflict: the pin it took when a solo player changed them, else the current ones.
+    [[nodiscard]] galactic::AutoResolveSelection auto_resolve_rule(sim::EntityId conflict) const;
+    // #14112: a land conflict that waits for its human side with Auto-Resolve and, for the invader, "Call off the attack". Only
+    // under the modern rules, only while no provider can fight it, and never for a mission or a story battle. Decided from the
+    // agreed session state alone.
+    [[nodiscard]] bool land_prompt(const ConflictRecord&) const;
+    // Turns the admission's land answer into its recorded route.
+    void settle_land_route(const ConflictRecord&, Arbitration&) const;
+    core::Result<void> call_off_invasion();
     PendingRetreatOffer pending_retreat_offer(const galactic::Seat* issuer, std::vector<sim::EntityId>* roster = nullptr,
         PendingRetreatRules* rules_out = nullptr) const;
 };

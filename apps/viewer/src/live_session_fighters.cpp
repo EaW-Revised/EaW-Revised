@@ -17,6 +17,7 @@
 #include "eawr/platform/live_ai.hpp"
 #include "eawr/presentation/live/live_units.hpp"
 #include "eawr/presentation/live/unit_fade.hpp"
+#include "eawr/presentation/space/population_index.hpp"
 #include "eawr/presentation/ui/production.hpp"
 #include "eawr/scene/scene.hpp"
 #include "eawr/skirmish/roster_gate.hpp"
@@ -543,7 +544,7 @@ bool LiveSessionView::warm_campaign_slots(BattleScene& population, GodotRenderer
         // Loading-only probe; never add a RenderingServer getter to a frame.
         const auto memory = GodotRenderer::gpu_memory();
         const auto device = memory.budget.device_bytes;
-        const auto limit = usable_device_budget_bytes(device);
+        const auto limit = usable_device_budget_bytes(device) + memory.budget.overflow_bytes;
         const auto accounted = memory.budget.other_bytes > std::numeric_limits<std::uint64_t>::max() - memory.budget.resident_bytes
             ? std::numeric_limits<std::uint64_t>::max() : memory.budget.other_bytes + memory.budget.resident_bytes;
         const auto used = std::max(memory.device_total, accounted);
@@ -587,9 +588,9 @@ bool LiveSessionView::warm_campaign_slots(BattleScene& population, GodotRenderer
                     wreck->live_entity = std::numeric_limits<sim::EntityId>::max() - hull.live_entity;
                     clone->ship = first + 1;
                 }
-                placed_ships_.reserve(first + (wreck ? 2U : 1U));
-                launch_slots_.reserve(launch_slots_.size() + 1);
-                launch_clones_.reserve(launch_clones_.size() + (clone ? 1U : 0U));
+                space::reserve_geometric(placed_ships_, first + (wreck ? 2U : 1U));
+                space::reserve_geometric(launch_slots_, launch_slots_.size() + 1);
+                space::reserve_geometric(launch_clones_, launch_clones_.size() + (clone ? 1U : 0U));
                 const auto appended = population.append_model_proxies(renderer, recipe.ship, std::span(&hull, 1));
                 if (appended.outcome != GodotRenderer::ProxyOutcome::reserved) {
                     note_preload_fallback(row.owner, row.type, appended.outcome == GodotRenderer::ProxyOutcome::allocation_failed
@@ -842,6 +843,7 @@ void LiveSessionView::note_spawned(const tactical::TypeId type) const {
 // #8799: godot.log lines for a live unit the view cannot draw (throttled by UndrawnLiveLog). A player's run writes no report,
 // so these are the only trace of a unit the simulation holds without a model slot.
 void LiveSessionView::note_slotless(const sim::EntityId entity, const tactical::TypeId type, const tactical::PlayerId owner) {
+    if (undrawn_elsewhere_.drawn(entity, type)) return;
     const auto named = presentation_types_.find(type);
     const auto object = land_object_names_.find(type);
     const std::string name = named != presentation_types_.end() ? named->second->id
@@ -1008,7 +1010,8 @@ std::optional<std::size_t> LiveSessionView::grow_launch_slot(const sim::EntityId
     // #7251: a member of a company that lands after tick zero (a bought reinforcement) is the same: the player is looking at the
     // landing point, so its slot is composed in the frame the members appear. Start-roster members are bound at load and never
     // reach this function; the squad root of a company is a container and gets no slot.
-    const bool landed_member = options_.land && land_member_types_.contains(type);
+    // LC-60: a bombing run's bombers appear the same way, in the frame the run starts.
+    const bool landed_member = options_.land && (land_member_types_.contains(type) || land_bomber_types_.contains(type));
     const bool structure = options_.land && (land_structure_types_.contains(type) || landed_member);
     const bool survivor = !options_.land && survivor_demand_.contains({owner, type});
     // #9156: an entity a console spawn created (on any peer) gets a model for any owner and any type: the owner's build menu
@@ -1198,15 +1201,16 @@ const tactical::Squadron* LiveSessionView::squadron_of(const sim::EntityId craft
 
 // ---- #5097 PR 2: warm the hangars of ships that are queued, pooled or called in --------------------------------------
 namespace {
-// Proxy copies one frame appends. A copy shares its recipe's textures and meshes (no read, no decode), so this bounds
-// only the renderer calls of a frame.
+// Proxy copies one frame appends at most. A copy shares its recipe's textures and meshes (no read, no decode), so this
+// bounds only the renderer calls of a frame. They stop earlier once they have taken hangar_step_budget_ms.
 constexpr std::size_t hangar_copies_per_frame = 6;
 // Frames a recipe commit waits for the read-ahead. A reinforcement delay is seconds (hundreds of frames); past this
 // the commit goes on and the append decodes what is still missing itself (counted as `late`).
 constexpr std::size_t hangar_wait_frames = 1800;
 // Recipe plans a worker builds at once. The textures themselves are read one plan at a time, oldest first.
 constexpr std::size_t hangar_plans_ahead = 3;
-// Main-thread time the compose steps of a recipe may take in one frame (a step itself is one surface upload).
+// Main-thread time the compose steps of a recipe, or the copies of one, may take in one frame (a step itself is one
+// surface upload).
 constexpr double hangar_step_budget_ms = 3.0;
 // #10181: the same while a console spawn waits for its model: the ship is already on the field, so it takes more of
 // each frame. Our own presentation choice.
@@ -1261,9 +1265,9 @@ bool LiveSessionView::append_recipe_copy(BattleScene& population, GodotRenderer&
         wreck->live_entity = std::numeric_limits<sim::EntityId>::max() - hull.live_entity;
         clone->ship = first + 1;
     }
-    placed_ships_.reserve(first + (wreck ? 2U : 1U));
-    launch_slots_.reserve(launch_slots_.size() + 1);
-    launch_clones_.reserve(launch_clones_.size() + (clone ? 1U : 0U));
+    space::reserve_geometric(placed_ships_, first + (wreck ? 2U : 1U));
+    space::reserve_geometric(launch_slots_, launch_slots_.size() + 1);
+    space::reserve_geometric(launch_clones_, launch_clones_.size() + (clone ? 1U : 0U));
     const auto appended = population.append_model_proxies(renderer, recipe.ship, std::span(&hull, 1));
     // The hand-out's invariant: the slot this view numbers is the slot the model went to. Any other one holds another
     // model (a projectile pool's), which the craft would be drawn with.
@@ -1744,7 +1748,11 @@ void LiveSessionView::pump_hangar_warm(BattleScene& population, GodotRenderer& r
         return; // the compose steps follow in later frames
     }
     std::size_t copies = 0;
+    const auto copies_started = std::chrono::steady_clock::now();
     while (job.have + job.added < job.slots && copies < hangar_copies_per_frame) {
+        // At least one a frame, so the job always ends.
+        if (copies != 0 && std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - copies_started).count()
+                >= hangar_step_budget_ms) break;
         bool appended = false;
         try {
             appended = append_recipe_copy(population, renderer, *recipe);

@@ -363,7 +363,16 @@ void WorldUiView::draw_icons(const Frame& frame, const RID canvas_item, const fl
     RenderingServer* rendering = RenderingServer::get_singleton();
     const auto snapshot = frame.live->battle_frame().latest;
     const sim::tactical::PlayerId local = frame.live->local_player();
-    std::erase_if(grippers_, [&](const auto& row) { return instance_of(snapshot.get(), row.first) == nullptr; });
+    if (snapshot) {
+        const auto instances = snapshot->instances();
+        auto inst_it = instances.begin();
+        std::erase_if(grippers_, [&](const auto& row) {
+            while (inst_it != instances.end() && inst_it->entity_id < row.first) ++inst_it;
+            return inst_it == instances.end() || inst_it->entity_id != row.first;
+        });
+    } else {
+        grippers_.clear();
+    }
     update_grid(frame);
     grid_icons_ = 0;
     // Retain missing draws too: grid-only samples cannot reveal a one-frame dropout.
@@ -386,6 +395,141 @@ void WorldUiView::draw_icons(const Frame& frame, const RID canvas_item, const fl
     if (!squadrons.empty()) squadron_picks_.rebuild(*frame.units);
     std::vector<const tactical::TacticalInstance*> live_members;
     std::vector<float> craft_health;
+    const sim::tactical::DurabilityTable* const durability_table = frame.live->durability();
+    bool has_last_durability = false;
+    sim::tactical::TypeId last_durability_type{};
+    const sim::tactical::DurabilityProfile* last_durability_profile = nullptr;
+    const auto durability_profile_of = [&](const sim::tactical::TypeId type_id) -> const sim::tactical::DurabilityProfile* {
+        if (durability_table == nullptr) return nullptr;
+        if (has_last_durability && type_id == last_durability_type) return last_durability_profile;
+        last_durability_type = type_id;
+        last_durability_profile = durability_table->find(type_id);
+        has_last_durability = true;
+        return last_durability_profile;
+    };
+    // Pre-resolve repeated per-frame atlas entries once instead of repeating string map lookups for every squadron icon.
+    struct ResolvedArt {
+        std::optional<Rect2> region;
+        RID texture;
+        bool resolved{};
+    };
+    const auto resolve_art = [&](const std::string& name) -> ResolvedArt {
+        return {atlas_region(name), art_texture(name), true};
+    };
+    const ResolvedArt frame_blank_art = resolve_art(identity_blank_);
+    const ResolvedArt frame_hover_art = identity_hover_.empty() ? frame_blank_art : resolve_art(identity_hover_);
+    const ResolvedArt frame_selected_art = identity_selected_.empty() ? frame_blank_art : resolve_art(identity_selected_);
+    const ResolvedArt fallback_icon_art = resolve_art(identity_fallback_icon_);
+    const ResolvedArt garrison_art = resolve_art(garrison_icon_);
+    ResolvedArt bar_back_art;
+    if (identity_bar_.scale > 0.0F && identity_bar_.max_level >= 0 && !identity_bar_.back.empty()) {
+        const auto& name = identity_bar_.back[std::min(static_cast<std::size_t>(identity_bar_.max_level), identity_bar_.back.size() - 1)];
+        bar_back_art = resolve_art(name);
+    }
+    std::vector<ResolvedArt> bar_overlay_art(identity_bar_.overlay.size());
+    const auto bar_overlay_at = [&](const std::size_t level) -> const ResolvedArt& {
+        const auto idx = std::min(level, identity_bar_.overlay.size() - 1);
+        if (!bar_overlay_art[idx].resolved) bar_overlay_art[idx] = resolve_art(identity_bar_.overlay[idx]);
+        return bar_overlay_art[idx];
+    };
+    struct TypeIconSlot {
+        sim::tactical::TypeId id{};
+        const TypeUi* ui{};
+        ResolvedArt icon_art{};
+        sim::tactical::TypeId name_id{};
+        bool occupied{};
+    };
+    std::array<TypeIconSlot, 128> type_cache{};
+    // Two types can share a slot, so a row is valid only until the next lookup: copy one that outlives it.
+    const auto lookup_type_slot = [&](const sim::tactical::TypeId id) -> const TypeIconSlot* {
+        auto& slot = type_cache[static_cast<std::size_t>((id ^ (id >> 7)) & 127U)];
+        if (slot.occupied && slot.id == id) return slot.ui ? &slot : nullptr;
+        const auto found = types_.find(id);
+        slot.id = id;
+        slot.occupied = true;
+        if (found == types_.end()) {
+            slot.ui = nullptr;
+            return nullptr;
+        }
+        slot.ui = &found->second;
+        slot.icon_art = found->second.icon.empty() ? fallback_icon_art : resolve_art(found->second.icon);
+        slot.name_id = battle::type_id(found->second.name);
+        return &slot;
+    };
+    const auto* active_settings = ActiveSettings::get();
+    const auto icon_colour_mode = active_settings
+        ? active_settings->gameplay.unit_icon_colours : ui::GameplaySettings{}.unit_icon_colours;
+    const auto draw_identity_fast = [&](const sim::EntityId entity, const TypeIconSlot& type_slot,
+                                        const sim::tactical::TacticalInstance* const instance,
+                                        const sim::tactical::PlayerId owner, const bool hostile,
+                                        const std::array<float, 2> screen, const float fraction) {
+        const TypeUi& type = *type_slot.ui;
+        const bool selected = frame.selection->contains(entity);
+        const bool hovered = frame.hovered_icon && *frame.hovered_icon == entity;
+        const int level = ui::bar_level(fraction);
+        const std::string& frame_name = selected && !identity_selected_.empty() ? identity_selected_
+            : hovered && !identity_hover_.empty() ? identity_hover_ : identity_blank_;
+        const ResolvedArt& frame_art = selected && !identity_selected_.empty() ? frame_selected_art
+            : hovered && !identity_hover_.empty() ? frame_hover_art : frame_blank_art;
+        if (!frame_art.region || identity_scale_ <= 0.0F) return;
+        const auto& icon_region = type_slot.icon_art.region;
+        const float x = screen[0], y = screen[1];
+        const auto frame_size = frame_art.region->size * identity_scale_ * ui_scale;
+        const auto inner_size = icon_region ? icon_region->size * identity_scale_ * ui_scale : Vector2{};
+        const auto rectangle = [&](Vector2 size) {
+            const auto aligned = ui::squadron_icon_rect(screen, size.x, identity_pixel_align_);
+            const auto vertical = ui::squadron_icon_rect(screen, size.y, identity_pixel_align_);
+            return ui::SquadronIconRect{aligned.x, vertical.y, aligned.width, vertical.height};
+        };
+        const auto aligned_frame = rectangle(frame_size);
+        const auto aligned_inner = rectangle(inner_size);
+        const ui::Rgb original_tint = instance
+            ? frame.live->participant_colour(instance->controller_seat, owner).value_or(ui::Rgb{255, 255, 255})
+            : frame.live->owner_ui_colour(owner).value_or(ui::Rgb{255, 255, 255});
+        const ui::Rgb tint = ui::tactical_world_icon(original_tint, frame.live->tactical_colour_input(owner));
+        const ui::Rgb icon_tint = ui::unit_icon_modulate(ui::UnitIconSurface::battle_world, icon_colour_mode, tint);
+        identity_geometry_.push_back({entity, screen, aligned_frame, aligned_inner, tint, owner, icon_tint});
+        const Rect2 frame_rect(aligned_frame.x, aligned_frame.y, aligned_frame.width, aligned_frame.height);
+        if (frame_art.texture.is_valid()) {
+            rendering->canvas_item_add_texture_rect_region(canvas_item, frame_rect, frame_art.texture, *frame_art.region,
+                                                           colour(ui::unit_icon_frame_modulate(selected || hovered, tint)));
+            identity_quads_.push_back({"frame", frame_name, {frame_rect.position.x, frame_rect.position.y,
+                frame_rect.size.x, frame_rect.size.y}});
+            if (icon_region) rendering->canvas_item_add_texture_rect_region(canvas_item,
+                Rect2(aligned_inner.x, aligned_inner.y, aligned_inner.width, aligned_inner.height),
+                type_slot.icon_art.texture, *icon_region, colour(icon_tint));
+        }
+        if (identity_bar_.scale > 0.0F && identity_bar_.max_level >= 0) {
+            const float health = std::isfinite(fraction) ? std::clamp(fraction, 0.0F, 1.0F) : 0.0F;
+            const auto bar_lvl = static_cast<std::size_t>(std::ceil(static_cast<double>(health) * identity_bar_.max_level));
+            const Vector2 origin(x + identity_bar_.offset[0] * ui_scale, y - identity_bar_.offset[1] * ui_scale);
+            const auto draw_bar_part = [&](const std::vector<std::string>& names, std::size_t index, const ResolvedArt& art, bool overlay) {
+                if (names.empty() || !art.region) return;
+                const Vector2 size = art.region->size * (identity_bar_.scale * ui_scale);
+                Rect2 quad(origin - size * 0.5F, size);
+                if (identity_bar_.pixel_align) {
+                    quad.position.x = std::floor(quad.position.x);
+                    quad.position.y = std::ceil(quad.position.y);
+                }
+                if (!overlay) rendering->canvas_item_add_rect(canvas_item,
+                    Rect2(quad.position - Vector2(1, 1), quad.size + Vector2(2, 2)), Color(0, 0, 0, 1));
+                if (overlay && identity_bar_.smooth) quad.size.x *= health;
+                if (quad.size.x > 0.0F && quad.size.y > 0.0F) {
+                    rendering->canvas_item_add_texture_rect_region(canvas_item, quad, art.texture, *art.region);
+                    identity_quads_.push_back({overlay ? "bar_overlay" : "bar_back", names[std::min(index, names.size() - 1)],
+                        {quad.position.x, quad.position.y, quad.size.x, quad.size.y}});
+                }
+            };
+            if (!identity_bar_.back.empty()) draw_bar_part(identity_bar_.back, static_cast<std::size_t>(identity_bar_.max_level), bar_back_art, false);
+            if (!identity_bar_.overlay.empty()) draw_bar_part(identity_bar_.overlay, bar_lvl, bar_overlay_at(bar_lvl), true);
+        }
+        icons_.push_back({entity, type_slot.name_id, owner == local && frame.live->can_control(entity), hostile,
+                          type.selectable && !frame.live->snapshot_index().script_unselectable_contains(entity), frame_rect.position.x, frame_rect.position.y,
+                          frame_rect.position.x + frame_rect.size.x, frame_rect.position.y + frame_rect.size.y});
+        icon_rows_.push_back(std::to_string(entity) + ":" + (selected ? "selected" : hovered ? "hovered" : "normal")
+                             + ":" + std::to_string(level) + ":y=" + std::to_string(std::lround(y)));
+    };
+    const auto snapshot_instances = snapshot ? snapshot->instances() : std::span<const tactical::TacticalInstance>{};
     for (const auto& [squadron, members] : squadrons) {
         // WU-20: every squadron the local player sees has its icon; the pointer can grab it.
         const auto seen = squadron_picks_.slots(squadron);
@@ -466,8 +610,19 @@ void WorldUiView::draw_icons(const Frame& frame, const RID canvas_item, const fl
         const auto collect_members = [&] {
             live_members.clear();
             live_members.reserve(members.size());
+            if (snapshot_instances.empty() || members.empty()) return;
+            auto it = std::lower_bound(snapshot_instances.begin(), snapshot_instances.end(), members.front(),
+                [](const tactical::TacticalInstance& inst, const sim::EntityId id) { return inst.entity_id < id; });
+            sim::EntityId prev = 0;
             for (const sim::EntityId member : members) {
-                if (const auto* craft = instance_of(snapshot.get(), member)) live_members.push_back(craft);
+                if (member < prev) {
+                    it = std::lower_bound(snapshot_instances.begin(), snapshot_instances.end(), member,
+                        [](const tactical::TacticalInstance& inst, const sim::EntityId id) { return inst.entity_id < id; });
+                } else {
+                    while (it != snapshot_instances.end() && it->entity_id < member) ++it;
+                }
+                prev = member;
+                if (it != snapshot_instances.end() && it->entity_id == member) live_members.push_back(&*it);
             }
         };
         // WSU-34: one step per drawn frame. An order or selection input redraws the battle UI again
@@ -482,7 +637,7 @@ void WorldUiView::draw_icons(const Frame& frame, const RID canvas_item, const fl
             bool leader = true;
             for (const auto* craft : live_members) {
                 if (leader) {
-                    if (const auto type = types_.find(craft->type_id); type != types_.end()) thrust = type->second.max_thrust;
+                    if (const auto* type_slot = lookup_type_slot(craft->type_id)) thrust = type_slot->ui->max_thrust;
                     leader = false;
                 }
                 if (craft->craft_velocity_per_frame) {
@@ -532,67 +687,70 @@ void WorldUiView::draw_icons(const Frame& frame, const RID canvas_item, const fl
         if (!sliding) collect_members();
         craft_health.clear();
         craft_health.reserve(live_members.size());
-        const sim::tactical::DurabilityTable* table = frame.live->durability();
         for (const auto* craft : live_members) {
             if (!craft->durability) continue;
-            craft_health.push_back(ui::display_health(*craft->durability, table != nullptr ? table->find(craft->type_id) : nullptr));
+            craft_health.push_back(ui::display_health(*craft->durability, durability_profile_of(craft->type_id)));
         }
         const float fraction = ui::squadron_health(craft_health);
         const float x = (*screen)[0];
         const float y = (*screen)[1];
         const sim::tactical::PlayerId owner = container != nullptr ? container->owner : local;
         // WU-43: lower-effect art is behind the frame and its identity image.
-        if (container != nullptr) {
-            auto ability_type = types_.find(container->type_id);
+        const TypeIconSlot* const container_row = container != nullptr ? lookup_type_slot(container->type_id) : nullptr;
+        const auto container_slot = container_row != nullptr ? std::optional{*container_row} : std::nullopt;
+        if (container_slot) {
+            const TypeUi* ability_ui = container_slot->ui;
             // Match the cards: a container without an ability takes its live craft's type.
-            if (ability_type != types_.end() && ability_type->second.abilities[0] == ui::ability_none) {
+            if (ability_ui->abilities[0] == ui::ability_none) {
                 const auto* craft = instance_of(snapshot.get(), first_pick.part);
-                if (craft != nullptr) ability_type = types_.find(craft->type_id);
+                if (craft != nullptr) {
+                    if (const auto* craft_slot = lookup_type_slot(craft->type_id)) ability_ui = craft_slot->ui;
+                    else ability_ui = nullptr;
+                }
             }
-            if (ability_type != types_.end()) {
-                draw_abilities(frame, canvas_item, squadron, ability_type->second, frame.live->is_ally_of_local(owner),
+            if (ability_ui != nullptr) {
+                draw_abilities(frame, canvas_item, squadron, *ability_ui, frame.live->is_ally_of_local(owner),
                                {x, y}, true, 0.0F, ui_scale);
             }
         }
-        if (container != nullptr) {
-            const auto identity = types_.find(container->type_id);
-            if (identity != types_.end()) {
-                draw_identity(frame, canvas_item, squadron, identity->second, owner, first_pick.hostile,
-                              {x, y}, fraction, ui_scale);
-                if (!icon_rows_.empty()) icon_rows_.back() += gridded;
-                icon_sample.screen = *screen;
-                icon_sample.drawn = true;
-                icon_sample.grid = grid_screen.has_value();
-                icon_sample.anchor = gripper.motion.position;
-                icon_sample.desired = desired;
-                icon_sample.resumed = resumed;
-                gripper.last_drawn_frame = icon_frame_;
-                if (arrival_sample != nullptr) arrival_sample->drawn = true;
-            }
+        if (container_slot) {
+            draw_identity_fast(squadron, *container_slot, container, owner, first_pick.hostile, {x, y}, fraction);
+            if (!icon_rows_.empty()) icon_rows_.back() += gridded;
+            icon_sample.screen = *screen;
+            icon_sample.drawn = true;
+            icon_sample.grid = grid_screen.has_value();
+            icon_sample.anchor = gripper.motion.position;
+            icon_sample.desired = desired;
+            icon_sample.resumed = resumed;
+            gripper.last_drawn_frame = icon_frame_;
+            if (arrival_sample != nullptr) arrival_sample->drawn = true;
         }
         draw_group(frame, canvas_item, squadron, {x, y}, true, ui_scale);
         // WU-37, WU-38 (#632): a launched squadron's icon carries FoC's small white flag, on an
         // ally's icon only.
-        if (container && container->garrison_unit && frame.live->is_ally_of_local(owner) && art_texture(garrison_icon_).is_valid()) {
-            if (const auto region = atlas_region(garrison_icon_)) {
-                const float flag_w = region->size.x * ui_scale;
-                const float flag_h = region->size.y * ui_scale;
+        if (container && container->garrison_unit && frame.live->is_ally_of_local(owner) && garrison_art.texture.is_valid()) {
+            if (garrison_art.region) {
+                const float flag_w = garrison_art.region->size.x * ui_scale;
+                const float flag_h = garrison_art.region->size.y * ui_scale;
                 const float flag_x = x + identity_upper_offset_[0] * ui_scale - flag_w * 0.5F;
                 const float flag_y = y - identity_upper_offset_[1] * ui_scale - flag_h * 0.5F;
                 rendering->canvas_item_add_texture_rect_region(canvas_item, Rect2(flag_x, flag_y, flag_w, flag_h),
-                                                               art_texture(garrison_icon_), *region);
+                                                               garrison_art.texture, *garrison_art.region);
                 identity_quads_.push_back({"garrison", garrison_icon_, {flag_x, flag_y, flag_w, flag_h}});
                 flag_rows_.push_back(std::to_string(squadron) + ":x=" + std::to_string(std::lround(flag_x))
                                      + ",y=" + std::to_string(std::lround(flag_y)));
             }
         }
     }
+    const bool any_hero_head = std::any_of(types_.begin(), types_.end(),
+        [](const auto& entry) { return entry.second.hero_head; });
+    if (any_hero_head) {
     // WU-47/48: visible standalone heroes use the same frame, health and hit rectangle.
     // Team members already belong to their squadron identity; they never add a second icon.
     for (const ui::BattleUnit& unit : *frame.units) {
-        if (unit.part != sim::invalid_entity_id || frame.live->squadron_members().contains(unit.entity)) continue;
-        const auto type = types_.find(unit.type);
-        if (type == types_.end() || !type->second.hero_head) continue;
+        if (unit.part != sim::invalid_entity_id || squadrons.contains(unit.entity)) continue;
+        const auto* type_slot = lookup_type_slot(unit.type);
+        if (type_slot == nullptr || !type_slot->ui->hero_head) continue;
         const auto* instance = instance_of(snapshot.get(), unit.entity);
         if (instance == nullptr) continue;
         auto screen = frame.project(unit.position);
@@ -600,13 +758,11 @@ void WorldUiView::draw_icons(const Frame& frame, const RID canvas_item, const fl
         (*screen)[1] += ui::squadron_icon_screen_offset(frame.viewport[1]);
         if ((*screen)[0] < -64.0F || (*screen)[0] > frame.viewport[0] + 64.0F
             || (*screen)[1] < -64.0F || (*screen)[1] > frame.viewport[1] + 64.0F) continue;
-        const sim::tactical::DurabilityTable* table = frame.live->durability();
         const float health = instance->durability
-            ? ui::display_health(*instance->durability, table != nullptr ? table->find(instance->type_id) : nullptr) : 1.0F;
-        draw_abilities(frame, canvas_item, unit.entity, type->second, frame.live->is_ally_of_local(instance->owner),
+            ? ui::display_health(*instance->durability, durability_profile_of(instance->type_id)) : 1.0F;
+        draw_abilities(frame, canvas_item, unit.entity, *type_slot->ui, frame.live->is_ally_of_local(instance->owner),
                        *screen, true, 0.0F, ui_scale);
-        draw_identity(frame, canvas_item, unit.entity, type->second, instance->owner, unit.hostile,
-                      *screen, health, ui_scale);
+        draw_identity_fast(unit.entity, *type_slot, instance, instance->owner, unit.hostile, *screen, health);
     }
     // WGT-21 / WHE-45/47: the rider has no independent model or order target.
     // Display the first admitted head at its carrier; multiple-head layout
@@ -615,14 +771,14 @@ void WorldUiView::draw_icons(const Frame& frame, const RID canvas_item, const fl
     for (const ui::BattleUnit& unit : *frame.units) {
         // WU-47: squadron pick volumes share the team's identity above, including
         // any hidden hero carried by that team. Their craft positions are not carriers.
-        if (unit.part != sim::invalid_entity_id || frame.live->squadron_members().contains(unit.entity)) continue;
+        if (unit.part != sim::invalid_entity_id || squadrons.contains(unit.entity)) continue;
         if (!carried_heads.insert(unit.entity).second) continue;
         const auto* instance = instance_of(snapshot.get(), unit.entity);
         if (instance == nullptr || instance->contained.empty()) continue;
         const auto head = [&](auto&& self, const auto& objects) -> const tactical::CarriedObject* {
             for (const auto& rider : objects) {
-                const auto type = types_.find(rider.type_id);
-                if (type != types_.end() && type->second.hero_head) return &rider;
+                const auto* type_slot = lookup_type_slot(rider.type_id);
+                if (type_slot != nullptr && type_slot->ui->hero_head) return &rider;
                 if (const auto* nested = self(self, rider.members)) return nested;
             }
             return nullptr;
@@ -634,20 +790,22 @@ void WorldUiView::draw_icons(const Frame& frame, const RID canvas_item, const fl
         (*screen)[1] += ui::squadron_icon_screen_offset(frame.viewport[1]);
         if ((*screen)[0] < -64.0F || (*screen)[0] > frame.viewport[0] + 64.0F
             || (*screen)[1] < -64.0F || (*screen)[1] > frame.viewport[1] + 64.0F) continue;
-        const auto* table = frame.live->durability();
         const float health = instance->durability ? ui::display_health(*instance->durability,
-            table != nullptr ? table->find(instance->type_id) : nullptr) : 1.0F;
-        draw_identity(frame, canvas_item, unit.entity, types_.at(rider->type_id), instance->owner,
-            unit.hostile, *screen, health, ui_scale);
+            durability_profile_of(instance->type_id)) : 1.0F;
+        const auto* rider_row = lookup_type_slot(rider->type_id);
+        if (rider_row == nullptr) continue;
+        const auto rider_slot = *rider_row;
+        draw_identity_fast(unit.entity, rider_slot, instance, instance->owner, unit.hostile, *screen, health);
         // Missing frame art disables this identity, including its hit rectangle.
         if (icons_.empty() || icons_.back().squadron != unit.entity) continue;
         // Portrait identity is display-only; type selection still uses the carrier.
         icons_.back().type = unit.type;
-        if (const auto carrier = types_.find(unit.type); carrier != types_.end())
-            icons_.back().selectable = carrier->second.selectable
+        if (const auto* carrier = lookup_type_slot(unit.type))
+            icons_.back().selectable = carrier->ui->selectable
                 && !frame.live->snapshot_index().script_unselectable_contains(unit.entity);
         if (!icon_rows_.empty()) icon_rows_.back() += ":rider=" + std::to_string(rider->entity_id)
-            + ":type=" + types_.at(rider->type_id).name;
+            + ":type=" + rider_slot.ui->name;
+    }
     }
     max_grid_icons_ = std::max(max_grid_icons_, grid_icons_);
     for (const std::string& row : flag_rows_) flags_seen_.insert(row.substr(0, row.find(':')));

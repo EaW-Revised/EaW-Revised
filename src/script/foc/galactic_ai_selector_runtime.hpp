@@ -5,6 +5,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <tuple>
 
@@ -109,6 +110,9 @@ struct GalacticSelectionInput {
     // WGA-510: the ships that carry an authored team type at the player's tech level, in load order (galactic mode only);
     // each is proposed once and counts for every team that names a type it carries.
     std::map<sim::galactic::TypeId, std::vector<sim::galactic::TypeId>> proposal_carriers;
+    // WGA-510: the authored team types of a magic plan that are not the player's faction's. They are not proposed, and neither are
+    // their carriers. An ordinary plan leaves this empty: its producers refuse such a type.
+    std::set<sim::galactic::TypeId> foreign_types;
 };
 using GalacticSelectionProvider = std::function<core::Result<std::shared_ptr<const GalacticSelectionInput>>(
     sim::galactic::PlayerId, sim::galactic::PlanetId, const GoalType&, const PlanDef&)>;
@@ -135,6 +139,7 @@ struct GalacticBuildSite {
 struct GalacticBuildSites {
     bool forced{}; // a structure or base of a goal with a planet: it waits in that planet's queue and no other planet bids for it
     sim::galactic::ProductionDomain channel{};
+    Real build_seconds{}; // WGA-527: the type's own build time, at no planet
     std::vector<GalacticBuildSite> sites;
 };
 using GalacticBuildSiteReader = std::function<core::Result<GalacticBuildSites>(sim::galactic::PlayerId,

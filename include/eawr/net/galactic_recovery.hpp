@@ -11,15 +11,21 @@ namespace eawr::net {
 
 // In-match recovery uses its own envelopes; the checkpoint bytes use 90..94.
 inline constexpr std::uint8_t gc_recovery_request_kind = 95, gc_recovery_log_kind = 96,
-    gc_recovery_proof_kind = 97, gc_recovery_refusal_kind = 98;
+    gc_recovery_proof_kind = 97, gc_recovery_refusal_kind = 98, gc_table_row_kind = 111;
 
 // Named reasons are values, so an unsuccessful candidate never fails the live pump.
 enum class GalacticRecoveryRefusal : std::uint8_t {
     none, unavailable, divergent_epoch, anchor_hash, log_too_old, seat_binding,
     malformed, limit, restore, replay, state_hash, stale_barrier, busy, cancelled,
     // Hot join PR S: sent by a participant whose link to the source is gone; carries its committed byte (envelope unchanged).
-    source_lost
+    source_lost,
+    // Hot join C3: a new person waits until no battle runs, and asks again.
+    battle_running
 };
+// What a refusal frame may name as the reason of its decision.
+[[nodiscard]] constexpr bool galactic_recovery_decision(const GalacticRecoveryRefusal reason) noexcept {
+    return (reason > GalacticRecoveryRefusal::none && reason <= GalacticRecoveryRefusal::cancelled) || reason == GalacticRecoveryRefusal::battle_running;
+}
 [[nodiscard]] std::string_view galactic_recovery_reason(GalacticRecoveryRefusal) noexcept;
 
 using RecoveryDigest = std::array<std::uint8_t, 32>;
@@ -62,6 +68,20 @@ struct GalacticRecoveryPackage {
     std::vector<GalacticRecoveryTick> lead{};
     std::vector<GalacticRecoveryBase> bases{};
 };
+// Hot join (#11147): one more row in the seat table of a running match. Everybody who holds the row tells the others until each of
+// them has answered, so it reaches every player, also one who was away. `since` is the agreed tick the table grows at; `slot` is the
+// peer index of the room's own transport the row stands for. Who plays there is no part of it: that belongs to each join.
+struct GalacticTableRow {
+    PeerIndex row{};
+    std::uint32_t slot{};
+    sim::SeatId seat{};
+    std::uint64_t since{};
+    friend bool operator==(const GalacticTableRow&, const GalacticTableRow&) = default;
+};
+struct GalacticTableRowFrame { GalacticTableRow row; bool answer{}; }; // answer: the sender holds the row and needs no reply
+[[nodiscard]] std::vector<std::uint8_t> encode_galactic_table_row(const GalacticTableRowFrame&);
+[[nodiscard]] core::Result<GalacticTableRowFrame> decode_galactic_table_row(std::span<const std::uint8_t>);
+
 struct GalacticRecoveryProof {
     PeerIndex peer{}; // supplied by the authenticated stream, never the payload
     GalacticRecoveryAnchor frontier;
@@ -133,12 +153,17 @@ public:
         std::span<const SeatInput>, RecoveryDigest completed_state);
     [[nodiscard]] GalacticRecoveryRefusal package(PeerIndex authenticated_peer,
         const GalacticRecoveryRequest&, GalacticRecoveryPackage&) const;
+    // The table of the running match grew: the packages made from now on name the new row too. Nothing without a base.
+    void add_seat(PeerSeat seat);
     // A split invalidates the checkpoint in this lineage. A new agreed capture is
     // required before recovery; divergent descendants cannot borrow the old base.
     void invalidate() noexcept;
     [[nodiscard]] std::size_t retained_bytes() const noexcept { return retained_; }
     [[nodiscard]] const GalacticRecoveryAnchor& frontier() const noexcept { return frontier_; }
     [[nodiscard]] const GalacticRecoveryAnchor& checkpoint_anchor() const noexcept { return checkpoint_; }
+    // The base itself, also when the history after it no longer reaches back to it. Null after invalidate().
+    [[nodiscard]] const std::shared_ptr<const std::vector<std::uint8_t>>& checkpoint_bytes() const noexcept { return bytes_; }
+    [[nodiscard]] const RecoveryDigest& checkpoint_digest() const noexcept { return digest_; }
 private:
     std::size_t limit_{}, retained_{};
     GalacticRecoveryAnchor checkpoint_{}, frontier_{};

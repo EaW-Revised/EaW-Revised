@@ -290,6 +290,20 @@ void window_hold_is_not_the_players_pause() {
         "the view never waits longer than one answer window");
 }
 
+void story_hold_is_not_the_players_pause() {
+    eawr::presentation::PlayerPauseView view;
+    expect(!view.observe(1, false, 1, 1), "a plot alone leaves the pause button dim and banner hidden");
+    expect(!view.observe(2, false, 2, 2), "nested plot pauses are still hidden");
+    expect(view.observe(3, false, 3, 2), "a player's own pause is visible over the plot");
+    expect(!view.observe(2, false, 4, 2), "resuming the player's level hides the banner while the plot holds");
+    expect(!view.observe(3, true, 5, 2), "the menu over a plot is not a player pause");
+    expect(!view.observe(3, false, 6, 2), "the menu release is still in flight");
+    expect(!view.observe(2, false, 7, 1), "a plot releasing first does not expose the menu level");
+    expect(!view.observe(1, false, 8, 1), "only the plot remains");
+    expect(view.observe(1, false, 9, 0), "a player pause at the same depth is shown");
+    expect(!view.observe(1, false, 10, 2), "an excess story count cannot wrap into a player pause");
+}
+
 // System holds refuse whatever the policy says; so does a non-human issuer and invasion from orbit.
 void holds_and_issuers_always_refuse() {
     eawr::platform::ThreadWorkerAdapter executor(1);
@@ -477,6 +491,7 @@ int main() {
         paused_admission_advances_no_time();
         story_summary_pause();
         window_hold_is_not_the_players_pause();
+        story_hold_is_not_the_players_pause();
         holds_and_issuers_always_refuse();
         combined_launch_is_atomic();
         wire_form();

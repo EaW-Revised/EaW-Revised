@@ -49,6 +49,7 @@
 #include "eawr/data/ui/dialog_catalog.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/data/ui/text_database.hpp"
+#include "eawr/campaign/mp_lobby_catalog.hpp"
 #include "eawr/mods/game_layout.hpp"
 #include "eawr/presentation/ui/fonts.hpp"
 #include "eawr/presentation/ui/faction_display.hpp"
@@ -182,7 +183,10 @@ struct SkirmishSetupMode::State final {
     // address. --eawr-gc-online-service <address:port> with --eawr-gc-online-pin <sha256> selects the service; the host passes
     // --eawr-gc-online-host (its room code is written to <out>/online-code.txt), a joiner --eawr-gc-online-code-file <file>.
     std::string gc_online_service, gc_online_pin;
-    std::filesystem::path gc_online_code_file;
+    // A new person of a running match (hot join): --eawr-gc-online-newcomer <file> waits for that file, then asks the host of the code file's
+    // room for a seat. The host opens the room for --eawr-gc-online-places <n> players, more than start (--eawr-gc-lan-peers).
+    std::filesystem::path gc_online_code_file, gc_online_newcomer_file;
+    std::size_t gc_online_places{};
     bool gc_online_host{};
     bool gc_online_code_written{}, gc_online_joined{};
     [[nodiscard]] bool gc_acceptance_host() const { return lan_host_port.has_value() || gc_online_host; }
@@ -194,6 +198,7 @@ struct SkirmishSetupMode::State final {
     std::optional<std::uint64_t> gc_acceptance_seed;  // explicit override; otherwise the host draws one
     std::optional<std::size_t> gc_acceptance_difficulty; // the host's AI difficulty level (0 easy, 1 normal, 2 hard); otherwise the room's default
     bool gc_acceptance_cheats{}; // #9969: the host's Allow-cheats switch of the scripted room (--eawr-gc-lan-cheats on)
+    bool gc_acceptance_retreat{}; // #8023: the room's retreat-at-the-prompt rule (--eawr-gc-lan-retreat on); a player's new room has it on
     std::optional<std::uint32_t> gc_acceptance_vote_timeout; // the host's battle vote timeout in seconds (acceptance only: 1 to 120, below the lobby's own minimum); otherwise the room's default
     std::filesystem::path gc_acceptance_out;
     // #9091: the host reloads this saved multiplayer campaign through the product Load Game path instead of starting a new one.
@@ -708,6 +713,11 @@ bool SkirmishSetupMode::State::load() {
             if (value != "on" && value != "off") { failure = "--eawr-gc-lan-cheats expects on or off"; return false; }
             gc_acceptance_cheats = value == "on";
         }
+        if (args[i] == "--eawr-gc-lan-retreat" && i + 1 < args.size()) {
+            const auto value = utf8(args[++i]);
+            if (value != "on" && value != "off") { failure = "--eawr-gc-lan-retreat expects on or off"; return false; }
+            gc_acceptance_retreat = value == "on";
+        }
         if (args[i] == "--eawr-gc-lan-vote-timeout" && i + 1 < args.size()) {
             const auto value = utf8(args[++i]);
             std::uint32_t seconds{};
@@ -756,6 +766,15 @@ bool SkirmishSetupMode::State::load() {
         if (args[i] == "--eawr-gc-online-pin" && i + 1 < args.size()) gc_online_pin = utf8(args[++i]);
         if (args[i] == "--eawr-gc-online-host") gc_online_host = true;
         if (args[i] == "--eawr-gc-online-code-file" && i + 1 < args.size()) gc_online_code_file = ViewerPath{utf8(args[++i])}.native();
+        if (args[i] == "--eawr-gc-online-newcomer" && i + 1 < args.size()) gc_online_newcomer_file = ViewerPath{utf8(args[++i])}.native();
+        if (args[i] == "--eawr-gc-online-places" && i + 1 < args.size()) {
+            const auto value = utf8(args[++i]);
+            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), gc_online_places);
+            if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || gc_online_places < 2
+                || gc_online_places > sim::galactic::galactic_max_human_seats) {
+                failure = "--eawr-gc-online-places expects 2 to 8"; return false;
+            }
+        }
         if (args[i] == "--eawr-setup-test") test = true;
         if (args[i] == "--eawr-setup-nine-player-test") nine_players = true;
         if (args[i] == "--eawr-setup-eight-player-test") { nine_players = true; test_players = 8; }
@@ -791,6 +810,10 @@ bool SkirmishSetupMode::State::load() {
             || gc_online_pin.empty() || (gc_online_host == !gc_online_code_file.empty()))) {
         failure = "--eawr-gc-online-service needs the GC acceptance mode, a certificate pin and exactly one of --eawr-gc-online-host or --eawr-gc-online-code-file (and no LAN address)";
         return false;
+    }
+    if ((gc_online_places && (!gc_online_host || gc_online_places < gc_acceptance_peers))
+        || (!gc_online_newcomer_file.empty() && gc_online_code_file.empty())) {
+        failure = "--eawr-gc-online-places belongs to the online host (at least --eawr-gc-lan-peers), --eawr-gc-online-newcomer to a peer with a code file"; return false;
     }
     if (gc_online_service.empty() && (gc_online_host || !gc_online_code_file.empty() || !gc_online_pin.empty())) {
         failure = "the --eawr-gc-online-* options need --eawr-gc-online-service"; return false;
@@ -1565,6 +1588,11 @@ void SkirmishSetupMode::State::process_lan() {
         if (!failure.empty()) { fail_setup(failure); return; }
         if (!lan) {
             connection->select(1);
+            const auto places = std::max(gc_online_places, gc_acceptance_peers);
+            auto backend = std::make_shared<GalacticLobbyBackend>(GalacticLobbyLoader([content = content] {
+                return load_galactic_lobby_content(*content->filesystem, *content->catalog, content);
+            }));
+            backend->acceptance_final_tick(gc_acceptance_ticks);
             if (gc_online_service.empty()) {
                 lan = make_lan_match(ViewerPath{utf8(OS::get_singleton()->get_user_data_dir())}.native() / "lan-desync", lan_delay);
                 lan->configure_factions(scene::faction_order(*catalog));
@@ -1587,10 +1615,13 @@ void SkirmishSetupMode::State::process_lan() {
                 auto online_options = std::move(online_result).value();
                 online_options.require_short_code = true; // the scripted joiners enter the room by its four-character code
                 if (gc_online_host) {
-                    gc_online_rooms.source = host_standalone_room(online_options, "GC acceptance", static_cast<std::uint32_t>(gc_acceptance_peers));
+                    gc_online_rooms.source = host_standalone_room(online_options, "GC acceptance", static_cast<std::uint32_t>(places));
                     if (!gc_online_rooms.source) { failure = "GC acceptance online room could not be configured"; return; }
                 }
-                lan = make_online_match(std::move(online_options), ViewerPath{utf8(OS::get_singleton()->get_user_data_dir())}.native() / "lan-desync", lan_delay);
+                if (!gc_online_newcomer_file.empty()) {
+                    lan = make_newcomer_match(std::move(online_options), "Newcomer", {}, backend);
+                    GalacticLobbyBackend::prefetch_content(backend); // as somebody who sits in the lobby already
+                } else lan = make_online_match(std::move(online_options), ViewerPath{utf8(OS::get_singleton()->get_user_data_dir())}.native() / "lan-desync", lan_delay);
                 lan->configure_factions(scene::faction_order(*catalog));
             }
             lan->set_diagnostic_logger([](std::string_view line) {
@@ -1598,7 +1629,7 @@ void SkirmishSetupMode::State::process_lan() {
             });
             // The transport's peer count follows the human seats, on the host and on every joiner (the lobby screen sets
             // it from the room's human count); without this a room stays at two peers and a third joiner never connects.
-            std::vector<sim::tactical::PlayerId> owners(gc_acceptance_peers);
+            std::vector<sim::tactical::PlayerId> owners(places);
             std::iota(owners.begin(), owners.end(), sim::tactical::PlayerId{1});
             lan->configure_seats(std::move(owners));
             // The two-peer room keeps its names. From three peers on, a room refuses two guests with one name (and names over 20
@@ -1611,10 +1642,6 @@ void SkirmishSetupMode::State::process_lan() {
                     return core::Result<sim::tactical::TacticalSetup>::failure(net::lobby_diagnostic(
                         net::LobbyReason::invalid_choice, "GC acceptance cannot prepare a skirmish"));
                 });
-            auto backend = std::make_shared<GalacticLobbyBackend>(GalacticLobbyLoader([content = content] {
-                return load_galactic_lobby_content(*content->filesystem, *content->catalog, content);
-            }));
-            backend->acceptance_final_tick(gc_acceptance_ticks);
             lan->configure_galactic(backend);
             gc_acceptance_backend = backend;
             if (gc_acceptance_host()) {
@@ -1628,6 +1655,14 @@ void SkirmishSetupMode::State::process_lan() {
                     return gc_acceptance_campaign == "auto" ? &row == hostable : row.name == gc_acceptance_campaign;
                 });
                 if (selected_campaign == campaigns.end()) { failure = "GC acceptance campaign is not in the multiplayer list"; return; }
+                // The scripted room has no lobby controls. Opt in explicitly for its newcomer route.
+                lan->set_joining_after_start(true);
+                presentation::ui::LobbyPresence presence;
+                presence.map = eawr::campaign::label_mp_lobby_campaign(*selected_campaign, [this](std::string_view key) -> std::optional<std::string> {
+                    if (!text_lookup || !text_lookup->contains(key)) return {};
+                    return data::ui::to_utf8(text_lookup->text(key));
+                }).title;
+                lan->set_running_presence(presence);
                 const std::uint64_t seed = gc_acceptance_seed.value_or(net::draw_galactic_session_seed());
                 UtilityFunctions::print("EAWR GC acceptance seed=", static_cast<int64_t>(seed));
                 gc_acceptance_seed = seed;
@@ -1645,6 +1680,7 @@ void SkirmishSetupMode::State::process_lan() {
                     failure = "GC acceptance room did not keep the requested AI difficulty"; return;
                 }
                 if (game) game.value().cheats_permitted = gc_acceptance_cheats; // #9969: the room's one cheat flag, as the host's switch sets it
+                if (game) game.value().pending_retreat = gc_acceptance_retreat;
                 // RF-07/WST-D1 (#10521): the product's room opens with the feature file's story-event rule, and so does this
                 // scripted one; without it a mod's untagged story plots never run in a scripted match.
                 if (game) game.value().untagged_story_events =
@@ -1670,7 +1706,8 @@ void SkirmishSetupMode::State::process_lan() {
                     gc_online_code_written = !error;
                     UtilityFunctions::print("EAWR GC acceptance online room code written");
                 }
-            } else if (!gc_online_host && !gc_online_joined) {
+            } else if (std::error_code missing; !gc_online_host && !gc_online_joined
+                && (gc_online_newcomer_file.empty() || std::filesystem::exists(gc_online_newcomer_file, missing))) {
                 std::ifstream input(gc_online_code_file, std::ios::binary);
                 std::string code;
                 if (input) std::getline(input, code);
@@ -1680,6 +1717,14 @@ void SkirmishSetupMode::State::process_lan() {
         }
         lan->pump_setup({});
         if (lan->view().mod_review_pending) lan->accept_mod_review(); // The scripted guest has no one to answer the prompt.
+        if (const auto offers = lan->view().seat_offers; !offers.empty()) { // the scripted new person: the first faction of the kind the run asks for
+            const auto kind = OS::get_singleton()->get_environment("EAWR_GC_NEWCOMER_FACTION") == String("computer") ? net::SeatOfferKind::computer : net::SeatOfferKind::beside_players;
+            const auto wanted = std::find_if(offers.begin(), offers.end(), [&](const auto& row) { return row.kind == kind; });
+            if (wanted != offers.end()) {
+                UtilityFunctions::print("EAWR GC acceptance newcomer chooses faction=", static_cast<int64_t>(wanted->faction));
+                static_cast<void>(lan->choose_faction(wanted->faction));
+            }
+        }
         const auto room = lan->lobby_state();
         const auto view = lan->view();
         const bool log = now >= gc_acceptance_next_log;

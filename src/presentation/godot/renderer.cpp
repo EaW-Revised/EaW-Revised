@@ -1,10 +1,12 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include "eawr/core/text.hpp"
 #include "eawr/presentation/godot/renderer.hpp"
 #include "eawr/assets/geometry_stripped.hpp"
 
 #include "renderer_internal.hpp"
+#include "renderer_upload_internal.hpp" // engine_supplied_mismatches (SH-42 #13184)
 #include "shader_parameter_list.hpp"
 #include "lighting_propagation.hpp"
 #include "distance_fog_source.hpp"
@@ -84,6 +86,29 @@ GodotShaderCache::~GodotShaderCache() = default;
 GodotShaderCache::Stats GodotShaderCache::stats() const noexcept {
     return {impl_->entries.size(), impl_->source_bytes, impl_->refused_full};
 }
+GodotShaderCache::Memory GodotShaderCache::memory() const {
+    Memory out{impl_->entries.size(), impl_->source_bytes, impl_->refused_full, 0U, 0U, 0U};
+    for (const auto& [source, program] : impl_->entries) {
+        static_cast<void>(source);
+        if (!program) continue;
+        out.uniform_entries += program->uniforms.size();
+        out.uniform_vector_bytes += program->uniforms.capacity() * sizeof(ReflectedUniform);
+        for (const ReflectedUniform& uniform : program->uniforms)
+            out.uniform_characters += uniform.name.size() + uniform.hint_string.size();
+    }
+    return out;
+}
+GodotShaderCache::FlagCheck GodotShaderCache::flag_check() const {
+    FlagCheck out{};
+    for (const auto& [source, program] : impl_->entries) {
+        if (!program) continue;
+        ++out.shaders;
+        out.uniforms += program->uniforms.size();
+        for (const ReflectedUniform& uniform : program->uniforms) out.supplied += uniform.engine_supplied ? 1U : 0U;
+        out.mismatches += engine_supplied_mismatches(source, program->uniforms);
+    }
+    return out;
+}
 
 namespace {
 
@@ -134,6 +159,17 @@ void ensure_cloud_layer_globals(RenderingServer& rendering) {
     }();
 }
 
+// The clock of the water plane and the place of its mirror picture, one value however many tiles the plane has.
+void ensure_water_globals(RenderingServer& rendering) {
+    [[maybe_unused]] static const bool added = [&rendering] {
+        rendering.global_shader_parameter_add(StringName("eawr_water_time"), RenderingServer::GLOBAL_VAR_TYPE_FLOAT, 0.0F);
+        for (const char* name : {"eawr_mirror_u", "eawr_mirror_v"}) {
+            rendering.global_shader_parameter_add(StringName(name), RenderingServer::GLOBAL_VAR_TYPE_VEC3, Vector3());
+        }
+        return true;
+    }();
+}
+
 // The cloud layers of the scenes that are alive; the last one is drawn. A scene takes its layer along when it goes, and a
 // renderer without a layer (the helpers of a running battle) is not in the list. Main thread only, as every renderer call.
 struct SceneCloud final {
@@ -173,6 +209,7 @@ GodotRenderer::Impl::Impl(Node3D& owner, std::shared_ptr<GodotShaderCache> shade
     }
     ensure_distance_fog_globals(*rendering);
     ensure_cloud_layer_globals(*rendering);
+    ensure_water_globals(*rendering);
     // A new scene starts without fog, so one that never sets it (a land map with the default environment) cannot inherit
     // an earlier scene's.
     if (attach_scene_) set_distance_fog(std::nullopt);
@@ -226,6 +263,7 @@ GodotRenderer::Impl::~Impl() {
         stream_.reset();
     }
     batch_shutdown(*rendering);
+    free_mirror(*rendering);
     for (const auto& [unit, quad] : diagnostic_quads_) {
         static_cast<void>(unit);
         if (quad.rid.is_valid()) rendering->free_rid(quad.rid);
@@ -512,6 +550,7 @@ void GodotRenderer::Impl::set_lighting(const GodotRenderer::LightingState& light
     Transform3D transform;
     transform = transform.looking_at(travel, up);
     rendering->instance_set_transform(sun_instance_, transform);
+    orient_mirror_sun(transform);
 }
 
 void GodotRenderer::Impl::set_shadows_enabled(const bool enabled) {
@@ -579,6 +618,7 @@ void GodotRenderer::Impl::set_camera(const FixedCamera& authored_camera) {
                 std::tan(camera.vertical_fov_degrees * 0.5F * 0.017453292519943295F), aspect);
             stream_wide_.emplace(camera.eye, camera.target, camera.up,
                 2.0F * std::tan(camera.vertical_fov_degrees * 0.5F * 0.017453292519943295F), aspect);
+            if (mirror_) aim_mirror(camera, aspect);
             view_changed(*rendering);
         }
     }
@@ -758,8 +798,9 @@ GodotRenderer::TextureArrayStorage GodotRenderer::texture_array_storage(const Pr
 }
 
 std::shared_ptr<GodotRenderer::PreparedTextureArray> GodotRenderer::prepare_texture_array(
-    std::vector<assets::Texture> layers, const std::uint32_t edge, const unsigned threads, const TextureArrayStorage storage) {
-    return Impl::prepare_texture_array(std::move(layers), edge, threads, storage);
+    std::vector<assets::Texture> layers, const std::uint32_t edge, const unsigned threads, const TextureArrayStorage storage,
+    const std::size_t allowed_work) {
+    return Impl::prepare_texture_array(std::move(layers), edge, threads, storage, allowed_work);
 }
 
 core::Result<void> GodotRenderer::register_prepared_texture_array(
@@ -781,9 +822,11 @@ void GodotRenderer::stream_uploads(const bool units) noexcept { impl_->stream_up
 void GodotRenderer::prefetch_textures(const std::span<const sim::AssetId> assets) {
     auto* rendering = RenderingServer::get_singleton();
     if (!rendering || !texture_stream_enabled()) return;
+    // GM-05: demand residency decides which live arrivals can stay on the device.
+    if (impl_->play_uploads_ && impl_->residency_.active()) return;
     for (const sim::AssetId asset : assets) {
         if (!impl_->stream_pending_.contains(asset)) continue;
-        impl_->stream_request(*rendering, impl_->resources_.at(asset), false);
+        impl_->stream_request(*rendering, impl_->resources_.at(asset), false, impl_->play_uploads_);
     }
 }
 
@@ -824,11 +867,19 @@ void GodotRenderer::prewarm_textures(const std::span<const sim::AssetId> assets)
 
 void GodotRenderer::set_device_memory_override(const std::uint64_t bytes) { detail::texture_budget().set_override(bytes); }
 
+void GodotRenderer::set_memory_rule(const bool on) { detail::texture_budget().set_keep_loaded(on); }
+
+bool GodotRenderer::memory_rule() { return detail::texture_budget().keeps_loaded(); }
+
+void GodotRenderer::plan_battle_memory(const std::uint64_t overflow_bytes, const std::uint32_t texture_drop) {
+    detail::texture_budget().plan(overflow_bytes, texture_drop);
+}
+
 void GodotRenderer::disable_texture_budget() { detail::texture_budget().disable(); }
 
 void GodotRenderer::set_texture_mip_drop(const std::uint32_t levels) { detail::texture_budget().set_minimum_drop(levels); }
 
-GodotRenderer::GpuMemory GodotRenderer::gpu_memory() {
+GodotRenderer::GpuMemory GodotRenderer::gpu_memory(const bool wait) {
     const detail::GpuTotals totals = detail::gpu_memory_ledger().totals();
     const auto category = [&](const detail::GpuCategory which) {
         const detail::GpuCategoryTotals& item = totals[static_cast<std::size_t>(which)];
@@ -846,12 +897,13 @@ GodotRenderer::GpuMemory GodotRenderer::gpu_memory() {
     memory.admission_failures = residency.admission_failures;
     memory.budget = {budget.device_bytes, budget.source, budget.texture_budget, budget.other_bytes, budget.resident_bytes,
         budget.drop, budget.minimum_drop, budget.downsized, budget.over_budget, budget.rebuild_failures,
-        budget.constrained};
+        budget.constrained, budget.keeps_loaded, budget.keeps_loaded ? budget.overflow_bytes : 0,
+        budget.keeps_loaded ? budget.planned_drop : 0};
     if (RenderingServer* rendering = RenderingServer::get_singleton()) {
         memory.device_textures = rendering->get_rendering_info(RenderingServer::RENDERING_INFO_TEXTURE_MEM_USED);
         memory.device_buffers = rendering->get_rendering_info(RenderingServer::RENDERING_INFO_BUFFER_MEM_USED);
         memory.device_total = rendering->get_rendering_info(RenderingServer::RENDERING_INFO_VIDEO_MEM_USED);
-        const detail::DeviceBlocks blocks = detail::sample_device_blocks();
+        const detail::DeviceBlocks blocks = detail::sample_device_blocks(wait);
         memory.blocks_used = blocks.used;
         memory.blocks_taken = blocks.taken;
         memory.blocks_taken_system = blocks.taken_system;
@@ -1102,6 +1154,12 @@ core::Result<void> GodotRenderer::set_cloud_layer(const assets::Texture& texture
     return impl_->set_cloud_layer(texture, readers);
 }
 void GodotRenderer::set_cloud_coordinates(const lighting::CloudCoordinates& coordinates) { impl_->set_cloud_coordinates(coordinates); }
+void GodotRenderer::set_water_time(const float seconds) {
+    auto* rendering = RenderingServer::get_singleton();
+    if (rendering == nullptr) return;
+    ensure_water_globals(*rendering);
+    rendering->global_shader_parameter_set(StringName("eawr_water_time"), seconds);
+}
 const std::optional<GodotRenderer::LightingState>& GodotRenderer::lighting() const noexcept {
     return impl_->lighting();
 }
@@ -1166,6 +1224,19 @@ bool GodotRenderer::caster_left_out(const sim::EntityId entity_id) const {
 void GodotRenderer::set_shadow_only(const sim::AssetId asset_id, const bool shadow_only) {
     impl_->set_shadow_only(asset_id, shadow_only);
 }
+bool GodotRenderer::set_mirror(MirrorPicture mirror) { return impl_->set_mirror(std::move(mirror)); }
+
+void GodotRenderer::drop_mirror() {
+    if (auto* rendering = RenderingServer::get_singleton()) impl_->free_mirror(*rendering);
+}
+
+void GodotRenderer::set_mirrored(const sim::EntityId entity_id) { impl_->set_mirrored(entity_id, true); }
+
+void GodotRenderer::set_object_type(const sim::EntityId entity_id, const std::string_view type) {
+    if (impl_->mirror_) impl_->set_mirrored(entity_id, impl_->mirror_->types.contains(core::to_lower(type)));
+}
+
+bool GodotRenderer::mirror_drawn() const noexcept { return impl_->mirror_drawn_; }
 
 void GodotRenderer::set_play_uploads(const bool enabled) noexcept {
     impl_->play_uploads_ = enabled;
@@ -1238,6 +1309,7 @@ bool GodotRenderer::submit_timing_enabled() const noexcept { return impl_->measu
 GodotRenderer::SubmitTimings GodotRenderer::submit_timings() const noexcept { return impl_->submit_timings_; }
 
 void GodotRenderer::submit(std::shared_ptr<const sim::RenderSnapshot> snapshot) {
+    impl_->arrival_textures_ = {};
     if (snapshot && impl_->stream_ && impl_->stream_->warming()) {
         if (impl_->residency_.active()) {
             impl_->stream_->release_optional_textures();

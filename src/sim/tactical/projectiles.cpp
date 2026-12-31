@@ -164,19 +164,19 @@ struct Facing {
 
 // MS-03/07, WWP-64/72: steering uses the target hardpoint, else its height-adjusted position, plus
 // its offset turned by the target's rotation when every part of the offset is nonzero.
-[[nodiscard]] math::Vec3 homing_point(motion_detail::Calc& calc, const CombatUnit& target, const Projectile& projectile) {
+[[nodiscard]] math::Vec3 homing_point(motion_detail::Calc& calc, const CombatUnit& target,
+    const std::uint32_t target_hardpoint, const math::Vec3& o) {
     math::Vec3 local{};
     bool on_hardpoint = false;
-    if (projectile.target_hardpoint != no_hardpoint && target.profile != nullptr) {
+    if (target_hardpoint != no_hardpoint && target.profile != nullptr) {
         for (const auto& hardpoint : target.profile->hardpoints) {
-            if (hardpoint.hardpoint == projectile.target_hardpoint) {
+            if (hardpoint.hardpoint == target_hardpoint) {
                 local = hardpoint.position;
                 on_hardpoint = true;
                 break;
             }
         }
     }
-    const auto& o = projectile.offset;
     const bool offset = o.x.raw() != 0 && o.y.raw() != 0 && o.z.raw() != 0;
     if (offset) {
         local = math::Vec3{calc.add(local.x, o.x), calc.add(local.y, o.y), calc.add(local.z, o.z)};
@@ -219,10 +219,12 @@ core::Result<void> ProjectileDefenceRegistry::rebuild(std::vector<ProjectileDefe
 
 std::vector<std::size_t> ProjectileDefenceRegistry::candidates(const math::Vec3& position,
     std::uint64_t* const inspected) const {
+    if (sources.empty()) return {};
     std::vector<std::uint32_t> positions;
     index.box_positions(position, {query_radius, query_radius, query_radius}, positions, inspected);
     std::sort(positions.begin(), positions.end());
     std::vector<std::size_t> result;
+    result.reserve(positions.size());
     for (const auto ordinal : positions) result.push_back(ordinal);
     return result;
 }
@@ -410,7 +412,7 @@ core::Result<RedirectReaction> redirect_blaster_reaction(const Projectile& origi
     request.new_id = new_id;
     request.source = &defender;
     Projectile at_contact = original;
-    // WRB-10: Redirect_Projectile with a target aims at its position, extrapolated over the flight time.
+    // WRB-10: a redirect with a target aims at its position, extrapolated over the flight time.
     if (roll(handler.redirect_chance)) {
         request.target = &attacker;
         auto created = redirect_projectile(at_contact, shot, request);
@@ -583,7 +585,8 @@ core::Result<ProjectileStep> step_projectile(const CombatWorld& world, const Pro
             result.projectile.locked = false;
         } else if (!target->sensor_jammed) {
             motion_detail::Calc calc;
-            const auto wanted = facing_toward(calc, projectile.position, homing_point(calc, *target, projectile));
+            const auto wanted = facing_toward(calc, projectile.position, homing_point(calc, *target,
+                projectile.target_hardpoint, projectile.offset));
             const auto next = turned(calc, Facing{projectile.yaw, projectile.pitch}, wanted, projectile.turn_rate);
             result.projectile.yaw = next.yaw;
             result.projectile.pitch = next.pitch;
@@ -603,7 +606,7 @@ core::Result<ProjectileStep> step_projectile(const CombatWorld& world, const Pro
         for (const auto slot : registry.candidates(*path_point, &scratch.defence_inspected)) {
             ++scratch.defence_candidates;
             const auto& source = registry.sources[slot];
-            if (players_allied(world.relationships, projectile.owner, source.owner)
+            if (players_allied(world.relationships, projectile.owner, source.owner, world.table)
                 || !(source.active_shield || source.passive_shield || source.sensor_jammed)
                 || !within_range(*path_point, source.position, source.radius(), RangeMetric::spatial)
                 || strictly_within_range(projectile.position, source.position, source.radius(), RangeMetric::spatial)) continue;
@@ -619,7 +622,7 @@ core::Result<ProjectileStep> step_projectile(const CombatWorld& world, const Pro
         for (const auto slot : registry.candidates(projectile.position, &scratch.defence_inspected)) {
             ++scratch.defence_candidates;
             const auto& source = registry.sources[slot];
-            if (players_allied(world.relationships, projectile.owner, source.owner)
+            if (players_allied(world.relationships, projectile.owner, source.owner, world.table)
                 || !(source.active_shield || source.passive_shield || source.sensor_jammed)
                 || !strictly_within_range(projectile.position, source.adjusted_position,
                     source.radius(), RangeMetric::spatial)) continue;
@@ -806,6 +809,20 @@ core::Result<ProjectileStep> step_projectile(const CombatWorld& world, const Pro
     if (result.expired) result.expiry_reason = reason;
     if (q.error) return core::Result<ProjectileStep>::failure(*q.error);
     return core::Result<ProjectileStep>::success(std::move(result));
+}
+
+core::Result<bool> heads_for_target(const CombatWorld& world, const ProjectileStep& flight) {
+    const auto* target = world.find(flight.projectile.target);
+    if (target == nullptr) return core::Result<bool>::success(false);
+    motion_detail::Calc calc;
+    const auto aim = homing_point(calc, *target, flight.projectile.target_hardpoint, {});
+    if (!calc.ok()) return core::Result<bool>::failure(calc.error("projectile target direction"));
+    const auto same_sign = [](const Fixed from, const Fixed to, const Fixed step) {
+        return (to > from) == (step.raw() > 0) && (to < from) == (step.raw() < 0);
+    };
+    const auto& step = flight.projectile.step;
+    return core::Result<bool>::success(same_sign(flight.from.x, aim.x, step.x) && same_sign(flight.from.y, aim.y, step.y)
+        && same_sign(flight.from.z, aim.z, step.z));
 }
 
 void append_projectile(std::vector<std::uint8_t>& bytes, const Projectile& projectile) {

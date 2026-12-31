@@ -364,6 +364,7 @@ struct Capabilities {
     // Reconstruct this runtime provider before attaching/resuming Lua instances.
     std::shared_ptr<authoritative::ImmediateEffectHost> immediate_effects;
     std::size_t immediate_instance_limit{};
+    std::set<gc::PlayerId> human_profiles{}; // assigned AI type, no computer service row
 };
 
 struct PlayerSelection {

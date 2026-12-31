@@ -19,7 +19,7 @@
 // queries. Pure functions of Q24 values: no clock, thread or host input.
 namespace eawr::sim::tactical {
 
-// SpaceCollisionType bits a query reports (research E71-19).
+// Space obstacle kind bits a query reports (research E71-19).
 inline constexpr std::uint8_t collision_moving = 0x01;
 inline constexpr std::uint8_t collision_static = 0x02;
 inline constexpr std::uint8_t collision_field = 0x04;
@@ -41,6 +41,8 @@ struct TrackedLeaf {
     math::Fixed reach{};
     std::uint8_t collision{};
     math::Fixed parking_room{};
+    math::Fixed parking_side{};
+    math::Vec2 parking_facing{};
     friend constexpr bool operator==(const TrackedLeaf&, const TrackedLeaf&) noexcept = default;
 };
 
@@ -50,6 +52,8 @@ struct TrackedFootprint {
     TrackedLeaf leaf{};
     math::Vec2 centre{}; // AV-03 interpolation on the retained segment at the completed tick
     std::optional<math::Fixed> parking_radius{};
+    math::Fixed parking_side{};
+    math::Vec2 parking_facing{};
     friend constexpr bool operator==(const TrackedFootprint&, const TrackedFootprint&) noexcept = default;
 };
 
@@ -58,6 +62,13 @@ struct TrackedFootprint {
 struct TrackingLayerView {
     std::uint64_t start_frame{};
     std::vector<std::vector<TrackedLeaf>> windows;
+};
+
+struct ParkingSlot {
+    math::Vec3 position{};
+    math::Fixed room{};
+    math::Fixed side{};
+    math::Vec2 facing{};
 };
 
 // The dynamic layers in the order of dynamic_layer_index, and the static layer's objects; a
@@ -71,6 +82,8 @@ struct CollisionWorld {
     std::optional<MoveBounds> map_bounds{};
     std::vector<EntityId> fleet{}; // ascending active members at the search snapshot
     bool ignore_fleet_in_transit{};
+    // Only during synchronous landing repairs. Transit still ignores the fleet.
+    std::span<const ParkingSlot> reserved{};
 };
 
 // capital 0, frigate 1, corvette 2, super capital 3; nullopt for none and the static layer.
@@ -90,6 +103,8 @@ struct LinearQuery {
     EntityId ignore{invalid_entity_id};
     std::span<const EntityId> ignore_group{};
     bool parking{};
+    math::Fixed parking_side{};
+    math::Vec2 parking_facing{};
 };
 
 // AV-03, AV-04: the collision bits of a query against one dynamic layer; the first window
@@ -101,7 +116,7 @@ struct LinearQuery {
 [[nodiscard]] core::Result<std::uint8_t> find_static_collision(
     const std::vector<TrackedLeaf>& statics, const LinearQuery& query);
 
-// Find_Dual_Collision (FM-05, research E344-08): a query against the dynamic layer of `layer`
+// The two-layer query (FM-05, research E344-08): a query against the dynamic layer of `layer`
 // and the static layer. Fails only on arithmetic overflow.
 [[nodiscard]] core::Result<std::uint8_t> find_dual_collision(
     const CollisionWorld& world, SpaceLayer layer, const LinearQuery& query, math::Fixed static_bonus);
@@ -124,7 +139,7 @@ struct Prediction {
 [[nodiscard]] core::Result<Prediction> predict(
     const MotionState& state, std::uint64_t frame, math::Vec3 position, math::Fixed yaw);
 
-// Get_Nearest_Open_Position as the planner calls it (AV-19, AV-20): the XY `destination` when
+// The nearest-free-point search as the planner calls it (AV-19, AV-20): the XY `destination` when
 // the square of the unit's occupation radius fits there without hitting its own layer or the
 // static layer at any frame from `tick` on, else the first open point of up to 40 rings around
 // it, biased toward the unit at `position`; the destination itself when no ring has one.
@@ -133,7 +148,7 @@ struct Prediction {
 [[nodiscard]] core::Result<math::Vec2> nearest_open_position(const AvoidanceRules& rules, const Footprint& footprint,
     const CollisionWorld& world, EntityId entity, std::uint64_t tick, math::Vec2 position, math::Vec2 destination,
     std::span<const EntityId> ignore_group = {}, std::uint8_t filter = collision_all,
-    std::span<const std::pair<math::Vec3, math::Fixed>> placed = {});
+    std::span<const ParkingSlot> placed = {}, math::Fixed yaw = {});
 
 // What a PathSearchStats reports (PC-08): a whole search; a budgeted search that stopped at
 // its budget (plan_space_move_within), whose result is dropped; one slice of a sliced search;
@@ -159,6 +174,8 @@ struct PathSearchStats {
     std::uint64_t total_ticks{};
     std::uint64_t query_ticks{};
     std::uint64_t set_ticks{};
+    std::uint64_t endpoint_points{};
+    bool fleet_repair{};
 };
 
 // Benchmark seam (#520, path_bench): a host clock and a sink for every call's stats. The probe
@@ -169,6 +186,9 @@ public:
     virtual ~PathSearchProbe() = default;
     [[nodiscard]] virtual std::uint64_t now() noexcept = 0;
     virtual void searched(const PathSearchStats& stats) noexcept = 0;
+    virtual void fleet_check_started() noexcept {}
+    virtual void fleet_checked(EntityId, const CollisionWorld&, std::size_t, std::size_t) noexcept {}
+    virtual void fleet_passed(EntityId, math::Fixed, math::Fixed) noexcept {}
 };
 void set_path_search_probe(PathSearchProbe* probe) noexcept;
 

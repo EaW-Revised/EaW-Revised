@@ -37,8 +37,20 @@ struct FogRules {
     std::uint32_t service_period{16};
     std::uint32_t ramp_down_step{21};
     std::vector<DenseFogCircle> dense_circles{}; // V-22 / WHZ-09: map-initialized boolean union
+    // WGT-30: in a campaign's network battle the invader or the defender whose combat power is more than the other's times
+    // `overrun_multiple` gets the whole map once, from frame `overrun_first_frame` on. Zero or less switches the rule off.
+    math::Fixed overrun_multiple{};
+    std::uint64_t overrun_first_frame{};
     friend constexpr bool operator==(const FogRules&, const FogRules&) noexcept = default;
 };
+
+// WGT-30: the battle samples the odds on the frames this divides (code of the original, not data).
+inline constexpr std::uint64_t overrun_sample_frames = 15;
+// WGT-30: the first frame at or after `seconds` (30 frames a second); 0 for a time that is not positive.
+[[nodiscard]] std::uint64_t overrun_first_frame(math::Fixed seconds) noexcept;
+// WGT-30, SND-65: whether `stronger` is more than `weaker` times `multiple`. The product is exact, so a very large multiple
+// only switches the rule off in effect. Any power is more than none.
+[[nodiscard]] bool overwhelms(math::Fixed stronger, math::Fixed weaker, math::Fixed multiple) noexcept;
 
 // V-16/WR-21: the same point query for simulation cells and immutable presentation rows.
 [[nodiscard]] bool fog_point_revealed(const FogRules& rules,
@@ -113,7 +125,7 @@ protected:
     std::shared_ptr<const std::map<EntityId, Anchor>> anchors_ = std::make_shared<const std::map<EntityId, Anchor>>();
     mutable std::vector<std::shared_ptr<const std::vector<std::uint8_t>>> flat_values_;
     std::size_t copied_grid_bytes_{};
-    std::set<PlayerId> full_reveals_; // V-20; canonical only when nonempty
+    std::set<PlayerId> full_reveals_; // V-20, and the WGT-30 marks (FogCells::overrun_mark); canonical only when nonempty
     bool switched_off_{};
     std::map<std::uint64_t, LocalReveal> local_reveals_; // V-25, by handle; canonical only when nonempty
     std::shared_ptr<const std::vector<std::uint8_t>> dense_;
@@ -205,6 +217,11 @@ public:
     [[nodiscard]] const FogRules& rules() const noexcept { return rules_; }
     // V-20: whether the player's whole map is revealed (reveal_all, until restore_fog).
     [[nodiscard]] bool fully_revealed(PlayerId player) const noexcept { return switched_off_ || full_reveals_.contains(player); }
+    // WGT-30: the player got its one overwhelming-odds reveal. The mark lives in the full-reveal set, under the player's ID
+    // with this bit, so the hash and a save carry it, and restore_fog leaves it alone.
+    static constexpr PlayerId overrun_mark = PlayerId{1} << 31U;
+    [[nodiscard]] bool overrun_marked(PlayerId player) const noexcept { return full_reveals_.contains(player | overrun_mark); }
+    void mark_overrun(PlayerId player) { full_reveals_.insert(player | overrun_mark); }
     // WST-42 (story ENABLE_FOW 0): while off, nothing is fogged for any player; the grids are still marked underneath and
     // show again as they then stand. Not part of the grid state: the story world saves and hashes the switch.
     void set_switched_off(bool off) noexcept { switched_off_ = off; }

@@ -141,7 +141,7 @@ inline constexpr std::array<UnitOrders, 18> expected_orders{{
         {"ok", 29}, {"ok", 29}, {"destination_moved_far/blocked_terrain", 160},
         cell, cell, cell, cell,
         cell, cell, {"destination_moved_near/dynamic_block", 64},
-        {"destination_moved_though_click_legal/open_clear", 88}, cell,
+        cell, cell,
     }}},
     {"naboo", "Imperial_Heavy_Assault_Company", "AT_AT_Walker", {{
         cell, cell, cell, cell,

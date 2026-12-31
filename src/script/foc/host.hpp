@@ -269,6 +269,7 @@ struct Host {
         const auto found = players.find(id);
         return found != players.end() && found->second->neutral;
     }
+    std::set<std::string> switch_types; // validated against the frozen battle data
     std::set<tactical::PlayerId> switch_pending; // AiSetup::switch_players the plot has not switched yet (WGS-136)
     // A seat holds the faction: it took it over, or its human has not left the battle yet (MP-37). The AI does not play it.
     [[nodiscard]] bool ai_controller_taken(tactical::PlayerId id) const {
@@ -293,7 +294,15 @@ struct Host {
         const auto found = players.find(id);
         return found != players.end() && found->second->ai && ai_admitted(id);
     }
+    [[nodiscard]] bool enemy(tactical::PlayerId a, tactical::PlayerId b) const {
+        if (neutral(a) || neutral(b)) return false;
+        if (snapshot && world && (!world->combat().campaign_relations.empty() || !world->combat().script_stances.empty()))
+            return tactical::players_hostile(snapshot->players(), a, b, &world->combat());
+        return !allied(a, b);
+    }
     [[nodiscard]] bool allied(tactical::PlayerId a, tactical::PlayerId b) const {
+        if (snapshot && world && (!world->combat().campaign_relations.empty() || !world->combat().script_stances.empty()))
+            return tactical::players_allied(snapshot->players(), a, b, &world->combat());
         const ViewPlayer* left = view->player(a);
         const ViewPlayer* right = view->player(b);
         return left != nullptr && right != nullptr && left->team == right->team;
@@ -545,6 +554,7 @@ inline std::optional<math::Fixed> distance(const math::Vec3& a, const math::Vec3
 }
 
 // FH-30: the average contrast factor of a type against an enemy category (no plan).
+inline constexpr std::string_view unknown_faction_prefix = "Find_Player -- unknown faction ";
 void register_plan_bindings(ScriptScheduler& scripts, const std::shared_ptr<Host>& host, std::vector<core::Diagnostic>& errors);
 
 inline LuaNumber average_contrast(const Host& host, const AiType& self, std::uint64_t category) {

@@ -60,6 +60,7 @@ struct Options {
     std::optional<int> quit_after;         // --godot-quit-after N
     std::vector<std::wstring> steam_mods;  // with --mods: the STEAMMOD= / MODPATH= arguments, in order, for the manager
     std::vector<std::wstring> extra;       // everything else, and anything after "--", goes to the viewer
+    fs::path engine_home;                  // Windows: where the one engine copy per user lies (engine_home.hpp); empty = no copy
     fs::path report_folder;                // EAWR_REPORT_FOLDER: where an error dialog's report zip goes; empty = the desktop
     std::string error;                     // a malformed command line (readable)
 };

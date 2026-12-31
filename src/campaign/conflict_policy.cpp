@@ -64,7 +64,7 @@ ConflictParties resolve_conflict_parties(const sim::galactic::GalacticSnapshot* 
         out.defender = request.invasion ? request.invasion->defender : out.planet_owner;
         out.station_owner = presence.starbase_level ? presence.starbase_owner : 0;
         if (!request.invasion && request.arrival->kind == gc::GalacticEventKind::movement_conflict) {
-            // WGM-202: first non-stealth hostile orbit entry, then hostile starbase, else no battle.
+            // WGM-202: the first other owner with a non-stealth fleet, then the starbase's other owner.
             out.defender = 0;
             for (const auto& fleet : presence.attached_fleets)
                 if (fleet.owner != out.invader && !skips_space_combat(fleet.direct_members)) {
@@ -240,6 +240,10 @@ core::Result<Arbitration> arbitrate_conflict(const ArbitrationInputs& p) {
     if (p.custom_option > 3 || p.invader_power.raw() < 0 || p.defender_power.raw() < 0 || p.overrun_multiple.raw() < 0)
         return invalid<Arbitration>("invalid conflict arbitration inputs");
     Arbitration out; out.forced_tactical = p.tutorial_disables_auto || p.story_restricts_auto || p.custom_option == 1;
+    // #14112: no land battle of a human side resolves unseen under the modern rules, an overrun included; "Always" still does.
+    if (p.layer == BattleLayer::land)
+        out.land_prompt = p.custom_option != 0 && !p.profile_auto
+            && (p.multiplayer ? p.invader_human || p.defender_human : p.local_involved);
     if (p.multiplayer) {
         if (!p.invader_human || !p.defender_human || (!out.forced_tactical && p.custom_option == 0)) {
             out.route = ConflictRoute::instant_auto; return core::Result<Arbitration>::success(out);

@@ -23,6 +23,7 @@ inline constexpr std::uint16_t flag_transport_networked = 8;
 inline constexpr std::uint16_t flag_pending_retreat = 16; // DEV-43: the room allows Retreat at the pending-battle prompt (absent: off)
 inline constexpr std::uint16_t flag_untagged_story_events = 32; // WST-D1 (absent: off)
 inline constexpr std::uint16_t flag_space_fleet_grouping = 64;
+inline constexpr std::uint16_t flag_auto_resolve_always = 128; // WAR-01: the room resolves every battle at once (absent: it asks)
 inline constexpr std::uint16_t graph_rules_tag = 1;
 inline constexpr std::uint16_t fleet_control_tag = 2; // coordinator-reserved
 inline constexpr std::uint16_t player_economy_tag = 3; // coordinator-reserved
@@ -39,12 +40,18 @@ inline constexpr std::uint16_t economy_corruption_tag = 15; // coordinator-reser
 inline constexpr std::uint16_t native_effects_tag = 16; // coordinator-reserved
 inline constexpr std::uint16_t ability_host_tag = 17; // coordinator-reserved
 inline constexpr std::uint16_t interactive_seat_tag = 18; // solo summary modal policy
+inline constexpr std::uint16_t native_authors_tag = 19; // coordinator-reserved (#13296)
 inline constexpr std::uint16_t income_tag = 13; // coordinator-reserved
+inline constexpr std::uint16_t auto_resolve_tag = 20; // coordinator-reserved (#3148)
+inline constexpr std::size_t auto_resolve_bytes = 1 + 4 + 8 + 1; // the payload of auto_resolve_tag
 // Keep count admission and unknown-tag admission on the same supported table.
 // New extension consumers append their tag here; no separate literal bound.
 inline constexpr std::array header_extension_tags{
     graph_rules_tag, fleet_control_tag, player_economy_tag, movement_tag,
-    seat_control_tag, fiscal_tag, production_tag, control_tag, census_tag, outcomes_tag, observer_tag, income_tag, victory_tag, economy_corruption_tag, native_effects_tag, ability_host_tag, interactive_seat_tag};
+    seat_control_tag, fiscal_tag, production_tag, control_tag, census_tag, outcomes_tag, observer_tag, income_tag, victory_tag, economy_corruption_tag, native_effects_tag, ability_host_tag, interactive_seat_tag, native_authors_tag,
+    auto_resolve_tag};
+
+inline constexpr std::size_t author_run_bytes = 4 + 4 + 1 + 4; // one run of native_authors_tag
 
 template <typename T>
 [[nodiscard]] core::Result<T> fail(const std::string_view code, std::string message, const std::string_view path = {}) {
@@ -124,12 +131,22 @@ ReplaySetupSize replay_setup_size(const GalacticSetup& setup, std::vector<std::u
         std::vector<std::uint8_t> payload; detail::encode_control(payload, *setup.control);
         encoded_size += 6 + payload.size();
     }
+    if (setup.auto_resolve_selection != AutoResolveSelection{}) encoded_size += 6 + auto_resolve_bytes;
     for (const auto& fleet : setup.fleets) encoded_size += fleet.members.size() * 17 + 1 + (fleet.raid_destination ? 8 : 0) + (fleet.retreats ? 4 : 0);
     return {prefix, encoded_size};
 }
 
+void put_auto_resolve(std::vector<std::uint8_t>& bytes, const GalacticSetup& setup) {
+    const auto& value = setup.auto_resolve_selection;
+    if (value == AutoResolveSelection{}) return;
+    detail::put_u16(bytes, auto_resolve_tag); detail::put_u32(bytes, auto_resolve_bytes);
+    detail::put_u8(bytes, static_cast<std::uint8_t>(value.solver)); detail::put_u32(bytes, value.version);
+    detail::put_u64(bytes, value.fingerprint); detail::put_u8(bytes, value.difficulty_modifiers ? 1U : 0U);
+}
+
 core::Result<void> validate_window(const GalacticSetup& setup, SeatId interactive_seat, ReplaySetupSize size,
-    std::uint64_t final_tick_count, std::span<const GameCommand> commands, std::span<const NativeEffect> native_effects) {
+    std::uint64_t final_tick_count, std::span<const GameCommand> commands, std::span<const NativeEffect> native_effects,
+    std::span<const NativeAuthorRun> native_authors) {
     if (final_tick_count > galactic_max_ticks) {
         return fail<void>(diagnostic_codes::replay_resource_limit, "final tick exceeds the galactic tick limit");
     }
@@ -219,11 +236,24 @@ core::Result<void> validate_window(const GalacticSetup& setup, SeatId interactiv
         if (encoded_size > galactic_replay_max_bytes)
             return fail<void>(diagnostic_codes::replay_resource_limit, "native journal exceeds the replay byte limit");
     }
+    std::uint64_t next = 1;
+    for (std::size_t i = 0; i < native_authors.size(); ++i) {
+        const auto& run = native_authors[i];
+        if (run.first < next || run.count == 0 || run.first > native_effects.size() || run.count > native_effects.size() - (run.first - 1)
+            || run.by.writer == NativeWriter::unknown || run.by.writer > NativeWriter::resident
+            || (run.by.service != 0 && run.by.writer < NativeWriter::script)
+            || (i && run.first == next && run.by == native_authors[i - 1].by))
+            return fail<void>(diagnostic_codes::replay_order, "the writers of the native journal are not in canonical runs");
+        next = run.first + run.count;
+    }
+    if (!native_authors.empty()) encoded_size += 6 + 4 + native_authors.size() * author_run_bytes;
+    if (encoded_size > galactic_replay_max_bytes)
+        return fail<void>(diagnostic_codes::replay_resource_limit, "the native journal's writers exceed the replay byte limit");
     return core::Result<void>::success();
 }
 
 std::vector<std::uint8_t> replay_header(const GalacticSetup& setup, SeatId interactive_seat,
-    std::uint64_t final_tick_count, bool has_effects) {
+    std::uint64_t final_tick_count, bool has_effects, bool has_authors) {
     std::vector<std::uint8_t> bytes(replay_magic.begin(), replay_magic.end());
     detail::put_u16(bytes, galactic_replay_format_version);
     detail::put_u16(bytes, static_cast<std::uint16_t>((setup.debug_commands ? flag_debug_commands : 0)
@@ -232,15 +262,16 @@ std::vector<std::uint8_t> replay_header(const GalacticSetup& setup, SeatId inter
         | (setup.pending_retreat_allowed ? flag_pending_retreat : 0)
         | (setup.untagged_story_events ? flag_untagged_story_events : 0)
         | (setup.space_fleet_grouping ? flag_space_fleet_grouping : 0)
-        | ((setup.rules.maximum_fleet_movement_distance || setup.player_economy || setup.seat_control || setup.movement || setup.fiscal || setup.control || setup.production || setup.census || !setup.outcomes.empty() || setup.observer || setup.income || setup.victory || setup.economy_corruption || setup.ability_host || interactive_seat.value || has_effects) ? flag_header_extensions : 0)));
+        | (setup.auto_resolve_always ? flag_auto_resolve_always : 0)
+        | ((setup.rules.maximum_fleet_movement_distance || setup.player_economy || setup.seat_control || setup.movement || setup.fiscal || setup.control || setup.production || setup.census || !setup.outcomes.empty() || setup.observer || setup.income || setup.victory || setup.economy_corruption || setup.ability_host || interactive_seat.value || has_effects || setup.auto_resolve_selection != AutoResolveSelection{}) ? flag_header_extensions : 0)));
     detail::put_u32(bytes, galactic_rules_version);
     detail::put_bytes(bytes, setup.content_identity);
     detail::put_bytes(bytes, setup.campaign_identity);
     detail::put_u64(bytes, setup.seed);
     detail::put_u64(bytes, final_tick_count);
-    if (setup.rules.maximum_fleet_movement_distance || setup.player_economy || setup.seat_control || setup.movement || setup.fiscal || setup.control || setup.production || setup.census || !setup.outcomes.empty() || setup.observer || setup.income || setup.victory || setup.economy_corruption || setup.ability_host || interactive_seat.value || has_effects) {
+    if (setup.rules.maximum_fleet_movement_distance || setup.player_economy || setup.seat_control || setup.movement || setup.fiscal || setup.control || setup.production || setup.census || !setup.outcomes.empty() || setup.observer || setup.income || setup.victory || setup.economy_corruption || setup.ability_host || interactive_seat.value || has_effects || setup.auto_resolve_selection != AutoResolveSelection{}) {
         detail::put_u32(bytes, (setup.rules.maximum_fleet_movement_distance ? 1U : 0U)
-            + (setup.fleet_control ? 1U : 0U) + (setup.player_economy ? 1U : 0U) + (setup.seat_control ? 1U : 0U) + (setup.movement ? 1U : 0U) + (setup.fiscal ? 1U : 0U) + (setup.control ? 1U : 0U) + (setup.production ? 1U : 0U) + (setup.census ? 1U : 0U) + (!setup.outcomes.empty() ? 1U : 0U) + (setup.observer ? 1U : 0U) + (setup.income ? 1U : 0U) + (setup.victory ? 1U : 0U) + (setup.economy_corruption ? 1U : 0U) + (setup.ability_host ? 1U : 0U) + (interactive_seat.value ? 1U : 0U) + (has_effects ? 1U : 0U));
+            + (setup.fleet_control ? 1U : 0U) + (setup.player_economy ? 1U : 0U) + (setup.seat_control ? 1U : 0U) + (setup.movement ? 1U : 0U) + (setup.fiscal ? 1U : 0U) + (setup.control ? 1U : 0U) + (setup.production ? 1U : 0U) + (setup.census ? 1U : 0U) + (!setup.outcomes.empty() ? 1U : 0U) + (setup.observer ? 1U : 0U) + (setup.income ? 1U : 0U) + (setup.victory ? 1U : 0U) + (setup.economy_corruption ? 1U : 0U) + (setup.ability_host ? 1U : 0U) + (interactive_seat.value ? 1U : 0U) + (has_effects ? 1U : 0U) + (has_authors ? 1U : 0U) + (setup.auto_resolve_selection != AutoResolveSelection{} ? 1U : 0U)); // authors never come without effects
     }
     return bytes;
 }
@@ -263,7 +294,7 @@ void encode_window_commands(std::vector<std::uint8_t>& bytes, std::span<const Ga
 core::Result<void> validate_replay(const GalacticReplay& replay) {
     if (auto valid = validate_setup(replay.setup); !valid) return valid;
     return validate_window(replay.setup, replay.setup.interactive_seat, replay_setup_size(replay.setup),
-        replay.final_tick_count, replay.commands, replay.native_effects);
+        replay.final_tick_count, replay.commands, replay.native_effects, replay.native_authors);
 }
 
 core::Result<std::vector<std::uint8_t>> write_replay(const GalacticReplay& replay, OfferPool* const pool,
@@ -275,8 +306,9 @@ core::Result<std::vector<std::uint8_t>> write_replay(const GalacticReplay& repla
     const bool keep_inline = !pool || standalone_copy;
     const auto size = replay_setup_size(setup, keep_inline ? &inline_production : nullptr, keep_inline ? &inline_income : nullptr);
     if (auto valid = validate_window(setup, setup.interactive_seat, size, replay.final_tick_count, replay.commands,
-        replay.native_effects); !valid) return core::Result<Bytes>::failure(valid.error());
-    auto bytes = replay_header(setup, setup.interactive_seat, replay.final_tick_count, !replay.native_effects.empty());
+        replay.native_effects, replay.native_authors); !valid) return core::Result<Bytes>::failure(valid.error());
+    auto bytes = replay_header(setup, setup.interactive_seat, replay.final_tick_count, !replay.native_effects.empty(),
+        !replay.native_authors.empty());
     const auto header_end = bytes.size();
     if (setup.rules.maximum_fleet_movement_distance) {
         detail::put_u16(bytes, graph_rules_tag);
@@ -397,7 +429,21 @@ core::Result<std::vector<std::uint8_t>> write_replay(const GalacticReplay& repla
         detail::put_u16(bytes, interactive_seat_tag); detail::put_u32(bytes, 4);
         detail::put_u32(bytes, setup.interactive_seat.value);
     }
-    const auto seat_end = bytes.size();
+    if (!replay.native_authors.empty()) {
+        Bytes payload;
+        detail::put_u32(payload, static_cast<std::uint32_t>(replay.native_authors.size()));
+        std::uint64_t next = 1;
+        for (const auto& run : replay.native_authors) {
+            detail::put_u32(payload, static_cast<std::uint32_t>(run.first - next));
+            detail::put_u32(payload, static_cast<std::uint32_t>(run.count));
+            detail::put_u8(payload, static_cast<std::uint8_t>(run.by.writer)); detail::put_u32(payload, run.by.service);
+            next = run.first + run.count;
+        }
+        detail::put_u16(bytes, native_authors_tag); detail::put_u32(bytes, static_cast<std::uint32_t>(payload.size()));
+        detail::put_bytes(bytes, payload);
+    }
+    put_auto_resolve(bytes, setup); // every window keeps the rules (tag order: after the authors)
+    const auto setup_begin = bytes.size(); // a window has neither the capture's seat nor its journal
     detail::encode_players(bytes, setup.players);
     detail::put_u32(bytes, static_cast<std::uint32_t>(setup.seats.size()));
     for (const auto& seat : setup.seats) {
@@ -431,8 +477,8 @@ core::Result<std::vector<std::uint8_t>> write_replay(const GalacticReplay& repla
     // tick, interactive seat and commands, while the expensive pooled setup is identical.
     for (auto& window : windows) {
         if (auto valid = validate_window(setup, window_interactive_seat, size, window.final_tick_count,
-            window.commands, {}); !valid) return core::Result<Bytes>::failure(valid.error());
-        auto encoded = replay_header(setup, window_interactive_seat, window.final_tick_count, false);
+            window.commands, {}, {}); !valid) return core::Result<Bytes>::failure(valid.error());
+        auto encoded = replay_header(setup, window_interactive_seat, window.final_tick_count, false, false);
         const auto append = [&](std::size_t begin, std::size_t end) {
             detail::put_bytes(encoded, std::span<const std::uint8_t>(bytes).subspan(begin, end - begin));
         };
@@ -442,7 +488,8 @@ core::Result<std::vector<std::uint8_t>> write_replay(const GalacticReplay& repla
             detail::put_u16(encoded, interactive_seat_tag); detail::put_u32(encoded, 4);
             detail::put_u32(encoded, window_interactive_seat.value);
         }
-        append(seat_end, commands_begin);
+        put_auto_resolve(encoded, setup);
+        append(setup_begin, commands_begin);
         encode_window_commands(encoded, window.commands);
         if (encoded.size() > galactic_replay_max_bytes)
             return fail<Bytes>(diagnostic_codes::replay_resource_limit, "the replay exceeds the size limit");
@@ -472,6 +519,23 @@ core::Result<void> parse_native_effects_extension(sim::detail::Reader& input, Ga
         replay.native_effects.push_back(std::move(effect));
     }
     if (input.remaining() || replay.native_effects.empty()) return malformed("invalid native journal extension");
+    return core::Result<void>::success();
+}
+
+// The runs' range, order and writers are validate_replay's to check, with the rest of the parsed replay.
+core::Result<void> parse_native_authors_extension(sim::detail::Reader& input, GalacticReplay& replay, const std::string_view logical_path) {
+    const auto malformed = [&] { return fail<void>(diagnostic_codes::replay_malformed, "invalid extension of the native journal's writers", logical_path); };
+    std::uint32_t runs{};
+    if (!input.read_u32(runs) || runs == 0 || std::uint64_t{runs} * author_run_bytes != input.remaining()) return malformed();
+    std::uint64_t next = 1;
+    replay.native_authors.reserve(runs);
+    for (std::uint32_t i = 0; i < runs; ++i) {
+        std::uint32_t skipped{}, count{}; std::uint8_t writer{}; NativeAuthorRun run;
+        if (!input.read_u32(skipped) || !input.read_u32(count) || !input.read_u8(writer) || !input.read_u32(run.by.service)) return malformed();
+        run.first = next + skipped; run.count = count; run.by.writer = static_cast<NativeWriter>(writer);
+        next = run.first + run.count;
+        replay.native_authors.push_back(run);
+    }
     return core::Result<void>::success();
 }
 
@@ -711,16 +775,32 @@ core::Result<void> parse_replay_extensions(sim::detail::Reader& reader, Galactic
                 return malformed("invalid interactive seat extension");
             continue;
         }
+        if (tag == auto_resolve_tag) {
+            auto& value = setup.auto_resolve_selection;
+            std::uint8_t solver{}, difficulty{};
+            if (!input.read_u8(solver) || solver > 1 || !input.read_u32(value.version) || !input.read_u64(value.fingerprint)
+                || !input.read_u8(difficulty) || difficulty > 1 || input.remaining()) return malformed("invalid auto-resolve extension");
+            value.solver = static_cast<AutoResolveSolverId>(solver);
+            value.difficulty_modifiers = difficulty != 0;
+            if (value == AutoResolveSelection{}) return malformed("an auto-resolve extension that names the default");
+            if (const auto refusal = auto_resolve_selection_refusal(value); !refusal.empty()) return malformed(refusal);
+            continue;
+        }
         if (tag == native_effects_tag) {
             if (auto parsed = parse_native_effects_extension(input, replay, logical_path); !parsed)
                 return core::Result<Out>::failure(parsed.error());
             continue;
         }
+        if (tag == native_authors_tag) {
+            if (auto parsed = parse_native_authors_extension(input, replay, logical_path); !parsed) return parsed;
+            continue;
+        }
         if (tag == ability_host_tag) {
             // Named for what it is, like an income block of an earlier encoding below.
-            if (std::uint32_t version{}; sim::detail::Reader(payload).read_u32(version) && version < detail::ability_setup_version)
+            if (std::uint32_t version{}; sim::detail::Reader(payload).read_u32(version) && version < detail::oldest_ability_setup)
                 return malformed("ability setup version " + std::to_string(version)
-                    + " was written by an older build (this build reads " + std::to_string(detail::ability_setup_version) + ")");
+                    + " was written by an older build (this build reads " + std::to_string(detail::oldest_ability_setup)
+                    + " to " + std::to_string(detail::ability_setup_version) + ")");
             auto decoded = detail::decode_ability_setup(payload);
             if (!decoded) return malformed("invalid live ability host extension");
             setup.ability_host = std::move(*decoded); continue;
@@ -973,7 +1053,7 @@ core::Result<void> parse_replay_preamble(sim::detail::Reader& reader, std::uint1
     }
     if ((flags & ~(flag_debug_commands | flag_header_extensions | flag_transport_explicit | flag_transport_networked | flag_pending_retreat
             | flag_untagged_story_events
-            | flag_space_fleet_grouping)) != 0)
+            | flag_space_fleet_grouping | flag_auto_resolve_always)) != 0)
         return malformed("unknown header flags");
     if ((flags & flag_transport_networked) && !(flags & flag_transport_explicit))
         return malformed("networked transport requires an explicit transport flag");
@@ -991,6 +1071,7 @@ core::Result<void> parse_replay_header(sim::detail::Reader& reader, GalacticRepl
     setup.pending_retreat_allowed = (flags & flag_pending_retreat) != 0;
     setup.untagged_story_events = (flags & flag_untagged_story_events) != 0;
     setup.space_fleet_grouping = (flags & flag_space_fleet_grouping) != 0;
+    setup.auto_resolve_always = (flags & flag_auto_resolve_always) != 0;
     if (flags & flag_transport_explicit) setup.networked_transport = (flags & flag_transport_networked) != 0;
     if (!reader.read_bytes(setup.content_identity) || !reader.read_bytes(setup.campaign_identity)
         || !reader.read_u64(setup.seed) || !reader.read_u64(replay.final_tick_count)) {

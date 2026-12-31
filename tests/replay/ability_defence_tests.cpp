@@ -1,6 +1,7 @@
 #include "ability_fixtures.hpp"
 #include "campaign_shape.hpp"
 #include "../../src/sim/tactical/combat_internal.hpp"
+#include "eawr/presentation/live/jamming_effects.hpp"
 
 #include <algorithm>
 #include <array>
@@ -665,6 +666,78 @@ void test_skirmish_automatic_jammer_by_mode() {
 }
 
 
+// WJM-02/ABG-16: the snapshot publishes the activated jammer handlers, so the viewer can hold the owner particle
+// from activation to termination.
+void test_jammer_presentation() {
+    std::optional<std::string> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        tactical::SpecialAbilityProfile other;
+        other.name = "Other"; other.kind = tactical::SpecialAbilityKind::laser_defense;
+        other.style = tactical::SpecialActivationStyle::user_input;
+        tactical::SpecialAbilityProfile manual;
+        manual.jamming_owner_particle = "Pulse";
+        manual.name = "Manual_Jammer"; manual.kind = tactical::SpecialAbilityKind::sensor_jamming;
+        manual.style = tactical::SpecialActivationStyle::user_input;
+        manual.initially_enabled = true; manual.service_interval = 1;
+        tactical::AbilityProfile ordinary;
+        ordinary.kind = tactical::AbilityKind::sensor_jamming;
+        ordinary.gui_activated_ability_name = "Manual_Jammer";
+        ordinary.expiration_frames = 10; ordinary.recharge_frames = 300; ordinary.effective_radius = units(200);
+        tactical::AbilityTable abilities;
+        abilities.profiles = {{crusader_type, {ordinary}, false, {other, manual}}};
+        auto made = tactical::TacticalSession::create(laser_defence_setup(800), laser_defence_sensors(),
+            laser_defence_durability(), motion(), std::nullopt, laser_defence_combat(true), {}, abilities);
+        expect(static_cast<bool>(made), "WJM-02: the jammer fixture creates");
+        if (!made) continue;
+        auto session = std::move(made).value();
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::string trace;
+        const auto step = [&] {
+            expect(static_cast<bool>(session.step(executor)), "WJM-02: the jammer fixture steps");
+            const auto shown = session.snapshot();
+            const auto effects = shown->jammers();
+            for (const auto& effect : effects)
+                expect(effect.owner == 2 && effect.handler == 1 && effect.particle == "Pulse",
+                    "WJM-02: the effect names its owner and the handler's place in the type's list");
+            expect(effects.size() <= 1, "WJM-02: one effect for one activated handler");
+            trace += effects.empty() ? '-' : 'J';
+            return !effects.empty();
+        };
+        expect(!step(), "WJM-02: no effect before the activation");
+        expect(static_cast<bool>(session.submit(command(session.completed_tick(), 2, 0, 2,
+            tactical::AbilityPayload{tactical::AbilityKind::sensor_jamming, tactical::AbilityAction::activate}))),
+            "WJM-02: the activation submits");
+        expect(step(), "WJM-02: the effect starts with the activation");
+        int frames = 1;
+        while (frames < 40 && step()) ++frames;
+        expect(frames >= 10 && frames <= 12, "WJM-02: the effect stays through the run and ends with it");
+        for (int frame = 0; frame < 5; ++frame) expect(!step(), "WJM-02: the effect does not come back by itself");
+        if (!reference) reference = trace;
+        expect(*reference == trace, "WJM-02: the published state is the same for every worker count");
+    }
+    // A squadron's team container has no model: its effect stands at the centre of the shown craft.
+    namespace live = eawr::presentation::live;
+    using Place = std::array<double, 3>;
+    const std::vector<tactical::Squadron> teams{{50, {51, 52, 53}}};
+    const auto shown = [](const eawr::sim::EntityId entity) -> std::optional<Place> {
+        if (entity == 51) return Place{0.0, 10.0, 4.0};
+        if (entity == 52) return Place{20.0, 30.0, 8.0};
+        if (entity == 60) return Place{1.0, 2.0, 3.0};
+        return std::nullopt; // 53 is not shown
+    };
+    expect(live::jamming_position(50, teams, shown) == Place{10.0, 20.0, 6.0}, "WJM-02: a team's effect stands at its centre");
+    expect(live::jamming_position(60, teams, shown) == Place{1.0, 2.0, 3.0}, "WJM-02: a ship's effect stands at the ship");
+    expect(!live::jamming_position(61, teams, shown), "WJM-02: an unseen owner shows no effect");
+    const std::vector<tactical::Squadron> hidden{{50, {53}}};
+    expect(!live::jamming_position(50, hidden, shown), "WJM-02: a team without a shown craft shows no effect");
+    for (const bool visible : {true, false, true}) {
+        const auto gate = [&](const eawr::sim::EntityId id) { return visible ? shown(id) : std::nullopt; };
+        expect(live::jamming_position(60, teams, gate).has_value() == visible, "WJM-02: ship follows model visibility");
+        expect(live::jamming_position(50, teams, gate).has_value() == visible, "WJM-02: team follows model visibility");
+    }
+}
+
+
 void test_projectile_defence_producers() {
     namespace detail = tactical::detail;
     using Kind = tactical::AbilityKind;
@@ -775,9 +848,16 @@ void test_projectile_defence_producers() {
         state = session.ability_state(2);
         expect(state && !state->special.slots[0].jammer_registered && state->special.slots[0].jammer_unregistered,
             "C1: hardpoint disable removes the holder");
+        const auto effects = session.snapshot()->jammers();
+        expect(effects.size() == 1 && effects.front().owner == 3,
+            "WJM-02: a disabled jammer shows no effect, the other player's still does");
         const auto saved = session.save_checkpoint_state();
         expect(static_cast<bool>(saved), "C1: disabled holder checkpoints");
-        if (saved) expect(static_cast<bool>(session.load_checkpoint_state(saved.value())), "C1: disabled holder restores");
+        if (saved) {
+            expect(static_cast<bool>(session.load_checkpoint_state(saved.value())), "C1: disabled holder restores");
+            const auto restored = session.snapshot()->jammers();
+            expect(restored.size() == 1 && restored.front().owner == 3, "WJM-02: restore rebuilds only registered holders");
+        }
         const auto born = session.stage_spawn({0, crusader_type, 2, at(1000, 200), math::identity_quat(), {}});
         expect(static_cast<bool>(born), "C1: new hardpoint unlocks the named handler");
         expect(static_cast<bool>(session.step(executor)), "C1: re-enabled jammer frame advances");

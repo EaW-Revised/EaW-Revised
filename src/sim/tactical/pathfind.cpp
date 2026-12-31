@@ -72,7 +72,10 @@ core::Result<TrackedLeaf> tracking_leaf(const EntityId id, const Footprint& foot
             leaf.facing = {direction.x, direction.y};
         }
     }
-    if (leaf.start == leaf.end) leaf.parking_room = footprint.parking_room;
+    if (leaf.start == leaf.end) {
+        leaf.parking_room = footprint.parking_room;
+        leaf.parking_side = footprint.parking_side;
+    }
     leaf.collision = tracking_category(footprint, leaf.start != leaf.end);
     if (!calc.ok()) return core::Result<TrackedLeaf>::failure(calc.error("tracking footprint"));
     return core::Result<TrackedLeaf>::success(leaf);

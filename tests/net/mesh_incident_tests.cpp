@@ -905,6 +905,110 @@ void a_left_out_report_removes_nobody() {
     expect(left_out_report_removes(5, 1, 0, 4, Omit::victim_gone, room, 75), "control: a galactic room removes a seat that is really gone");
 }
 
+void incident_numbers_advance_one_at_a_time() {
+    auto campaign = options(std::chrono::seconds(50));
+    campaign.drop_after = std::chrono::seconds(55); campaign.host_decides_pair = true;
+    constexpr auto all = seats_of({0, 1, 2, 3});
+    for (net::PeerIndex sender = 0; sender < 4; ++sender) {
+        Rig rig(4, campaign);
+        const auto report_from_sender = [&](std::uint64_t number, std::uint64_t revision) {
+            net::MeshLinkReport report;
+            report.incident = number; report.revision = revision;
+            report.open = static_cast<net::MeshSeats>(all & ~net::mesh_seat(sender));
+            const auto frame = require(net::encode_mesh_report(report, 0, all));
+            for (net::PeerIndex to = 0; to < 4; ++to)
+                if (to != sender) require(rig.transports[sender]->send(to, frame));
+        };
+        rig.run(5'000);
+        report_from_sender(1, 1000); rig.run(300);
+        report_from_sender(~0ULL, 1001); rig.run(15'000);
+        for (net::PeerIndex seat = 0; seat < 4; ++seat)
+            expect(rig.incidents[seat]->incident() == 2 && !rig.incidents[seat]->running(),
+                named("restoration advances exactly once", 4, sender, seat));
+
+        rig.network.cut(1, 2); rig.run(500); rig.network.heal(1, 2); rig.run(20'000);
+        for (net::PeerIndex seat = 0; seat < 4; ++seat)
+            expect(!rig.stopped[seat] && rig.results[seat].size() == 2 && rig.results[seat].back().kind == Kind::restored
+                && rig.results[seat].back().incident == 2, named("the next short loss is repaired", 4, sender, seat));
+    }
+}
+
+void a_returner_can_catch_up_one_incident() {
+    PairNetwork network(3);
+    PairTransport transport(network, 2);
+    constexpr auto all = seats_of({0, 1, 2});
+    net::MeshIncident incident(transport, all, options());
+    const auto receive = [&](std::uint64_t number) {
+        net::MeshLinkReport report;
+        report.incident = number; report.revision = 1; report.open = seats_of({1, 2});
+        require(incident.receive({0, require(net::encode_mesh_report(report, 0, all))}, Time(1'000)));
+    };
+    receive(1);
+    receive(3);
+    expect(incident.running() && incident.incident() == 1, "a report cannot skip an incident");
+    receive(2);
+    expect(incident.running() && incident.incident() == 2, "a returner joins the next incident");
+}
+
+// A departed seat misses two complete restorations. Only a fresh recovery can bring
+// its counter across that gap. Opening the pairs alone must not count as a return.
+void a_seat_misses_two_incidents() {
+    constexpr auto survivors = seats_of({0, 1, 2}), all = seats_of({0, 1, 2, 3});
+    for (const bool returns : {false, true}) {
+        Rig rig(4);
+        rig.stopped[3] = true;
+        for (unsigned seat = 0; seat < 3; ++seat) rig.incidents[seat]->set_active(survivors);
+        for (const unsigned peer : {1U, 2U}) {
+            rig.network.cut(0, peer); rig.run(500); rig.network.heal(0, peer); rig.run(20'000);
+        }
+        for (unsigned seat = 0; seat < 3; ++seat)
+            expect(rig.incidents[seat]->incident() == 3 && rig.results[seat].size() == 2
+                && rig.incidents[seat]->active() == survivors, "the survivors completed both incidents");
+        expect(rig.incidents[3]->incident() == 1 && rig.results[3].empty(), "the absent seat missed both");
+
+        if (returns) {
+            auto settings = options();
+            settings.seal = seal_of(3);
+            auto recovered = std::make_unique<net::MeshIncident>(*rig.outgoing[3], all, settings);
+            expect(recovered->restore_counter(rig.incidents[0]->incident()), "the return takes the survivors' counter");
+            rig.incidents[3] = std::move(recovered);
+            rig.stopped[3] = false;
+            for (unsigned seat = 0; seat < 3; ++seat) rig.incidents[seat]->set_active(all);
+        } else {
+            // The old instance is still in its own incident. Even matching membership
+            // and repeated reports of the current number cannot replace recovery.
+            const auto now = Time(rig.now);
+            rig.network.isolate(3);
+            require(rig.incidents[3]->service(now));
+            for (unsigned seat = 0; seat < 3; ++seat) rig.network.heal(seat, 3);
+            net::MeshLinkReport report;
+            report.incident = rig.incidents[0]->incident(); report.open = seats_of({1, 2, 3});
+            for (unsigned revision = 1; revision <= 3; ++revision) {
+                report.revision = revision;
+                require(rig.incidents[3]->receive({0, require(net::encode_mesh_report(report, 0, all))}, now + Time(revision)));
+            }
+            expect(rig.incidents[3]->running() && rig.incidents[3]->incident() == 1,
+                "reports alone do not bridge two missed incidents");
+        }
+        rig.network.cut(1, 2); rig.run(500); rig.network.heal(1, 2); rig.run(20'000);
+        for (unsigned seat = 0; seat < (returns ? 4U : 3U); ++seat)
+            expect(!rig.stopped[seat] && !rig.results[seat].empty() && rig.results[seat].back().kind == Kind::restored
+                && rig.results[seat].back().incident == 3 && rig.results[seat].back().survivors == (returns ? all : survivors),
+                returns ? "the returner and survivors repair the next loss together" : "the survivors repair the next loss alone");
+    }
+}
+
+void recovered_incident_skips_zero() {
+    Rig rig(3);
+    for (auto& incident : rig.incidents) {
+        expect(!incident->restore_counter(~0ULL), "recovery refuses the maximum counter");
+        expect(incident->restore_counter(~0ULL - 1), "recovery accepts the last usable counter");
+    }
+    rig.network.cut(1, 2); rig.run(500); rig.network.heal(1, 2); rig.run(15'000);
+    for (const auto& incident : rig.incidents)
+        expect(incident->incident() == 1 && !incident->running(), "the next incident skips the reserved counters");
+}
+
 // #12368: the last seat is really gone. One seat sends another a report with a higher incident number, at any moment of the agreement.
 void an_invented_number_undoes_no_removal() {
     for (unsigned count = 5; count <= 9; ++count) for (const std::uint64_t at : {500ULL, 4'000ULL, 11'800ULL, 11'900ULL, 12'000ULL, 12'100ULL})
@@ -1821,6 +1925,10 @@ int main() {
         different_reports_remove_nobody();
         an_invented_start_ends_nobody();
         a_left_out_report_removes_nobody();
+        incident_numbers_advance_one_at_a_time();
+        a_returner_can_catch_up_one_incident();
+        a_seat_misses_two_incidents();
+        recovered_incident_skips_zero();
         an_invented_number_undoes_no_removal();
         a_vanished_seat_is_still_left_out();
         a_second_confirmation_changes_nothing();

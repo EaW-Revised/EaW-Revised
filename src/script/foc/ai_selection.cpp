@@ -84,6 +84,10 @@ std::vector<Contrast> Engine::contrast_list(const PlayerAi& player, const Goal& 
             if (type == nullptr || (type->category_bits & category) == 0) return Real{};
             return type->combat_power;
         }
+        if (const auto* zones = land_zones(*host_)) {
+            const auto zone = zone_of_target(*zones, *target);
+            return zone ? grid_.zone_force(*host_, *host_->view, *zone, category, player.player, false, Real{}, 0) : Real{};
+        }
         return grid_.force(*host_, *host_->view, target->region, category, player.player, false, Real{}, 0);
     };
     // PL-30: the total entry is the target's threat as it stands; only the category entries carry the scale.
@@ -315,8 +319,18 @@ bool Engine::select_units(PlayerAi& player, const Goal& goal, PotentialPlan& pot
                 // SAE-14: a campaign battle also offers production as a skirmish does.
                 if (account != nullptr) {
                     if (plan.allow_free_store) present = present || pooled_count(type) > 0;
-                    else if (!plan.magic)
-                        present = present || producer(player.player, type, target != nullptr ? target->object : 0) != 0;
+                    else if (!plan.magic) {
+                        // Filter new purchases before team draws. Playback consumes the recorded orders directly.
+                        // Skirmish loads an empty list for neutral types. Other providers may omit the metadata.
+                        if (host_->setup.domain == tactical::BattleDomain::space && !host_->setup.perception.campaign_game
+                            && info && info->affiliations) {
+                            const auto buyer = host_->players.find(player.player);
+                            const auto& factions = *info->affiliations;
+                            if (buyer == host_->players.end()
+                                || std::find(factions.begin(), factions.end(), buyer->second->faction) == factions.end()) continue;
+                        }
+                        present = producer(player.player, type, target != nullptr ? target->object : 0) != 0;
+                    }
                 }
                 if (present) proposals.push_back(type);
             }

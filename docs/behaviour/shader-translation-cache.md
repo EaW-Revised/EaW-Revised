@@ -63,6 +63,11 @@ This is an EAWR cache policy, with no claim about the original game's cache.
   entry that is there already, or finds no room, is deleted instead of moved, and the ones used last move first. Reading the two
   directories counts towards the given time; when it is over the next call goes on. No failure is reported: an
   entry that did not come over is translated again. Every entry is checked at its first use as always (STC-02).
+- **STC-11 — a failed write loses nothing and is said.** A new entry is written to its own file first. Only when that is complete do
+  older entries make room, and a rename puts it in the old one's place in one step. So a stop of the game, a full disk or a refused
+  rename leaves the old entry as it was. Entries that made room do not come back when the rename is refused. This is about a stop of the process: the file is not forced to the disk, and an entry cut
+  short by a power failure is found by its check at the next read (STC-02). Results the store does not take are counted, and the log
+  says how many may need translating again: beside a second window that writes, that one may have stored the same result.
 
 The compile/reflect payload format and finite capability/variant vocabulary
 belong to their producers. This helper does not define another effect descriptor

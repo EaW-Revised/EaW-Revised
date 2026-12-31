@@ -46,6 +46,9 @@ set_tests_properties(galactic_story_battle_stock_kessel PROPERTIES LABELS game-d
 # An ordinary space battle of the story campaign shows the battle objectives plot's objective (WGT-31).
 eawr_add_game_data_test(NAME galactic_story_sandbox_objectives_stock COMMAND galactic_story_battle_stock_tests sandbox)
 set_tests_properties(galactic_story_sandbox_objectives_stock PROPERTIES LABELS game-data TIMEOUT 900)
+# #13520: two humans fight, a third gives orders meanwhile; a machine that loads from inside the battle asks about the same galaxy.
+eawr_add_game_data_test(NAME galactic_battle_galaxy_after_load_stock COMMAND galactic_story_battle_stock_tests battle_galaxy)
+set_tests_properties(galactic_battle_galaxy_after_load_stock PROPERTIES LABELS game-data TIMEOUT 900)
 # Mandalore's piracy mission, the campaign's first space battle, played to a win through the corruption route.
 eawr_add_game_data_test(NAME galactic_story_mandalore_piracy_stock COMMAND galactic_story_battle_stock_tests mandalore)
 set_tests_properties(galactic_story_mandalore_piracy_stock PROPERTIES LABELS game-data TIMEOUT 900)

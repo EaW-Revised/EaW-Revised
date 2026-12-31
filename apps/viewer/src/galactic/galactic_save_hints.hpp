@@ -23,9 +23,15 @@ struct SavedBattleView {
     BattleSaveView view{};
     friend bool operator==(const SavedBattleView&, const SavedBattleView&) = default;
 };
+struct SavedBuildTab {
+    sim::SeatId seat{};
+    bool space{};
+    [[nodiscard]] bool space_for(sim::SeatId local) const noexcept { return local == seat && space; }
+    friend bool operator==(const SavedBuildTab&, const SavedBuildTab&) = default;
+};
 // "EAWRUIS" and a version byte. Version 6 adds a u8 that says whether a battle view follows: conflict u64, seat u32,
 // u8 camera present, the camera block, the control groups (battle_view_hints.hpp). Version 7 ends with the script-set state
-// of the dialog shells (SGC-19, story_gui_properties.hpp). Versions 5 and 6 end before those and still load.
+// of the dialog shells (SGC-19, story_gui_properties.hpp). Version 8 inserts the saving seat and tab before that state.
 struct ViewHints {
     BattleSummaryAcknowledgements acknowledgement;
     std::uint64_t selected{}, briefing{};
@@ -34,10 +40,11 @@ struct ViewHints {
     std::vector<std::uint8_t> automatic_summary{};
     StoryGuiState story_gui{};
     std::optional<SavedBattleView> battle{};
+    SavedBuildTab build_tab{};
     friend bool operator==(const ViewHints&, const ViewHints&) = default;
 };
 inline std::vector<std::uint8_t> view_hints(ViewHints hints) {
-    std::vector<std::uint8_t> bytes{'E', 'A', 'W', 'R', 'U', 'I', 'S', 7};
+    std::vector<std::uint8_t> bytes{'E', 'A', 'W', 'R', 'U', 'I', 'S', 8};
     for (const auto value : {hints.acknowledgement.returned, hints.acknowledgement.automatic, hints.selected, hints.briefing})
         for (unsigned b = 0; b < 8; ++b) bytes.push_back(static_cast<std::uint8_t>(value >> (8U * b)));
     bytes.push_back(hints.briefing_done ? 1 : 0);
@@ -58,6 +65,8 @@ inline std::vector<std::uint8_t> view_hints(ViewHints hints) {
         if (hints.battle->view.camera) put_battle_camera(bytes, *hints.battle->view.camera);
         put_battle_groups(bytes, hints.battle->view.groups);
     }
+    hint_bytes::put(bytes, hints.build_tab.seat.value);
+    bytes.push_back(hints.build_tab.space ? 1 : 0);
     encode_story_gui(bytes, hints.story_gui);
     return bytes;
 }
@@ -106,6 +115,12 @@ inline ViewHints view_hints(const std::vector<std::uint8_t>& bytes) {
             if (camera != 0 && !(battle.view.camera = take_battle_camera(bytes, at))) return {};
             if (!take_battle_groups(bytes, at, battle.view.groups)) return {};
         }
+    }
+    if (version >= 8) {
+        std::uint8_t space{};
+        if (!hint_bytes::take(bytes, at, values.build_tab.seat.value)
+            || !hint_bytes::take(bytes, at, space) || space > 1) return {};
+        values.build_tab.space = space != 0;
     }
     if (version >= 7) {
         auto story_gui = decode_story_gui(bytes, at); // it ends the payload

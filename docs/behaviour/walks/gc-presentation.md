@@ -55,6 +55,18 @@ These neighbours own the inside of their subjects; this walk links them:
 | WGP-01a | Shared rendering draws background, midground, midforeground, then world, clearing depth between scenes. Each nonworld scene temporarily uses camera depth interval **10..100000**, then restores the previous world interval. | debug build EGP-19: shared object-manager render; private receipt `out/research/gc-scene-boundaries-2/decompile/index.json` |
 | WGP-01b | Object scene selection tests `In_Background`, `In_Midground`, then `In_Midforeground`: the first true flag selects that layer; no true flag selects world. Model insertion uses that selected scene. | debug build EGP-20: object scene selection and model insertion; private receipt `out/research/gc-scene-boundaries-4/decompile/index.json` |
 
+### Reusing a layer's camera and visible surfaces
+
+WGP-01a and WGP-03 still apply while the simulation tick stands still. Each
+layer needs its own projection during a staggered resize. A stationary camera
+does not stop animation, and a new observer view or a zoom can change which
+planet surfaces draw at the same tick (WGP-04, WGUI-05, WGUI-60, WGUI-62).
+
+**Basis.** Setting a layer's camera turns all of its billboards again. The synthetic `galactic_scene_contracts` test
+checks repeated projections, one-step camera motion, layers resizing on
+different frames and changes to the observer view, renderer bindings, target
+or alternate. These are checks on our viewer's reuse of its own render state.
+
 ## Planets
 
 | ID | Rule | Source |
@@ -129,7 +141,7 @@ indicators, including radar or ownership rings, remain an open research item.
 | ID | Rule | Source |
 |---|---|---|
 | WGP-188 | Every existing player's planet-specific upgrade list is a separate tactical creation family. At a space conflict, create each entry with a matching faction affiliation and `DUMMY_UPGRADE` behavior for that layer at zero position and zero facing, owned by that player. Automatic corruption upgrades and mission rewards use this family; they do not search a station's purchasing menu or become fleet members. A child return preserves the strategic entitlement and discards its temporary tactical holder. | debug build CB-E01; WGT-118; WGCH-162/163; authored faction and upgrade data |
-| WGP-189 | A corruption upgrade's `Bounty_On_Faction_Ability` contributes a source-owned percentage/category for its authored target factions, with optional allied recipient propagation. At a hostile final-blow death, each ally of the killer receives its own faction-filtered category maximums summed, multiplied by the victim's current-type bounty, rounded to nearest whole credit with minimum one when both bounty and percentage are positive. Zero override suppresses payment; negative or absent override uses the nonnegative maximum authored category default for the actual single-player or multiplayer tactical mode. The credits use the ordinary credit adjustment and cap, while collected bounty records the rounded payment. Source removal removes only its contribution. Our campaign tally is saved in child state domain 9 and returned for the local observer; campaign replay setup domain 3 replaces domain 2. | debug build CB-E02..04; WGCH-65/164; authored `Default_Bounty_By_Category_SP/MP`, `Override_Bounty_SP/MP` and nested bounty fields |
+| WGP-189 | A corruption upgrade's `Bounty_On_Faction_Ability` contributes a source-owned percentage/category for its authored target factions, with optional allied recipient propagation. At a hostile final-blow death, each ally of the killer receives its own faction-filtered category maximums summed, multiplied by the victim's current-type bounty, rounded to nearest whole credit with minimum one when both bounty and percentage are positive. Zero override suppresses payment; negative or absent override uses the nonnegative maximum authored category default for the actual single-player or multiplayer tactical mode. The credits use the ordinary credit adjustment and cap, while collected bounty records the rounded payment. Source removal removes only its contribution. In a space skirmish the remake sells such an upgrade when its bounty rows are its whole effect, uses the multiplayer values, and treats the buyer as the source's owner, also at an ally's station (WPR-33). That is inferred: LR4-24 separates a research object's owner from its holder, and U-R4-06 keeps the allied land case open. Land and campaign retain the building owner. Our campaign tally is saved in child state domain 9 and returned for the local observer; campaign replay setup domain 3 replaces domain 2. | debug build CB-E02..04; WGCH-65/164; authored `Default_Bounty_By_Category_SP/MP`, `Override_Bounty_SP/MP` and nested bounty fields |
 
 The native contracts cover same-category overlap, separate categories, an allied
 source, a nonparticipant modifier owner, source death before another payout,
@@ -1247,6 +1259,19 @@ provider seam; this adapter does not claim their visual qualification.
 Missing or invalid `Advisor_Hint_Duration` leaves the HUD usable and disables
 only this text adapter as a named unsourced-default seam. It does not substitute
 a stock duration or suppress the independently delivered faction approach cue.
+
+WGUI-114/122 and WGM-89, live feed regression. A fleet can leave its
+source before a pending landing or orbit conflict there is resolved. Removing
+that obsolete conflict can shorten the event list after the destination
+warning has been staged. Retain the admitted warning once for the defender
+after departure, subject to the same per-player throttle. Do not recreate
+the conflict or replay unrelated feedback.
+
+Evidence comes from the existing departure and conflict rules and a
+synthetic live-session reproduction. The staging order is specific to this
+implementation. Test both kinds of obsolete conflict, the attacking seat's
+filtered feed, a second read at the returned cursor, and destinations with
+only a station or ground base. Neither base alone qualifies for the cue.
 
 The galactic hint producer (legacy EAWR-7265) follows WGUI-71/104 and GFC-28 in the
 viewer: a live single-player campaign's local human, the galactic mode frame, a

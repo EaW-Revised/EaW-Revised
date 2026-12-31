@@ -222,13 +222,17 @@ template <> struct Fields<SpaceMovementRules> {
         a(v.route_box, v.parking_room, v.parking_hull_factor, v.parking_turning_factor, v.keep_formation,
             v.no_group_dodging, v.formation_turns, v.arrive_together, v.slow_only_while_turning,
             v.minimum_turning_speed, v.scatter_factor);
+        if (a.parking_sides) a(v.sides);
     }
 };
 
 template <> struct Fields<Footprint> {
     template <class A, class T> static void apply(A& a, T& v) {
         a(v.type_id, v.layer, v.x_extent, v.y_extent, v.radius, v.obstacle, v.asteroid_field, v.ion_storm, v.nebula, v.impassable_asteroid, v.obstacle_offset, v.asteroid_damage, v.locomotor);
-        if (a.space_fleet_grouping) a(v.hull_sweep, v.parking_room);
+        if (a.space_fleet_grouping) {
+            a(v.hull_sweep, v.parking_room);
+            if (a.parking_sides) a(v.hull_side, v.parking_side, v.parking_yaw);
+        }
     }
 };
 
@@ -582,7 +586,10 @@ template <> struct Fields<StarbaseEntry> {
 template <> struct Fields<TrackedLeaf> {
     template <class A, class T> static void apply(A& a, T& v) {
         a(v.entity, v.start, v.end, v.facing, v.x_extent, v.y_extent, v.reach, v.collision);
-        if (a.space_fleet_grouping) a(v.parking_room);
+        if (a.space_fleet_grouping) {
+            a(v.parking_room);
+            if (a.parking_sides) a(v.parking_side, v.parking_facing);
+        }
     }
 };
 
@@ -652,12 +659,18 @@ template <> struct Fields<session_detail::Waypoint> {
 
 template <> struct Fields<session_detail::WaypointRoute> {
     static bool has_fleet(const session_detail::WaypointRoute& route) { return route.fleet.has_value(); }
+    static void validate(const session_detail::WaypointRoute& route) {
+        if (route.fleet_pacing > session_detail::FleetPacing::flying) throw Invalid("invalid fleet pacing");
+    }
 
     template <class A, class T> static void apply(A& a, T& v) {
         a(v.coordinator, v.points, v.active);
         if (a.space_fleet_grouping) {
             a(v.fleet);
-            if (has_fleet(v)) a(v.fleet_offset, v.fleet_heading, v.fleet_pacing);
+            if (has_fleet(v)) {
+                a(v.fleet_offset, v.fleet_heading, v.fleet_pacing);
+                validate(v);
+            }
         }
     }
 };

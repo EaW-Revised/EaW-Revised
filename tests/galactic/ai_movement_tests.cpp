@@ -284,6 +284,48 @@ void raid_capability_lost_before_commit() {
         if (baseline.empty()) baseline = hash; else expect(hash == baseline, "the refused raid agrees on 1/2/4/8 workers");
     }
 }
+// #11911, WST-98: Assemble_Fleet merges the fleet a TaskForce kept into another one. The TaskForce goes on with the fleet its units are in,
+// so an order of the same service already moves it.
+void assembled_taskforce_keeps_a_fleet() {
+    namespace auth = eawr::script::authoritative;
+    std::string baseline;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto world = take(gc::GalacticSession::create(fixture()));
+        auto actions = std::make_shared<ga::NativeActions>(world, std::make_shared<ai::GalacticFunding>(), ga::NativeActions::Placement{}, std::map<gc::PlayerId, Fixed>{});
+        bool pending{}; std::uint64_t searches{}; bind(*actions, world, pending, searches);
+        auto host = std::make_shared<eawr::script::foc::detail::Host>();
+        host->view = std::make_shared<eawr::script::foc::detail::WorldView>(); host->galactic_execution = actions;
+        auto engine = std::make_shared<ai::Engine>(host, ai::AiData{}, std::vector<ai::PlanDef>{}); host->engine = engine.get();
+        ai::GoalType definition; definition.reachability = "FRIENDLY_ONLY";
+        ai::EngineContractAccess::movement_fixture(*engine, definition);
+        const auto object = [](eawr::sim::EntityId id) { return auth::Value{auth::Handle{eawr::script::foc::handle_game_object, id}}; };
+        const auth::Value force{auth::Handle{ai::handle_taskforce, ai::galactic_id_base(0) | 8}};
+        const auto* taskforce = engine->taskforce(ai::galactic_id_base(0) | 8);
+        expect(taskforce && taskforce->galactic_fleet == 10, "the TaskForce starts with its own fleet");
+        expect(take(world.admit_native_fleet(1, gc::MergeFleets{10, 11}, false)).admitted, "its fleet is merged into another one");
+        auth::ServiceReport report;
+        const auto order = [&](std::uint64_t sequence, auth::ValueList arguments) {
+            auth::ScriptCommand command; command.issuer = ai::first_plan_instance; command.sequence = sequence; command.verb = ai::verb_ai;
+            command.arguments = std::move(arguments); report.commands.push_back(std::move(command));
+        };
+        // What the binding issues at the call, then a Move_To of the TaskForce.
+        order(1, {auth::Value{std::string("galactic_assembled")}, object(11), auth::Value{std::vector<auth::Value>{object(10)}}});
+        order(2, {auth::Value{std::string("galactic_move")}, force, object(3)});
+        done(engine->after_service(report));
+        taskforce = engine->taskforce(ai::galactic_id_base(0) | 8);
+        expect(report.commands.empty() && taskforce && taskforce->galactic_fleet == 11 && taskforce->units.size() == 3,
+            "the TaskForce holds the assembled fleet and all its units");
+        const auto* block = engine->block(ai::block_id(ai::first_plan_instance, 2));
+        expect(block && block->galactic_request && !block->finished && block->galactic_actor == 11, "its movement block moves the assembled fleet");
+        const auto snapshot = world.snapshot();
+        expect(snapshot->fleets().size() == 1 && snapshot->fleets().front().id == 11 && snapshot->fleets().front().members.size() == 4
+            && snapshot->fleets().front().motion.transit, "the one fleet left is under way with everyone aboard");
+        (void)take(world.step(executor));
+        const auto hash = world.cached_state_hash().get() + take(actions->state_hash());
+        if (baseline.empty()) baseline = hash; else expect(hash == baseline, "the assembled TaskForce agrees on 1/2/4/8 workers");
+    }
+}
 void shared_movement_block() {
     auto world = take(gc::GalacticSession::create(fixture()));
     auto actions = std::make_shared<ga::NativeActions>(world, std::make_shared<ai::GalacticFunding>(), ga::NativeActions::Placement{}, std::map<gc::PlayerId, Fixed>{});
@@ -1746,7 +1788,7 @@ int case_galactic_ai_movement_tests(int argc, char** argv) {
     try {
         window_reads();
         if (argc == 2 && std::string_view(argv[1]) == "--installed") installed();
-        else { raid_script_and_movement(); raid_capability_lost_before_commit(); raid_native_disk(); shared_movement_block(); exited_plan_keeps_its_registered_movement(); movement_associations(); taskforce_containment(); invasion_queue_disk(); native_invasion_reopen(); takeover_drops_the_waiting_ai_invasion(); takeover_drops_the_invasion_of_an_ended_plan(); takeover_and_a_waiting_raid(); takeover_and_a_battle_that_never_begins(); short_human_turn_and_the_shared_phase(); joiner_drops_the_waiting_ai_invasion(); invasion_retention(); equal_owner_invasion_block(); summary_hold_survives_undefended_resume(); summary_hold_refuses_a_story_pause_toggle(); native_journal_disk(); contracts(); changed_path(); bribed_traversal_without_owner(); skipped_arrival_polls(); arrival_then_conflict_before_poll(); packed_remnant_hash(); native_management_gate(); population_memo_equality(); }
+        else { raid_script_and_movement(); raid_capability_lost_before_commit(); raid_native_disk(); shared_movement_block(); assembled_taskforce_keeps_a_fleet(); exited_plan_keeps_its_registered_movement(); movement_associations(); taskforce_containment(); invasion_queue_disk(); native_invasion_reopen(); takeover_drops_the_waiting_ai_invasion(); takeover_drops_the_invasion_of_an_ended_plan(); takeover_and_a_waiting_raid(); takeover_and_a_battle_that_never_begins(); short_human_turn_and_the_shared_phase(); joiner_drops_the_waiting_ai_invasion(); invasion_retention(); equal_owner_invasion_block(); summary_hold_survives_undefended_resume(); summary_hold_refuses_a_story_pause_toggle(); native_journal_disk(); contracts(); changed_path(); bribed_traversal_without_owner(); skipped_arrival_polls(); arrival_then_conflict_before_poll(); packed_remnant_hash(); native_management_gate(); population_memo_equality(); }
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

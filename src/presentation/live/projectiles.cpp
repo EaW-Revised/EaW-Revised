@@ -114,9 +114,11 @@ std::optional<std::uint64_t> hit_projectile(const std::span<const sim::tactical:
 }
 
 TerminalParticle terminal_particle(const sim::tactical::CombatEvent& expired) noexcept {
-    return expired.kind == sim::tactical::CombatEventKind::projectile_expired
-            && expired.outcome == static_cast<std::uint32_t>(sim::tactical::ProjectileExpiryReason::ground_contact)
-        ? TerminalParticle::ground : TerminalParticle::lifetime;
+    if (expired.kind != sim::tactical::CombatEventKind::projectile_expired) return TerminalParticle::lifetime;
+    using Reason = sim::tactical::ProjectileExpiryReason;
+    if (expired.outcome == static_cast<std::uint32_t>(Reason::ground_contact)) return TerminalParticle::ground;
+    if (expired.outcome == static_cast<std::uint32_t>(Reason::base_shield_contact)) return TerminalParticle::base_shield;
+    return TerminalParticle::lifetime;
 }
 
 std::uint64_t hit_event_key(const sim::tactical::CombatEvent& event) noexcept {

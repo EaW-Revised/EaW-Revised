@@ -165,5 +165,28 @@ int main() {
         snap.service(16, instant, fps, attacking);
         if (snap.phase() != HolsterPhase::drawn || !near(snap.translation(), instant.drawn)) return 83;
     }
+    {
+        // WLAN-27: release wins over a draw in progress, a drawn weapon's minimum
+        // time and every fighting decision while away. Catch is also silent.
+        for (const auto release : {17U, 21U, 30U}) {
+            HolsterState state(type, true);
+            run(state, type, 1, release - 1, attacking);
+            auto away = attacking;
+            away.weapon_in_flight = true;
+            for (auto tick = release; tick < 60; ++tick) {
+                if (state.service(tick, type, fps, away) || state.phase() != HolsterPhase::holstered
+                    || !near(state.translation(), type.holstered)) return 90;
+            }
+            if (state.service(60, type, fps, idle) || state.phase() != HolsterPhase::drawn
+                || !near(state.translation(), type.drawn)) return 91;
+            if (run(state, type, 61, 75, attacking) || !state.drawn()) return 92;
+        }
+        HolsterState resting(type, true);
+        auto away = idle;
+        away.weapon_in_flight = true;
+        if (run(resting, type, 21, 33, away) || resting.drawn()) return 93;
+        if (resting.service(34, type, fps, idle) || !near(resting.translation(), type.drawn)
+            || !resting.engine_loops_blocked()) return 94;
+    }
     return 0;
 }

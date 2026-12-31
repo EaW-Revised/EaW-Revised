@@ -218,6 +218,7 @@ void EawrLanLobby::build_staging_rows(Impl& impl, Resources& resources, const La
         if (remote_name.empty() && impl.host && view.connected) remote_name = view.peer_name;
 
         impl.linked = connected;
+        impl.newcomer = view.newcomer;
         if (impl.host && !connected) impl.remote_colour_applied = false;
         if (impl.host && connected && !impl.remote_colour_applied && !remote_name.empty()
             && remote_colour < resources.palette.size()) {
@@ -252,7 +253,7 @@ void EawrLanLobby::build_staging_rows(Impl& impl, Resources& resources, const La
                 row.accepted = row.kind == model::RowKind::ai || row.kind == model::RowKind::human;
             }
             if (dialog_rows > 1 && rows[1].kind == model::RowKind::none) rows[1].kind = model::RowKind::open;
-        } else {
+        } else if (!view.newcomer) {
             if (dialog_rows > 0) {
                 rows[0].kind = model::RowKind::human;
                 rows[0].name = impl.host_name.empty() ? "Host" : impl.host_name;
@@ -355,7 +356,7 @@ void EawrLanLobby::refresh_staging_roster(Impl& impl, PageState& state, Resource
             const model::StagingRow& row = rows[index];
             const std::string suffix = std::to_string(index);
             // The primary owner rows stay visible; the host sees as many as the map holds.
-            const bool shown = index < visible || (!impl.host && index < 2);
+            const bool shown = index < visible || (!impl.host && !impl.newcomer && index < 2);
             auto* name = EAWR_CONTROL(EawrUiCombo, "IDC_PLAYER_NAME_" + suffix);
             auto* faction = EAWR_CONTROL(EawrUiCombo, "IDC_PLAYER_FACTION_" + suffix);
             auto* colour = EAWR_CONTROL(EawrUiCombo, "IDC_PLAYER_COLOR_" + suffix);
@@ -604,6 +605,7 @@ void EawrLanLobby::finish_staging_refresh(Impl& impl, const LanView& view,
     // The chat list.
     if (auto* list = EAWR_CONTROL(EawrUiList, "IDC_LAN_CHAT_LIST")) draw_chat(*list, impl.staging_chat);
     announce();
+    refresh_faction_choice(view);
 
     // A launch the transport handed over (the host's Start; the joiner's Accept).
     if (!impl.launch) {
@@ -615,6 +617,8 @@ void EawrLanLobby::finish_staging_refresh(Impl& impl, const LanView& view,
         }
     }
     // A refused or dropped connection ends the staging once the player has read why.
+    if (view.phase == LanPhase::ended && !impl.refused && !impl.launch
+        && (view.diagnostic_code == "EAWR-NET-1775" || view.diagnostic_code == "EAWR-NET-1305") && ask_running_game()) return;
     if (view.phase == LanPhase::ended && !impl.refused && !impl.launch) {
         impl.refused = true;
         if (room && room->notice && room->notice->reason == net::LobbyReason::kicked) show_failure("TEXT_INTERNET_PLAYER_KICKED");
@@ -693,6 +697,12 @@ bool EawrLanLobby::run_action(const std::string& action) {
         std::uint32_t battles{};
         return number(argument, battles) && recover_fixture(battles);
     }
+    // #11147 fixture: a host with a save of <number> human sides of the room's own campaign, and the first player's seat list opened.
+    if (verb == "sides_fixture" && page_ == Page::staging && match_->galactic_room()) {
+        std::uint32_t sides{};
+        return number(argument, sides) && sides_fixture(sides);
+    }
+    if (verb == "seat_choices" && page_ == Page::staging) return open_saved_seat_choices();
     if (verb == "refuse_fixture" && page_ == Page::staging && match_->galactic_room()) return refuse_fixture(argument);
     // #7881: the host's Load without old battle history button, pressed through the panel's real signal path.
     if (verb == "recover_history" && page_ == Page::staging) return press_load_without_old_battle_history();
@@ -714,6 +724,7 @@ bool EawrLanLobby::run_action(const std::string& action) {
     if ((verb == "ready" || verb == "unready") && page_ == Page::staging && match_->lobby_state()) return action_ready(verb);
     if (verb == "kick" && impl.host && page_ == Page::staging) return action_kick(argument, number);
     if (page_ == Page::staging && match_->lobby_state() && (verb == "slot" || verb == "share" || verb == "faction" || verb == "name" || verb == "colour")) return action_staging_selection(verb, argument, number);
+    if (verb == "pick") { std::uint32_t row{}; return number(argument, row) && choose_faction(row); } // hot join: a row of the faction choice
     if (verb == "start" && impl.host) return action_start(impl);
     if (verb == "accept" && !impl.host) return action_accept(impl);
     return false;
@@ -1120,6 +1131,7 @@ bool EawrLanLobby::condition(const std::string& wanted) const {
     if (key == "box") return impl.box != nullptr;
     if (key == "mod_review") return impl.box != nullptr && impl.mod_review_box;
     if (key == "prompt") return impl.prompt.has_value();
+    if (key == "faction_choice") return EAWR_CONTROL(Control, faction_choice_panel) != nullptr;
     if (key == "prompt_ready") return impl.prompt && !impl.prompt->waiting;
     if (key == "prompt_error") return impl.prompt && impl.prompt->error.find(value) != std::string::npos;
     if (key == "hosting") return model::online_hosting_name(impl.hosting) == value;

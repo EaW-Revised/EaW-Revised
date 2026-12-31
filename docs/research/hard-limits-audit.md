@@ -41,7 +41,7 @@ Other mod evidence comes from ticket comments (Remake backdrops 479,578 to 1,758
 | "10 ships of one type" | Viewer purchase slots (10) | Warm-pool size only; growth supported | (legacy EAWR-4160), (legacy EAWR-4201); `apps/viewer/src/live_session_options.hpp:153` |
 | (legacy EAWR-1707) | 64 craft / 64 entries / 255 bays | Removed | (legacy EAWR-4623) |
 | (legacy EAWR-4718) | Two-ability cap | Removed | (legacy EAWR-4718) |
-| Healing lightning | 256 live bolts, new ones skipped when full | The list grows with demand; the effects report gives the peak as `healing_bolts_peak` | (legacy EAWR-8247); `apps/viewer/src/battle_effects_impacts.cpp` |
+| Automatic healing | Former cap of 256 live bolts | WSH-08 removed the erroneous bolt entirely. Owner and recipient particles still follow the healing pulse. | Corrected by the Korriban capture (legacy EAWR-8247) |
 
 ## Open table
 
@@ -144,7 +144,7 @@ Columns: limit | file:line | value | what can exceed it | grade | proposed actio
 
 1. **Range domain above 2^18**: done (legacy EAWR-8246), see the combat distance row and DEV-47.
 2. **(legacy EAWR-753) population share**: exact per-squadron shares. SK.
-3. **Healing lightning cap 256**: done (legacy EAWR-8247).
+3. **Automatic healing** no longer draws lightning (WSH-08).
 4. **Shader instance budget**: measure peak instance uniforms on a dense Remake fleet. PF.
 5. **Late-game size of saves, replays and lockstep batches** against 64 MiB / 1 MiB / 1,024 commands. SK, GC, MM.
 6. **Data-scan sweep** of the U rows with cheap tag scans (damage tables, durations, textures, shader samplers). BK.

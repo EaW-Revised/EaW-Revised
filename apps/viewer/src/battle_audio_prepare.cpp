@@ -351,6 +351,11 @@ void BattleAudio::prepare_music_and_faction_cues(const std::string_view local_fa
             data::tag_trace::used(field->value);
             advisor_urgent_ = event(trim(field->value.raw_text), std::string(local_faction));
         }
+        // SND-65: the local player of a campaign's network battle has overwhelming odds.
+        if (const auto* field = faction.value().value("SFXEvent_HUD_Tactical_Victory_Near")) {
+            data::tag_trace::used(field->value);
+            victory_near_ = event(trim(field->value.raw_text), std::string(local_faction));
+        }
         // BA-27: the local player ordered a hardpoint repair.
         if (const auto* field = faction.value().value("SFXEvent_HUD_Repairing")) {
             data::tag_trace::used(field->value);
@@ -629,9 +634,13 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
         const audio::SfxEvent* unit_fire = event(tag(value, "SFXEvent_Fire"), where);
         sounds.special_ready = event(tag(value, "SFXEvent_Special_Weapon_Ready"), where);
         sounds.death = event(tag(value, "Death_SFXEvent_Start_Die"), where);
-        if (options_.land) {
+        {
             // UA-17: the end sound belongs to what the unit leaves behind: a Death_Clone type, else its own.
             const auto wreck_cue = [&](const std::string& wreck, const data::EffectiveObject& object) {
+                if (!options_.land && !same(wreck, type.id)) {
+                    const auto* start = event(tag(object, "Death_SFXEvent_Start_Die"), wreck);
+                    wreck_start_cues_.insert_or_assign(core::to_lower(wreck), start);
+                }
                 const std::string name = tag(object, "Death_SFXEvent_End_Die");
                 if (!name.empty()) wreck_end_cues_.insert_or_assign(audio::detail::animation_sfx_lower(wreck), event(name, wreck));
             };
@@ -639,6 +648,7 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
             for (const data::EffectiveValue& entry : value.values) {
                 const auto comma = entry.value.raw_text.find(',');
                 if (!same(entry.value.name, "Death_Clone") || comma == std::string::npos) continue;
+                if (!options_.land) sounds.death_clones.push_back(entry.value.raw_text);
                 const std::string wreck = trim(std::string_view(entry.value.raw_text).substr(comma + 1));
                 if (const auto object = catalog_->resolve_shared(wreck, data::Category::game_object))
                     wreck_cue(wreck, *object.value());

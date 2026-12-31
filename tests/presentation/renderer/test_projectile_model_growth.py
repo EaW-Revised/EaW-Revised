@@ -15,6 +15,7 @@ POPULATION = r'''
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <new>
@@ -45,6 +46,10 @@ struct AttachmentMarks {
     std::size_t decisions() const { return size; }
     void truncate(std::size_t decisions) { if (size > decisions) size = decisions; }
 };
+template<class Entry> std::span<const Entry> entries_of(const std::vector<Entry>& entries, const sim::EntityId entity) {
+    const auto [first, last] = std::ranges::equal_range(entries, entity, {}, &Entry::entity);
+    return {first, last};
+}
 }
 std::uint32_t placement_start_frame(const scene::Placement& placement, const std::uint32_t frames) {
     return placement.record_ordinal % frames;
@@ -201,12 +206,15 @@ struct ProjectileModelSlots {
     const auto& last_growth() const { return *this; }
 };
 bool projectile_faces(const tactical::Projectile& shot) { return shot.id != 3; }
+__PRESENTED__
 __RETAIN__
 }
+live::PresentedFlights presented_flights_;
 struct Snapshot {
     std::vector<tactical::Projectile> shots;
     std::vector<tactical::AbilitySpawnState> spawns{};
     std::span<const tactical::Projectile> projectiles() const { return shots; }
+    std::span<const tactical::Projectile> render_projectiles() const { return shots; }
     std::span<const tactical::AbilitySpawnState> ability_spawns() const { return spawns; }
     std::uint64_t completed_tick() const { return 100; }
 };
@@ -252,6 +260,7 @@ __READ_BIRTH__
 const ProjectileLook* look_of(const tactical::Projectile& shot) { return shot.look; }
 __FLIGHT_LOOK__
 auto collect(const Snapshot& previous, const Snapshot& latest) {
+    presented_flights_.select(previous, latest, 100.0);
 __LOOP__
 return model_pools_;
 }
@@ -455,6 +464,7 @@ __OPACITY__
     auto projectile_shooters_ = original;
     const auto* survivor = &projectile_shooters_.at(4);
     const auto draw = [&](bool interrupt) {
+        presented_flights_.select(previous, latest, 100.0);
         unsigned projectiles_hidden_=0, models_drawn_=0;
         std::map<std::string,unsigned> not_drawn_;
 __DRAW_START__
@@ -570,7 +580,7 @@ __CALL__
             'void GodotRenderer::Impl::prepare_shared_idle_surface(',
             'void GodotRenderer::Impl::release_instance_skeleton(',
             'void GodotRenderer::Impl::retire_replaced_skeleton(',
-            'void GodotRenderer::Impl::detach_shared_idle(',
+            'bool GodotRenderer::Impl::detach_shared_idle(',
             'void GodotRenderer::Impl::give_skeleton(',
             'core::Result<void> GodotRenderer::Impl::bind_skin_pose(',
             'void GodotRenderer::Impl::track_idle_binding(',
@@ -593,19 +603,19 @@ __CALL__
         mutants = {
             "last_owner_free": "if (auto* rendering = RenderingServer::get_singleton(); rendering && rid.is_valid()) rendering->free_rid(rid);",
             "detach_attach": "rendering.instance_attach_skeleton(instance.rid, replacement);",
-            "join_attach": "shared_rendering->instance_attach_skeleton(existing->second.rid, shared->second->rid);",
+            "join_attach": "shared_rendering->instance_attach_skeleton(existing->second.rid, shared->second.skeleton->rid);",
             "compose_mark": "if (pose_moved) batch_mark(entity_id);",
-            "used_bone_filter": "pose_moved = filter_skin_palette_changes(skin_changes_, resource.skin_used_bones)",
+            "used_bone_filter": "if (skin_changes_[bone] && used[bone]) { pose_moved = true; break; }",
             "replace_detach": "rendering.instance_attach_skeleton(instance.rid, RID());",
             "refused_bind_rollback": "pending.prepared = std::move(previous_prepared);",
             "forget_on_removal": "batch_forget(rendering, instance->first, instance->second);",
             "order_when_shown_again": "if (returns) fading_part_returned(entity);",
             "matrix_after_short_pose": "if (changed && translation_) follow_pose(entity_id, resource);",
-            "matrix_after_long_pose": "if (result && translation_) follow_pose(entity_id, resource);",
+            "matrix_after_long_pose": "if (result && translation_ && resource.rigid_bone >= 0) follow_pose(entity_id, resource);",
             "matrix_after_clearing": "follow_pose(entity_id, rested->second);",
             "matrix_of_a_skeleton": "if (saved && saved->bone == instance->second.bone_transform) return;",
         }
-        replacements = {"used_bone_filter": "pose_moved = true", "matrix_after_clearing": "{}",
+        replacements = {"used_bone_filter": "{ pose_moved = true; break; }", "matrix_after_clearing": "{}",
                         "matrix_of_a_skeleton": "if (instance->second.rigid_bone < 0) return;"}
         for name, statement in mutants.items():
             with self.subTest(mutant=name):
@@ -763,12 +773,11 @@ int main() {
     const std::optional<int> shooter_type{19};
     bool land_muzzle_lookup_ = true;
     bool bone_available = true;
-    bool expect_skipped = true;
+    const Snapshot prefire{20};
     int lookups = 0;
-    const auto posed_land_launch = [&](const Projectile& shot, int type, const Snapshot& snapshot, bool skipped) {
+    const auto posed_land_launch = [&](const Projectile& shot, int type, const Snapshot& snapshot, const Snapshot& pose) {
         ++lookups;
-        assert(&shot == &fired && type == 19 && &snapshot == &birth && skipped == expect_skipped);
-        if (!skipped) return std::optional<V>(-8);
+        assert(&shot == &fired && type == 19 && &snapshot == &birth && &pose == &prefire);
         return bone_available ? std::optional<V>(2) : std::nullopt;
     };
     const auto draw = [&](const Projectile* before, const Projectile& projectile, const Snapshot& previous,
@@ -776,33 +785,166 @@ int main() {
 __DRAW__
         return centre;
     };
-    // Birth tick was never drawn. Each alpha can also be the first observed frame.
+    // Missing the pre-recoil sample keeps the simulated origin, even when
+    // the first frame lands exactly on the restart.
+    assert(draw(nullptr, fired, prefire, birth, 1.0) == 10 && lookups == 0);
     for (double alpha : {0.0, 0.25, 1.0}) {
         visibility->second = {};
-        assert(draw(&fired, step, birth, next, alpha) == static_cast<V>(2 + 28 * alpha));
+        assert(draw(&fired, step, birth, next, alpha) == static_cast<V>(10 + 20 * alpha));
     }
-    assert(draw(&step, second, next, later, 0.5) == 40 && lookups == 3);
+    assert(draw(&step, second, next, later, 0.5) == 40 && lookups == 0);
     bone_available = false;
     visibility->second = {};
-    assert(draw(&fired, step, birth, next, 0.25) == 15 && lookups == 4);
-    // A latest-only preview sees a different clip and facing. At birth the
-    // actual muzzle must replace it, then stay fixed until the rejoin.
+    assert(draw(nullptr, fired, prefire, birth, 0.0) == 10 && lookups == 1);
+    assert(draw(&fired, step, birth, next, 0.25) == 15 && lookups == 1);
+    // Take the selected muzzle once. Neither a fractional draw nor the
+    // restarted firing layer may pull that origin back with the barrel.
     bone_available = true;
-    const Snapshot prefire{20};
-    expect_skipped = false;
-    assert(draw(nullptr, fired, prefire, birth, 0.5) == -8 && lookups == 5);
-    expect_skipped = true;
-    assert(draw(&fired, step, birth, next, 0.0) == 2 && lookups == 6);
-    assert(draw(&fired, step, birth, next, 0.5) == 16 && lookups == 6);
-    assert(draw(&fired, step, birth, next, 1.0) == 30 && lookups == 6);
+    visibility->second = {};
+    assert(draw(nullptr, fired, prefire, birth, 0.0) == 2 && lookups == 2);
+    assert(draw(nullptr, fired, prefire, birth, 0.5) == 2 && lookups == 2);
+    assert(draw(&fired, step, birth, next, 0.0) == 2 && lookups == 2);
+    assert(draw(&fired, step, birth, next, 0.5) == 16 && lookups == 2);
+    assert(draw(&fired, step, birth, next, 1.0) == 30 && lookups == 2);
 }
 '''
         self.run_fixture(harness.replace('__DRAW__', source[start:end]))
 
+    def test_land_launch_moves_emitter_root_and_all_render_pieces(self):
+        source = (ROOT / 'apps/viewer/src/space_populate_animation.cpp').read_text()
+        shift = function(source, 'void SpacePopulation::shift_live_projectiles(')
+        effects = (ROOT / 'apps/viewer/src/battle_effects_projectiles.cpp').read_text()
+        offset = function(effects, 'std::optional<V> BattleEffects::ProjectileVisibility::launch_offset(')
+        place = function(effects, 'void BattleEffects::place_land_launches(')
+        sample = function(effects, 'std::optional<ProjectileSample> BattleEffects::projectile_model_pose_at(')
+        # Exercise the catch-up path with a known binding and no special spawn transform.
+        trail = (sample[sample.index('    const auto base ='):sample.index('    const auto spawns =')]
+                 + sample[sample.index('    if (!pose) return'):sample.index('    const auto placed =')])
+        harness = r'''
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <map>
+#include <optional>
+#include <span>
+#include <vector>
+#include "eawr/sim/math/geometry.hpp"
+namespace sim = eawr::sim;
+namespace eawr::sim {
+using EntityId = int;
+struct RenderInstance { int entity_id; math::Mat3x4 fixed_transform{}; };
+}
+using namespace sim::math;
+namespace particles::lane { void guard_main() {} }
+namespace scene {
+std::optional<Fixed> fixed_from_binary32(float value) { return Fixed::from_raw(static_cast<int>(value)); }
+}
+struct SpacePopulation {
+    struct ProjectileShift { std::size_t ship; struct { float x, y, z; } offset; };
+    struct Slot { bool projectile_slot; };
+    struct { Slot placed_ships[2]{{true}, {false}}; } options_;
+    bool live_shown_[2]{true, true};
+    std::optional<Mat3x4> live_transforms_[2]{Mat3x4{}, Mat3x4{}};
+    bool live_ship_drawn(std::size_t ship) const { return ship < 2; }
+    std::array<int, 2> live_ship_entities(std::size_t ship) const { assert(ship == 0); return {7, 9}; }
+    void shift_live_projectiles(std::span<const ProjectileShift>, std::span<sim::RenderInstance>);
+};
+__SHIFT__
+struct V { float x{}, y{}, z{}; };
+V vec(V p) { return p; }
+V sub(V a, V b) { return {a.x-b.x, a.y-b.y, a.z-b.z}; }
+V scale(V a, float b) { return {a.x*b, a.y*b, a.z*b}; }
+namespace tactical {
+struct Projectile { std::uint64_t id; V position; Fixed travelled; std::uint64_t muzzle_delay_until{}; int shooter{1}; };
+struct TacticalSnapshot {
+    std::uint64_t tick;
+    std::span<const Projectile> rows;
+    std::uint64_t completed_tick() const { return tick; }
+    auto projectiles() const { return rows; }
+    auto render_projectiles() const { return rows; }
+};
+}
+namespace live {
+struct Pose { float position[3]; };
+std::optional<Pose> interpolate_projectile(const tactical::Projectile* a, const tactical::Projectile& b, double alpha) {
+    const auto start = a ? a->position.x : b.position.x;
+    return Pose{{static_cast<float>(start + (b.position.x - start) * alpha), 0, 0}};
+}
+}
+// Outside BattleEffects: std::pair<int, Sample> asks whether Sample is default constructible as soon as it is
+// declared, and a nested class's member initializer is not yet known there.
+struct Sample { std::uint64_t projectile{8}; };
+struct BattleEffects {
+    struct ProjectileVisibility {
+        std::optional<V> land_launch;
+        std::uint64_t launch_tick{};
+        std::optional<V> launch_offset(const tactical::Projectile&, std::uint64_t, double) const;
+    };
+    struct Samples {
+        std::pair<int, Sample> row{};
+        bool empty() const { return false; }
+        const auto* find(std::size_t) const { return &row; }
+    } model_emitter_samples_;
+    bool land_muzzle_lookup_{true};
+    std::map<std::size_t, int> model_ship_slot_{{0, 0}};
+    std::map<int, int> entity_types_{{1, 7}};
+    std::map<std::uint64_t, ProjectileVisibility> projectile_visibility_{{8, {}}};
+    V posed_land_launch(const tactical::Projectile&, int, const tactical::TacticalSnapshot& birth,
+                        const tactical::TacticalSnapshot& prefire) {
+        assert(birth.tick == 21 && prefire.tick == 20);
+        return {2, 0, 0};
+    }
+    void place_land_launches(SpacePopulation&, const tactical::TacticalSnapshot&, const tactical::TacticalSnapshot&,
+                             double, std::span<sim::RenderInstance>);
+};
+__OFFSET__
+__PLACE__
+int main() {
+    SpacePopulation population;
+    const SpacePopulation::ProjectileShift shifts[]{{0, {3, -4, 5}}, {1, {7, 8, 9}}};
+    sim::RenderInstance pieces[]{{7}, {8}, {9}};
+    pieces[2].fixed_transform.rows[0][3] = Fixed::from_raw(10);
+    population.shift_live_projectiles(shifts, pieces);
+    const auto& root = population.live_transforms_[0]->rows;
+    assert(root[0][3].raw() == 3 && root[1][3].raw() == -4 && root[2][3].raw() == 5);
+    assert(population.live_transforms_[1] == Mat3x4{} && pieces[1].fixed_transform == Mat3x4{});
+    const auto& mesh = pieces[0].fixed_transform.rows;
+    assert(mesh[0][3].raw() == 3 && mesh[1][3].raw() == 5 && mesh[2][3].raw() == 4);
+    assert(pieces[2].fixed_transform.rows[0][3].raw() == 13);
+    BattleEffects effects;
+    const tactical::Projectile launch[]{{8, {10, 0, 0}, {}}}, step[]{{8, {30, 0, 0}, Fixed::from_raw(20)}};
+    const tactical::TacticalSnapshot frames[]{{20, {}}, {21, launch}, {22, step}};
+    const auto snapshot_at = [&](std::uint64_t t) { return &frames[t-20]; };
+    const auto trail = [&](double tick) -> std::optional<float> {
+        const std::optional<std::uint64_t> projectile{8};
+        const auto visibility = effects.projectile_visibility_.find(*projectile);
+__TRAIL__
+        return pose->position[0];
+    };
+    const auto present = [&](int index, double alpha, int unshifted, int expected) {
+        // The renderer supplies fresh interpolated transforms on each pass.
+        auto& root_x = population.live_transforms_[0]->rows[0][3];
+        auto& mesh_x = pieces[0].fixed_transform.rows[0][3];
+        root_x = mesh_x = Fixed::from_raw(unshifted);
+        effects.place_land_launches(population, frames[index], frames[index+1], alpha, pieces);
+        assert(root_x.raw() == expected && mesh_x.raw() == expected);
+        assert(trail(20.0 + index + alpha) == static_cast<float>(expected));
+    };
+    present(0, 0.5, 10, 2);
+    present(1, 0.0, 10, 2);
+    present(1, 0.5, 20, 16);
+    present(1, 0.75, 25, 23);
+    effects.projectile_visibility_.at(8) = {};
+    present(1, 0.5, 20, 20);
+}
+'''
+        self.run_fixture(harness.replace('__SHIFT__', shift).replace('__OFFSET__', offset)
+                         .replace('__PLACE__', place).replace('__TRAIL__', trail))
+
     def test_fog_delay_and_ended_flights_do_not_request_slots(self):
         source = (ROOT / 'apps/viewer/src/battle_effects_projectiles.cpp').read_text()
         start = source.index('    for (auto& [name, pool] : model_pools_) pool.flights.clear();', source.index('void BattleEffects::pose_projectile_models'))
-        end = source.index('    std::vector<std::uint64_t> ids;', start)
+        end = source.index('    auto& ids = model_flight_ids_;', start)
         draw = function(source, 'bool BattleEffects::draw_flying_projectiles(')
         draw_start = draw[draw.index('    const auto earlier ='):draw.index('        const V now =')]
         draw_end = draw[draw.index('    live::retain_flying_projectiles('):draw.rindex('}')]
@@ -823,6 +965,7 @@ __DRAW__
         opacity = frame.index('        for (const auto& model : projectile_models_->posed_model_ships())')
         flight_look = function(source, 'const BattleEffects::ProjectileLook* BattleEffects::flight_look(').replace('BattleEffects::', '').replace(') const {', ') {')
         self.run_fixture(ELIGIBILITY.replace('__LOOP__', source[start:end]).replace('__RETAIN__', retain)
+                         .replace('__PRESENTED__', function(header, 'class PresentedFlights final {') + ';')
                          .replace('__FLIGHT_LOOK__', flight_look)
                          .replace('__ASSIGN__', source[assign:interpolate])
                          .replace('__PUBLISH__', source[publish:finish] + '\n        }')

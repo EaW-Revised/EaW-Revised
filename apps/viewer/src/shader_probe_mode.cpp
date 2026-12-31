@@ -1,5 +1,6 @@
 #include "shader_probe_mode.hpp"
 
+#include "player_folder.hpp"
 #include "revised_layer.hpp"
 #include "shader_activation_owner.hpp"
 #include "viewer_path.hpp"
@@ -458,10 +459,9 @@ bool ShaderProbeMode::State::run(Node3D& host) {
     if (translation) {
         shaders = std::make_shared<GodotShaderCache>();
         {
-            // The same package location the activation owner opens (<release>/godot/<exe> -> <release>/shader-runtime):
-            // recorded so a translation-ON run that finds no package says why.
-            const auto executable = ViewerPath(utf8(OS::get_singleton()->get_executable_path())).native();
-            const auto package = executable.parent_path().parent_path() / "shader-runtime";
+            // The same package location the activation owner opens: recorded so a translation-ON run that finds no
+            // package says why.
+            const auto package = player_folder() / "shader-runtime";
             shader_runtime::Runtime probe;
             const auto status = probe.verify(package);
             runtime_report = "{\"path\":" + core::json_quote(ViewerPath::utf8(package)) + ",\"status\":"

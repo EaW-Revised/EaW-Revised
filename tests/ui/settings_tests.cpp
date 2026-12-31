@@ -763,6 +763,10 @@ void test_performance_thread_settings() {
     expect(defaults.video.depth_prepass, "depth pre-pass defaults on");
     ui::PlayerSettings depth; depth.video.depth_prepass = false;
     expect(!ui::parse_settings(ui::serialize_settings(depth)).settings.video.depth_prepass, "depth pre-pass round trips");
+    expect(!defaults.video.system_memory_textures, "main memory for textures defaults off");
+    ui::PlayerSettings memory; memory.video.system_memory_textures = true;
+    expect(ui::parse_settings(ui::serialize_settings(memory)).settings.video.system_memory_textures,
+           "main memory for textures round trips");
 
     const auto extremes = ui::parse_settings("eawr-settings 1\nvideo.particle_threads=65\nvideo.simulation_threads=-1\n").settings;
     expect(extremes.video.particle_threads == 0 && extremes.video.simulation_threads == 0,
@@ -770,6 +774,7 @@ void test_performance_thread_settings() {
 
     const auto old = ui::parse_settings("eawr-settings 1\n").settings;
     expect(old.video.depth_prepass, "old settings preserve the enabled depth pre-pass default");
+    expect(!old.video.system_memory_textures, "old settings leave textures out of main memory");
     expect(old.video.particle_threads == 0 && old.video.simulation_threads == 0,
            "old settings retain automatic thread rules");
 }

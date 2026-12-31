@@ -36,3 +36,7 @@ set_tests_properties(galactic_space_many_maps_stock PROPERTIES SKIP_REGULAR_EXPR
 
 add_test(NAME galactic_space_map_spawn_mod COMMAND galactic_area_campaign_transitions galactic_space_entry_tests --installed-map-spawn 1397421866)
 set_tests_properties(galactic_space_map_spawn_mod PROPERTIES LABELS "game-data;mod-data" SKIP_REGULAR_EXPRESSION "SKIPPED:" TIMEOUT 900)
+foreach(mod IN ITEMS 1145741406 3654918254)
+    add_test(NAME galactic_space_super_ships_mod_${mod} COMMAND galactic_area_campaign_transitions galactic_space_entry_tests --installed-super-ships ${mod})
+    set_tests_properties(galactic_space_super_ships_mod_${mod} PROPERTIES LABELS "game-data;mod-data" SKIP_REGULAR_EXPRESSION "SKIPPED:" TIMEOUT 900)
+endforeach()

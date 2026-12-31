@@ -141,6 +141,36 @@ drop and from the press to the sync, the age of the base at the drop and the tic
 passed. The one-host variant is `tests/presentation/renderer/test_viewer_galactic_3viewer_rejoin_lan_runtime.py` (GPU label).
 The rejoined viewer's own replay record starts at its restored base, so replay equality is not part of this case.
 
+### One host, one command: the hot join smoke run (`tools/rig/Invoke-HotJoinSmoke.ps1`)
+
+`pwsh tools/rig/Invoke-HotJoinSmoke.ps1 [-Ref <commit>]` runs three stock viewers on one GPU host over loopback: the host, a player
+who stays, and a third player who leaves the running game at `-DropTick` and comes back. It builds the viewer of that commit on the
+build queue (or takes `-ViewerArtifact`; `-BuildOnly` stops after the build), stages the project files of the same commit, takes the
+whole host through the rig queue and gives it back on every exit path. It needs no firewall rule or mod, and this scenario no relay.
+
+`summary.json` has one row per check with `pass` or `fail`: all three viewers played, drew on the host's own GPU and ended cleanly,
+the match checks of the rejoin verdict above, and the memory record. `usage` holds the working set (RAM held), commit (private
+memory) and CPU of every viewer, the host's free memory and commit charge, and the used GPU memory; `usage.csv` has every sample. The run is refused
+when the host starts below `-MinFreeMiB`, and `tools/rig/peer_usage.py` ends this run's viewers when the host's free memory stays under its floor.
+`-Machine` names the host (one or more GPU host names; the first free one is taken).
+
+`-Scenario newcomer` is the join of somebody who was never in the match. Two viewers start an online room of eight places on a relay of the
+run's own (the same commit's `eawr_relay_server`, on the host's loopback address, stopped again at the end; `-RelayExe` names a built one). The
+third viewer waits outside (`--eawr-gc-online-newcomer <file>`) until the host's viewer writes `newcomer.request` at `-NewcomerTick`, asks for a
+seat over the relay like the lobby's code field does, and the host's viewer answers yes on its own question: beside the players of the first
+faction the match offers. Every viewer writes `newcomer.jsonl` and pictures (`newcomer-*.png`). The verdict needs the same state on every tick the new
+person played on all three viewers, no missing tick for the two players, an order of the new person that ran in the host's game, and an agreed save of all three
+after the join (`-SaveTick`, 600 ticks before the end unless given). Battles are resolved at once, because nobody comes in during one;
+`-FightBattles` lets them be fought.
+
+`-Scenario takeover` is the same run, but the host's viewer gives the first faction the computer plays instead. The verdict then also needs
+the computer's seat of that faction to rest on both players from the takeover on, and in the new person's game.
+
+To run it after a merge: `-BuildOnly` first, so no rig slot waits for a build, then the same command without it. When a host has to be
+emptied of other work first, take the lease with `Invoke-RigQueue.ps1 -Action Enter -Kind suite -Measurement no -Machine <host> -TokenFile <file>`,
+start the run with the token in `EAWR_RIG_QUEUE_TOKEN` once the host is empty, and give the lease back with `-Action Exit -Token`.
+The run itself takes two to three minutes on a 16 GB host with a 6 GB GPU: the three viewers together need about 6 GB of RAM and 7.5 GB of commit.
+
 ### Online runs on a private relay (`tools/rig/Invoke-OnlineRejoinAcceptance.ps1`)
 
 The same three viewers can meet in an online room instead of on a LAN address, to qualify rejoin over the relay path. The run starts

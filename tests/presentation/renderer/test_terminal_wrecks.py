@@ -53,6 +53,7 @@ inline void begin_fighter_frame(std::uint64_t) {}
 namespace diagnostic_switches { struct Switches { bool particles{}, turrets{}, skeletons{}, shadows{}; }; inline Switches active{}; }
 struct FrameTimer { explicit FrameTimer(double*, bool = false) {} void finish() {} };
 namespace sim { using EntityId = std::uint64_t; using AssetId = std::uint64_t;
+inline constexpr EntityId invalid_entity_id = 0;
 namespace math = eawr::sim::math;
 struct RenderInstance { EntityId entity_id{}; AssetId asset_id{}; };
 }
@@ -151,7 +152,7 @@ struct GodotRenderer {
         ++writes;
         offsets[entity] = value;
     }
-    std::map<sim::EntityId, float> submitted;
+    std::map<sim::EntityId, float> submitted, influence;
     std::map<sim::AssetId, std::vector<std::uint8_t>> usage;
     std::set<sim::EntityId> instances, palettes;
     std::map<sim::EntityId, std::array<float,3>> colours;
@@ -160,7 +161,10 @@ struct GodotRenderer {
     std::span<const std::uint8_t> skin_geometry_bones_view(sim::AssetId id) const {
         const auto found = usage.find(id); return found == usage.end() ? std::span<const std::uint8_t>{} : found->second;
     }
-    struct PreparedSkinPose { std::vector<animation::BonePose> bones; };
+    struct PreparedSkinPose {
+        std::vector<animation::BonePose> bones;
+        explicit operator bool() const noexcept { return !bones.empty(); }
+    };
     static inline std::atomic<unsigned> preparations{};
     static PreparedSkinPose prepare_skin_pose(std::span<const animation::BonePose> bones) {
         ++preparations;
@@ -171,6 +175,7 @@ struct GodotRenderer {
     }
     core::Result<int> set_skin_pose(sim::EntityId entity, sim::AssetId, std::span<const animation::BonePose> bones) {
         submitted[entity] = bones[1].skin_asset[12];
+        influence[entity] = bones[1].visible ? bones[1].skin_asset[0] : 0.0F;
         palettes.insert(entity); uploads.push_back(entity); return {0};
     }
     void forget_instance_pose(sim::EntityId id) { instances.erase(id); palettes.erase(id); colours.erase(id); }
@@ -195,16 +200,19 @@ struct SpacePopulation {
         sim::RenderInstance instance; std::optional<std::size_t> live;
         std::optional<std::array<std::uint8_t,3>> colour;
     };
-    struct LiveClipInstance { std::size_t ship{}; sim::EntityId entity{}; sim::AssetId asset{}; };
+    struct LiveClipInstance { std::size_t ship{}; sim::EntityId entity{}; sim::AssetId asset{};
+        std::int32_t skin_attachment{-1}; };
     struct AnimatedInstance { sim::EntityId entity{}; sim::AssetId asset{}; std::size_t idle{}; };
     struct HeldClip { animation::ClipPosition position; std::vector<animation::BonePose> bones; bool hidden{}; };
     struct ParkedShip { std::vector<GatedInstance> pieces; std::vector<LiveClipInstance> clips;
         std::vector<AnimatedInstance> animated; };
     struct PreparedLiveClip {
         const animation::Player* player{}; bool terminal{}, cached{}, hidden{}, consumed{};
-        std::vector<std::span<const std::uint8_t>> geometry;
+        std::span<const std::size_t> clips;
+        std::vector<std::pair<std::span<const std::uint8_t>, std::int32_t>> geometry;
         animation::Pose sample;
         bool pose{}; GodotRenderer::PreparedSkinPose palette; std::string failure;
+        GodotRenderer::PreparedSkinPose visible_skin, hidden_skin;
         double fighter_sample_ms{}, fighter_palette_ms{};
     };
     eawr::presentation::space::HeldPoses<sim::EntityId, sim::AssetId, GodotRenderer::PreparedSkinPose> held_poses_;
@@ -242,6 +250,7 @@ struct SpacePopulation {
     std::vector<std::vector<animation::BonePose>> contact_bones_;
     std::vector<std::uint8_t> clip_effects_;
     std::map<sim::EntityId,std::size_t> contact_live_ships_;
+    std::vector<sim::EntityId> contact_ship_entity_;
     std::vector<GatedInstance> pieces_;
     std::vector<LiveClipInstance> live_clip_instances_;
     std::vector<AnimatedInstance> animated_instances_;
@@ -407,6 +416,7 @@ int main() {
             population.live_clip_instances_.push_back({ship,ship+10,ship+100});
             population.uploaded_.push_back(ship+100); renderer.usage[ship+100] = {0,1};
             renderer.instances.insert(ship+10); population.contact_live_ships_[ship+1000] = ship;
+            population.contact_ship_entity_.push_back(ship+1000);
         }
         // Unknown/unskinned extra geometry must veto terminal retirement.
         population.pieces_.push_back({{9999,99999}, 3, std::nullopt});
@@ -419,7 +429,7 @@ int main() {
         const auto clean = [&] {
             assert(population.pending_clip_poses_.empty() && population.active_clips_.empty());
             for (const auto& row : population.prepared_clips_)
-                assert(!row.player && !row.pose && row.geometry.empty() && row.sample.bones.empty());
+                assert(!row.player && !row.pose && row.clips.empty() && row.geometry.empty() && row.sample.bones.empty());
         };
         clean();
         assert(population.live_clip_terminal_hidden(0));
@@ -486,6 +496,7 @@ int main() {
         assert(population.pose_live_clips(renderer, std::span(requests).first(1), &executor));
         assert(retained->samples == before_retired && population.contact_bones_[0].empty());
         assert(!population.contact_live_ships_.contains(1000) && !population.live_transforms_[0]);
+        assert(population.contact_ship_entity_[0] == sim::invalid_entity_id && population.contact_ship_entity_[1] == 1001);
         assert(!renderer.instances.contains(10) && !renderer.palettes.contains(10));
         assert(population.piece_index_.pieces(0).empty() && population.piece_index_.clips(0).empty());
         assert(!population.live_clip_terminal_hidden(0) && renderer.released.empty());
@@ -529,6 +540,32 @@ int main() {
         assert(contacts.pose_live_clips(unused, std::span(&contact_request,1), nullptr));
         assert(contact_player->samples == 2 && unused.uploads == std::vector<sim::EntityId>{42});
         assert(GodotRenderer::preparations == preparations && contacts.prepared_clips_.capacity() == capacity);
+
+        // A rigid attachment disappears while the same bone still weights a
+        // visible skin. A second skin connected to the hidden bone vanishes
+        // as a whole. Catch restores all three without changing the source.
+        contacts.live_clip_instances_.push_back({0,45,103,2});
+        contacts.live_clip_instances_.push_back({0,46,104,1});
+        contacts.rebuild_piece_index();
+        for (const bool threaded : {false,true}) {
+            auto request = contact_request;
+            auto source_pose = contacts.contact_bones_[0];
+            source_pose[1].visible = false;
+            source_pose.push_back(source_pose.front()); // visible hand
+            request.last_stance = source_pose;
+            request.blend_from = 1.0F;
+            const auto pose = [&] {
+                assert(contacts.pose_live_clips(unused, std::span(&request,1), threaded ? &executor : nullptr));
+            };
+            pose();
+            assert(!contacts.contact_bones_[0][1].visible && contacts.contact_bones_[0][1].skin_asset[0] == 1.0F);
+            assert(unused.influence.at(42) == 0.0F && unused.influence.at(45) == 1.0F);
+            assert(unused.influence.at(46) == 0.0F && unused.submitted.at(46) == 0.0F);
+            source_pose[1].visible = true;
+            pose();
+            for (const auto id : {42U,45U,46U}) assert(unused.influence.at(id) == 1.0F);
+        }
+        contacts.contact_bones_[0].resize(2);
 
         // A visible member is lost while posing. Only that occupant and skeleton can seed the copy.
         contacts.options_.placed_ships.push_back({51});
@@ -760,7 +797,11 @@ struct SpacePopulation {
 };
 using BattleScene = SpacePopulation;
 struct LiveSessionView {
-    struct DeathClone { std::size_t ship{}; };
+    struct DeathClone {
+        std::size_t ship{};
+        bool end_effects{};
+        struct { std::optional<std::uint64_t> persistence_ticks; } playback{};
+    };
     struct ActiveClone { std::uint64_t unit{}, death_tick{}; SpacePopulation::LivePose pose;
                          std::optional<std::uint64_t> hidden_since; };
     struct CloneFrame { SpacePopulation::LivePose pose; std::optional<animation::DeathFrame> death; };
@@ -785,6 +826,10 @@ int main() {
     view.retire_clones(population,renderer,[&](std::size_t ship) { approvals.push_back(ship); return ship == 7; });
     assert(approvals == std::vector<std::size_t>({7,8}));
     assert(view.active_clones_[0].hidden_since == 3 && !view.active_clones_[1].hidden_since);
+    view.death_clones_.at(43).end_effects = true;
+    view.death_clones_.at(43).playback.persistence_ticks = 5;
+    view.retire_clones(population,renderer,[](std::size_t) { return true; });
+    assert(!view.active_clones_[1].hidden_since); // keep the timer for the closing explosion or sound
     assert(population.retired.empty()); // selection does not release before the frame drops geometry
     assert(view.clone_frame(population,7,11) && !view.clone_frame(population,7,12));
     view.retiring_clones_.push_back(view.active_clones_[0]);
@@ -989,6 +1034,159 @@ int main() {
 
 
 class TerminalWrecks(unittest.TestCase):
+    def test_instant_removal_and_two_readers_of_a_full_frame(self):
+        toolchain = select_toolchain()
+        if toolchain is None:
+            self.skipTest('requires C++ compiler')
+        src = ROOT / 'apps/viewer/src'
+        death = (src / 'live_session_death.cpp').read_text()
+        header = (src / 'live_session_view.hpp').read_text()
+        frame = (src / 'live_session_frame.cpp').read_text()
+        clips = (ROOT / 'src/presentation/animation/unit_clips.cpp').read_text()
+        land = function(src / 'battle_audio_events.cpp', 'void BattleAudio::present_land_sfx(')
+        # Keep the actual snapshot gate and closing sound delivery, omitting unrelated snapshot services.
+        gate = land[land.index('    const auto once ='):land.index('    land_flyby_through_ = static_cast')]
+        tail = land[land.index('    wreck_ends();'):land.index('    // advance_land_sfx')]
+        harness = r"""
+#include "wreck_end.hpp"
+#include "eawr/presentation/audio/animation_sfx.hpp"
+#include "eawr/presentation/audio/land_sfx.hpp"
+#include "eawr/sim/math/geometry.hpp"
+#include <algorithm>
+#include <cassert>
+#include <map>
+#include <optional>
+#include <span>
+#include <vector>
+using namespace eawr;
+using presentation::godot_backend::WreckEnd;
+namespace tactical = sim::tactical;
+__CLIPS__
+namespace anim = presentation::animation;
+namespace audio = presentation::audio;
+const std::array<std::string, 1> entries{"Damage_Normal, NormalWreck"};
+struct BattleScene {
+    struct LivePose {
+        struct { sim::math::Fixed x{}, y{}, z{}; } position;
+        sim::math::Fixed yaw_degrees{}, roll_degrees{}, pitch_degrees{};
+    };
+};
+struct LiveSessionView {
+    struct { bool reveal = true; } options_;
+    struct { struct { int get() { return 0; } } fog; } battle_frame_;
+    struct { bool point_visible(auto, auto, auto) { return true; } } snapshot_index_;
+    std::map<std::string, bool> instant_wrecks_;
+    std::vector<WreckEnd> wreck_ends_;
+    std::uint64_t wreck_end_sequence_{};
+    void push_wreck_end(sim::EntityId, const std::string&, double, const BattleScene::LivePose&);
+    __READ__
+    void prepare() {
+        // Only DIE_00 exists. The authored index 1 cannot play.
+        const auto paths = anim::model_clip_paths("wreck.alo", anim::clip_types::die,
+            [](const std::string& path) { return path == "wreck_die_00.ala"; });
+        assert(paths.size() == 1);
+        const auto variant = anim::death_clip_variant(paths.size(), 1, 0);
+        const bool removed = anim::death_start(variant.has_value(), true) == anim::DeathStart::removed;
+        struct { std::string type; bool end_effects; } death{"NormalWreck", true};
+        __PREPARE__
+    }
+    void bind(sim::EntityId unit) {
+        const auto wanted = anim::death_clone_type(entries, "Damage_Normal", 0);
+        const std::uint64_t death_tick = 31;
+        BattleScene::LivePose pose{};
+        __BIND__
+        assert(false);
+    }
+    void next() { __CLEAR__ }
+    bool paused_ = false;
+    bool paused() const { return paused_; }
+    const auto& time() const { return *this; }
+};
+__PUSH__
+struct LandAudio {
+    std::optional<std::uint64_t> land_sfx_through_;
+    std::uint64_t wreck_end_heard_{}, land_flyby_through_{};
+    audio::SfxEvent cue_{};
+    std::map<std::string, const audio::SfxEvent*> wreck_end_cues_{{"normalwreck", &cue_}};
+    std::vector<sim::EntityId> heard;
+    void play(const audio::SfxEvent*, const audio::Vec3& at, bool, std::string_view reason) {
+        assert(reason == "land_wreck_end");
+        heard.push_back(static_cast<sim::EntityId>(at[0]));
+    }
+    void present(const LiveSessionView& live, std::uint64_t now) {
+        __GATE__
+        __TAIL__
+    }
+};
+int main() {
+    LiveSessionView view;
+    view.prepare();
+    std::map<sim::EntityId, std::string> starts;
+    for (sim::EntityId i = 1; i <= 257; ++i) {
+        starts.emplace(i, anim::wreck_effect_key(entries, "Hull", "Damage_Normal", 0));
+        view.bind(i);
+    }
+    std::uint64_t sounds{}, effects{};
+    for (auto cursor : {&sounds, &effects}) {
+        auto ends = view.wreck_ends_after(*cursor);
+        assert(ends.size() == 257);
+        sim::EntityId expected = 1;
+        for (const auto& end : ends) {
+            assert(end.unit == expected++ && end.type == "NormalWreck" && end.presented_tick == 30);
+            assert(starts.at(end.unit) == "normalwreck");
+            *cursor = end.sequence;
+        }
+        assert(view.wreck_ends_after(*cursor).empty());
+    }
+    view.next();
+    assert(view.wreck_ends_after(0).empty());
+    view.bind(258);
+    for (auto cursor : {sounds, effects}) {
+        auto ends = view.wreck_ends_after(cursor);
+        assert(ends.size() == 1 && ends.front().unit == 258);
+    }
+
+    LiveSessionView timed;
+    LandAudio listener;
+    listener.present(timed, 100); // Presented at 99.75, no endings yet.
+    timed.next();
+    for (sim::EntityId i = 1; i <= 257; ++i) {
+        BattleScene::LivePose pose{};
+        pose.position.x = sim::math::Fixed::from_raw(static_cast<std::int64_t>(i) * sim::math::Fixed::scale);
+        timed.push_wreck_end(i, "NormalWreck", 100, pose);
+    }
+    listener.present(timed, 100); // Presentation reached 100 before snapshot 101.
+    assert(listener.heard.size() == 257);
+    for (sim::EntityId i = 1; i <= 257; ++i) assert(listener.heard[i - 1] == i);
+    listener.present(timed, 100);
+    timed.next();
+    listener.present(timed, 101);
+    assert(listener.heard.size() == 257);
+    timed.paused_ = true;
+    timed.push_wreck_end(258, "NormalWreck", 101, {});
+    listener.present(timed, 101);
+    timed.next();
+    timed.paused_ = false;
+    listener.present(timed, 102);
+    assert(listener.heard.size() == 257);
+}
+"""
+        start = header.index('[[nodiscard]] std::span<const WreckEnd> wreck_ends_after')
+        bind = death.index('    const auto removed = [&]', death.index('void LiveSessionView::bind_death_clone'))
+        harness = (harness.replace('__READ__', header[start:header.index('\n    }', start) + 6])
+                   .replace('__GATE__', gate).replace('__TAIL__', tail)
+                   .replace('__CLIPS__', clips[:clips.index('std::optional<std::string> death_leftover_type')] + '}')
+                   .replace('__PREPARE__', next(line for line in death.splitlines() if 'instant_wrecks_.emplace' in line))
+                   .replace('__BIND__', death[bind:death.index('    auto& population', bind)])
+                   .replace('__CLEAR__', next(line for line in frame.splitlines() if 'wreck_ends_.clear()' in line))
+                   .replace('__PUSH__', function(src / 'live_session_death.cpp', 'void LiveSessionView::push_wreck_end(')))
+        with tempfile.TemporaryDirectory(prefix='eawr-wreck-ends-') as temp:
+            cpp = Path(temp) / 'ends.cpp'
+            exe = Path(temp) / ('ends.exe' if os.name == 'nt' else 'ends')
+            cpp.write_text(harness)
+            compile_fixture(toolchain, cpp, exe, include_dirs=(ROOT / 'include', src))
+            subprocess.run([str(exe)], check=True, timeout=30)
+
     def test_pose_call_sites_workers_fallback_and_ordered_publication(self):
         toolchain = select_toolchain()
         if toolchain is None:
@@ -997,6 +1195,7 @@ class TerminalWrecks(unittest.TestCase):
         functions = [function(animation_path, signature) for signature in (
             'void SpacePopulation::pose_units(', 'void SpacePopulation::take_idle_disturbance(',
             'void SpacePopulation::pose_shown_units(', 'void SpacePopulation::pose_stale_idle(',
+            'void SpacePopulation::ensure_idle_instance_index(',
             'void SpacePopulation::pose_idle_rows(', 'bool SpacePopulation::pose_live_turrets(',
             'bool SpacePopulation::send_held_poses(', 'bool SpacePopulation::prepare_live_transforms(')]
         functions.append(function('apps/viewer/src/space_populate.cpp',
@@ -1009,7 +1208,7 @@ class TerminalWrecks(unittest.TestCase):
                                   'void SpacePopulation::refresh_instances('))
         visibility = function('include/eawr/presentation/space/population_index.hpp',
                               '[[nodiscard]] bool prepare_population_visibility(')
-        clone_art = function('src/presentation/animation/unit_clips.cpp', 'bool clone_attached_art_shown(')
+        clone_art = function('src/presentation/animation/unit_clips.cpp', 'bool attached_art_shown(')
         harness = (POSE_HARNESS.replace('__VISIBILITY__', visibility).replace('__CLONE_ART__', clone_art)
                    .replace('__FUNCTIONS__', '\n'.join(functions)))
         with tempfile.TemporaryDirectory(prefix='eawr-pose-workers-') as temp:
@@ -1143,7 +1342,9 @@ class TerminalWrecks(unittest.TestCase):
         header = (ROOT / 'apps/viewer/src/space_populate.hpp').read_text()
         start = header.index('struct LiveClipBinding ')
         harness = harness.replace('__LIVE_CLIP_BINDINGS__', header[start:header.index('live_clip_bindings_;', start) + len('live_clip_bindings_;')])
-        functions = [function(path, signature) for signature in signatures]
+        functions = ['namespace space {\ntemplate<class Vector>\n' + function(
+            'include/eawr/presentation/space/population_index.hpp', 'void reserve_geometric(') + '\n}']
+        functions += [function(path, signature) for signature in signatures]
         functions.append(function('apps/viewer/src/space_populate_arrivals.cpp',
                                   'std::optional<std::size_t> SpacePopulation::bind_composed_clip('))
         functions.append(function('apps/viewer/src/live_session_frame.cpp', 'void LiveSessionView::compose_frame_wrecks('))

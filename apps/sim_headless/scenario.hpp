@@ -12,6 +12,8 @@
 // tactical session bound to the FoC unit tables and write the remake's trace of it.
 namespace sim_headless {
 
+int run_calibration(int argc, const char* const argv[]);
+
 struct ScenarioRun {
     std::string trace_csv;
     std::string trace_header;

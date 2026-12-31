@@ -76,7 +76,7 @@ struct Access {
             std::set<EntityId> found;
             std::vector<std::uint32_t> depth(v.nodes_.size());
             for (std::size_t i = 0; i < v.nodes_.size(); ++i) {
-                const auto& node = v.nodes_[i];
+                auto& node = v.nodes_[i];
                 for (const auto child : node.child) {
                     if (child < -1 || (child >= 0 && (static_cast<std::size_t>(child) <= i
                         || static_cast<std::size_t>(child) >= v.nodes_.size()
@@ -92,10 +92,15 @@ struct Access {
                     depth[i] = depth[static_cast<std::size_t>(node.parent)] + 1U;
                     if (depth[i] > 17U) throw Invalid("collection tree exceeds CO-09 split depth");
                 }
-                for (const auto id : node.links) {
-                    const auto* link = v.links_.find(id);
+                node.link_boxes.clear();
+                node.link_boxes.reserve(node.links.size());
+                for (std::size_t slot = 0; slot < node.links.size(); ++slot) {
+                    const auto id = node.links[slot];
+                    auto* link = v.links_.find(id);
                     if (id == invalid_entity_id || !found.insert(id).second || link == nullptr
                         || link->node != static_cast<std::int32_t>(i)) throw Invalid("collection tree link disagrees with node");
+                    link->slot = static_cast<std::uint32_t>(slot);
+                    node.link_boxes.push_back(link->bounds);
                 }
             }
             if (found.size() != v.links_.size()) throw Invalid("collection tree has detached links");
@@ -128,7 +133,9 @@ struct Access {
                     || static_cast<std::uint32_t>(anchor.column) >= v.rules_.cells_wide
                     || static_cast<std::uint32_t>(anchor.row) >= v.rules_.cells_tall) throw Invalid("invalid fog anchor");
             }
-            for (const auto player : v.full_reveals_) if (!declared(player)) throw Invalid("unknown full-reveal player");
+            // WGT-30: an entry with the mark bit names its player in the other bits.
+            for (const auto player : v.full_reveals_)
+                if (!declared(player & ~FogCells::overrun_mark)) throw Invalid("unknown full-reveal player");
             for (const auto& [handle, reveal] : v.local_reveals_) { // V-25
                 if (handle == 0 || !declared(reveal.player) || reveal.radius < 0 || reveal.dense_radius < 0
                     || reveal.dense_radius > reveal.radius || reveal.column < 0 || reveal.row < 0
@@ -164,6 +171,8 @@ struct Access {
         else if constexpr (A::reading) v.departures.clear();
         if (a.sensor_jams) a(v.sensor_jams);
         else if constexpr (A::reading) v.sensor_jams.clear();
+        if (a.beaten_players) a(v.beaten_players);
+        else if constexpr (A::reading) v.beaten_players.clear();
         // WBR-01: retain the exact pre-refresh cache too, including a checkpoint
         // between a staged source event and the next fog service. Ordinary stock
         // closures without player reveal profiles gain no checkpoint fields.

@@ -32,6 +32,7 @@ namespace eawr::data {
 class Catalog;
 }
 
+namespace eawr::sim::tactical { class TacticalSnapshot; }
 namespace eawr::presentation { struct FixedCamera; }
 
 namespace eawr::presentation::ui {
@@ -263,6 +264,9 @@ struct TacticalColourInput {
     bool campaign{};
     bool multiplayer{};
     bool simplified{};
+    // Only the local player and actual enemies may take the simplified palette.
+    void apply_relations(const sim::tactical::TacticalSnapshot& snapshot,
+        sim::tactical::PlayerId local, sim::tactical::PlayerId owner);
 };
 [[nodiscard]] inline data::ui::Rgba8 tactical_row_colour(const TacticalColourInput& input, data::ui::Rgba8 fallback) {
     const auto resolved = campaign_tactical_colour(input.settings, input.faction, input.local_faction, input.campaign,
@@ -432,6 +436,7 @@ private:
     std::uint32_t height_{};
     std::uint32_t next_row_{};
     bool full_{true};
+    bool cleared_when_hidden_{false};
     std::uint64_t passes_{};
     std::vector<std::uint8_t> front_;
     std::vector<std::uint8_t> back_;

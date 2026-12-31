@@ -3,6 +3,7 @@
 #include "../replay_internal.hpp"
 #include "eawr/core/text.hpp"
 #include "eawr/sim/tactical/durability.hpp"
+#include "eawr/sim/tactical/damage.hpp"
 #include "eawr/sim/tactical/motion.hpp"
 #include "eawr/sim/tactical/land_abilities.hpp"
 
@@ -159,6 +160,7 @@ std::string_view to_string(const EventKind kind) noexcept {
     case EventKind::tsw_sequence_complete: return "tsw_sequence_complete";
     case EventKind::object_owner_changed: return "object_owner_changed";
     case EventKind::ability_finished: return "ability_finished";
+    case EventKind::overwhelming_odds: return "overwhelming_odds";
     }
     return "unknown";
 }
@@ -298,6 +300,7 @@ std::size_t payload_prefix_size(const std::uint8_t opcode) noexcept {
     case opcode_repair_hardpoint: // WSL-40: slot and zero reserved word
     case opcode_reveal_all: // V-20: player ID and the mode word (0 reveal, 1 restore the fog)
     case opcode_pad_build: // WBP-09: UC type
+    case opcode_script_pad_build: // EX-60: UC type
     case opcode_credit_grant: // SAE-07: Q24 credits
     case opcode_campaign_credit_release: // WGA-54: Q24 request, negative means all
     case opcode_ai_reservation_debit: // WAS-25: Q24 credits
@@ -392,7 +395,7 @@ std::uint8_t payload_opcode(const PlayerCommand& command) noexcept {
     if (std::holds_alternative<ManualTargetPayload>(command.payload)) return opcode_manual_target;
     if (std::holds_alternative<SpecialFirePayload>(command.payload)) return opcode_special_fire;
     if (std::holds_alternative<CreditGrantPayload>(command.payload)) return opcode_credit_grant;
-    if (std::holds_alternative<PadBuildPayload>(command.payload)) return opcode_pad_build;
+    if (const auto* pad = std::get_if<PadBuildPayload>(&command.payload)) return pad->scripted ? opcode_script_pad_build : opcode_pad_build;
     // #531: an attack on one hardpoint has its own opcode, so attacks on a unit keep opcode 3 and their bytes.
     if (const auto* attack = std::get_if<AttackPayload>(&command.payload);
         attack != nullptr && attack->hardpoint != attack_hull) {
@@ -429,7 +432,9 @@ std::size_t command_body_size(const PlayerCommand& command) noexcept {
     const std::size_t target = ability != nullptr ? (ability->position ? 24U : ability->target != invalid_entity_id ? 8U : 0U) : 0U;
     const auto* control = std::get_if<BattleControlPayload>(&command.payload);
     const auto roster = control ? 16U * control->policy.seats.size() + 8U * control->policy.factions.size() : 0U;
-    return command_common_size + roster
+    const auto* story = std::get_if<ScriptStoryPayload>(&command.payload);
+    const auto factors = story && story->action == StoryCommand::switch_control ? 5U * sizeof(std::int64_t) : 0U;
+    return command_common_size + roster + factors
         + payload_prefix_size(payload_opcode(command)) + target
         + unit_list_header_size + 8U * command.units.size()
         + (command.origin != CommandOrigin::ordinary ? 16U : 0U)
@@ -592,6 +597,10 @@ void append_command(std::vector<std::uint8_t>& bytes, const PlayerCommand& comma
         } else if (story->action == StoryCommand::change_owner) {
             sim::detail::append_u64(bytes, story->type);
             sim::detail::append_u32(bytes, story->count);
+        } else if (story->action == StoryCommand::switch_control) {
+            const auto& d = story->difficulty;
+            for (const auto value : {d.hull, d.shields, d.damage, d.credits, d.build_time})
+                sim::detail::append_i64(bytes, value.raw());
         }
     } else if (const auto* recharge = std::get_if<ScriptRechargePayload>(&command.payload)) {
         sim::detail::append_u32(bytes, static_cast<std::uint32_t>(recharge->ability) | (recharge->authored ? 0x100U : 0U));
@@ -843,6 +852,10 @@ core::Result<void> validate_command_shape(
                })))
         return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
             std::string(context) + ": invalid script creation poll", logical_path));
+    if (const auto* scripted = std::get_if<PadBuildPayload>(&command.payload);
+        scripted && scripted->scripted && (command.debug || command.origin == CommandOrigin::seat || command.issuing_seat.value != 0))
+        return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
+            std::string(context) + ": only a script starts an unpaid pad build", logical_path));
     if (const auto* tsw = std::get_if<TacticalSuperweaponPayload>(&command.payload);
         tsw && (command.units.size() != 1 || (tsw->stage != TswStage::start_approach && tsw->stage != TswStage::start_power_up)
             || (tsw->admission != TswAdmission::player && tsw->admission != TswAdmission::ai_object)))
@@ -918,20 +931,33 @@ core::Result<void> validate_command_shape(
         return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
             std::string(context) + ": invalid stance change", logical_path));
     if (const auto* story = std::get_if<ScriptStoryPayload>(&command.payload);
-        story && (story->action < StoryCommand::victory_wait || story->action > StoryCommand::change_owner
+        story && (story->action < StoryCommand::victory_wait || story->action > StoryCommand::switch_control
             || (story->action == StoryCommand::ability_lock
                 ? story->type == 0 || story->ability.empty() || story->ability.size() > 256
                 : (story->type != 0) != (story->action == StoryCommand::change_owner) || !story->ability.empty())
             || (story->count != 0) != (story->action == StoryCommand::change_owner)
             || (story->action == StoryCommand::change_owner && story->flag)
             || ((story->action == StoryCommand::victory || story->action == StoryCommand::retreat
-                    || story->action == StoryCommand::ability_lock || story->action == StoryCommand::reinforcements)
+                    || story->action == StoryCommand::ability_lock || story->action == StoryCommand::reinforcements
+                    || story->action == StoryCommand::switch_control)
                 && std::none_of(players.begin(), players.end(), [&](const Player& player) { return player.player_id == story->player; }))
             || ((story->action == StoryCommand::victory_wait || story->action == StoryCommand::victory_release
                 || story->action == StoryCommand::resume_arrival) && (story->player != 0 || story->flag))
             || (story->action == StoryCommand::fog && story->player != 0)))
         return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
             std::string(context) + ": invalid story battle command", logical_path));
+    if (const auto* story = std::get_if<ScriptStoryPayload>(&command.payload)) {
+        const auto& d = story->difficulty;
+        constexpr auto combat = max_damage_multiplier * math::Fixed::scale;
+        if ((story->action != StoryCommand::switch_control || !story->flag) && d != StoryDifficulty{})
+            return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
+                std::string(context) + ": difficulty multipliers require an AI control switch", logical_path));
+        if (d.hull.raw() < 1 || d.hull.raw() > combat || d.shields.raw() < 0 || d.shields.raw() > combat
+            || d.damage.raw() < 0 || d.damage.raw() > combat || d.credits.raw() < 0 || d.credits.raw() > d.economy_limit
+            || d.build_time.raw() < 1 || d.build_time.raw() > d.economy_limit)
+            return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
+                std::string(context) + ": control switch multiplier out of range", logical_path));
+    }
     if (const auto* cancel = std::get_if<CancelPayload>(&command.payload);
         cancel != nullptr && (cancel->queue >= build_queue_count || (cancel->entry_id != 0 && cancel->index != 0))) {
         return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,

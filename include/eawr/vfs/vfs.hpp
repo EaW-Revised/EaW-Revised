@@ -108,6 +108,7 @@ inline constexpr std::string_view manifest_absent = "EAWR-VFS-0012";
 inline constexpr std::string_view content_unagreed = "EAWR-VFS-0013";
 inline constexpr std::string_view patch_unfit = "EAWR-VFS-0014";
 inline constexpr std::string_view archive_format = "EAWR-VFS-0015";
+inline constexpr std::string_view patch_present = "EAWR-VFS-0016";
 } // namespace diagnostic_codes
 
 [[nodiscard]] core::Result<std::string> canonicalize(std::string_view logical_path);

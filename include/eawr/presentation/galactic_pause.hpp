@@ -52,7 +52,10 @@ class PlayerPauseView final {
 public:
     static constexpr std::uint64_t release_ticks = 60; // as the pause button's own latch: a request answers in a few ticks
 
-    bool observe(const std::uint32_t depth, const bool window_holds, const std::uint64_t tick) noexcept {
+    bool observe(const std::uint32_t total, const bool window_holds, const std::uint64_t tick,
+        const std::uint32_t story = 0) noexcept {
+        // Count only non-story levels when tracking a window release. A plot can unpause before the window does.
+        const auto depth = total > story ? total - story : 0U;
         if (window_holds) {
             held_ = true;
             release_.reset();

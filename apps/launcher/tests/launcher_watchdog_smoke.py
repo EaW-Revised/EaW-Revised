@@ -87,7 +87,7 @@ class WatchdogSmoke(unittest.TestCase):
             profiles.mkdir(parents=True, exist_ok=True)
             (profiles / "sample.json").write_text(json.dumps({"format": "eawr-mod-profile", "version": 1,
                 "id": "sample", "launch": {"render_thread": "separate"}}), encoding="utf-8")
-        environment = dict(os.environ, EAWR_FAKE_TREE_DIR=str(self.tree), APPDATA=str(p.appdata))
+        environment = dict(os.environ, EAWR_FAKE_TREE_DIR=str(self.tree), APPDATA=str(p.appdata), LOCALAPPDATA=str(p.local))
         environment["EAWR_FAKE_HEALTHY_STATE"] = healthy_state
         environment.pop("EAWR_WATCHDOG_PROMPT_AFTER_MS", None)
         environment.pop("EAWR_WATCHDOG_AUTO_END_AFTER_PROMPT_MS", None)

@@ -487,7 +487,7 @@ LiveSessionView::TailTask LiveSessionView::prepare_tail_task(const vfs::Vfs& fil
     sim::EntityId last_start_unit = 0;
     for (const auto& [entity, ship] : ship_of_entity_) last_start_unit = std::max(last_start_unit, entity);
     for (const ScheduledOrder& order : options_.orders) {
-        if (order.purchase != ScheduledOrder::Purchase::none) continue; // names a player and a type, not units
+        if (order.purchase != ScheduledOrder::Purchase::none || order.kind == tactical::OrderKind::land_strike) continue; // player orders
         const auto late = [&](const sim::EntityId id) {
             return ship_of_entity_.contains(id) || (options_.late_orders && id > last_start_unit);
         };
@@ -727,6 +727,14 @@ bool LiveSessionView::begin_start(std::string& failure, const bool offload) {
         failure = "the live session was not prepared";
         return false;
     }
+    for (const auto& order : options_.orders) {
+        if (order.kind != tactical::OrderKind::land_strike) continue;
+        if (!land_content_ || !start_ || std::none_of(start_->players.begin(), start_->players.end(),
+                [&](const auto& seat) { return seat.lobby && seat.player.player_id == order.unit; })) {
+            failure = "--eawr-live-order: a strike needs a player of a land battle";
+            return false;
+        }
+    }
     const bool loading = !options_.load_path.empty();
     if ((loading || options_.save_tick)
         && (options_.lan || options_.borrowed_feed || replay_ || land_content_ || setup_->campaign || !ai_scripts_)) {
@@ -864,14 +872,16 @@ bool LiveSessionView::begin_start(std::string& failure, const bool offload) {
         }
         return scheduler_->take(next_tick);
     };
-    // #10201: a reinforcement call-in given while paused runs at once (a solo session; LAN keeps its ordinary admission).
-    if (!options_.lan) {
+    // #10201: a purchase, cancel or call-in given while paused runs at once (a solo session; LAN keeps its ordinary admission).
+    if (!options_.lan && !options_.borrowed_feed) {
+        if (!replay_ && !setup_->controllers && setup_->domain == tactical::BattleDomain::space)
+            session_options.reserve_issue_sequence = [scheduler = scheduler_] { return scheduler->reserve_sequence(); };
         session_options.paused_command_source = [scheduler = scheduler_](const std::uint64_t completed_tick) {
-            return scheduler->take_reinforcements(completed_tick);
+            return scheduler->take_paused_economy(completed_tick);
         };
-        session_options.paused_command_done = [scheduler = scheduler_](std::vector<tactical::PlayerCommand> ran,
-            std::vector<tactical::PlayerCommand> declined) {
-            scheduler->settle_reinforcements(ran, std::move(declined));
+        session_options.paused_command_done = [scheduler = scheduler_, shared = bool(session_options.reserve_issue_sequence)](eawr::platform::PausedCommandResult result) {
+            const auto first = result.next_sequence[scheduler->player()];
+            scheduler->settle_paused_economy(result.ran, std::move(result.declined), result.refused, first, shared);
         };
     }
     if (options_.borrowed_feed) {
@@ -886,9 +896,12 @@ bool LiveSessionView::begin_start(std::string& failure, const bool offload) {
             });
         } else {
             session_->command_source(std::move(session_options.command_source));
-            // #10201: a campaign battle of a solo game pauses locally; its reinforcement call-ins run in the paused frame too.
-            if (session_options.paused_command_source)
-                session_->paused_command_source(std::move(session_options.paused_command_source), std::move(session_options.paused_command_done));
+            // The borrowed campaign feed only services call-ins during pause.
+            if (!options_.lan) session_->paused_command_source(
+                [scheduler = scheduler_](std::uint64_t tick) { return scheduler->take_paused_economy(tick, true); },
+                [scheduler = scheduler_](std::vector<tactical::PlayerCommand> ran, std::vector<tactical::PlayerCommand> declined) {
+                    scheduler->settle_paused_economy(ran, std::move(declined), {}, 0, true);
+                });
         }
         return true;
     }
@@ -1020,6 +1033,12 @@ bool LiveSessionView::finish_start(std::string& failure) {
     // so the same scene arguments give the later orders only, as the saving run held them.
     for (const ScheduledOrder& order : options_.orders) {
         if (loading && order.tick < loaded_tick_) continue;
+        if (order.kind == tactical::OrderKind::land_strike) {
+            // Exercise admission even for a point the HUD would keep armed and refuse locally.
+            if (!session_->try_submit(platform::LiveOrder{static_cast<tactical::PlayerId>(order.unit), {},
+                    tactical::LandStrikePayload{order.strike, order.point}, order.tick})) return false;
+            continue;
+        }
         if (order.purchase != ScheduledOrder::Purchase::none) {
             // #5097 measurement hook: the player buys or calls in a type through the commands the HUD issues.
             const auto type = battle::type_id(order.type_name);

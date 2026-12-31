@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -501,6 +502,65 @@ static void synthetic_route_boxes() {
     expect(eawr::units::route_box_extents(box) == std::pair{whole(138), whole(608)}, "wide ship stays wide");
 }
 
+static void space_fog_spacing(const skirmish::Fixture& fixture, const skirmish::SkirmishStart& start,
+    skirmish::StartInputs inputs) {
+    const auto extents = [&](float width, float height) {
+        inputs.map_extents = std::pair{std::bit_cast<std::uint32_t>(width), std::bit_cast<std::uint32_t>(height)};
+    };
+    inputs.fog_cell_size = whole(24);
+    extents(72, 48);
+    const auto exact = skirmish::fog_rules(inputs);
+    expect(exact && exact.value() && exact.value()->cells_wide == 3 && exact.value()->cells_tall == 2
+        && exact.value()->cell_size == whole(24), "V-18: exact multiples retain the requested spacing");
+    extents(16384, 16384);
+    const auto capped = skirmish::fog_rules(inputs);
+    expect(capped && capped.value() && capped.value()->cells_wide == 512 && capped.value()->cells_tall == 512
+        && capped.value()->cell_size == whole(32), "V-18: cells grow after the count reaches the cap");
+    extents(72, 71);
+    const auto uneven = skirmish::fog_rules(inputs);
+    expect(uneven && uneven.value() && uneven.value()->cell_size == whole(24) && uneven.value()->cells_wide == 3
+        && uneven.value()->cells_tall == 3, "V-18: axes that fit to different sizes keep the authored square cells");
+    extents(142, 71);
+    const auto fitted = Fixed::from_raw((71 * Fixed::scale + 1) / 3);
+    const auto grid = skirmish::fog_rules(inputs);
+    expect(grid && grid.value() && grid.value()->cells_wide == 6 && grid.value()->cells_tall == 3
+        && grid.value()->cell_size == fitted && grid.value()->map_left == whole(-71)
+        && grid.value()->map_top.raw() == 71 * Fixed::scale / 2,
+        "V-18: each axis fits its own count, rounding spacing to nearest Q24");
+
+    auto setup = skirmish::recording_setup(fixture, start);
+    expect(setup.fitted_space_fog, "V-18: new space skirmishes request tag 29");
+    for (const bool tagged : {false, true}) {
+        setup.fitted_space_fog = tagged;
+        const auto bytes = tactical::write_replay({setup, 0, {}});
+        const auto parsed = bytes ? tactical::parse_replay(bytes.value())
+            : eawr::core::Result<tactical::TacticalReplay>::failure(bytes.error());
+        expect(parsed && parsed.value().setup.fitted_space_fog == tagged, "V-18: both replay policies round-trip");
+        if (!parsed) continue;
+        const auto& header = parsed.value().setup;
+        const auto restored = skirmish::replay_fixture(fixture, inputs, header);
+        expect(restored && skirmish::recording_setup(restored.value(), start).fitted_space_fog == tagged,
+            "V-18: resuming and recording a saved skirmish preserves its spacing policy");
+        const auto context = skirmish::replay_fog_context(header);
+        if (!context) { expect(false, "V-18: replay context resolves"); continue; }
+        const auto rules = skirmish::fog_rules(inputs, context.value());
+        const auto expected = tagged ? fitted : inputs.fog_cell_size;
+        expect(rules && rules.value() && rules.value()->cell_size == expected,
+            "V-18: only tag 29 selects the fitted grid on playback");
+        if (!rules || !rules.value()) continue;
+        tactical::TacticalContent content;
+        content.fog = rules.value();
+        auto live = tactical::TacticalSession::create(setup, content);
+        auto loaded = tactical::TacticalSession::from_replay(parsed.value(), content);
+        if (!live || !loaded) { expect(false, "V-18: both fog sessions start"); continue; }
+        const auto state = live.value().save_checkpoint_state();
+        expect(state && loaded.value().load_checkpoint_state(state.value()) && loaded.value().fog_cells()
+            && loaded.value().fog_cells()->rules().cell_size == expected
+            && loaded.value().record().setup.fitted_space_fog == tagged,
+            "V-18: checkpoint restoration keeps both the cell size and the next recording's rule");
+    }
+}
+
 void synthetic_start() {
     synthetic_route_boxes();
     {
@@ -760,6 +820,7 @@ void synthetic_start() {
     expect(eawr::sim::describe_mismatch(eawr::sim::MatchAgreement{"build-a", identity},
         eawr::sim::MatchAgreement{"build-b", identity}).has_value(), "handshake rejects a different build");
 
+    space_fog_spacing(fixture, start, inputs);
     const auto recorded_setup = skirmish::recording_setup(fixture, start);
     const auto encoded = tactical::write_replay({recorded_setup, 8, {}});
     auto different_arrivals = start;
@@ -801,7 +862,15 @@ void synthetic_start() {
     if (encoded) {
         auto corrupt = encoded.value();
         const auto header_size = static_cast<std::size_t>(corrupt[10]) + (static_cast<std::size_t>(corrupt[11]) << 8U);
+        const std::array<std::uint8_t, 8> tag{29, 0, 4, 0, 1, 0, 0, 0};
+        expect(std::equal(tag.begin(), tag.end(), corrupt.begin() + header_size - tag.size()),
+            "V-18: tag 29 carries a single version word");
         corrupt[header_size - 1] ^= 1U;
+        expect(!tactical::parse_replay(corrupt), "V-18: an unknown spacing version is refused");
+        corrupt = encoded.value();
+        const auto digest = std::search(corrupt.begin(), corrupt.end(), identity.sha256.begin(), identity.sha256.end());
+        expect(digest != corrupt.end(), "the recording carries the match digest");
+        if (digest != corrupt.end()) *digest ^= 1U;
         const auto refused = tactical::parse_replay(corrupt);
         expect(!refused && refused.error().code == eawr::sim::match_identity_invalid_code,
             "corrupt MTID digest is refused at parse time");
@@ -1288,6 +1357,23 @@ void synthetic_start() {
         && dense_rules.value()->dense_circles.front().radius == whole(400),
         "V-22/WHZ-09: dense map circle uses raw offset/radius, ignoring scale and soft radius");
     {
+        // WGT-30 (legacy #11880): the odds values bind beside the fog grid of a campaign battle, never of a skirmish.
+        auto odds_tables = fog_tables;
+        odds_tables.constants.overrun_multiple = whole(7);
+        auto odds_inputs = dense_inputs;
+        odds_inputs.tables = &odds_tables;
+        const auto defaulted = skirmish::fog_rules(odds_inputs, skirmish::SpaceFogContext::campaign);
+        expect(defaulted && defaulted.value() && defaulted.value()->overrun_first_frame == 300,
+            "WGT-30/WGM-93: an omitted minimum time is ten seconds");
+        odds_tables.constants.overrun_seconds = whole(100);
+        const auto bound = skirmish::fog_rules(odds_inputs, skirmish::SpaceFogContext::campaign);
+        expect(bound && bound.value() && bound.value()->overrun_multiple == whole(7) && bound.value()->overrun_first_frame == 3000,
+            "WGT-30: the authored multiple and minimum time bind");
+        const auto standalone = skirmish::fog_rules(odds_inputs);
+        expect(standalone && standalone.value() && standalone.value()->overrun_multiple == Fixed{}, "WGT-30: a skirmish binds no multiple");
+        expect(dense_rules && dense_rules.value() && dense_rules.value()->overrun_multiple == Fixed{}, "WGT-30: an omitted multiple is off");
+    }
+    {
         // Reproduce the live recorder's order: skip placements, bind skipped
         // types, then construct the recording header from the resulting start.
         auto skipped_start = start;
@@ -1316,7 +1402,7 @@ void synthetic_start() {
                 const auto replay_fog = context ? skirmish::fog_rules(dense_inputs, context.value())
                     : eawr::core::Result<std::optional<tactical::FogRules>>::failure(context.error());
                 expect(replay.value().setup.first_free_entity_id == setup.first_free_entity_id
-                    && context && context.value() == skirmish::SpaceFogContext::skirmish && replay_fog
+                    && context && context.value().origin == skirmish::SpaceFogContext::skirmish && replay_fog
                     && replay_fog.value() && replay_fog.value()->dense_circles.empty(),
                     "viewer and headless replay retain skirmish fog despite the recorded allocator");
             }

@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[3]
 
 class LightScaleWiring(unittest.TestCase):
     def test_map_paths_call_the_shared_rule(self):
-        for path in ("map_mode_ready.cpp", "map_mode_land_live.cpp",
+        for path in ("map_mode_ready.cpp", "map_mode_units.cpp",
                      "map_mode_ready_population.cpp", "space_environment_view.cpp"):
             with self.subTest(path=path):
                 text = (ROOT / "apps/viewer/src" / path).read_text(encoding="utf-8")

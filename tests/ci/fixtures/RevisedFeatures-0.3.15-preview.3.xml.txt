@@ -1,0 +1,26 @@
+<?xml version="1.0"?>
+<!--
+  The project's settings under Options > Tweaks (docs/ui/ui-settings.md, "Revised features file").
+  A mod ships Data/XML/RevisedFeatures.xml with only the entries it changes:
+    Offered="No"   the setting is hidden and the game behaves as the original does
+    Fixed="..."    the setting is shown and locked to that value
+    Default="..."  what a player who never touched the setting gets
+-->
+<Revised_Features>
+    <Feature Id="selection_hotkeys" Offered="Yes" Default="Yes"/>
+    <Feature Id="hover_owner_names" Offered="Yes" Default="Yes"/>
+    <Feature Id="reinforcement_areas_only_while_placing" Offered="Yes" Default="Yes"/>
+    <Feature Id="animated_loading_background" Offered="Yes" Default="Yes"/>
+    <Feature Id="fit_radar_to_galaxy" Offered="Yes" Default="Yes"/>
+    <Feature Id="space_pauses_galactic" Offered="Yes" Default="Yes"/>
+    <Feature Id="galactic_build_tray" Offered="Yes" Default="replace_bar"/> <!-- off, tray, replace_bar -->
+    <Feature Id="developer_console" Offered="Yes" Default="Yes"/>
+    <Feature Id="energy_bars" Offered="Yes" Default="No"/>
+    <Feature Id="pending_battle_retreat" Offered="Yes" Default="Yes"/> <!-- multiplayer: the host's value -->
+    <Feature Id="gc_battle_colours" Offered="Yes" Default="faction"/> <!-- faction, player -->
+    <Feature Id="unit_icon_colours" Offered="Yes" Default="tinted"/> <!-- tinted, frame_only -->
+    <Feature Id="cursor_size" Offered="Yes" Default="1"/> <!-- 1, 2, 3 -->
+    <!-- No menu setting. Multiplayer galactic games: also run story events without the Multiplayer flag; the host's value.
+         On in the Revised layer; a stack that ships any Multiplayer-flagged event keeps the original rule; a mod may set or fix it. -->
+    <Feature Id="untagged_story_events_mp" Offered="Yes" Default="Yes"/>
+</Revised_Features>

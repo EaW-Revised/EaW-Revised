@@ -12,6 +12,15 @@ void EawrLanLobby::open_lobby() {
     Resources& resources = *resources_;
     state.loading = true;
 
+    const bool online = impl_->join_selection.source() == model::LobbySourceKind::online;
+    if (online) {
+        for (const auto& gadget : dialog.gadgets) {
+            if (gadget.id != "IDC_STATIC_MEDIUM" || gadget.caption != utf8(resolved(resources.text, "TEXT_LAN_LOBBY_TITLE"))) continue;
+            if (auto* title = Object::cast_to<EawrUiLabel>(gadget.control))
+                title->set_text(resolved(resources.text, "TEXT_EAWR_ONLINE_LOBBY_TITLE"));
+        }
+    }
+
     // The retail dialog's second short list has no traced use: it stays hidden.
     if (auto* extra = EAWR_CONTROL(Control, "IDC_GAME_LIST2")) extra->set_visible(false);
     if (const BuiltGadget* gadget = find_gadget(dialog, "IDC_GAME_LIST")) {
@@ -37,15 +46,23 @@ void EawrLanLobby::open_lobby() {
             const float x = lan ? 0.0F : selector.size.x / 2.0F;
             button->set_position(selector_position + Vector2(x, 0.0F));
             button->set_size(Vector2(selector.size.x / 2.0F, selector_height));
-            button->set_disabled(lan ==
-                (impl_->join_selection.source() == model::LobbySourceKind::lan));
+            const bool selected = lan != online;
+            button->set_disabled(selected);
+            if (selected) {
+                button->set_forced_state(KitState::hover);
+                auto* underline = memnew(ColorRect);
+                underline->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+                underline->set_color(Color(1.0F, 0.8F, 0.32F));
+                underline->set_position(selector_position + Vector2(x, selector_height));
+                underline->set_size(Vector2(selector.size.x / 2.0F, gap * 0.7F));
+                dialog.frame->add_child(underline);
+            }
             dialog.frame->add_child(button);
             button->connect("pressed", callable_mp(this, &EawrLanLobby::on_pressed).bind(String(id)));
             state.controls[id] = button;
         }
         rect.position.y += selector_height + gap;
         rect.size.y = std::max(0.0F, rect.size.y - selector_height - gap);
-        const bool online = impl_->join_selection.source() == model::LobbySourceKind::online;
         const float row_height = selector_height;
         // Anchor the new bar to the authored action row, reserving three separate lines.
         const float second = anchor ? local_rect(dialog, *anchor).position.y - row_height - gap
@@ -334,8 +351,12 @@ void EawrLanLobby::refresh_lobby() {
     if (match_ && !online) apply_lan_lobby_ping(impl.games, match_->view());
     impl.shown = model::arrange_games(impl.games, impl.filter, impl.sort);
     // #5512: a listed Campaign room means a Join may follow; load its content on a worker now, not on the UI thread then.
-    if (std::any_of(impl.shown.begin(), impl.shown.end(), [](const model::LobbyGame& game) { return game.game_type == galactic_game_type; }))
-        static_cast<void>(prefetch_galactic_content());
+    if (std::any_of(impl.shown.begin(), impl.shown.end(), [](const model::LobbyGame& game) { return game.running || game.game_type == galactic_game_type; })
+        && prefetch_galactic_content()) {
+        const auto local = impl.galactic_backend->content_id();
+        for (auto& game : impl.shown)
+            game.other_mods = game.running && !local.empty() && !game.campaign_content.empty() && game.campaign_content != local;
+    }
     if (online) {
         // One page of the filtered rooms is drawn; `shown` is that page, so a row index maps straight to it.
         impl.online_rooms_total = impl.shown.size();
@@ -376,11 +397,12 @@ void EawrLanLobby::refresh_lobby() {
         if (game.name + "|" + game.address == impl.selected_key) selected = static_cast<int>(index);
         const model::LobbyRowText row = online ? model::online_row_text(game) : model::lobby_row_text(game);
         EawrLobbyGameList::Row drawn;
+        drawn.running = game.running;
         drawn.locked = online && game.passworded;
         drawn.cells = {text(row.name), resolved(resources.text, row.type), text(row.players),
                        text(row.map), text(row.ping)};
         // Retail colours: password games yellow, another version dark orange, the rest cyan.
-        drawn.colour = game.passworded ? Color(1.0F, 0.9F, 0.2F) : !game.version_matches ? Color(0.75F, 0.4F, 0.05F)
+        drawn.colour = game.other_mods ? Color(1.0F, 0.6F, 0.25F) : game.passworded ? Color(1.0F, 0.9F, 0.2F) : !game.version_matches ? Color(0.75F, 0.4F, 0.05F)
                                                                                          : Color(0.35F, 0.95F, 1.0F);
         rows.push_back(std::move(drawn));
     }
@@ -421,6 +443,11 @@ void EawrLanLobby::join_selected() {
         refresh_lobby();
         return;
     }
+    if (selected->running) {
+        const std::string game = selected->name, address = selected->address; // the list goes with the page
+        join_running_game(game, address, {});
+        return;
+    }
     impl.direct_seats = selected->max_players;
     if (impl.direct_seats < 2 || impl.direct_seats > net::max_match_seats) {
         show_failure("Choose a hosted game with two to nine human seats."); return;
@@ -431,6 +458,7 @@ void EawrLanLobby::join_selected() {
     std::iota(owners.begin(), owners.end(), 1U);
     match_->configure_seats(std::move(owners));
     configure_staging();
+    impl.joined_code.clear();
     match_->join(selected->address);
     open_staging(false, selected->name, selected->address);
 }
@@ -447,6 +475,7 @@ void EawrLanLobby::join_address(const std::string& address, const std::string& g
     match_->configure_seats(std::move(owners));
     configure_staging();
     match_->join(address);
+    impl_->joined_code = address; // a game that has started is asked for a seat instead
     open_staging(false, game, address);
 }
 
@@ -554,6 +583,7 @@ void EawrLanLobby::join_code(const std::string& code) {
         note_chat(model::ChatKind::notice, "Finding game…");
         // Code admission learns its capacity from the attached room roster, before creating any pair transport.
         configure_staging();
+        impl_->joined_code = *canonical;
         match_->join(*canonical);
         open_staging(false, {}, {});
         return;
@@ -561,6 +591,140 @@ void EawrLanLobby::join_code(const std::string& code) {
         note_chat(model::ChatKind::error, std::string(model::online_join_notice(model::OnlineJoinStatus::not_configured)));
     }
     refresh_lobby();
+}
+
+// Hot join C4: the room of the code has started. Its host may still give a free seat away, so the same code asks for one.
+bool EawrLanLobby::ask_running_game() {
+    Impl& impl = *impl_;
+    const auto code = std::exchange(impl.joined_code, {}); // a room code, or a LAN address
+    if (code.empty() || impl.host || !make_newcomer({})) return false;
+    note_chat(model::ChatKind::notice, "This game is running. You can ask its host to let you in.");
+    match_->join(code);
+    return true;
+}
+
+// The match object of somebody who asks for a seat of a running campaign.
+bool EawrLanLobby::make_newcomer(const std::string& password) {
+    Impl& impl = *impl_;
+    static_cast<void>(prefetch_galactic_content());
+    if (!impl.galactic_backend) return false;
+    if (impl.join_selection.source() == model::LobbySourceKind::lan) {
+        if (match_) match_->cancel();
+        match_ = make_lan_newcomer_match(impl.name, impl.galactic_backend);
+    } else {
+        if (!options_.online_settings || options_.match) return false;
+        auto configured = online_match_options(*options_.online_settings); // with a fresh identity: the relay wants one per request
+        if (!configured) return false;
+        if (match_) match_->cancel();
+        match_ = make_newcomer_match(std::move(configured).value(), impl.name, password, impl.galactic_backend);
+    }
+    match_->set_diagnostic_logger([](std::string_view line) {
+        UtilityFunctions::print(String::utf8(line.data(), static_cast<std::int64_t>(line.size())));
+    });
+    return true;
+}
+
+// Hot join: the new person chooses what to play before the host is asked, and again when somebody else was faster.
+void EawrLanLobby::refresh_faction_choice(const LanView& view) {
+    Impl& impl = *impl_;
+    if (!state_ || page_ != Page::staging || state_->dialog->frame == nullptr) return;
+    PageState& state = *state_;
+    auto* shown = EAWR_CONTROL(Control, faction_choice_panel);
+    if (shown && view.seat_offers == impl.faction_choices) return;
+    if (shown) {
+        for (std::size_t row = 0; row < impl.faction_choices.size(); ++row) state.controls.erase(faction_choice_button + std::to_string(row));
+        state.controls.erase(faction_choice_cancel); state.controls.erase(faction_choice_panel);
+        shown->get_parent()->remove_child(shown);
+        shown->queue_free();
+    }
+    impl.faction_choices = view.seat_offers;
+    if (impl.faction_choices.empty()) return;
+    Resources& resources = *resources_;
+    const auto words = eawr::viewer::galactic::seat_offer_words([&](const std::string_view key) { return utf8(resolved(resources.text, std::string(key))); });
+    Control* frame = state.dialog->frame;
+    const Vector2 area = frame->get_size();
+    // One column; two on a wider panel for a mod with many factions, so it stays on the page.
+    const std::size_t count = impl.faction_choices.size(), columns = count > 8 ? 2 : 1, lines = (count + columns - 1) / columns;
+    constexpr float line_h = 30.0F, gap = 6.0F, pad = 12.0F;
+    Vector2 size(std::min(columns == 1 ? 460.0F : 860.0F, area.x - 40.0F), 2 * pad + 24.0F + gap + (static_cast<float>(lines) + 1) * (line_h + gap));
+    auto* panel = memnew(ColorRect);
+    panel->set_name(faction_choice_panel);
+    panel->set_color(Color(0.02F, 0.05F, 0.1F, 0.96F));
+    frame->add_child(panel);
+    state.controls[faction_choice_panel] = panel;
+    auto* title = memnew(EawrUiLabel);
+    title->set_text(text(view.seat_offer_taken ? words.taken : words.choose));
+    auto* campaign = memnew(EawrUiLabel);
+    campaign->set_text(text(view.seat_campaign));
+    campaign->set_ink(Color(0.35F, 0.95F, 1.0F));
+    campaign->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+    campaign->set_position(Vector2(pad, pad));
+    panel->add_child(campaign);
+    title->set_wrap(false);
+    title->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+    panel->add_child(title);
+    const auto button = [&](const std::string& id, const std::string& caption) {
+        auto* item = memnew(EawrUiButton);
+        item->set_name(text(id));
+        item->set_fit_to_rect(true);
+        item->set_text(text(caption));
+        panel->add_child(item);
+        item->connect("pressed", callable_mp(this, &EawrLanLobby::on_pressed).bind(text(id)));
+        state.controls[id] = item;
+        return item;
+    };
+    std::vector<EawrUiButton*> choices;
+    float widest = 0.0F;
+    for (std::size_t row = 0; row < count; ++row) {
+        const auto& offer = impl.faction_choices[row];
+        const auto name = model::faction_display_name(*resources.content->catalog, resources.text ? &*resources.text : nullptr, offer.name);
+        choices.push_back(button(faction_choice_button + std::to_string(row), eawr::viewer::galactic::seat_offer_caption(words, offer.kind, name)));
+        widest = std::max(widest, choices.back()->get_combined_minimum_size().x);
+    }
+    auto* cancel = button(faction_choice_cancel, utf8(resolved(resources.text, "TEXT_BUTTON_CANCEL")));
+    // A button is never narrower than its caption: the panel takes the longest one, and on a full page the caption shrinks.
+    const float gaps = gap * static_cast<float>(columns - 1);
+    size.x = std::min(std::max(size.x, widest * static_cast<float>(columns) + gaps + 2 * pad), area.x - 40.0F);
+    const float inner = size.x - 2 * pad, width = (inner - gaps) / static_cast<float>(columns);
+    campaign->set_size(Vector2(inner, 24.0F));
+    const float campaign_h = 24.0F * static_cast<float>(std::max(1, campaign->drawn_lines()));
+    campaign->set_size(Vector2(inner, campaign_h));
+    title->set_position(Vector2(pad, pad + campaign_h));
+    size.y += campaign_h;
+    panel->set_position(Vector2((area.x - size.x) / 2.0F, std::max(0.0F, (area.y - size.y) / 2.0F)));
+    panel->set_size(size);
+    title->set_size(Vector2(inner, 24.0F));
+    const auto place = [&](EawrUiButton& item, const Vector2 at, const float w) {
+        fit_control_caption(item, "Push_Button", Vector2(w, line_h));
+        item.set_position(at);
+        item.set_size(Vector2(w, line_h));
+    };
+    float y = pad + campaign_h + 24.0F + gap;
+    for (std::size_t row = 0; row < count; ++row) {
+        place(*choices[row], Vector2(pad + static_cast<float>(row % columns) * (width + gap), y), width);
+        if (row % columns == columns - 1 || row + 1 == count) y += line_h + gap;
+    }
+    place(*cancel, Vector2(pad, y), inner);
+}
+
+bool EawrLanLobby::choose_faction(const std::size_t row) {
+    return match_ && row < impl_->faction_choices.size() && match_->choose_faction(impl_->faction_choices[row].faction);
+}
+
+// Hot join C6: a running game picked in the list. Its host is asked; the staging page shows how that goes.
+void EawrLanLobby::join_running_game(const std::string& game, const std::string& room, const std::string& password) {
+    const auto target = impl_->join_selection.source() == model::LobbySourceKind::lan ? model::LobbyJoinTarget{model::LanAddressTarget{room}}
+        : model::LobbyJoinTarget{model::OnlineInvitationTarget{"online", room}};
+    if (!impl_->join_selection.begin(target) || !make_newcomer(password)) {
+        cancel_join();
+        note_chat(model::ChatKind::error, std::string(model::online_failure_text(model::OnlineFailure::other)));
+        refresh_lobby();
+        return;
+    }
+    impl_->joined_code.clear();
+    match_->join(room);
+    open_staging(false, game, {});
+    note_chat(model::ChatKind::notice, "This game is running. You can ask its host to let you in.");
 }
 
 // A picked online room: a passworded one asks for its password first.
@@ -584,7 +748,10 @@ void EawrLanLobby::join_online_selected() {
         return;
     }
     if (selected->passworded) open_password_prompt(*selected);
-    else begin_online_join(selected->name, selected->address, {});
+    else if (selected->running) {
+        const std::string game = selected->name, room = selected->address; // the list goes with the page
+        join_running_game(game, room, {});
+    } else begin_online_join(selected->name, selected->address, {});
 }
 
 void EawrLanLobby::begin_online_join(const std::string& game, const std::string& room, const std::string& password) {
@@ -609,6 +776,7 @@ void EawrLanLobby::open_password_prompt(const model::LobbyGame& game) {
     model::OnlinePasswordPrompt prompt;
     prompt.game = game.name;
     prompt.room = game.address;
+    prompt.running = game.running;
     impl.prompt = prompt;
     PageState& state = *state_;
     Control* frame = state.dialog->frame;
@@ -683,6 +851,11 @@ void EawrLanLobby::submit_password(const std::string& typed) {
     const std::string password = model::clamp_room_password(typed);
     if (!model::can_submit_password(*impl.prompt, password)) return;
     const std::string game = impl.prompt->game, room = impl.prompt->room;
+    if (impl.prompt->running) {
+        close_password_prompt();
+        join_running_game(game, room, password);
+        return;
+    }
     const auto attempt = impl.join_selection.begin(model::OnlineInvitationTarget{"online", room});
     if (!attempt) return;
     impl.prompt->waiting = true;

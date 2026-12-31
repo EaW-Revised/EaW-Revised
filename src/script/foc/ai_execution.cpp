@@ -194,6 +194,16 @@ void Engine::service_execution(PlayerAi& player, const bool pads_only) {
         if (foreign_row(RuntimeTable::plans, plan_id)) operate({CrossOwnerOp::Kind::plan_release_pad, plan_id, pad, 0, false});
         else std::erase(running->second.reserved_pads, pad);
     };
+    // A task gives back the claim of its own plan only: while Build_All waited, another plan can have claimed the pad.
+    const auto give_back_pad = [&](const BuildTask& task) {
+        const auto tf = taskforces_.find(task.taskforce);
+        const auto* plan = tf != taskforces_.end() ? this->plan(tf->second.plan) : nullptr;
+        if (plan == nullptr) return; // the end of a plan releases its claims itself
+        if (const auto* claim = pad_claim(task.producer); claim != nullptr && claim->player == plan->player && claim->goal == plan->goal)
+            release_pad_claim(task.producer);
+        if (std::find(plan->reserved_pads.begin(), plan->reserved_pads.end(), task.producer) != plan->reserved_pads.end())
+            release_plan_pad(tf->second.plan, task.producer);
+    };
     // A structure on a build pad, whether it was ordered yet or not; every other purchase brings a unit or an upgrade.
     const auto builds_on_pad = [&](const BuildTask& task) {
         return task.direct_pad || task.pad_build || (task.source == 2 && host_->ai_world->available()
@@ -213,8 +223,8 @@ void Engine::service_execution(PlayerAi& player, const bool pads_only) {
         // A TaskForce another player owns is changed through typed operations the commit applies (S-T3b).
         const bool foreign = foreign_row(RuntimeTable::taskforces, task.taskforce);
         const auto join = [&](const sim::EntityId unit, const bool first) {
-            if (foreign) operate({CrossOwnerOp::Kind::taskforce_join, tf->second.id, unit, 0, first});
-            else { tf->second.units.push_back(unit); if (first) tf->second.had_units = true; }
+            if (foreign) operate({CrossOwnerOp::Kind::taskforce_join, tf->second.id, unit, task.type, first});
+            else { tf->second.join_tactical(unit, task.type); if (first) tf->second.had_units = true; }
         };
         const Plan* plan = this->plan(tf->second.plan);
         const auto* account = host_->economy(player.player);
@@ -283,19 +293,20 @@ void Engine::service_execution(PlayerAi& player, const bool pads_only) {
                 record(plan, player.player, "buy", std::to_string(task.type));
             } else if (task.pad_build) {
                 const auto pad = host_->ai_world->pads().find(task.producer);
-                const auto* profile = host_->ai_world->economy().pads.child(task.type);
-                const auto* child = pad != host_->ai_world->pads().end() ? host_->view->find(pad->second.constructed) : nullptr;
-                if (pad != host_->ai_world->pads().end() && pad->second.constructed >= task.child_floor
-                    && child != nullptr && profile != nullptr && child->type == profile->constructed && child->owner == player.player) {
+                if (pad != host_->ai_world->pads().end() && pad->second.constructed != 0 && pad->second.constructed >= task.child_floor) {
+                    // WBP-48: any construction that finishes on the pad after the order ends the wait, whatever its type and owner.
                     // WBP-54: the finished structure joins no TaskForce and, having no locomotor, no free store.
                     task.finished = true;
                 } else if (task.issued < static_cast<std::uint64_t>(frame_)
                     && !host_->ai_world->constructing_for(pad != host_->ai_world->pads().end() ? pad->second.under_construction : 0, player.player)) {
-                    // WBP-18/27/48: rejection, cancellation or death clears the constructor
-                    // link. The production block must fail and relinquish its pad.
-                    task.finished = task.failed = true;
+                    // WBP-18/27/48: cancellation or death clears the constructor link. The plan has used its pad up and gives it
+                    // back; Build_All goes on waiting while that pad lives. An order that no pad took, and a single Build that
+                    // nothing waits for, are over.
+                    const bool pad_lives = pad != host_->ai_world->pads().end() && host_->view->find(task.producer) != nullptr;
+                    if (task.direct_pad || !task.acknowledged || !pad_lives) task.finished = task.failed = true;
+                    else give_back_pad(task);
                 }
-                if (task.finished) release_plan_pad(tf->second.plan, task.producer);
+                if (task.finished) give_back_pad(task);
             } else if (const auto built = account->lifetime.find(task.type); built != account->lifetime.end() && built->second >= task.completion) {
                 task.finished = true;
                 // SAE-03: new tactical purchases finish their build task without a
@@ -333,43 +344,90 @@ void Engine::service_execution(PlayerAi& player, const bool pads_only) {
         join(chosen->id, true);
         player.assigned[chosen->id] = tf->second.id;
     }
+    // Free choices all settle in this service. Before the tasks go away,
+    // put their slots and ordinary purchases back in the plan's task order.
+    // A missing free ship has a type for the failure walk but no member.
+    std::set<std::uint64_t> settled;
+    if (!pads_only) for (const auto& task : player.tasks) {
+        if (task.source != 0 || !settled.insert(task.taskforce).second) continue;
+        const auto tf = taskforces_.find(task.taskforce);
+        if (tf == taskforces_.end() || foreign_row(RuntimeTable::taskforces, task.taskforce)) continue;
+        auto& force = tf->second;
+        std::vector<tactical::TypeId> types;
+        std::vector<std::uint8_t> sources;
+        std::size_t joined{};
+        for (const auto& entry : player.tasks) {
+            if (entry.taskforce != force.id || entry.source == 1 || builds_on_pad(entry)) continue;
+            const bool member = entry.source == 0 && !entry.failed;
+            joined += member;
+            types.push_back(entry.type);
+            sources.push_back(member ? 0 : 2);
+        }
+        if (joined == types.size() || joined > force.units.size()) continue;
+        const auto prefix = force.units.size() - joined;
+        if (prefix > force.types.size()) continue;
+        force.types.resize(prefix);
+        force.types.insert(force.types.end(), types.begin(), types.end());
+        if (joined || prefix) {
+            force.sources.assign(prefix, 0);
+            force.sources.insert(force.sources.end(), sources.begin(), sources.end());
+        }
+    }
+    // Settle each ordinary refusal once, including a station rejection observed before this service.
+    // Ignore pad work here: it has its own notices and may be serviced in the order's barrier.
+    for (const auto& task : player.tasks) {
+        if (!task.failed || !task.finished || task.source == 1 || builds_on_pad(task) || pads_only) continue;
+        const auto tf = taskforces_.find(task.taskforce);
+        if (tf == taskforces_.end()) continue;
+        auto& force = tf->second;
+        const auto* running = plan(force.plan);
+        if (!running) continue;
+        if (foreign_row(RuntimeTable::taskforces, force.id)) {
+            operate({CrossOwnerOp::Kind::taskforce_failed_type, force.id, task.type});
+        } else {
+            // Older saves kept only members. Rebuild the outstanding purchases in task order.
+            if (!force.mixed_roster() && force.types.size() <= force.units.size() + force.sources.size()) {
+                const auto missing = force.untyped_members();
+                for (auto i = missing; i > 0; --i) {
+                    const auto* member = host_->view->find(force.units[i - 1]);
+                    force.types.insert(force.types.begin() + force.sources.size(), member ? member->type : 0);
+                }
+                for (const auto& pending : player.tasks)
+                    if (pending.taskforce == force.id && pending.source == 2 && !builds_on_pad(pending))
+                        force.types.push_back(pending.type);
+            }
+            force.fail_type(task.type);
+        }
+        emit_call(*running, force, "Production_Failed", {Value{authoritative::Handle{handle_type, task.type}}});
+        if (!force.has_types() && !selected_for_pad(force)) signal_no_units(force);
+    }
     for (const std::uint64_t id : touched) {
         auto block = blocks_.find(id);
         if (block == blocks_.end()) continue;
         bool done = true;
-        bool any = false;
-        bool only_pads = true;
         for (const BuildTask& task : player.tasks) {
             if (task.block != id) continue;
-            only_pads = only_pads && builds_on_pad(task);
             done = done && task.finished;
-            any = any || (task.finished && !task.failed);
         }
         if (!done) continue;
         const auto tf = taskforces_.find(block->second.taskforce);
-        const bool result = any || (tf != taskforces_.end() && (!tf->second.units.empty() || !tf->second.pooled.empty()));
+        // Produce_Force and Build_All report completion.
         if (foreign_row(RuntimeTable::blocks, id)) {
-            operate({CrossOwnerOp::Kind::block_finish, id, 0, 0, result});
+            operate({CrossOwnerOp::Kind::block_finish, id, 0, 0, true});
         } else {
             block->second.finished = true;
-            block->second.result = result;
+            block->second.result = true;
         }
         if (tf != taskforces_.end()) {
             if (const Plan* plan = this->plan(tf->second.plan)) {
                 record(plan, player.player, "produced", tf->second.name + " " + std::to_string(tf->second.units.size()) + " units"
                     + members_of(tf->second.units));
-                // WBP-48, EX-11: nothing that happens to a pad or its structure empties the TaskForce's list of types.
-                if (!any && !only_pads && tf->second.units.empty() && !selected_for_pad(tf->second)) emit_call(*plan, tf->second, "No_Units_Remaining", {});
             }
         }
     }
     // WBP-48: an early refusal retains the allocation as well as its refundable funds.
     for (const auto& task : player.tasks) if (task.finished && task.source == 2 && task.issued != 0
-        && served(task)) {
-        release_pad_claim(task.producer);
-        const auto tf = taskforces_.find(task.taskforce);
-        if (tf != taskforces_.end()) release_plan_pad(tf->second.plan, task.producer);
-    }
+        && served(task)) give_back_pad(task);
     // A pad-only service must leave other finished tasks for ordinary execution
     // to settle their blocks, including station refusals observed earlier this tick.
     std::erase_if(player.tasks, [&](const BuildTask& task) {
@@ -489,7 +547,8 @@ void Engine::service_reinforcements(PlayerAi& player) {
                     ? landed_force(*host_, player, block) : std::vector<sim::EntityId>{};
                 if (arrived.empty()) block.result = false;
                 for (const auto unit : arrived) {
-                    tf->second.units.push_back(unit);
+                    // landed_force returns the company root for a team and the body for a lone vehicle.
+                    tf->second.join_tactical(unit, host_->view->find(unit)->type);
                     tf->second.had_units = true;
                     player.assigned[unit] = tf->second.id;
                     record(plan, player.player, "reinforced", std::to_string(unit));
@@ -519,7 +578,9 @@ void Engine::service_reinforcements(PlayerAi& player) {
                     && !host_->ai_world->arriving(unit.id);
             });
             if (arrived != units.end()) {
-                tf->second.units.push_back(arrived->id);
+                // A space arrival joins the roster without contributing a requested type.
+                // Campaign land arrivals also take this path and keep their landing type.
+                tf->second.join_tactical(arrived->id, host_->setup.domain == tactical::BattleDomain::land ? arrived->type : 0);
                 tf->second.had_units = true;
                 player.assigned[arrived->id] = tf->second.id;
                 const auto pooled = std::find_if(tf->second.pooled.begin(), tf->second.pooled.end(),

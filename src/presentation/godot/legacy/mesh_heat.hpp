@@ -87,13 +87,14 @@ inline constexpr TextureBinding sampled_textures[]{{"DistortionTexture", Texture
 }
 
 // Engine-free reference for the pixel stage: the screen-space offset a texel and a vertex alpha produce, and the weight the
-// offset scene sample is blended with (vertex alpha x offset magnitude, at most 1).
+// offset scene sample is blended with (vertex alpha x offset magnitude, at most 1). Not constexpr: std::sqrt is not a constant
+// expression in C++20, and MSVC refuses it (legacy #11484).
 struct Distortion final {
     std::array<float, 2> offset{};
     float weight{};
 };
 
-[[nodiscard]] constexpr Distortion reference_distortion(const std::array<float, 2>& texel_rg, const float vertex_alpha) noexcept {
+[[nodiscard]] inline Distortion reference_distortion(const std::array<float, 2>& texel_rg, const float vertex_alpha) noexcept {
     const float weight = vertex_alpha < 0.0F ? 0.0F : (vertex_alpha > 1.0F ? 1.0F : vertex_alpha);
     const float dx = 2.0F * (texel_rg[0] - 0.5F);
     const float dy = 2.0F * (texel_rg[1] - 0.5F);

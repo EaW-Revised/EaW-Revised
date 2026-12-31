@@ -156,8 +156,12 @@ public:
     [[nodiscard]] std::optional<LandWeatherView> land_weather() const;
     // LC-97/98: read-only selection filter for a host. Returns entrant roots for boarding
     // or the host itself for a selected carrier/structure with residents available to unload.
+    // LR8-09: a carrier is left out while one of its residents has no good exit spot. Only a player's click asks this:
+    // a script's unload order is accepted and waits.
     [[nodiscard]] std::vector<EntityId> land_garrison_units(PlayerId player, EntityId host,
         OrderKind order, std::span<const EntityId> selected) const;
+    // LC-98: a passenger card asks about just this resident's exit on the physical host.
+    [[nodiscard]] bool land_passenger_exit_open(EntityId host, EntityId occupant) const;
     // LR8-20: what a click on this host would do for the selection: entry (an own or allied host with room for one of
     // the eligible entrants), release (the selected host has residents) or nothing. Read only.
     [[nodiscard]] LandGarrisonPointer land_garrison_pointer(PlayerId player, EntityId host,
@@ -181,6 +185,24 @@ public:
     };
     [[nodiscard]] std::vector<LandGarrisonResident> land_garrison_residents() const;
     [[nodiscard]] const LandOccupancy* land_occupancy() const noexcept;
+    // LC-58..61: each bombing run row of a land battle, ascending player (empty outside land). A run under way lists its
+    // bombers: where each flies, its pitch in degrees (climbing positive) on the run's heading (turns), its path end, its
+    // marker and its state (0 approaching, 1 attacking, 2 leaving).
+    struct LandBombingView {
+        struct Bomber {
+            math::Vec3 position{}, end{}, marker{};
+            math::Fixed pitch{};
+            std::uint8_t state{};
+            EntityId object{invalid_entity_id}; // the live bomber
+        };
+        PlayerId player{};
+        bool available{}, active{};
+        std::uint64_t available_frame{};
+        std::optional<std::uint64_t> last_run_frame;
+        math::Fixed heading{};
+        std::vector<Bomber> bombers;
+    };
+    [[nodiscard]] std::vector<LandBombingView> land_bombing_runs() const;
     // R-SEL-03: the map light this land battle started in (LandSessionContent::lights); 0 outside land. It never changes.
     [[nodiscard]] std::uint32_t land_light() const noexcept;
     // LC-51, LR5-05..19: the companies of a land battle that are on their way down, ascending landing number (empty outside
@@ -263,17 +285,20 @@ public:
     // Lowers the order limit below max_commands (never raises it), for tests that need the limit reached without writing a
     // million orders. Not saved.
     void set_order_bound(std::uint64_t bound) noexcept;
-    // #10201 (docs/behaviour/tactical-time-controls.md TM-10a): a reinforcement call-in made while the battle is paused runs at
-    // once, in the paused frame: the objects are created and charged to the population, and no world service runs (nothing
+    // #10201 (docs/behaviour/tactical-time-controls.md TM-10a): a solo purchase, cancellation or call-in runs at
+    // once in the paused frame. Queue changes or births are visible immediately and no world service runs (nothing
     // moves, fires or earns; the completed tick stays). `command.key.tick` must be the completed tick. Success(true): it ran and is
     // recorded (record() lists it in `paused_frame`); success(false): nothing changed and the caller submits it as usual, so it
     // runs in the next tick (land battles, debug commands, a birth the paused frame cannot make). Replays, saves and lockstep
-    // sessions never call it; a replay marks its recorded call-ins with mark_paused_frame().
+    // sessions never call it; a replay marks its recorded commands with mark_paused_frame().
+    // Live keys must follow all previously executed paused keys. On deferral submit with
+    // the issuer's next free sequence, just like any order overtaken by a paused command.
+    [[nodiscard]] core::Result<bool> execute_in_paused_frame(const PlayerCommand& command);
     [[nodiscard]] core::Result<bool> reinforce_in_paused_frame(const PlayerCommand& command);
     // Marks the queued command `key` (already submitted) as one that ran in the paused frame before its tick; step() and
     // run_paused_frame() run it there, first, in key order.
     void mark_paused_frame(const CommandKey& key);
-    // Runs the marked call-ins whose tick is the completed tick. step() does this itself; a restore calls it after the last tick.
+    // Runs the marked commands whose tick is the completed tick. step() does this itself; a restore calls it after the last tick.
     [[nodiscard]] core::Result<void> run_paused_frame();
     // CP-1/CP-2: trusted binding from agreed setup, never from the incoming payload.
     // A sealed seat router derives faction_sequence in canonical seat order (ADR-020).
@@ -476,14 +501,7 @@ public:
     [[nodiscard]] std::optional<std::uint64_t> land_force_disable_stamp(EntityId unit) const;
     // LBS-02..04 (land): the base shields of the battle in ascending object order, with their committed state. `up` is the
     // raised dome; `upgraded` the owner's base shield cards when the state was last set. Empty for a space session.
-    struct LandBaseShieldView {
-        EntityId object{};
-        PlayerId owner{};
-        math::Vec3 position{};
-        math::Fixed radius{};
-        bool up{}, upgraded{};
-        friend bool operator==(const LandBaseShieldView&, const LandBaseShieldView&) = default;
-    };
+    using LandBaseShieldView = tactical::LandBaseShieldView;
     [[nodiscard]] std::vector<LandBaseShieldView> land_base_shields() const;
     // LC-62/65 (land): whether a raised base shield of any owner with a positive radius holds the point, by 3D distance
     // strictly below that radius. The bombing run and bombardment target checks.
@@ -592,6 +610,7 @@ public:
     [[nodiscard]] core::Result<void> stage_remove(EntityId unit);
 
 private:
+    core::Result<bool> admit_paused(const PlayerCommand& command, bool call_ins_only);
     // submit()'s checks before the queue: the command's shape, provenance, controller and tick.
     [[nodiscard]] core::Result<void> admit(const PlayerCommand& command) const;
     friend class session_detail::Tick;

@@ -100,8 +100,38 @@ std::shared_ptr<const GalacticSelectionInput> Engine::galactic_selection(const P
         goal_type, &plan);
     if (windowed) if (const auto kept = window.inputs.find(key); kept != window.inputs.end()) return kept->second;
     auto input = required(galactic_selection_(player.player, at ? at->object : 0, *goal_type, plan));
+    // WGA-526: inside a maintenance pass a producer's queue also waits for what the goals kept or started before this one hold.
+    if (input && pass_production_ && !pass_production_->empty()) {
+        std::shared_ptr<GalacticSelectionInput> waiting;
+        for (std::size_t row = 0; row < input->producers.size(); ++row) {
+            const auto& producer = input->producers[row];
+            const auto held = pass_production_->find({producer.producer, producer.domain});
+            if (held == pass_production_->end() || producer.player != player.player) continue;
+            if (!waiting) waiting = std::make_shared<GalacticSelectionInput>(*input);
+            waiting->producers[row].queue_seconds = required(math::add(producer.queue_seconds, held->second));
+        }
+        if (waiting) input = std::move(waiting);
+    }
     if (windowed && input) window.inputs.emplace(key, input);
     return input;
+}
+
+// WGA-526: a goal the pass keeps or starts without a plan holds the build time of each unit it buys at the producer it chose.
+void Engine::hold_pass_production(const PlayerAi& player, const Goal& goal) {
+    if (!pass_production_ || !player.galactic || !goal.potential || goal.plan != 0 || plans_.at(goal.potential->plan).magic) return;
+    const auto& potential = *goal.potential;
+    std::shared_ptr<const GalacticSelectionInput> input;
+    for (std::size_t unit = 0; unit < potential.units.size(); ++unit) {
+        if (potential.sources[unit] != 2 || potential.producers[unit] == 0) continue;
+        if (!input) input = galactic_selection(player, goal, plans_.at(potential.plan));
+        if (!input || !input->complete) return;
+        const auto row = std::find_if(input->producers.begin(), input->producers.end(), [&](const auto& producer) {
+            return producer.player == player.player && producer.producer == potential.producers[unit] && producer.type == potential.units[unit];
+        });
+        if (row == input->producers.end()) continue;
+        auto& held = (*pass_production_)[{row->producer, row->domain}];
+        held = required(math::add(held, row->build_seconds));
+    }
 }
 
 std::vector<GalacticSelectionObject> Engine::galactic_freestore(const PlayerAi& player, const Goal& goal, const PlanDef& plan) const {
@@ -122,6 +152,18 @@ gg::ProductionEstimate Engine::galactic_estimate(const PlayerAi& player, const G
     if (!input || !input->complete) return {false, gg::rejected_estimate(), {}, 0};
     return estimate(*input, potential, plans_[potential.plan].magic, goal.target != 0,
         player.difficulty.galactic_build_time_multiplier, linear, executor(perception_executor_), player.player);
+}
+
+// WGA-527: the production a running goal still waits for, counted from the goal's proposal, against its expected duration:
+// the linear build time plus 5 seconds, times the goal's Build_Time_Delay_Tolerance. Nothing waiting counts as no time.
+bool Engine::production_overdue(const PlayerAi& player, const Goal& goal) const {
+    if (!player.galactic || !goal.potential) return false;
+    const auto& type = *player.functions.at(goal.function).goal;
+    auto time = goal_production_seconds(player, goal);
+    if (Real{} < time) time = to_single(time + to_single(real(static_cast<std::int64_t>(frame_) - static_cast<std::int64_t>(goal.proposal_frame)) / real(fps)));
+    else if (!(type.build_time_delay_tolerance < Real{})) return false;
+    const auto linear = galactic_estimate(player, goal, *goal.potential, true);
+    return linear.feasible && production_time_limit(type, linear.seconds, real(5)) < time;
 }
 
 gc::funding::GoalRequest Engine::galactic_funding_request(const PlayerAi& player, const Goal& goal) const {
@@ -185,20 +227,24 @@ void Engine::begin_galactic_maintenance(PlayerAi& player) {
     const auto current = owner->ledger(player.player);
     if (!current) throw std::runtime_error("galactic maintenance requires an initialized funding ledger");
     std::vector<EvaluatedFundingWeight> weights;
+    std::vector<FundingEquationOutput> outputs;
+    std::vector<std::size_t> evaluated;
     for (const auto& [name, setting] : player.galactic_policy.equations) {
         const auto category = data_.goal_categories.find(name);
         if (category == data_.goal_categories.end()) throw std::runtime_error("galactic funding category is not registered");
         if (!current->categories.contains(category->second)) throw std::runtime_error("galactic maintenance requires an existing funding category");
-        std::optional<math::Fixed> weight;
         if (!setting.value.empty()) {
             const auto value = evaluate(setting.value, player.player, nullptr);
             if (!value) player.count_refusal(GalacticRefusal::budget, category->second);
             // WGA-421: a present failed equation preserves its caller's current
             // share. An absent equation remains distinct and resets to zero.
-            weight = required(funding_equation_weight(current.get(), category->second, value));
+            outputs.push_back({category->second, value});
+            evaluated.push_back(weights.size());
         }
-        weights.push_back({category->second, weight});
+        weights.push_back({category->second, std::nullopt});
     }
+    const auto converted = required(funding_equation_weights(current.get(), outputs));
+    for (std::size_t index = 0; index < evaluated.size(); ++index) weights[evaluated[index]].weight = converted[index];
     required(owner->begin_maintenance(player.player, weights));
 }
 
@@ -279,6 +325,7 @@ bool Engine::select_galactic_units(PlayerAi& player, const Goal& goal, Potential
         for (const auto authored : plan.taskforces[f].teams[t].types) {
             const auto type = proposal_type(authored);
             named.insert(type);
+            if (input->foreign_types.contains(authored)) continue;
             propose_for(type, slot);
             // The ships that carry this type, in load order.
             if (const auto carriers = input->proposal_carriers.find(authored); carriers != input->proposal_carriers.end())
@@ -814,7 +861,7 @@ Engine::GalacticPlanShips Engine::galactic_plan_ships(const PlayerAi& player, co
     const auto* actions = dynamic_cast<const galactic_ai::NativeActions*>(host_->galactic_execution.get());
     const auto* store = actions && actions->qualified_freestore_available() ? &actions->qualified_freestore() : nullptr;
     const auto* held = store ? store->reservations(player.player) : nullptr;
-    std::set<sim::EntityId> given;
+    std::set<sim::EntityId> given, present;
     for (const auto& task : player.tasks) {
         const auto* force = taskforce(task.taskforce);
         if (force && force->plan == running.id && task.type == type && task.source == 0 && task.object) given.insert(task.object);
@@ -828,9 +875,47 @@ Engine::GalacticPlanShips Engine::galactic_plan_ships(const PlayerAi& player, co
         if (store ? !store->contains(player.player, ship) : !actor || actor->owner != player.player) { ++out.gone; continue; }
         // WGA-164: only the plan's own reservation gives out a ship. One whose reservation was released is not lost.
         if (store) if (const auto row = held->find(ship); row == held->end() || row->second != potential.id) continue;
-        ++out.present;
+        present.insert(ship);
     }
+    out.present = present.size();
+    const auto other = [&](sim::EntityId object, tactical::TypeId row) {
+        out.others += row == type && !present.contains(object) && !player.assigned.contains(object);
+    };
+    if (store) for (const auto& [object, facts] : store->inventory()) { if (store->contains(player.player, object)) other(object, facts.object.type); }
+    else for (const auto& row : galactic_freestore(player, *goal, plans_[running.definition])) other(row.object, row.type);
     return out;
+}
+
+// WGA-341/342: a request registers with every ship of its type in the free store, also a planned purchase, unless its plan turns the
+// free store off or makes its ships directly. The saved source and token hold what it counted.
+void Engine::register_galactic_request(PlayerAi& player, const Plan& running, BuildTask& task) {
+    const auto unit = SharedShip::bought_unit(task.pool_token);
+    // WGA-345: the proposal holds the price of one ship. The first request for a shared one uses it; each later one still has to get
+    // its own (give_extra_price), and so does one whose ship was lost.
+    task.allocated = !unit || std::none_of(player.tasks.begin(), player.tasks.end(), [&](const BuildTask& earlier) {
+        const auto* force = taskforce(earlier.taskforce);
+        return SharedShip::bought_unit(earlier.pool_token) == unit && force && force->plan == running.id;
+    });
+    const auto& definition = plans_[running.definition];
+    if (task.source != 0 && (task.source != 2 || !definition.allow_free_store || definition.magic)) return;
+    const auto ships = galactic_plan_ships(player, running, task.type);
+    const auto there = ships.present + ships.others;
+    if (task.source == 0) {
+        if (!there && ships.gone) { task.source = 2; task.pool_token = SharedShip::lost; task.allocated = false; }
+        else if (there || ships.given) task.pool_token = SharedShip::chances({ships.present, ships.others});
+        return;
+    }
+    if (!there) return;
+    if (task.allocated) {
+        // The proposal's price stays with the goal, not given out, until the count is zero.
+        auto* funding = dynamic_cast<GalacticFunding*>(player.galactic_funding.get());
+        const auto* actions = dynamic_cast<const galactic_ai::NativeActions*>(host_->galactic_execution.get());
+        if (!funding || !actions) return;
+        required(funding->withhold_resources(player.player, running.goal, required(actions->generic_build_cost(task.type))));
+        task.allocated = false;
+    }
+    task.source = 0;
+    task.pool_token = SharedShip::chances({ships.present, ships.others, true, unit ? (unit - 1) / 2 + 1 : 0});
 }
 
 void Engine::service_galactic_execution(PlayerAi& player) {
@@ -849,8 +934,12 @@ void Engine::service_galactic_execution(PlayerAi& player) {
         // the automatic landing of free-store units (WGA-416) lands it again. A free-store task left it when it was assigned.
         if (task.source == 2 && actions.qualified_freestore_available())
             actions.qualified_freestore().remove_membership(player.player, task.object);
-        if (!task.synchronized_staging)
-            task.failed = !required(actions.prepare_assembly_actor(player.player, task.object)).admitted;
+        if (!task.synchronized_staging) {
+            const auto prepared = required(actions.prepare_assembly_actor(player.player, task.object));
+            task.failed = !prepared.admitted;
+            auto& force = taskforces_.at(task.taskforce);
+            if (prepared.admitted && (force.units.empty() || !force.galactic_fleet)) force.galactic_fleet = prepared.request;
+        }
         task.finished = task.failed;
         task.galactic_assembly = task.failed ? BuildTask::GalacticAssembly::failed
             : task.synchronized_staging ? BuildTask::GalacticAssembly::waiting : BuildTask::GalacticAssembly::assigned;
@@ -859,7 +948,10 @@ void Engine::service_galactic_execution(PlayerAi& player) {
         task.state_entered = static_cast<std::uint64_t>(frame_);
         mark_native_state_changed();
         mark_galactic_tasks_changed();
-        if (task.failed) signal_production_failed(player, task);
+        if (task.failed) {
+            return_unjoined_actor(player, task);
+            signal_production_failed(player, task);
+        }
     };
     // WGA-351: every purchase that fails on its own tells its TaskForce here, at once.
     const auto fail = [&](BuildTask& task) {
@@ -873,20 +965,21 @@ void Engine::service_galactic_execution(PlayerAi& player) {
         return snapshot->production() && std::any_of(snapshot->production()->planets.begin(), snapshot->production()->planets.end(),
             [&](const auto& planet) { return std::any_of(planet.objects.begin(), planet.objects.end(), [&](const auto& row) { return row.id == object; }); });
     };
-    const auto waiting = service_galactic_build_queues(player);
     // Another open request of the plan for this type has one chance less once a ship was given out (WGA-341).
     const auto take_chances = [&](const BuildTask& task, const Plan& running) {
         for (auto& other : player.tasks) {
             if (&other == &task || other.type != task.type || other.source != 0 || other.finished || other.object
-                || !SharedShip::has_chances(other.pool_token) || other.pool_token == SharedShip::chances(0)) continue;
+                || !SharedShip::has_chances(other.pool_token)) continue;
+            auto count = SharedShip::count(other.pool_token);
             const auto* force = taskforce(other.taskforce);
-            if (force && force->plan == running.id) other.pool_token -= SharedShip::chances(1) - SharedShip::chances(0);
+            if (!count.held || !force || force->plan != running.id) continue;
+            --count.held; other.pool_token = SharedShip::chances(count);
         }
     };
     // Whether a look that found no ship goes on to buy one: the other requests of its plan got every ship that was there when it was
     // registered. A ship that was lost since is no reason: the request waits.
     const auto lost_race = [&](const BuildTask& task, const Plan& running) {
-        if (SharedShip::has_chances(task.pool_token)) return task.pool_token == SharedShip::chances(0);
+        if (SharedShip::has_chances(task.pool_token)) return SharedShip::count(task.pool_token).held == 0;
         // A task of a save made before the chances: as many looks buy as there are beyond the ships, once one ship was given out.
         const auto extra = SharedShip::extra_looks(task.pool_token);
         if (!extra) return false;
@@ -914,6 +1007,38 @@ void Engine::service_galactic_execution(PlayerAi& player) {
         const auto probe = required(gg::ProductionFold(producers).probe(request, executor(perception_executor_)));
         return probe.feasible ? probe.producer : 0;
     };
+    // The count is zero: the request becomes a purchase and its price is given out now, once. The planet queues find its planet
+    // (WGA-521..524); without them one that waited takes the producer that is best now.
+    const bool queues = galactic_build_sites_ && dynamic_cast<galactic_ai::NativeActions*>(host_->galactic_execution.get())
+        && dynamic_cast<GalacticFunding*>(player.galactic_funding.get());
+    const auto to_purchase = [&](BuildTask& task, const Plan& running, bool waited) {
+        if (SharedShip::has_chances(task.pool_token)) {
+            const auto count = SharedShip::count(task.pool_token);
+            if (!count.planned) task.pool_token = SharedShip::lost;
+            else {
+                task.pool_token = SharedShip::bought_unit(task.pool_token);
+                if (waited && !queues) if (const auto producer = find_producer(task, running)) task.producer = producer;
+            }
+        }
+        task.source = 2; task.allocated = false; task.state_entered = static_cast<std::uint64_t>(frame_);
+        give_extra_price(player, task, running);
+    };
+    // WGA-164: ships that the plan does not hold refuse a new request, each once. One that was lost before it could do that stays in the
+    // count. This comes before any ship is given out, so that another plan's ship is not taken for a lost one.
+    for (auto& task : player.tasks) {
+        auto count = SharedShip::count(task.pool_token);
+        if (task.finished || task.source != 0 || task.object || !count.others) continue;
+        const auto* force = taskforce(task.taskforce);
+        const auto* running = force ? plan(force->plan) : nullptr;
+        const auto* goal = running ? find_goal(player, running->goal) : nullptr;
+        if (!goal || !goal->potential) continue;
+        count.held += count.others - std::min(count.others, galactic_plan_ships(player, *running, task.type).others);
+        count.others = 0;
+        task.pool_token = SharedShip::chances(count);
+        if (!count.held) to_purchase(task, *running, false);
+    }
+    // After the refusals: a request that they brought to zero is on the queues' waiting list in this same service (WGA-521).
+    const auto waiting = service_galactic_build_queues(player);
     for (auto& task : player.tasks) {
         const auto index = task_index++;
         touched[task.block].push_back(index);
@@ -949,7 +1074,8 @@ void Engine::service_galactic_execution(PlayerAi& player) {
                 task.object = status.object;
                 if (!task.failed && task.object) if (const auto* actions = dynamic_cast<const galactic_ai::NativeActions*>(host_->galactic_execution.get())) {
                     task.object = required(actions->build_actor(player.player, task.completion));
-                    if (const auto fleet = actions->containing_fleet(player.player, task.object)) force->second.galactic_fleet = *fleet;
+                    if (!task.staging || force->second.units.empty())
+                        if (const auto fleet = actions->containing_fleet(player.player, task.object)) force->second.galactic_fleet = *fleet;
                 }
                 // WGA-160: with a staging planet an ordinary mobile result is retained for assembly (WGA-485). A tech,
                 // structure or base result has no fleet or surface place and finishes here.
@@ -963,51 +1089,73 @@ void Engine::service_galactic_execution(PlayerAi& player) {
         } else if (task.source == 0) {
             if (task.galactic_assembly != BuildTask::GalacticAssembly::none) continue;
             const auto* goal = find_goal(player, running->goal);
-            // Only the free store is read here; the rest of the selector input is not built (#7056).
             if (!goal) throw std::runtime_error("galactic assignment facts unavailable");
-            const auto freestore_rows = galactic_freestore(player, *goal, plans_[running->definition]);
+            auto* actions = dynamic_cast<galactic_ai::NativeActions*>(host_->galactic_execution.get());
+            // WGA-164: only the reservation, the planet and whether the ship is under way decide. So the ships come from the store's
+            // own reservations: a blocked route, a planet that the AI may not use or a late view must not hide one, as they do when a
+            // plan is made. A ship without the plan's reservation refuses the request, also one of the plan that was lost and came back.
+            const auto* store = actions && actions->qualified_freestore_available() && goal->potential ? &actions->qualified_freestore() : nullptr;
+            const auto* held = store ? store->reservations(player.player) : nullptr;
+            std::vector<GalacticSelectionObject> rows;
+            if (held) {
+                for (const auto& [object, reserved_by] : *held) {
+                    const auto* ship = reserved_by == goal->potential->id ? store->facts(object) : nullptr;
+                    if (ship) rows.push_back({object, {}, false, ship->object.type, ship->object.transit});
+                }
+            } else rows = galactic_freestore(player, *goal, plans_[running->definition]); // only the free store of the input (#7056)
             sim::EntityId fallback{};
-            bool waiting{};
-            for (const auto& row : freestore_rows) {
+            sim::EntityId waiting_ship{};
+            for (const auto& row : rows) {
+                if (row.type != task.type || player.assigned.contains(row.object)) continue; // WGA-312
                 const auto reservation = player.reserved.find(row.object);
-                if (row.in_transit && row.type == task.type && !player.assigned.contains(row.object)
-                    && (reservation == player.reserved.end() || reservation->second == running->goal)) {
-                    waiting |= reservation != player.reserved.end() && reservation->second == running->goal;
+                const bool own = held || (reservation != player.reserved.end() && reservation->second == running->goal);
+                const auto* unit = host_->view->find(row.object);
+                // WGA-164/307: a ship under way is waited for, and so is one that the AI does not see yet as its own.
+                if (row.in_transit || !unit || unit->owner != player.player) {
+                    if (!waiting_ship && own && (row.in_transit || !unit || held)) waiting_ship = row.object;
                     continue;
                 }
-                const auto* unit = host_->view->find(row.object);
-                if (!unit && row.type == task.type && !player.assigned.contains(row.object)
-                    && reservation != player.reserved.end() && reservation->second == running->goal) {
-                    waiting = true; continue; // WGA-164/307: retained identity awaits its live view.
-                }
-                if (!unit || unit->owner != player.player || row.type != task.type || player.assigned.contains(row.object)) continue; // WGA-312
-                const auto reserved = player.reserved.find(row.object);
-                if (reserved != player.reserved.end() && reserved->second == running->goal) { task.object = row.object; break; }
-                if (!fallback && reserved == player.reserved.end()) fallback = row.object;
+                if (own) { task.object = row.object; break; }
+                if (!fallback && reservation == player.reserved.end()) fallback = row.object;
             }
             // WGA-164/305/307: a refused unreserved association cannot exhaust
             // this task while its reserved actor awaits transit or view publication.
-            if (!task.object && waiting) continue;
+            // WGA-161 applies from the first update, before a transit wait.
+            const auto wait_for = [&](sim::EntityId ship) {
+                task.object = 0;
+                if (!actions || plans_[running->definition].magic || galactic_free_ship_has_room(*actions, player, task)) return;
+                take_chances(task, *running);
+                release_claim(player, running->goal, ship);
+                return_galactic_actor(force->second, ship);
+                fail(task);
+            };
+            if (!task.object && waiting_ship) { wait_for(waiting_ship); continue; }
             if (!task.object) task.object = fallback;
-            auto* actions = dynamic_cast<galactic_ai::NativeActions*>(host_->galactic_execution.get());
             if (task.object && actions && actions->qualified_freestore_available()) {
                 const auto assigned = actions->qualified_freestore().assign(player.player, task.object, goal && goal->potential ? goal->potential->id : 0);
-                if (assigned == galactic_ai::FreestoreAssignment::waiting) { task.object = 0; continue; }
+                if (assigned == galactic_ai::FreestoreAssignment::waiting) { wait_for(task.object); continue; }
                 if (assigned == galactic_ai::FreestoreAssignment::failed) task.object = 0;
             }
             if (!task.object) {
-                // WGA-341: a ship was lost after the request was registered. The request stays open: it buys nothing, takes no money
-                // and does not fail. It ends with its plan.
-                if (!lost_race(task, *running) && galactic_plan_ships(player, *running, task.type).gone) continue;
-                // WGA-164/341: every ship went to another request or refused this one (its reservation was released, or another plan
-                // holds it). The look ends here without a failure; from the next service on it waits for a planet like any purchase.
-                if (!SharedShip::extra_looks(task.pool_token)) task.pool_token = SharedShip::lost;
-                task.source = 2; task.allocated = false; task.state_entered = static_cast<std::uint64_t>(frame_);
-                give_extra_price(player, task, *running);
+                // WGA-341: a request with chances left stays open: it buys nothing, takes no money and does not fail. It ends with its
+                // plan. That holds also when its lost ship came back without the reservation (WGA-164). A request without a count waits
+                // only while a ship of its plan is lost.
+                const bool counted = SharedShip::has_chances(task.pool_token);
+                if (!lost_race(task, *running) && (counted || galactic_plan_ships(player, *running, task.type).gone)) continue;
+                // WGA-164/341: every ship went to another request or refused this one. The look ends here without a failure; from the
+                // next service on it waits for a planet like any purchase.
+                if (!counted && !SharedShip::extra_looks(task.pool_token)) task.pool_token = SharedShip::lost;
+                to_purchase(task, *running, true);
                 continue;
             }
             if (goal->potential && std::find(goal->potential->freestore.begin(), goal->potential->freestore.end(), task.object)
                     != goal->potential->freestore.end()) take_chances(task, *running);
+            if (actions && !plans_[running->definition].magic && !galactic_free_ship_has_room(*actions, player, task)) {
+                return_unjoined_actor(player, task);
+                task.object = 0;
+                fail(task);
+                continue;
+            }
             task.finished = true; task.failed = false;
             if (task.staging) {
                 if (!actions) throw std::runtime_error("staged freestore assignment requires its native assembly owner");
@@ -1017,7 +1165,7 @@ void Engine::service_galactic_execution(PlayerAi& player) {
         if ((task.finished || task.galactic_assembly == BuildTask::GalacticAssembly::assigned) && !task.failed && task.object) {
             if (player.assigned.contains(task.object) && player.assigned.at(task.object) != task.taskforce)
                 throw std::runtime_error("galactic completion object belongs to another taskforce");
-            if (std::find(force->second.units.begin(), force->second.units.end(), task.object) == force->second.units.end()) force->second.units.push_back(task.object);
+            join_force(force->second, task.object);
             force->second.had_units = true;
             player.assigned[task.object] = task.taskforce;
             task.joined = true;
@@ -1026,14 +1174,15 @@ void Engine::service_galactic_execution(PlayerAi& player) {
     service_galactic_assembly(player);
     for (const auto& [id, tasks] : touched) {
         const auto block = blocks_.find(id); if (block == blocks_.end()) continue;
-        bool done = true, failed = false;
+        bool done = true;
         for (const auto index : tasks) {
             const auto& task = player.tasks[index];
             ++facts.work.reduced_tasks;
-            done = done && task.finished; failed = failed || task.failed;
+            done = done && task.finished;
         }
         if (done) {
-            block->second.finished = true; block->second.result = !failed;
+            // Failure notices carry the outcome. The block reports completion only.
+            block->second.finished = block->second.result = true;
         }
     }
 }

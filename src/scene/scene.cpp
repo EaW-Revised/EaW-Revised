@@ -40,7 +40,7 @@ constexpr std::array<Cause, 18> cause_order{
 // draws at the Highest shader detail (#199); their fixed-function rows remain
 // renderer selectors, not scene selections. So do BatchMeshGloss,
 // MeshAlphaGloss and BatchMeshAlpha with their DX8 technique (#200).
-constexpr std::array<LegacySelector, 44> selector_table{{
+constexpr std::array<LegacySelector, 45> selector_table{{
     {"MeshGloss.fx", "sph_t0", "sph_t0_p0", false, true},
     // The laser pads (#80): its GlossTexture is uploaded as its own binding (MULTITEX-01).
     {"MeshGlossColorize.fx", "sph_t0", "sph_t0_p0", false, true},
@@ -92,6 +92,8 @@ constexpr std::array<LegacySelector, 44> selector_table{{
     {"MeshAlphaScrollLit.fx", "sph_t0", "sph_t0_p0", true, true},
     // CEM-19: likewise for the checked MeshGlow version whose brightness is a parameter of its own.
     {"MeshGlowBrightness.fx", "sph_t0", "sph_t0_p0", false, true},
+    // CEM-33: likewise for the checked MeshAlpha version with a highlight.
+    {"MeshAlphaLit.fx", "sph_t0", "sph_t0_p0", true, true},
 }};
 
 // Effects whose P1-02 descriptor declares the engine-driven Colorization.

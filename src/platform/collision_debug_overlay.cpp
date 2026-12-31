@@ -102,12 +102,16 @@ void add_space_movement(const TacticalSession& session, const TacticalSnapshot& 
                 [&](const double c2) { return c2 * along + (1.0 - c2) * across; }));
             if (along != across) shapes.push_back(rectangle(leaf.entity, structure, frame, along, across));
         }
-        // The slot test uses equal extents, so its blended reach is a circle.
+        // Clip the room circle at the two side planes in the ship's current axes.
         if (filter.parking && tracked.parking_radius) {
             const double radius = real(*tracked.parking_radius);
             const auto& pose = instance->fixed_transform.rows;
-            const Frame parked{real(pose[0][3]), real(pose[1][3]), frame.z};
-            shapes.push_back(outline(leaf.entity, Use::parking, structure, parked, [radius](double) { return radius; }));
+            const double side = real(tracked.parking_side);
+            const Frame parked{real(pose[0][3]), real(pose[1][3]), frame.z,
+                real(tracked.parking_facing.x), real(tracked.parking_facing.y)};
+            shapes.push_back(outline(leaf.entity, Use::parking, structure, parked, [=](double c2) {
+                return side > 0 && side < radius && c2 < 1 ? std::min(radius, side / std::sqrt(1 - c2)) : radius;
+            }));
         }
     }
 }

@@ -174,6 +174,17 @@ struct AuthoredCapacity final {
 // The heaviest land map surveyed for #12302 (stock and mods) asks for 765318 particles, the largest single effect 29975.
 inline constexpr std::size_t map_effect_particle_limit = 65536;
 inline constexpr std::size_t land_map_particle_limit = 1048576;
+// The reserve of an effect bound to this mesh, of which the caller would reserve `requested`: an emitter on every vertex gets
+// one share per vertex at least, as in the original, which multiplies its base by them without a limit (PS-18).
+[[nodiscard]] inline std::size_t vertex_capacity(
+    const SystemDefinition& system, const MeshGeometry& mesh, const std::size_t requested) {
+    if (std::none_of(system.emitters.begin(), system.emitters.end(), [](const EmitterDefinition& emitter) {
+            return emitter.creator_id == 35 && emitter.mesh_mode == MeshSpawnMode::every_vertex;
+        })) return requested;
+    std::size_t vertices{};
+    for (const auto& submesh : mesh.submeshes) vertices += submesh.vertices.size();
+    return std::max(requested, std::min(authored_request(system, vertices), map_effect_particle_limit));
+}
 // What a land map that already reserves `used` particles may still hand out.
 [[nodiscard]] constexpr std::size_t land_map_particles_left(const std::size_t used) noexcept {
     return used < land_map_particle_limit ? land_map_particle_limit - used : 0;

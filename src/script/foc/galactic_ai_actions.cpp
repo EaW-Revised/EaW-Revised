@@ -1,6 +1,7 @@
 #include "galactic_ai_actions.hpp"
 #include "galactic_ai_economic_replay.hpp"
 #include "ai_engine.hpp"
+#include "fleet_assembly.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/script/foc/galactic_ai_state.hpp"
 #include "eawr/sim/galactic/raid.hpp"
@@ -587,13 +588,13 @@ core::Result<ActionReceipt> NativeActions::admit(const ActionRequest& request) {
                 added.value())); !recorded) return Result::failure(recorded.error());
         return Result::success({true, 0});
     }
-    const gc::GalacticSession::NativeProductionRequest input{request.player, request.target, request.type, {}};
     if (request.kind == ActionKind::produce) {
         const auto goal = goal_resolver_ ? goal_resolver_(request.player, request.plan) : std::nullopt;
         if (!goal) return invalid<ActionReceipt>("paid action requires D's live plan/goal identity resolver");
         return admit_paid(request, *goal);
     }
     if (!placement_) return invalid<ActionReceipt>("magic creation requires original placement inputs");
+    const gc::GalacticSession::NativeProductionRequest input{request.player, request.target, request.type, {}, true};
     auto made = admission_session().create_native_force(input, [&](const gc::GalacticSnapshot& snapshot, sim::EntityId frontier) {
         auto placed = placement_(request, snapshot, frontier);
         if (placed) placed.value().announce_construction = true; // WST-33: the story hears a magic plan's force
@@ -601,7 +602,7 @@ core::Result<ActionReceipt> NativeActions::admit(const ActionRequest& request) {
     });
     if (!made) return Result::failure(made.error());
     if (auto recorded = admission_session().append_native_effect(gc::NativeEffectKind::magic,
-        economic_replay::magic(request, made.value(), true)); !recorded) return Result::failure(recorded.error());
+        economic_replay::magic(request, made.value(), true, input.plan_creation)); !recorded) return Result::failure(recorded.error());
     created_ = std::move(made).value();
     return Result::success({!created_.empty(), created_.empty() ? 0 : created_.front()});
 }
@@ -1529,6 +1530,7 @@ struct NativeActions::ImmediateState final : authoritative::ImmediateEffectState
     std::map<gc::PlayerId, std::shared_ptr<const gc::funding::Ledger>> ledgers;
     std::map<gc::PlayerId, std::shared_ptr<const gc::funding::Ledger>> originals;
     std::map<std::uint64_t, std::vector<authoritative::Value>> taskforce_units;
+    std::map<std::uint64_t, std::vector<authoritative::Value>> taskforce_creations; // what each requested type of such a force made
     std::vector<std::pair<gc::NativeEffectKind, economic_replay::Bytes>> effects;
     std::optional<QualifiedFreestore> freestore;
     struct StoreStep { std::size_t native_count{}; std::vector<QualifiedFreestore::Replay> operations; };
@@ -1629,6 +1631,7 @@ struct NativeActions::ImmediateState final : authoritative::ImmediateEffectState
             if (!made.value().front()) return invalid<authoritative::ValueList>("Spawn_Unit identity exceeds the Lua handle range");
             return Result::success({authoritative::Value{authoritative::Handle{handle_game_object, made.value().front()}}});
         }
+        if (action == "galactic.assemble_fleet") return assemble(args);
         if (action != "galactic.magic_force" || (args.size() != 3 && args.size() != 4)
             || !id(args[0], handle_player) || !id(args[1], handle_game_object))
             return invalid<authoritative::ValueList>("magic requires its player, staging planet and requested original types");
@@ -1639,48 +1642,126 @@ struct NativeActions::ImmediateState final : authoritative::ImmediateEffectState
         const auto taskforce = args.size() == 4 ? id(args[3], ai::handle_taskforce) : std::nullopt;
         if (args.size() == 4 && !taskforce) return invalid<authoritative::ValueList>("magic taskforce handle is invalid");
         if (taskforce && taskforce_units.contains(*taskforce))
-            return Result::success({authoritative::Value{taskforce_units.at(*taskforce)}});
-        std::vector<authoritative::Value> actors;
+            return Result::success({authoritative::Value{taskforce_units.at(*taskforce)}, authoritative::Value{taskforce_creations.at(*taskforce)}});
+        // The second answer has one row for each requested type, in their order: the type and the objects made. WGA-99: a base is
+        // raised but hands back no object, so its row has none.
+        std::vector<authoritative::Value> actors, creations;
         for (const auto& value : *types) {
             const auto type = id(value, handle_type);
             if (!type) return invalid<authoritative::ValueList>("magic type handle is invalid");
-            auto made = create_force(static_cast<gc::PlayerId>(player_id), *id(args[1], handle_game_object), *type);
+            auto made = create_force(static_cast<gc::PlayerId>(player_id), *id(args[1], handle_game_object), *type, true);
             if (!made) return Result::failure(made.error());
+            std::vector<authoritative::Value> row{value};
             for (const auto actor : made.value()) {
                 if (!actor)
                     return invalid<authoritative::ValueList>("magic identity exceeds the Lua handle range");
                 actors.push_back(authoritative::Value{authoritative::Handle{handle_game_object, actor}});
+                row.push_back(actors.back());
             }
+            creations.push_back(authoritative::Value{std::move(row)});
         }
-        if (taskforce) taskforce_units[*taskforce] = actors;
-        return Result::success({authoritative::Value{std::move(actors)}});
+        if (taskforce) { taskforce_units[*taskforce] = actors; taskforce_creations[*taskforce] = creations; }
+        return Result::success({authoritative::Value{std::move(actors)}, authoritative::Value{std::move(creations)}});
+    }
+    // Whether the type is a named hero that lives for the player: in the completed world, or made earlier in this batch.
+    [[nodiscard]] bool has_named_hero(gc::PlayerId player, gc::TypeId type) const {
+        const auto types = base->sale_types();
+        const auto fact = std::lower_bound(types.begin(), types.end(), type, [](const auto& row, auto id) { return row.type < id; });
+        if (fact == types.end() || fact->type != type || !fact->named_hero) return false;
+        const auto lives = [&](const gc::CensusObject& actor) {
+            return actor.owner == player && actor.original_type == type && !actor.dead && !actor.delete_pending;
+        };
+        const auto records = base->actor_records();
+        if (std::any_of(records.begin(), records.end(), lives)) return true;
+        const auto births = world.actor_changes();
+        return std::any_of(births.begin(), births.end(), [&](const auto& birth) {
+            const auto* actor = birth.kind == gc::GalacticSession::NativeActorChange::Kind::created ? world.created_object(birth.actor) : nullptr;
+            return actor && lives(*actor);
+        });
     }
     // One journalled creation in this batch: the force, its births in the AI's free store and its journal row. RGC-91, WST-33: a
     // plan's Spawn_Unit and a magic plan's force take the same creation in the original, and the story hears both.
-    core::Result<std::vector<sim::EntityId>> create_force(gc::PlayerId player, sim::EntityId planet, std::uint64_t type) {
+    // WGA-63: `plan_creation` is a magic plan's force. The selection may hold a named hero several times, and another plan may have made
+    // it since, so the player's living hero is looked for here again; with one, nothing is made for the type. Spawn_Unit makes it anyway.
+    core::Result<std::vector<sim::EntityId>> create_force(gc::PlayerId player, sim::EntityId planet, std::uint64_t type,
+        bool plan_creation = false) {
         using Made = core::Result<std::vector<sim::EntityId>>;
+        if (plan_creation && has_named_hero(player, type)) return Made::success({});
         auto* owner = *lifetime;
         const sim::InlineExecutor inline_executor;
         const auto& executor = owner->current_executor() ? *owner->current_executor() : static_cast<const sim::PartitionExecutor&>(inline_executor);
         ActionRequest request; request.kind = ActionKind::magic; request.player = player; request.target = planet; request.type = type;
         const auto first_birth = world.actor_changes().size();
-        auto made = world.create_force({request.player, request.target, request.type, {}}, [&](const auto& view, auto frontier) {
+        auto made = world.create_force({request.player, request.target, request.type, {}, plan_creation}, [&](const auto& view, auto frontier) {
             auto placed = placement(request, view, frontier);
             if (placed) placed.value().announce_construction = true;
             return placed;
         }, executor);
         if (!made) return Made::failure(made.error());
-        if (owner->freestore_births_) {
-            if (!freestore) { freestore = owner->bound().freestore_->clone(); original_freestore = owner->bound().freestore_->encode(); }
-            const auto births = world.actor_changes().subspan(first_birth);
-            auto native_callback = freestore->suspend_intents();
-            if (auto prepared = owner->freestore_births_(*freestore, *base, world, births, executor); !prepared)
-                return Made::failure(prepared.error());
-            prepared_births = world.actor_changes().size();
-        } else if (owner->qualified_freestore_available())
-            return invalid<std::vector<sim::EntityId>>("qualified magic requires private actor birth preparation");
-        effects.emplace_back(gc::NativeEffectKind::magic, economic_replay::magic(request, made.value(), true));
+        if (auto prepared = prepare_actor_changes(first_birth, *base, executor); !prepared) return Made::failure(prepared.error());
+        effects.emplace_back(gc::NativeEffectKind::magic, economic_replay::magic(request, made.value(), true, plan_creation));
         return Made::success(std::move(made).value());
+    }
+    // The free store of this batch takes the actor changes from `first` on: a creation's births, or the moves and losses of an assembly.
+    // `seen` holds the actors that this batch did not create.
+    core::Result<void> prepare_actor_changes(std::size_t first, const gc::GalacticSnapshot& seen, const sim::PartitionExecutor& executor) {
+        auto* owner = *lifetime;
+        if (!owner->freestore_births_)
+            return owner->qualified_freestore_available() ? invalid<void>("qualified magic requires private actor birth preparation")
+                : core::Result<void>::success();
+        if (!freestore) { freestore = owner->bound().freestore_->clone(); original_freestore = owner->bound().freestore_->encode(); }
+        auto native_callback = freestore->suspend_intents();
+        if (auto prepared = owner->freestore_births_(*freestore, seen, world, world.actor_changes().subspan(first), executor); !prepared)
+            return prepared;
+        prepared_births = world.actor_changes().size();
+        return core::Result<void>::success();
+    }
+    // WST-98: Assemble_Fleet in the AI's scripts, the rule of the story scripts (assemble_fleet) over this batch's private world. Its
+    // lifts and merges are the batch's fleet orders in call order; the world admits them again when the slice applies and journals what
+    // it admitted, so they need no entry in `effects`. The answer: the fleet, then the fleets that were merged into it.
+    core::Result<authoritative::ValueList> assemble(const authoritative::ValueList& args) {
+        using Result = core::Result<authoritative::ValueList>;
+        using Native = gc::GalacticSession::NativeActionShadow;
+        auto* owner = *lifetime;
+        if (!owner->admission_pending_ || !world.player())
+            return invalid<authoritative::ValueList>("Assemble_Fleet requires the AI's native fleet admission");
+        struct World final : FleetAssemblyWorld {
+            Native& native; bool pending; std::vector<authoritative::Value> merged;
+            World(Native& batch, bool conflict) : native(batch), pending(conflict) {}
+            const gc::CensusObject* object(sim::EntityId id, gc::FleetId) const override { return native.actor(id); }
+            const gc::Fleet* fleet(gc::FleetId id, gc::FleetId) const override { return native.fleet(id); }
+            bool planet(sim::EntityId id) const override { return native.planet(id) != nullptr; }
+            // An order that this batch refuses is no intent: the world must not take it later.
+            core::Result<Receipt> kept(Native&& before, core::Result<Receipt> receipt) {
+                if (!receipt || !receipt.value().admitted) native = std::move(before);
+                return receipt;
+            }
+            core::Result<Receipt> lift(gc::PlayerId player, sim::EntityId unit, gc::FleetId into) override {
+                auto before = native;
+                return kept(std::move(before), native.launch_transport(player, unit, into, pending));
+            }
+            core::Result<Receipt> merge(gc::PlayerId player, const gc::MergeFleets& order) override {
+                auto before = native;
+                auto receipt = kept(std::move(before), native.admit_fleet(player, order, pending));
+                if (receipt && receipt.value().admitted)
+                    merged.push_back(authoritative::Value{authoritative::Handle{handle_game_object, order.source}});
+                return receipt;
+            }
+        };
+        const auto before = world;
+        const auto first = world.actor_changes().size();
+        World view(world, owner->admission_pending());
+        const auto refuse = [&](core::Diagnostic error) { world = before; return Result::failure(std::move(error)); };
+        const auto assembled = assemble_fleet(view, args);
+        if (!assembled) return refuse(assembled.error());
+        if (!assembled.value()) return Result::success({});
+        if (world.actor_changes().size() != first) {
+            const sim::InlineExecutor inline_executor;
+            const auto& executor = owner->current_executor() ? *owner->current_executor() : static_cast<const sim::PartitionExecutor&>(inline_executor);
+            if (auto prepared = prepare_actor_changes(first, *world.snapshot(), executor); !prepared) return refuse(prepared.error());
+        }
+        return Result::success({authoritative::Value{authoritative::Handle{handle_game_object, *assembled.value()}},
+            authoritative::Value{std::move(view.merged)}});
     }
     core::Result<authoritative::ValueList> query(std::string_view name, const authoritative::ValueList& args) const override {
         using Result = core::Result<authoritative::ValueList>;
@@ -1697,9 +1778,13 @@ struct NativeActions::ImmediateState final : authoritative::ImmediateEffectState
             return Result::success({authoritative::Value::number(Number(static_cast<std::int64_t>(decision.value())))});
         }
         if (name == "galactic.fleet_raid_capable") {
-            const auto actor = args.size() == 1 ? id(args[0], handle_game_object) : std::nullopt;
+            const auto actor = !args.empty() ? id(args[0], handle_game_object) : std::nullopt;
             if (!actor) return invalid<authoritative::ValueList>("raid capability requires a fleet handle");
             const auto* fleet = world.fleet(*actor);
+            // WST-98: an Assemble_Fleet of this service may have merged the TaskForce's fleet into another; its units tell which.
+            for (std::size_t index = 1; !fleet && index < args.size(); ++index)
+                if (const auto unit = id(args[index], handle_game_object))
+                    if (const auto* row = world.actor(*unit)) fleet = world.fleet(row->container);
             if (!fleet) return Result::success({authoritative::Value{false}});
             if (!base->movement() || !base->control())
                 return invalid<authoritative::ValueList>("raid capability requires qualified movement and faction inputs");
@@ -1771,7 +1856,35 @@ struct NativeActions::ImmediateState final : authoritative::ImmediateEffectState
         }
         const auto handle = id(args[0], handle_game_object);
         if (!handle) return Result::success({});
+        if (name == "galactic.fleet_of") {
+            // The fleet an object is in as this batch holds it now (0: none), and whether the object is a fleet itself. No answer for an
+            // identity that the batch does not hold: a fleet that it merged away.
+            const auto answer = [](gc::FleetId fleet, bool is_fleet) {
+                return Result::success({authoritative::Value{authoritative::Handle{handle_game_object, fleet}}, authoritative::Value{is_fleet}}); };
+            if (world.fleet(*handle)) return answer(0, true);
+            if (world.planet(*handle)) return answer(0, false);
+            const auto* row = world.actor(*handle);
+            // A world without a census knows its fleets and their members. A batch without a player has no view of its own: the galaxy
+            // that it was opened on answers.
+            auto held = row ? nullptr : world.snapshot();
+            if (!row && !held) held = base;
+            if (held)
+                for (const auto& fleet : held->fleets())
+                    if (std::any_of(fleet.members.begin(), fleet.members.end(), [&](const auto& member) { return member.id == *handle; }))
+                        return answer(fleet.id, false);
+            if (!row || row->dead || row->delete_pending) return Result::success({});
+            for (std::size_t depth = 0; row && depth <= 32; ++depth) { // the original's bound on nested containers
+                if (world.fleet(row->container)) return answer(row->container, false);
+                row = row->container && row->container != row->id ? world.actor(row->container) : nullptr;
+            }
+            return answer(0, false);
+        }
         const auto* object = world.created_object(*handle);
+        if (!object) { // a fleet that Assemble_Fleet lifted a unit into is as new as a creation
+            const auto rows = base->actor_records();
+            const auto at = std::lower_bound(rows.begin(), rows.end(), *handle, [](const auto& row, auto key) { return row.id < key; });
+            if (at == rows.end() || at->id != *handle) object = world.actor(*handle);
+        }
         if (!object) return Result::success({}); // existing/dead handles use the ordinary completed view
         if (name == "galactic.created_valid") return Result::success({authoritative::Value{true}});
         if (name == "galactic.created_type") return Result::success({authoritative::Value{authoritative::Handle{handle_type, object->original_type}}});
@@ -1838,7 +1951,13 @@ struct NativeActions::ImmediateHost final : authoritative::ImmediateEffectHost {
             if (native->freestore_refusals) {
                 owner->bound().freestore_move_refusals_ += native->freestore_refusals; owner->mark_state_changed(); owner->update_metadata_record();
             }
-            if (native->freestore) owner->bound().freestore_->replace(*native->freestore);
+            if (native->freestore) {
+                // As for a change that the world delivers: the own movement of a lost actor ends while its old facts still stand.
+                for (const auto& change : native->world.actor_changes())
+                    if (change.kind == gc::GalacticSession::NativeActorChange::Kind::lost)
+                        if (auto retired = owner->retire_freestore_movement(change.actor, true); !retired) return retired;
+                owner->bound().freestore_->replace(*native->freestore);
+            }
             owner->bound().immediate_work_ = native->world.work();
             // Without a free store sink the publication above delivered the native intents itself: sent here again, the world
             // would pay the cash twice and refuse the slice at the second force.

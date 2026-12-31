@@ -1,4 +1,5 @@
 #include "ai_engine_internal.hpp"
+#include "fleet_assembly.hpp"
 #include "galactic_ai_actions.hpp"
 #include "galactic_ai_world.hpp"
 
@@ -18,6 +19,56 @@ void required(core::Result<void> result) {
 }
 } // namespace
 
+void Engine::return_unjoined_actor(PlayerAi& player, const BuildTask& task) {
+    if (task.joined || !task.object) return;
+    const auto* force = taskforce(task.taskforce);
+    const auto* running = force ? plan(force->plan) : nullptr;
+    if (!running) return;
+    native_records_changed(player.player, {14});
+    player.assigned.erase(task.object);
+    release_claim(player, running->goal, task.object);
+    return_galactic_actor(*force, task.object);
+}
+
+// End all outstanding work, including siblings still waiting for a purchase or departure.
+// The caller owns the notice policy. Keep completed tasks as the block's history.
+void Engine::end_galactic_assembly(PlayerAi& player, TaskForce& force, sim::EntityId lost) {
+    const auto write = native_record_scope();
+    native_records_changed(player.player, {4, 14});
+    native_record_changed(player.player, 21, force.id);
+    fail_galactic_assembly_members(force, std::nullopt);
+    for (auto& task : player.tasks) {
+        if (task.taskforce != force.id || task.finished) continue;
+        if (task.galactic_assembly != BuildTask::GalacticAssembly::none) {
+            return_unjoined_actor(player, task);
+            task.galactic_assembly = BuildTask::GalacticAssembly::failed;
+        } else if (task.source == 2 && task.completion) {
+            auto* actions = dynamic_cast<galactic_ai::NativeActions*>(host_->galactic_execution.get());
+            if (!actions) throw std::runtime_error("assembly cancellation requires the native producer");
+            required(actions->finish_task(task.completion, false));
+            task.completion = task.associated_producer = 0;
+        }
+        task.request_planet = task.request_until = task.request_order = 0;
+        task.finished = task.failed = true;
+        task.state_entered = static_cast<std::uint64_t>(frame_);
+    }
+    const auto goal = plan(force.plan)->goal;
+    for (const auto unit : force.units) {
+        player.assigned.erase(unit);
+        release_claim(player, goal, unit);
+        if (unit != lost) return_galactic_actor(force, unit);
+    }
+    // Empty vectors identify older saves. Keep the consumed slots so recovery
+    // cannot recreate requests from the history of a released force.
+    force.recover_galactic_types(player.tasks);
+    std::fill(force.types.begin(), force.types.end(), 0);
+    force.units.clear();
+    force.last_target.clear();
+    force.galactic_fleet = 0;
+    mark_native_state_changed();
+    mark_galactic_tasks_changed();
+}
+
 void Engine::service_galactic_assembly(PlayerAi& player) {
     auto taskforces_ = all_taskforces();
     const auto native_record_write = native_record_scope();
@@ -33,7 +84,7 @@ void Engine::service_galactic_assembly(PlayerAi& player) {
         mark_native_state_changed();
         mark_galactic_tasks_changed();
     };
-    // WGA-351: every task that fails tells its TaskForce, the rest of a failed group included (project rule: the group fails as one).
+    // WGA-351/485: every task that fails tells its TaskForce, and only itself: the others go on to the stage and form the group.
     // `tell` is false for a dropped goal and for a joined unit that was lost: the TaskForce hears Unit_Destroyed for that one.
     const auto fail = [&](BuildTask& task, bool tell = true) {
         if (task.galactic_assembly_request) {
@@ -41,6 +92,7 @@ void Engine::service_galactic_assembly(PlayerAi& player) {
             task.galactic_assembly_request = 0;
         }
         change(task, Phase::failed);
+        return_unjoined_actor(player, task);
         if (tell) signal_production_failed(player, task);
     };
     // WGA-351: a unit destroyed before it joined, or a built one whose fleet retreated: nothing else moves it before its departure.
@@ -73,11 +125,10 @@ void Engine::service_galactic_assembly(PlayerAi& player) {
         if (!world || !world->execution_available() || !snapshot)
             throw std::runtime_error("synchronized staging requires the cached execution path owner");
         Real longest{};
-        bool valid = true;
-        for (auto* task : tasks) {
+        std::erase_if(tasks, [&](auto* task) {
             const auto location = actions->assembly_location(player.player, task->object);
             const auto speed = required(galactic_stage_speed_(player.player, *snapshot, task->type));
-            if (!location || location->transit || !(Real{} < speed)) { valid = false; break; }
+            if (!location || location->transit || !(Real{} < speed)) { fail(*task); return true; }
             Real distance{};
             if (location->planet != task->staging) {
                 const auto* route = world->execution_route(player.player, location->planet, task->staging);
@@ -88,8 +139,9 @@ void Engine::service_galactic_assembly(PlayerAi& player) {
             }
             task->galactic_stage_seconds = to_single(distance / speed);
             longest = std::max(longest, task->galactic_stage_seconds);
-        }
-        if (!valid) { for (auto* task : tasks) fail(*task); continue; }
+            return false;
+        });
+        if (tasks.empty()) continue;
         // Retail raises, rather than overwrites, every retained same-force copy.
         for (auto& task : player.tasks) if (task.synchronized_staging && !task.finished && task.taskforce == tasks.front()->taskforce)
             task.galactic_stage_remaining = std::max(task.galactic_stage_remaining, longest);
@@ -103,8 +155,6 @@ void Engine::service_galactic_assembly(PlayerAi& player) {
     for (auto& task : player.tasks) {
         if (task.galactic_assembly == Phase::none) continue;
         if (!actions) throw std::runtime_error("galactic assembly lost its native owner");
-        if (task.finished && task.synchronized_staging && !task.failed) continue;
-        groups[task.block].push_back(&task);
         if (task.finished) continue;
         const auto* force = taskforce(task.taskforce);
         const auto* running = force ? plan(force->plan) : nullptr;
@@ -122,9 +172,11 @@ void Engine::service_galactic_assembly(PlayerAi& player) {
             record(running, player.player, "assembly_sync_released", std::to_string(task.object));
             if (task.galactic_stage_remaining <= Real{})
                 record(running, player.player, "assembly_sync_expired", std::to_string(task.object));
-            if (!required(actions->prepare_assembly_actor(player.player, task.object)).admitted) { fail(task); continue; }
+            const auto prepared = required(actions->prepare_assembly_actor(player.player, task.object));
+            if (!prepared.admitted) { fail(task); continue; }
             auto& retained = taskforces_.at(task.taskforce);
-            if (std::find(retained.units.begin(), retained.units.end(), task.object) == retained.units.end()) retained.units.push_back(task.object);
+            if (retained.units.empty() || !retained.galactic_fleet) retained.galactic_fleet = prepared.request;
+            join_force(retained, task.object);
             retained.had_units = task.joined = true;
             native_record_changed(player.player, 21, retained.id);
             change(task, Phase::assigned);
@@ -169,19 +221,24 @@ void Engine::service_galactic_assembly(PlayerAi& player) {
             // Retail arrival can land a transport before the later coordinated
             // all-task wait launches it again for final orbital formation.
             required(actions->land_assembly_arrival(player.player, task.object));
+            // Report the fleet emptied by landing now, then hand off before the next barrier.
+            if (location->fleet && location->fleet == force->galactic_fleet && !actions->movement_actor_exists(location->fleet)) {
+                auto& retained = taskforces_.at(task.taskforce);
+                emit_call(*running, retained, "Fleet_Destroyed", {});
+                native_record_changed(player.player, 21, retained.id);
+                retained.galactic_fleet = 0;
+                for (const auto member : retained.units)
+                    if (const auto fleet = actions->containing_fleet(player.player, member)) { retained.galactic_fleet = *fleet; break; }
+            }
             change(task, Phase::staged);
         }
     }
+    // The members that still count: a failed one no longer holds the others up, and the last one waited for lets them form at once.
+    for (auto& task : player.tasks)
+        if (task.galactic_assembly != Phase::none && !task.finished) groups[task.block].push_back(&task);
     for (auto& [block_id, tasks] : groups) {
-        if (std::all_of(tasks.begin(), tasks.end(), [](const auto* task) { return task->finished; })) continue;
         auto& force = taskforces_.at(tasks.front()->taskforce);
         const auto* running = plan(force.plan);
-        const auto fail_group = [&] {
-            for (auto* task : tasks) if (!task->finished) fail(*task);
-        };
-        if (!running || std::any_of(player.tasks.begin(), player.tasks.end(), [&](const auto& task) { return task.block == block_id && task.failed; })) {
-            fail_group(); continue;
-        }
         // The stock existing-force route is all source0. A caller with other
         // producers must wait for their real results before force formation.
         if (std::any_of(player.tasks.begin(), player.tasks.end(), [&](const auto& task) {
@@ -194,37 +251,126 @@ void Engine::service_galactic_assembly(PlayerAi& player) {
             return task->galactic_assembly == Phase::orbital && task->state_entered < now;
         });
         if (!staged && !orbital) continue;
-        bool ready = true;
-        for (auto* task : tasks) {
-            const auto member = task->object;
-            const auto location = actions->assembly_location(player.player, member);
-            if (!location || location->transit || location->planet != tasks.front()->staging) {
-                fail(*task, location.has_value()); ready = false; break;
-            }
-            if (staged && location->landed) {
-                const auto launched = required(actions->prepare_assembly_actor(player.player, member, false));
-                if (!launched.admitted) { ready = false; break; }
-            } else if (orbital && !location->fleet) { ready = false; break; }
-        }
-        if (!ready) { fail_group(); continue; }
+        std::erase_if(tasks, [&](auto* task) {
+            const auto location = actions->assembly_location(player.player, task->object);
+            if (!location || location->transit || location->planet != task->staging) { fail(*task, location.has_value()); return true; }
+            const bool ready = staged ? !location->landed || required(actions->prepare_assembly_actor(player.player, task->object, false)).admitted
+                : location->fleet != 0;
+            if (!ready) fail(*task);
+            return !ready;
+        });
+        if (tasks.empty()) continue;
         if (staged) {
             for (auto* task : tasks) change(*task, Phase::orbital);
             continue;
         }
         galactic_ai::ActionRequest form;
         // WGA-227 formation visits the full retained roster; readiness/launch
-        // above belongs to this production block's actors only.
+        // above belongs to this production block's actors only. A member that failed, or
+        // that is not at the stage whatever became of its task (a synchronized one can stop elsewhere without
+        // failing), stays with the plan but has no part in this fleet: fleets at different places cannot be merged.
         form.kind = Kind::regroup; form.player = player.player; form.plan = running->id;
         form.taskforce = force.id; form.block = block_id; form.members = force.units;
+        const auto stage = tasks.front()->staging;
+        std::erase_if(form.members, [&](sim::EntityId member) {
+            const auto location = actions->assembly_location(player.player, member);
+            if (!location || location->transit || location->planet != stage) return true;
+            const auto latest = std::find_if(player.tasks.rbegin(), player.tasks.rend(), [&](const BuildTask& task) {
+                return task.taskforce == force.id && task.object == member; });
+            return latest != player.tasks.rend() && latest->galactic_assembly == Phase::failed;
+        });
+        // WGA-227: the others merge into the TaskForce's own fleet. Without one at the stage, or when only members that are left out
+        // are in it, the request names none and the first member's fleet takes the others.
+        if (!form.members.empty() && force.galactic_fleet) {
+            const auto own = actions->assembly_location(player.player, force.galactic_fleet);
+            const auto holds_any = [&](const std::vector<sim::EntityId>& members) {
+                return std::any_of(members.begin(), members.end(), [&](const auto member) {
+                    return actions->containing_fleet(player.player, member) == force.galactic_fleet; });
+            };
+            if (own && own->fleet == force.galactic_fleet && !own->transit && own->planet == stage
+                && (holds_any(form.members) || !holds_any(force.units))) form.object = force.galactic_fleet;
+        }
         const auto formed = required(actions->admit(form));
         native_record_changed(player.player, 21, force.id);
         force.galactic_fleet = formed.admitted ? formed.request : 0;
-        if (!force.galactic_fleet) for (const auto member : force.units)
+        if (!force.galactic_fleet) for (const auto member : form.members)
             if (const auto fleet = actions->containing_fleet(player.player, member)) { force.galactic_fleet = *fleet; break; }
-        if (!formed.admitted || !formed.request) { fail_group(); continue; }
+        if (!formed.admitted || !formed.request) { for (auto* task : tasks) fail(*task); continue; } // no fleet for any of them
         for (auto* task : tasks) change(*task, Phase::complete);
         record(running, player.player, "assembled", force.name + " fleet " + std::to_string(force.galactic_fleet));
     }
 }
 
 } // namespace eawr::script::foc::ai
+
+namespace eawr::script::foc {
+std::optional<std::string> fleet_assembly_argument_error(const authoritative::ValueList& args) {
+    if (args.size() != 1) return "Assemble_Fleet -- invalid number of parameters. Expected 1, got " + std::to_string(args.size()) + ".";
+    const auto* list = std::get_if<std::vector<authoritative::Value>>(&args[0].data);
+    if (!list) return "Assemble_Fleet -- invalid type for parameter 1. Expected lua table of units.";
+    if (list->empty()) return "Assemble_Fleet -- table of units to assemble is empty.";
+    return std::nullopt;
+}
+// WST-98: each element is placed by its container, in list order: a unit of a fleet puts that fleet in play, a fleet is in play itself,
+// a planet takes no part, and a landed unit is lifted into orbit, into the fleet in play or else a new one.
+core::Result<std::optional<sim::galactic::FleetId>> assemble_fleet(FleetAssemblyWorld& world, const authoritative::ValueList& args) {
+    using Result = core::Result<std::optional<sim::galactic::FleetId>>;
+    const auto refuse = [](std::string message) {
+        core::Diagnostic error; error.code = std::string(authoritative::codes::invalid_request); error.message = std::move(message);
+        return Result::failure(std::move(error));
+    };
+    const auto* list = args.size() == 1 ? std::get_if<std::vector<authoritative::Value>>(&args[0].data) : nullptr;
+    if (!list || list->empty()) return refuse("Assemble_Fleet requires a table of units");
+    std::optional<sim::galactic::FleetId> assembled;
+    sim::galactic::PlanetId at{};
+    for (const auto& item : *list) {
+        const auto* object = std::get_if<authoritative::Handle>(&item.data);
+        if (!object || object->kind != handle_game_object)
+            return refuse("Assemble_Fleet -- unexpected type found in table of units to assemble. These should all be game objects");
+        const auto into = assembled.value_or(0);
+        const auto live = [&](sim::EntityId id) -> const sim::galactic::CensusObject* {
+            const auto* row = world.object(id, into);
+            return row && !row->dead && !row->delete_pending ? row : nullptr;
+        };
+        const auto* actor = live(object->id);
+        const auto* fleet = world.fleet(object->id, into);
+        const bool member = !fleet && actor && actor->container != object->id && world.fleet(actor->container, into);
+        if (member) fleet = world.fleet(actor->container, into);
+        if (!fleet) {
+            if (world.planet(object->id)) continue;
+            if (!actor) return refuse("Assemble_Fleet -- dead object found in table of units to assemble.");
+            const auto owner = actor->owner;
+            const auto from = actor->planet;
+            if (assembled && from != at) return refuse("Assemble_Fleet -- failed because not all units are at the same planet");
+            // The unit on the surface is the unit or the transport it rides in: the one whose container is the planet.
+            sim::EntityId lifted_unit = object->id;
+            std::size_t depth = 0;
+            for (const auto* row = actor; row && row->container != from; ++depth) {
+                lifted_unit = row->container != lifted_unit ? row->container : 0;
+                row = lifted_unit ? live(lifted_unit) : nullptr;
+                if (!row || depth > sim::galactic::galactic_max_objects) { lifted_unit = 0; break; }
+            }
+            if (!lifted_unit) return refuse("Assemble_Fleet: the unit is neither in a fleet nor landed on a planet");
+            auto lifted = world.lift(owner, lifted_unit, into);
+            if (!lifted) return Result::failure(lifted.error());
+            if (!lifted.value().admitted || !lifted.value().object)
+                return refuse("Assemble_Fleet: the unit could not be lifted into orbit");
+            if (!assembled) { assembled = lifted.value().object; at = from; }
+            continue;
+        }
+        if (fleet->motion.transit) {
+            if (member) return refuse("Assemble_Fleet -- a unit is in a fleet that is in transit.");
+            continue; // a fleet in transit has no planet as its container
+        }
+        if (!assembled) { assembled = fleet->id; at = fleet->orbit; continue; }
+        if (fleet->orbit != at) return refuse("Assemble_Fleet -- failed because not all units are at the same planet");
+        if (fleet->id != *assembled) {
+            // RGC-177: the fleet merges into the assembled one under the unit's owner; a merge the fleet rules refuse is passed over,
+            // as the original ignores its fleet event's result.
+            auto merged = world.merge(actor ? actor->owner : fleet->owner, sim::galactic::MergeFleets{fleet->id, *assembled});
+            if (!merged) return Result::failure(merged.error());
+        }
+    }
+    return Result::success(assembled);
+}
+} // namespace eawr::script::foc

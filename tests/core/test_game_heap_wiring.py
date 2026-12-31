@@ -41,6 +41,23 @@ class BuildRules(unittest.TestCase):
         for label in ("0.3.16-preview.1", "0.3.16", "0.3.16.1", "0.3.16-kit.1-preview.2"):
             self.assertFalse(kit.search(label), label)
 
+    def test_crash_writer_follows_the_same_kit_policy(self):
+        text = read("cmake/EawrCrashWriter.cmake")
+        self.assertIn('include("${CMAKE_CURRENT_LIST_DIR}/EawrCrashWriter.cmake")', read("cmake/EawrSymbols.cmake"))
+        self.assertIn('set(EAWR_CRASH_WRITER_DEFAULT "" CACHE STRING', text)
+        self.assertIn('if(EAWR_CRASH_WRITER_DEFAULT STREQUAL "")', text)
+        for target in ("eawr_viewer", "eawr_launcher_core", "eawr_launcher_helper_role", "launcher_tests", "eawr_crash_handler_probe"):
+            self.assertIn(target, text)
+        self.assertIn('EAWR_CRASH_WRITER_DEFAULT_PROCESS=$<STREQUAL:${EAWR_CRASH_WRITER_DEFAULT},process>', text)
+        rule = re.search(r'"\$\{EAWR_KIT_LABEL\}" STREQUAL "" OR "\$\{EAWR_KIT_LABEL\}" MATCHES "([^"]+)"\)\s*'
+                         r'set\(EAWR_CRASH_WRITER_DEFAULT process\)\s*else\(\)\s*set\(EAWR_CRASH_WRITER_DEFAULT inside\)', text)
+        self.assertIsNotNone(rule)
+        kit = re.compile(rule.group(1).replace("\\\\", "\\"))
+        for label in ("0.3.16-preview.2.kit.6", "0.3.17-preview.0.kit.12", "0.3.16-kit.1"):
+            self.assertTrue(kit.search(label), label)
+        for label in ("0.3.16-preview.1", "0.3.16", "0.3.16.1", "0.3.16-kit.1-preview.2"):
+            self.assertFalse(kit.search(label), label)
+
     def test_the_licence_ships(self):
         notices = read("THIRD_PARTY_NOTICES.md")
         licence = read("third_party/mimalloc/LICENSE").strip()

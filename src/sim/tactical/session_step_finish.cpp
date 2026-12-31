@@ -100,25 +100,55 @@ void session_detail::Tick::sync_radar_creations(const UnitStage& staged, const E
 }
 
 bool session_detail::domination_control(const VictoryRules& rules, const std::span<const SnapshotPlayer> players,
-    const std::span<const StarbaseEntry> points, const PlayerId player, const EntityId switching) {
+    const std::span<const StarbaseEntry> points, const PlayerId player, const EntityId switching, const CombatTable* content) {
     if (points.empty() || !std::binary_search(rules.contenders.begin(), rules.contenders.end(), player)) return false;
     const auto recipient = std::lower_bound(players.begin(), players.end(), player,
         [](const SnapshotPlayer& row, PlayerId id) { return row.player_id < id; });
     if (recipient == players.end() || recipient->player_id != player || recipient->neutral) return false;
     // LC-71: ignore the switching instance's old owner only during the handoff.
     return std::all_of(points.begin(), points.end(), [&](const StarbaseEntry& point) {
-        return point.unit == switching || players_allied(players, player, point.owner);
+        return point.unit == switching || players_allied(players, player, point.owner, content);
     });
 }
 
 void session_detail::domination_transfer(std::optional<LandDominationHold>& hold, const VictoryRules& rules,
     const std::span<const SnapshotPlayer> players, const std::span<const StarbaseEntry> points,
-    const StarbaseEntry transfer, const std::optional<std::int64_t> services) {
+    const StarbaseEntry transfer, const std::optional<std::int64_t> services, const CombatTable* content) {
     // Empty installed_players means the legacy contender list. Installation for this recipient matters only at expiry.
     if (!services || (rules.installed_players.empty() && rules.contenders.empty())) return;
-    if (domination_control(rules, players, points, transfer.owner, transfer.unit))
+    if (domination_control(rules, players, points, transfer.owner, transfer.unit, content))
         hold = LandDominationHold{transfer.owner, *services};
     else hold.reset();
+}
+
+void session_detail::Tick::note_lost_structure(const UnitState& lost) {
+    const auto& types = impl_->economy.ground_structures;
+    if (impl_->land && std::binary_search(types.begin(), types.end(), lost.type_id)) lost_structure_owners_.push_back(lost.owner);
+}
+
+bool session_detail::Tick::stands_as_ground_structure(const LiveUnit& unit) const {
+    const auto& types = impl_->economy.ground_structures;
+    // What has no hull left only waits for its removal. A death copy is drawn by the view and is no object of the battle.
+    return std::binary_search(types.begin(), types.end(), unit.state.type_id)
+        && (!unit.durability || unit.durability->hull.raw() > 0);
+}
+
+void session_detail::Tick::mark_beaten(const std::vector<PlayerId>& standing) {
+    // The killed structure is itself still in the battle's list while its loss is judged, so the list is never empty here: the
+    // loss of the very last structure of the battle counts like any other.
+    for (const auto owner : lost_structure_owners_) {
+        if (std::any_of(standing.begin(), standing.end(), [&](const PlayerId other) { return impl_->allied(owner, other); })) continue;
+        for (const auto& account : impl_->ledgers)
+            if (impl_->allied(owner, account.player)) impl_->beaten_players.insert(account.player);
+    }
+    lost_structure_owners_.clear();
+}
+
+void session_detail::Tick::judge_lost_structures(const std::vector<LiveUnit>& live) {
+    if (lost_structure_owners_.empty()) return;
+    std::vector<PlayerId> standing;
+    for (const auto& unit : live) if (stands_as_ground_structure(unit)) standing.push_back(unit.state.owner);
+    mark_beaten(standing);
 }
 
 void session_detail::Tick::track_victory_change(const UnitState* before, const UnitState* after, const bool evaluate) {
@@ -229,7 +259,7 @@ void session_detail::Tick::track_victory_change(const UnitState* before, const U
         auto relations = impl_->snapshot_players;
         apply_story_teams(relations);
         domination_transfer(pending_domination_, rules, relations, pending_starbases_,
-            {after->entity_id, after->owner}, impl_->land->content.domination_services);
+            {after->entity_id, after->owner}, impl_->land->content.domination_services, &impl_->combat);
         note_domination_mark();
         return;
     }
@@ -317,8 +347,9 @@ void session_detail::Tick::story_command(const ScriptStoryPayload& command) {
     case StoryCommand::fog:
         story.fog_off = command.flag; // the fog grids take the switch with this tick's fog service
         return;
+    case StoryCommand::switch_control:
     case StoryCommand::change_owner:
-        return; // the command loop transfers the units
+        return; // handled in the command loop
     }
 }
 
@@ -326,6 +357,16 @@ void session_detail::Tick::story_command(const ScriptStoryPayload& command) {
 // its own (one above every battle-start team, plus its identity) when that is `player`'s team. A player back on its start
 // team leaves the list.
 void session_detail::Tick::stance_command(const ScriptStancePayload& stance) {
+    // The team change below still drives shared vision and team victory. A seatless
+    // pair also has a stance of its own, even when the team change is a no-op.
+    const auto seatless = [&](PlayerId id) {
+        return std::any_of(impl_->setup.players.begin(), impl_->setup.players.end(),
+            [&](const Player& p) { return p.player_id == id && !p.commandable(); });
+    };
+    if (seatless(stance.player) || seatless(stance.other)) {
+        if (!pending_stances_) pending_stances_ = impl_->combat.script_stances;
+        (*pending_stances_)[{stance.player, stance.other}] = stance.ally;
+    }
     auto& teams = story_world_.teams;
     const auto start_team = [&](const PlayerId id) {
         for (const auto& row : impl_->setup.players) if (row.player_id == id) return row.team_id;
@@ -426,7 +467,7 @@ void session_detail::Tick::victory_unit_test(const PlayerId owner, const EntityI
             && !std::binary_search(rules.installed_players.begin(), rules.installed_players.end(), owner))) return;
         auto relations = impl_->snapshot_players;
         apply_story_teams(relations);
-        if (domination_control(rules, relations, pending_starbases_, owner)) winner = owner;
+        if (domination_control(rules, relations, pending_starbases_, owner, invalid_entity_id, &impl_->combat)) winner = owner;
     } else if (rules.condition == VictoryCondition::enemy_hq_destroyed
         || rules.condition == VictoryCondition::enemy_base_components_destroyed) {
         const auto lost = std::find_if(impl_->setup.players.begin(), impl_->setup.players.end(),
@@ -437,13 +478,13 @@ void session_detail::Tick::victory_unit_test(const PlayerId owner, const EntityI
         if (lost != impl_->setup.players.end()) for (const auto candidate : rules.contenders) {
             const auto player = std::find_if(impl_->setup.players.begin(), impl_->setup.players.end(),
                 [&](const Player& entry) { return entry.player_id == candidate; });
-            if (player == impl_->setup.players.end() || !players_hostile(hostility, candidate, lost->player_id)
+            if (player == impl_->setup.players.end() || !players_hostile(hostility, candidate, lost->player_id, &impl_->combat)
                 || (!rules.installed_players.empty() && !std::binary_search(rules.installed_players.begin(), rules.installed_players.end(), candidate))) continue;
             const bool enemy = std::any_of(pending_starbases_.begin(), pending_starbases_.end(), [&](const StarbaseEntry& base) {
                 const auto holder = std::find_if(impl_->setup.players.begin(), impl_->setup.players.end(),
                     [&](const Player& entry) { return entry.player_id == base.owner; });
                 return holder != impl_->setup.players.end()
-                    && players_hostile(hostility, candidate, holder->player_id);
+                    && players_hostile(hostility, candidate, holder->player_id, &impl_->combat);
             });
             if (!enemy) { winner = candidate; break; }
         }
@@ -670,6 +711,41 @@ core::Result<void> TacticalSession::Impl::append_ability_revealers(std::vector<F
     return core::Result<void>::success();
 }
 
+std::optional<PlayerId> session_detail::Tick::overwhelming_odds() const {
+    const auto& setup = impl_->setup;
+    if (!impl_->fog || !setup.campaign || !setup.campaign->network_conflict || tick % overrun_sample_frames != 0) return std::nullopt;
+    const auto& rules = impl_->fog->rules();
+    if (rules.overrun_multiple.raw() <= 0 || tick < rules.overrun_first_frame) return std::nullopt;
+    const auto& conflict = *setup.campaign->network_conflict;
+    if (conflict.overrun_off || setup.story) return std::nullopt;
+    // The rating of a squadron's container is the sum of its craft, so the craft are left out.
+    std::vector<EntityId> craft;
+    for (const auto& group : fighters_.value().squadrons.value()) craft.insert(craft.end(), group.members.begin(), group.members.end());
+    std::sort(craft.begin(), craft.end());
+    const auto& relevant = impl_->victory.relevant_types;
+    math::Fixed invader{}, defender{};
+    for (const auto& unit : surviving_.value().survivors.value()) {
+        const auto& state = unit.state;
+        // Each side counts its own objects only: an ally's or a neutral owner's add to neither.
+        if (state.owner != conflict.invader && state.owner != conflict.defender) continue;
+        // What is destroyed and only waits for its deletion no longer counts. A death clone is drawn by the view and is never an
+        // object of the battle.
+        if (unit.durability && unit.durability->hull.raw() <= 0) continue;
+        if (!std::binary_search(relevant.begin(), relevant.end(), state.type_id)
+            || std::binary_search(craft.begin(), craft.end(), state.entity_id)) continue;
+        const auto rating = impl_->abilities.combat_rating(state.type_id);
+        if (rating.raw() <= 0) continue;
+        auto& power = state.owner == conflict.invader ? invader : defender;
+        const auto sum = math::add(power, rating);
+        power = sum ? sum.value() : math::Fixed::from_raw(std::numeric_limits<std::int64_t>::max());
+    }
+    const bool invader_leads = invader > defender;
+    if (!overwhelms(invader_leads ? invader : defender, invader_leads ? defender : invader, rules.overrun_multiple)) return std::nullopt;
+    const auto leader = invader_leads ? conflict.invader : conflict.defender;
+    // Once for each side: a reveal that was taken back since does not come again.
+    return impl_->fog->overrun_marked(leader) ? std::nullopt : std::optional(leader);
+}
+
 core::Result<void> session_detail::Tick::finalize_fog(const std::vector<UnitState>& positions,
     const SensorField& sensing, const std::vector<Impl::HeldReveal>& held_reveals,
     const std::vector<CombatEvent>& combat_events, const detail::CombatWorld& view) {
@@ -688,6 +764,11 @@ core::Result<void> session_detail::Tick::finalize_fog(const std::vector<UnitStat
         fog->set_switched_off(story_world_.fog_off); // WST-42: the grids keep marking underneath
         for (const auto& change : pending_reveals_) {
             if (auto revealed = fog->apply_reveal(change, executor); !revealed) return revealed;
+        }
+        if (const auto leader = overwhelming_odds()) {
+            if (auto revealed = fog->reveal_all(*leader, executor); !revealed) return revealed;
+            fog->mark_overrun(*leader);
+            impacts_.value().events.value().push_back(Event{tick, EventKind::overwhelming_odds, *leader});
         }
         // V-19 (#495): each shot of a revealing unit shows its shooter to the owner of the unit it
         // fired at, from where it fired. One entry per shot in event order, read serially: the
@@ -949,6 +1030,18 @@ core::Result<void> session_detail::Tick::commit() {
     const auto& outcome = finalized_.value().outcome.value();
     auto& quits = finalized_.value().quits.value();
     const auto& sources_changed = bonuses_.value().sources_changed.value();
+    // WJM-02. Recheck only previously registered owners and this tick's activations.
+    // The final slots account for multiple handlers, termination and removal in this tick.
+    for (const auto& row : impl_->current_snapshot->jammers()) jammer_activations_.push_back(row.owner);
+    if (!jammer_activations_.empty()) {
+        std::sort(jammer_activations_.begin(), jammer_activations_.end());
+        jammer_activations_.erase(std::unique(jammer_activations_.begin(), jammer_activations_.end()), jammer_activations_.end());
+        for (const auto id : jammer_activations_) {
+            const auto found = std::lower_bound(survivors.begin(), survivors.end(), id,
+                [](const auto& unit, const EntityId value) { return unit.state.entity_id < value; });
+            if (found != survivors.end() && found->state.entity_id == id) impl_->append_jammers(*found, jammer_views_);
+        }
+    }
     // Commit in stable-ID order. Sparse map journals restore their entries on earlier failures.
     committed_.emplace();
     auto& registry_component_writes = committed_.value().registry_component_writes.emplace();
@@ -997,6 +1090,7 @@ core::Result<void> session_detail::Tick::commit() {
     impl_->tsw_states = std::move(tsw_);
     impl_->tsw_world = std::move(tsw_world_);
     impl_->story_world = std::move(story_world_);
+    if (pending_stances_) impl_->combat.script_stances = std::move(*pending_stances_);
     impl_->named_ability_locks = std::move(named_ability_locks_);
     if (radar_roster_) impl_->radar_roster = std::move(*radar_roster_);
     impl_->snapshot_players = std::move(finalized_->players.value());
@@ -1134,7 +1228,9 @@ core::Result<TacticalTick> session_detail::Tick::finish() {
         std::move(spinning), std::move(squadron_targets), impl_->squadrons,
         impl_->economy_views(impl_->ledgers, impl_->shares), impl_->pad_views(), impl_->quits, impl_->losses, impl_->productions,
         impl_->manual_clock_views(), impl_->economy_cues, impl_->ability_spawns, session_.retreat_views(), impl_->garrison_timer_views(), impl_->beacons, impl_->setup.controllers, std::move(tsw_rows), std::move(systems_->predicted_paths), impl_->scan_debug_use(), impl_->land_passenger_views(), impl_->land_beam_views(),
-        impl_->land_cues, impl_->land_ability_runs(), impl_->initial_movement, impl_->movement_rules);
+        impl_->land_cues, impl_->land_ability_runs(), impl_->initial_movement, impl_->movement_rules,
+        std::vector<LandBaseShieldView>{}, std::move(jammer_views_),
+        TacticalSnapshot::publish_stances(impl_->combat, impl_->current_snapshot.get()));
     snapshot_scope.reset();
     std::vector<std::pair<EntityId, PlayerId>> deaths;
     if (impl_->setup.first_free_entity_id) {

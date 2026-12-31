@@ -66,13 +66,16 @@ void profiles() {
     expect(!find(rules.value(), "Not_A_Pad"), "LE-LOADER: a type that is not a pad gets no profile");
     expect(std::is_sorted(rules.value().capture.begin(), rules.value().capture.end(),
                [](const auto& a, const auto& b) { return a.type < b.type; }), "LE-LOADER: the profiles stay ordered by type");
-    // The space domain keeps its rule: a pad without CAPTURE_POINT is not a capture profile there.
+    // LC-92: in space a pad without CAPTURE_POINT is a pad that never captures; one with it captures.
     auto space = land;
     space.domain = BattleDomain::space;
     const auto space_rules = skirmish::capture_rules(setup, inputs, space);
-    expect(space_rules && !find(space_rules.value(), "Pad_Faction") && !find(space_rules.value(), "Pad_Structure")
-            && find(space_rules.value(), "Pad_Capturing") && find(space_rules.value(), "Pad_Capturing")->captures,
-        "LE-LOADER: a space pad without CAPTURE_POINT still has no profile (space meaning unchanged)");
+    const auto* space_pad = space_rules ? find(space_rules.value(), "Pad_Structure") : nullptr;
+    const auto* space_point = space_rules ? find(space_rules.value(), "Pad_Capturing") : nullptr;
+    expect(space_pad && space_pad->build_pad && !space_pad->captures && space_pad->radius == whole(200) && space_pad->affiliation.empty()
+            && space_point && space_point->build_pad && space_point->captures && space_point->affiliation.size() == 1
+            && !find(space_rules.value(), "Not_A_Pad"),
+        "LC-92: a space pad without CAPTURE_POINT is an inert pad profile; one with it captures");
 }
 
 void inertness() {

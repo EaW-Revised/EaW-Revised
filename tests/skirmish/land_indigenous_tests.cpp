@@ -140,16 +140,42 @@ void kill(TacticalSession& session, const sim::EntityId unit) {
     must(session.submit({{session.completed_tick(), player, sequence++}, {unit}, DamagePayload{whole(100)}}));
 }
 
+// WLEN-50: a spawner is visited every 30 frames, the first time 0 to 29 frames after its creation.
+constexpr unsigned visit_interval = 30;
+
+// Steps through the first visit, so that the next one is the last of the following visit_interval frames.
+void run_first_visit(TacticalSession& session, const sim::PartitionExecutor& executor) {
+    for (unsigned i = 0; i < visit_interval && creatures(session).empty(); ++i) run(session, executor, 1);
+}
+
+// After whole visit intervals: the dead stay away and `left` creatures remain in every frame before the next visit, and that
+// visit's own frame fills the spawner up to `full`. A replacement can come in the frame after a death, so the dead are told by
+// their ids and not by the count alone.
+void expect_refill(TacticalSession& session, const sim::PartitionExecutor& executor, const std::vector<sim::EntityId>& dead,
+    const std::size_t left, const std::size_t full, const std::string& label) {
+    for (unsigned frame = 1; frame <= visit_interval; ++frame) {
+        run(session, executor, 1);
+        const auto now = creatures(session);
+        const auto at_frame = ", frame " + std::to_string(frame) + " after the death";
+        expect(std::none_of(now.begin(), now.end(), [&](const UnitState& unit) {
+            return std::find(dead.begin(), dead.end(), unit.entity_id) != dead.end();
+        }), label + ": the killed leave the battle" + at_frame);
+        const auto wanted = frame < visit_interval ? left : full;
+        expect(now.size() == wanted, label + ": " + std::to_string(wanted) + " creatures expected, "
+            + std::to_string(now.size()) + " found" + at_frame);
+    }
+}
+
 Fixed planar(const sim::math::Vec3& a, const sim::math::Vec3& b) { return distance({a.x, a.y}, {b.x, b.y}); }
 
-// WGT-105 individual mode: the missing number is created on a due visit; a full spawner creates nothing; a loss is replaced after
-// the delay. Each individual has the spawner's owner and stands near it.
+// WGT-105 individual mode: the missing number is created on a due visit; a full spawner creates nothing; a loss is replaced
+// at the next visit once the delay since the last creation has passed. Each individual has the spawner's owner and stands near it.
 void individuals() {
     const platform::ThreadWorkerAdapter serial(1);
     const auto rules = content(row(3, false, whole(1)));
     const auto start = setup({at(300, 300)});
     auto session = take(TacticalSession::create(start, rules));
-    run(session, serial, 35);
+    run_first_visit(session, serial);
     auto made = creatures(session);
     const auto house = start.units.back().position;
     expect(made.size() == 3, "WGT-105: the first due visit creates the quantity");
@@ -157,13 +183,10 @@ void individuals() {
     expect(std::all_of(made.begin(), made.end(), [&](const UnitState& unit) {
         return unit.owner == wild && planar(unit.position, house) <= whole(90);
     }), "WGT-104: each individual takes the spawner's owner and stands in its radius square");
-    run(session, serial, 120);
+    run(session, serial, 4 * visit_interval);
     expect(creatures(session).size() == 3, "WGT-105: a full spawner creates no more");
     kill(session, made.front().entity_id);
-    run(session, serial, 2);
-    expect(creatures(session).size() == 2, "the killed individual leaves the battle");
-    run(session, serial, 100);
-    expect(creatures(session).size() == 3, "WGT-105: a later due visit replaces the loss");
+    expect_refill(session, serial, {made.front().entity_id}, 2, 3, "WGT-105: the next due visit replaces the loss");
 }
 
 // WGT-105/106 pack mode: the pack stands around its first member; one survivor blocks a new pack, all dead admits one.
@@ -171,7 +194,7 @@ void packs() {
     const platform::ThreadWorkerAdapter serial(1);
     const auto rules = content(row(4, true, whole(1)));
     auto session = take(TacticalSession::create(setup({at(300, 300)}), rules));
-    run(session, serial, 35);
+    run_first_visit(session, serial);
     auto made = creatures(session);
     expect(made.size() == 4, "WGT-106: a pack has the quantity of members");
     if (made.size() != 4) return;
@@ -179,13 +202,12 @@ void packs() {
         return planar(unit.position, made.front().position) <= whole(100);
     }), "WGT-106: the members stand around the first one");
     for (std::size_t i = 0; i + 1 < made.size(); ++i) kill(session, made[i].entity_id);
-    run(session, serial, 150);
+    run(session, serial, 5 * visit_interval);
     expect(creatures(session).size() == 1, "WGT-105: one survivor blocks a new pack");
+    std::vector<sim::EntityId> dead;
+    for (const auto& unit : made) dead.push_back(unit.entity_id);
     kill(session, made.back().entity_id);
-    run(session, serial, 2);
-    expect(creatures(session).empty(), "the last member leaves");
-    run(session, serial, 100);
-    expect(creatures(session).size() == 4, "WGT-105: with none left a new pack follows");
+    expect_refill(session, serial, dead, 0, 4, "WGT-105: with none left the next due visit makes a new pack");
 }
 
 // WGT-107: the share is drawn over the spawners of the type; above one it is a percentage, a negative chance enables none.

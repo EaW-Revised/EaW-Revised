@@ -2,6 +2,8 @@
 #include "galactic_ai_execution.hpp"
 #include "galactic_ai_freestore.hpp"
 #include "galactic_ai_estimates.hpp"
+#include "ai_engine.hpp"
+#include "fleet_assembly.hpp"
 #include "host.hpp"
 #include "mode_time.hpp"
 
@@ -168,9 +170,9 @@ core::Result<void> register_freestore_object_methods(auth::ScriptScheduler& scri
             std::string(name) + ": campaign freestore requires qualified current representation (#2735)"));
         if (args.empty() || !detail::as_handle(args[0], handle_game_object))
             return Out::failure(error(auth::codes::invalid_request, std::string(name) + " requires a game object"));
+        if (null_answer && is_removed(*pool, args[0])) return Out::success({pool, nullptr});
         const auto* row = object_of(*pool, args[0]);
         if (!row) row = assigned_object_of(*pool, args[0]);
-        if (!row && null_answer && is_removed(*pool, args[0])) return Out::success({pool, nullptr});
         if (!row) return Out::failure(error(auth::codes::missing_api,
             std::string(name) + ": actor facts are not published for this object"));
         return Out::success({pool, row});
@@ -185,8 +187,9 @@ core::Result<void> register_freestore_object_methods(auth::ScriptScheduler& scri
     if (!result) return result;
     result = scripts.register_method(handle_game_object, "Get_Planet_Location", [actor_row](auth::BindingContext&, const auth::ValueList& args) {
         // WGA-437: the first planet at or above the object; nothing when it has no containing planet.
-        const auto found = actor_row("Get_Planet_Location", args);
+        const auto found = actor_row("Get_Planet_Location", args, true);
         if (!found) return core::Result<auth::ValueList>::failure(found.error());
+        if (!found.value().second) return detail::none();
         const auto planet = found.value().second->planet;
         return planet ? detail::one(detail::handle(handle_game_object, planet)) : detail::none();
     });
@@ -270,18 +273,54 @@ core::Result<void> register_spawn_unit_binding(auth::ScriptScheduler& scripts) {
         return detail::one(auth::Value{std::vector<auth::Value>{made.value().front()}});
     });
 }
+void index_freestore_types(FreestoreInput& input, const ai::GalacticSelectionContent& content) {
+    input.types_by_name.clear();
+    for (const auto& [id, type] : content.types) {
+        input.types_by_name.emplace(type.name, id);
+        if (!type.original) continue;
+        // A hero may have only the team's campaign identity. Match each hero by
+        // its own name, without treating ordinary escorts as aliases of the team.
+        for (const auto* members : {&type.original->company_units, &type.original->squadron_units}) {
+            for (const auto& member : *members) {
+                const auto name = detail::upper(member);
+                if (content.hero_names.contains(name)) input.types_by_name.emplace(name, id);
+            }
+        }
+    }
+}
+core::Result<void> register_assemble_fleet_binding(auth::ScriptScheduler& scripts) {
+    return scripts.register_binding("Assemble_Fleet", [](auth::BindingContext& context, const auth::ValueList& args) -> core::Result<auth::ValueList> {
+        if (auto wrong = fleet_assembly_argument_error(args)) return detail::script_error_exit(context, std::move(*wrong));
+        auto assembled = context.apply_immediate("galactic.assemble_fleet", args);
+        if (!assembled || assembled.value().empty()) return assembled;
+        // The fleets merged away: a TaskForce that kept one of them goes on with the fleet its units are in now.
+        if (const auto* merged = std::get_if<std::vector<auth::Value>>(&assembled.value().back().data); merged && !merged->empty())
+            context.issue_command(std::string(ai::verb_ai), {auth::Value::text("galactic_assembled"), assembled.value().front(), assembled.value().back()});
+        return detail::one(assembled.value().front());
+    });
+}
 core::Result<void> register_freestore_bindings(auth::ScriptScheduler& scripts, std::shared_ptr<const FreestoreInput> input, bool unqualified_fixture) {
     if (!input) return core::Result<void>::failure(error(auth::codes::invalid_request, "freestore input absent"));
     const auto bind = [&](std::string_view name, auth::Binding function) { return scripts.register_method(handle_galactic_freestore, name, std::move(function)); };
     auto result = scripts.register_binding("Find_First_Object", [input](auth::BindingContext&, const auth::ValueList& args) {
         if (args.size() != 1 || !detail::as_text(args[0])) return detail::fail("Find_First_Object expects an original type name");
         if (!input->pool) return detail::fail("freestore presence unavailable");
-        const auto found = input->types_by_name.find(detail::upper(*detail::as_text(args[0])));
-        if (found == input->types_by_name.end()) return detail::none();
-        // RGC-113: the newest object answers; the pool is in ascending identity.
-        for (auto row = input->pool->objects.rbegin(); row != input->pool->objects.rend(); ++row) if (row->type == found->second)
-            return detail::one(detail::handle(handle_game_object, row->id));
-        return detail::none();
+        const auto [first, last] = input->types_by_name.equal_range(detail::upper(*detail::as_text(args[0])));
+        if (first == last) return detail::none();
+        // RGC-113: choose the newest live identity across both ascending publications.
+        // Assignment changes availability to plans, not visibility to object queries.
+        sim::EntityId newest{};
+        const auto search = [&](const auto& rows) {
+            for (auto row = rows.rbegin(); row != rows.rend() && row->id > newest; ++row) {
+                if (!std::any_of(first, last, [&](const auto& type) { return type.second == row->type; })) continue;
+                if (std::binary_search(input->pool->removed.begin(), input->pool->removed.end(), row->id)) continue;
+                newest = row->id;
+                break;
+            }
+        };
+        search(input->pool->objects);
+        search(input->pool->assigned);
+        return newest ? detail::one(detail::handle(handle_game_object, newest)) : detail::none();
     });
     if (!result) return result;
     result = bind("Get_Object_Count", [input, unqualified_fixture](auth::BindingContext& context, const auth::ValueList& args) {
@@ -327,6 +366,7 @@ core::Result<void> register_freestore_bindings(auth::ScriptScheduler& scripts, s
     if (auto registered = register_planet_usability_method(scripts); !registered) return registered;
     if (auto registered = register_planet_corruption_method(scripts); !registered) return registered;
     if (auto registered = register_spawn_unit_binding(scripts); !registered) return registered;
+    if (auto registered = register_assemble_fleet_binding(scripts); !registered) return registered;
     return bind("Move_Object", [](auth::BindingContext& context, const auth::ValueList& args) {
         // WGA-309/313: preflight reads the completed native owner/private pool.
         // Stock callbacks have no post-call moved-state reader; native writes

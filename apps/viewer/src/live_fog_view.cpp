@@ -264,7 +264,7 @@ void LiveFogView::frame(const LiveSessionView& live, const std::optional<camera:
             for (const auto& instance : battle.latest->instances()) {
                 const auto* profile = live.economy().prevention_of(instance.type_id);
                 if (profile && profile->radius.raw() > 0
-                    && !sim::tactical::players_allied(battle.latest->players(), instance.owner, live.local_player())) {
+                    && !battle.latest->relations().allied(instance.owner, live.local_player())) {
                     circles.push_back({{instance.fixed_transform.rows[0][3], instance.fixed_transform.rows[1][3],
                         instance.fixed_transform.rows[2][3]}, profile->radius});
                 }

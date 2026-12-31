@@ -187,6 +187,17 @@ func _process(delta):
             note("space and enter"); stage = 12; return false
     elif stage == 11:
         stage = 12
+    if "keyboard" in @@STRESS@@ and stage == 12 and not facts.has("keyboard_sent"):
+        # #8023: the keys a player would try on a prompt. The drawn buttons take no keyboard focus and have no shortcut.
+        for code in [KEY_TAB, KEY_TAB, KEY_LEFT, KEY_RIGHT, KEY_UP, KEY_DOWN, KEY_ENTER, KEY_KP_ENTER, KEY_SPACE,
+                KEY_B, KEY_A, KEY_TAB, KEY_ENTER]:
+            key(code, true); key(code, false)
+        var focus = root.gui_get_focus_owner()
+        facts["keyboard_sent"] = true
+        facts["keyboard_focus_owner"] = "" if focus == null else str(focus.name)
+        facts["focus_modes"] = [control(battle, "choice_button_left").focus_mode, control(battle, "choice_button_right").focus_mode]
+        note("keyboard keys")
+        return false
     if stage == 12:
         # An activation disables every button at once (BattleDialog::activate): a button that is no longer enabled here
         # means an earlier input (the right-button release) already answered the prompt, so the left click below
@@ -354,6 +365,20 @@ class PendingPromptInputRuntime(unittest.TestCase):
 
     def test_escape_pause_and_auto_resolve_hold_visibility(self):
         self.check("choice_button_right", ["escape"])
+
+    def test_escape_pause_and_begin(self):
+        # #8023: the player's own pause (the game menu, opened and closed) leaves Begin live too.
+        self.check("choice_button_left", ["escape"])
+
+    def test_keyboard_keys_do_not_press_the_buttons(self):
+        # #8023: there is no keyboard path to either button, with the clock held by the prompt and after the player's pause.
+        for button, stress in [(button, stress) for button in ("choice_button_left", "choice_button_right")
+                for stress in (["keyboard"], ["escape", "keyboard"])]:
+            with self.subTest(button=button, stress=stress):
+                _, found = self.answer(button, stress)
+                self.assertFalse(found["early_activation"], "a key answered the prompt: %s" % found)
+                self.assertEqual(found["focus_modes"], [0, 0], "the buttons take keyboard focus now: test them by key")
+                self.assertNotIn(found["keyboard_focus_owner"], ("choice_button_left", "choice_button_right"))
 
 
 @unittest.skipUnless(support.RUNTIME and support.GAME_ROOT and os.environ.get("EAWR_REMAKE_MOD_ROOT"),

@@ -12,10 +12,8 @@
 #include <godot_cpp/variant/vector2.hpp>
 #include <godot_cpp/variant/vector3.hpp>
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 
 namespace eawr::presentation::godot_backend {
 namespace {
@@ -54,16 +52,9 @@ std::optional<float> set_ground_sheet(RenderingServer& rendering, const RID mesh
     positions.resize(static_cast<int64_t>(sheet.positions.size()));
     uvs.resize(static_cast<int64_t>(sheet.uvs.size()));
     indices.resize(static_cast<int64_t>(sheet.indices.size()));
-    float lowest = std::numeric_limits<float>::max();
-    float highest = std::numeric_limits<float>::lowest();
-    const auto under = [](const float t) { return t >= 0.0F && t <= 1.0F; };
     for (std::size_t n = 0; n < sheet.positions.size(); ++n) {
         const auto& at = sheet.positions[n];
         const auto& uv = sheet.uvs[n];
-        if (under(uv[0]) && under(uv[1])) {
-            lowest = std::min(lowest, at[1]);
-            highest = std::max(highest, at[1]);
-        }
         positions.set(static_cast<int64_t>(n), godot::Vector3(at[0], at[1], at[2]));
         uvs.set(static_cast<int64_t>(n), godot::Vector2(uv[0], uv[1]));
     }
@@ -75,7 +66,7 @@ std::optional<float> set_ground_sheet(RenderingServer& rendering, const RID mesh
     arrays[godot::Mesh::ARRAY_TEX_UV] = uvs;
     arrays[godot::Mesh::ARRAY_INDEX] = indices;
     rendering.mesh_add_surface_from_arrays(mesh, RenderingServer::PRIMITIVE_TRIANGLES, arrays);
-    return highest < lowest ? 0.0F : highest - lowest;
+    return ui::ground_sheet_span(sheet);
 }
 
 bool GroundRing::place(RenderingServer& rendering, const RID instance, const RID ring_material,

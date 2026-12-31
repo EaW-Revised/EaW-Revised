@@ -17,6 +17,8 @@
   these are raw canvas items beside the HUD's child nodes. The engine sorts siblings by draw index only, and above 16 siblings it
   does not keep the order of equal indices, so each item has its own negative index. Without one, five more child nodes turned the
   whole order round: the help button, the options button and the planet name went behind the faceplate and the droid in front of it.
+  The galactic build tray's back and frame, the art that rides on it and its queue strip's art are such items too, as many as the
+  mod's bar has meshes there, and have their indices the same way (`layer_draw_index`) (legacy EAWR-12970).
 - **HCB-78 (legacy EAWR-9082):** A command-bar text component without a `Font_Name` draws in the
   command bar's default font: `Command_Bar_Default_Font_Name` at
   `Command_Bar_Default_Font_Size` from `GameConstants.xml` (stock EmpireAtWar-Medium 7).
@@ -62,6 +64,12 @@
   may author a disc with buttons around its rim; the disc's bounding square covered most of each of them, and the
   radar took their clicks. Where a mesh of the radar and one of a button do overlap, the button built first stays below
   the radar as before; the original's order there is not read.
+- **HCB-66a.** When a decorative galactic shell mesh needs a placeholder, the viewer's
+  load note identifies the model that supplied its `BaseTexture` and the model's layer.
+  It distinguishes missing art from a selected texture that failed to load. A shared
+  texture reports its first requester. Unknown model sources keep the general lookup. The `galactic_planet_hud_contracts`
+  fixture also checks a filename shared with an unrelated XML control. These diagnostics
+  are project policy. Retail handling of missing art is unverified.
 - **HCB-67:** The galactic command bar also builds mod-authored filter buttons: a
   `Button` component in a `Filter_*` group other than `Filter_Tab_*`. The control is placed
   from its shell anchor and takes its textures, tooltip, `Toggle`, `Disabled` and `Hidden`
@@ -76,6 +84,11 @@
   notes are still published once at build time for a missing anchor or an unresolved texture. A filter's
   pressed state is not reset on planet change, as for the stock `b_filters` toggles.
   Evidence: mod command-bar XML, synthetic contract in `galactic_planet_hud_contracts`.
+- **HCB-67a.** Command and filter build warnings use the effective component's source
+  layer, file and line.
+  The synthetic `galactic_planet_hud_contracts` case checks a mod filter, a stock command
+  and an unspecified source. Layer attribution is a viewer diagnostic policy. Retail
+  warning behavior is unverified.
 - **HCB-68 (legacy EAWR-5857):** Story clicks and forced clicks, generic over any authored control (WST-37/75). A click on
   any command-bar control, stock or authored, is sent as a `GuiClick` when a `STORY_CLICK_GUI` event of the loaded plots
   names the component (any sub-plot, owner or state; a campaign whose plots name no control sends no click command). A
@@ -84,8 +97,9 @@
   `FORCE_CLICK_GUI` reward (parameter 1 the component name, case-insensitive) reaches the plot owner's seat as a
   presentation request; the HUD runs the named control's ordinary press path, so its own action and press state
   happen, but **a forced press does not raise a story click** (see the limit below). An absent, hidden or disabled
-  control has no effect (a project choice; WST-75 says only absent or invalid) and each such drop is warned about once
-  per control and reason. The active production tab that authors no selected art is not drawn but keeps its hit area,
+  control has no effect. A hidden parent also blocks a tab press without clearing the group (SGC-18).
+  The viewer warns once per control and reason.
+  The active production tab that authors no selected art is not drawn but keeps its hit area,
   so it can still be pressed by a human or a forced press. Press state of the authored controls: a `Toggle` control
   flips on a press; a `Tab` control selects and clears the other `Tab` controls of any group it shares; a control that
   is both clears again when pressed while selected. A press of the space or planet tab does **not** clear them by
@@ -293,8 +307,9 @@
   the galaxy without them, and a pause the player already had stays shown behind the window and after it (debug build, the pause
   button's two actions and every caller of the counter; a tester's clip of the original shows the banner behind the log over a
   player's pause). Ours: a view beside the pause state keeps what was shown before the window opened until the window's own level is
-  gone, in a solo game; in a match a menu that pauses it shows the banner to every seat. A plot's `PAUSE_GALACTIC` (WST-49) still
-  shows both in ours, because our play button ends such a pause; the original shows neither. Evidence: `test_viewer_galactic_pause_banner_runtime.py` (button lit, banner text and place,
+  gone, in a solo game; in a match a menu that pauses it shows the banner to every seat. A plot's `PAUSE_GALACTIC` (WST-49)
+  shows neither, as in the original, unless the player's own pause lies on top of it. Our pause button still ends such a pause, and after
+  loading a game saved in it both are lit (DEV-69). Evidence: `test_viewer_galactic_pause_banner_runtime.py` (button lit, banner text and place,
   Resume Game and the button both play again; Resume Game refused where the button is).
 
 - **HCB-74 (legacy EAWR-6291):** The galaxy map's camera button `b_camera_g` and the Space key start the galactic cinematic tour
@@ -509,7 +524,7 @@ rules reject with reason 20. No beacon-specific event kind is required.
 | HCB-45 | `generic_collision` | implemented: nonvisual hit fallback | Existing shared shell alpha/component hit mask consumes anonymous HUD-art hits (UI-I2); this empty Icon template is an input sentinel, not collision feedback art | X, D1, HCB-63 |
 | HCB-45 | `generic_flytext` | partial | Shared XML readout presenter, logical-age view and gallery probe; real bounty awards await their accounting/caller feature | X, D1, HCB-64 |
 | HCB-45 | `bribed_icon`, `surface_mod_icon`, `remote_bomb_icon` | not-in-space-skirmish | Bracket predicates are shared, but stock activation comes from land bribe, terrain surface effects and saboteur bombs | X, D1, HCB-63 |
-| HCB-46 | `pb_switch`, `pb_switch_recharge` | not-in-space-skirmish | Bombardment requires land mode | X, D1, HCB-63 |
+| HCB-46 | `pb_switch`, `pb_switch_recharge` | not-in-space-skirmish | Bombardment requires land mode (HCB-46a/b) | X, D1, HCB-63 |
 | HCB-46 | `sl_switch`, `sl_switch_recharge` | implemented: GC space | Independent local SUPER_LASER holder lookup without selection; tactical production hides the controls in skirmish | X, D1, HCB-63; (legacy EAWR-7230) |
 | HCB-47 | `deathstar_switch`, `DS_Countdown_Timer` | partial | `superweapon_switch.hpp` (engine-free presenter from the snapshot's TSW-13 rows), `hud_shell.cpp`, `tactical_hud_build.cpp`, `battle_input_special.cpp`, `command_sink.cpp` (verb `tactical_superweapon`), `battle_audio_prepare.cpp`. The switch keeps its authored shell slot and shows while any super weapon object exists, whoever owns it; it is enabled only for the owner of a ready object (first alternate icon), shows the base icon otherwise, and a press sends the TSW-07 power-up request, plays the object's own press event on accept and the generic negative-feedback event on a refusal (the gate and phase are the simulation's own admission, TSW-07). An accepted press plays the five alternates once at Anim_FPS and the lever stays down (never reset). The readout (the dial art and font of `DS_Countdown_Timer`, text `' %03d.%03d'` seconds and thousandths, green approaching, red ready, hidden once fired) is placed by the shell's bone of the component's name (a bone without a mesh, like the hero health bars): the dial art keeps its texel size (220 x 97 in the atlas) around the bone, scaled by the shell placement, and the left-justified text starts at the bone plus `Text_Offset` (-46, 0) in the component's point size on the HUD reference height, with the shared command text-button bold request, full hinting and integer advances (GHUD-S66), and a one-device-pixel black outline (four stroke units in the pinned font renderer); a shell without the bone puts the dial at the top centre of the viewport (unverified). Unverified and marked: which tooltip key shows when (too far while not ready, the ready text while ready and once fired, since the played run showed the same text before and after the click, TSW-C3), the approach tint (retained light green until an approach capture exists; ready uses opaque red sampled from TSW-C2), the command bar's own conditions (space mode, the evil-faction name, no hide counter: none is wired, so the switch shows for any faction and mode), whether the second field is thousandths, whether the switch resets after the sequence, the shell anchor's 8-unit lift. The TSW-C2 ready reference puts the outer digits over the balance wedges, so the authored position and size are retained rather than shifting the dial. The ready and not-ready lever textures differ by the lamp; both keep the handle up, and only the click animation pulls it down. Deviations from the walked code, on owner feedback from a played run: a pull of the lever on an owned switch that is not ready (still approaching) answers with the generic negative-feedback event and sends nothing, where retail takes no click at all; once the sequence has run the lever is down and a pull stays silent; the pointer's rect is the whole lever panel (the shell's mesh slot and the drawn art, plus a 6-unit rim) rather than the mesh slot alone. Deviation: retail latches the fired flag on any click, even a refused one; here the lever goes down on the first snapshot that shows the sequence running (a click only queues a request), so a request the simulation refuses leaves the switch usable. Not wired: the `destroy planet` key command | X; debug build TSW-W7/W8, played runs TSW-C2/C3 (space-tactical-superweapon-walks.md), TSW-13; tooltip mapping and the attacker-case look not captured |
 | HCB-48 | `lt_weather_icon`, `tooltip_icon_land` | not-in-space-skirmish | Land weather/land tooltip art; no space consumer | X |
@@ -705,7 +720,7 @@ these code gates.
 | `bribed_icon` | land-only | Admitted bracket's tactical-bribed predicate selects the authored bribe icon. The only stock ability holders are land Tyber Zann and his prologue variant; his space ship has no tactical bribe. D1; effective ability-holder XML. |
 | `surface_mod_icon` | land-only | Uses the combatant's nonempty terrain modifier icon, falling back to the first team member that has one. Replaces the template's placeholder art with `Surface_Settings/Status_Icon_Name`; stock terrain surface events/holders are land-only and space units author no `SurfaceFX_Name`. D1; effective surface and unit XML. |
 | `remote_bomb_icon` | land-only | Shows on an admitted bracket with a remote bomb attached. The stock placement holders are Underworld Saboteur and its team/demo variants, all land content; no stock space placement holder. D1; effective ability-holder XML. |
-| `pb_switch` + `pb_switch_recharge` | land-only | Visible only with valid local-player planetary bombardment in land mode. Ready uses alternate switch art and enables it; waiting uses ordinary art, disables it and displays progress to next bombardment. D1, X. |
+| `pb_switch` + `pb_switch_recharge` | land-only | Visible only with valid local-player planetary bombardment in land mode. Ready uses alternate switch art and enables it; waiting uses ordinary art and disables it. The skirmish bar tracks the enable term (HCB-46a). D1, X. |
 | `sl_switch` + `sl_switch_recharge` | GC-only (space tactical) | Requires space mode **and no tactical production**, then a local SUPER_LASER holder (Eclipse or Death Star II). Ready uses alternate art/enables the switch; active/recharging disables it, and active forces recharge progress to zero. Death Star presence relocates this action to the first selected-card slot with the ability icon/dial. Hidden in stock space skirmish. Implemented by `superlaser_switch.hpp`, the shell adapter and the existing targeted ability request path (legacy EAWR-7230). D1; effective superweapon unit XML. |
 
 - **HCB-64:** `generic_flytext` is local tactical bounty feedback. A positive
@@ -850,10 +865,22 @@ card slot shifted 5 units left, the SUPER_LASER icon and the card's recharge dia
 A click arms a targeted activation for that holder through the same world-targeting,
 command scheduler and simulation validation as a selected ability. Selection stays intact.
 The planet-destruction lever and its irreversible sequence are a separate control (HCB-47).
-`pb_switch` remains land-only; no bombardment handler is added here. The super-laser
+The super-laser
 component's animation metadata is retained in the catalog but does not drive a click
 animation: the audited update chooses ready/base art directly. Synthetic presenter and
 shell contracts cover this path; no retail visual capture was available for this change.
+
+## Land support (legacy EAWR-13924)
+
+| ID | Observed behaviour | Evidence and implementation |
+| --- | --- | --- |
+| HCB-46a | Land uses the fourth alternate in the special weapon slot for bombing runs, initially disabled. Zero readiness draws the full dial. The separate orbital switch and meter appear only for a valid local bombardment with superweapons allowed. Their eight-unit depth translation preserves the shell's screen positions and hit box. In skirmish each meter follows its own held enable term. Each button enables when its last service reports availability and no strike of that kind is active. The orbital switch changes from ordinary art to its first alternate when ready. Neither click charges credits. The support purchase, recharge and consumption govern reuse. | Debug build, stock and mod land captures, shell and faction data, LC-58–68. The snapshot publishes both kinds by player when superweapons are allowed. |
+| HCB-46b | A ready action targets terrain independently of selection. Both use the bombing cursor and a green or red faction decal. Its side is the bombing size or twice the orbital size. Fog or the strict interior of any raised shield blocks the point (LBS-06). For bombing runs only, a live object owned by another player, including an ally, blocks points on or inside its positive 3D prevention radius (LC-63). A blocked click gives negative feedback and leaves the action armed. Right click cancels. An allowed click sends the player and 3D point and exits targeting. Losing availability also cancels. | Debug build and stock inside/outside captures. Targeting and command admission share the bombing prevention check. |
+
+The viewer accepts `--eawr-live-order <tick>:bombardment:<player>@x,y,z` and
+`--eawr-live-order <tick>:bombing_run:<player>@x,y,z`. Scheduled orders go directly
+to simulation admission, including refused points. The land viewer case uses the
+same raised shield for a scheduled refusal and a local HUD refusal.
 
 ## Interface toggle (TOGGLE_INTERFACE, key-map index 88)
 

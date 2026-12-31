@@ -15,6 +15,8 @@
 #include "../support/env.hpp"
 
 #include <algorithm>
+#include <bit>
+#include <cstdint>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -22,6 +24,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -254,6 +257,40 @@ int installed() {
     const auto setup = skirmish::land_ai_setup(land, inputs, tables);
     expect(has(setup, candidate.pad_type_id) && has(setup, candidate.structure_type_id) && has(setup, candidate.constructed_type_id),
         "the land AI type registry holds the pad, its structure and the constructed type");
+    // WLAI-04/05 on stock data: the map's hint zones and the Has_Land_Evaluator types (the pad among them) reach the AI.
+    {
+        const auto& authored = inputs.map.ai_zones;
+        const auto* zones = setup.land_zones.get();
+        expect(zones != nullptr && zones->zones.size() == authored.size(), "WLAI-05: the land AI holds every hint zone of the map");
+        std::size_t named = 0, located = 0, covered = 0, exact = 0;
+        if (zones != nullptr) {
+            for (std::size_t index = 0; index < zones->zones.size(); ++index) {
+                const auto& zone = zones->zones[index];
+                named += zone.name == authored[index].name && !zone.name.empty() ? 1U : 0U;
+                using Centre = std::remove_cvref_t<decltype(zone.x)>;
+                const auto widened = [](const float value) { return Centre::from_repr(std::bit_cast<std::uint64_t>(static_cast<double>(value))); };
+                if (authored[index].position)
+                    exact += zone.x == widened(authored[index].position->x) && zone.y == widened(authored[index].position->y) ? 1U : 0U;
+                if (!zone.cells.empty()) {
+                    const std::uint32_t cell = zone.cells.front();
+                    const auto x = sim::math::Fixed::from_raw(zones->spacing.raw() * static_cast<std::int64_t>(cell & 0xffffU));
+                    const auto y = sim::math::Fixed::from_raw(zones->spacing.raw() * static_cast<std::int64_t>(cell >> 16));
+                    const auto found = zones->zone_at(x, y);
+                    covered += found && *found <= index ? 1U : 0U;
+                }
+                located += authored[index].position ? 1U : 0U;
+            }
+        }
+        std::cout << "hint zones " << authored.size() << ", land-evaluator types " << setup.land_evaluator_types.size() << '\n';
+        expect(zones != nullptr && named == zones->zones.size() && located == zones->zones.size(),
+            "WLAI-05: every stock zone keeps its authored name and centre, in map order");
+        expect(zones != nullptr && exact == zones->zones.size(),
+            "WLAI-05: every stock zone centre is its authored binary32 x and y, widened exactly");
+        expect(zones != nullptr && covered == zones->zones.size(),
+            "WLAI-05: each stock zone's first cell is found in it or in an earlier zone that shares the cell");
+        expect(std::binary_search(setup.land_evaluator_types.begin(), setup.land_evaluator_types.end(), candidate.pad_type_id),
+            "WLAI-04: the stock pad (Has_Land_Evaluator) is a land goal-target type");
+    }
     const auto again = skirmish::land_ai_setup(land, inputs, tables);
     expect(setup.content.types.size() == again.content.types.size() && std::equal(setup.content.types.begin(), setup.content.types.end(),
             again.content.types.begin(), [](const auto& a, const auto& b) { return a.type_id == b.type_id; }),

@@ -251,6 +251,16 @@ void payloads() {
     const galactic::CommandPayload leave = galactic::SeatLeave{};
     const galactic::CommandPayload rejoin = galactic::SeatRejoin{};
     const galactic::CommandPayload role = galactic::JoinBattleSide{99, galactic::BattleJoinSide::second};
+    galactic::SetAutoResolve change;
+    change.selection.difficulty_modifiers = false;
+    const galactic::CommandPayload rule = change;
+    auto payload = galactic::encode_payload(rule);
+    expect(galactic::opcode_of(rule) == 23 && galactic::layer_of(rule) == CommandLayer::session
+        && galactic::decode_payload(CommandLayer::session, 23, payload) == rule, "solo solver change round trips");
+    payload.back() = 2;
+    expect(!galactic::decode_payload(CommandLayer::session, 23, payload), "invalid difficulty flag refused");
+    payload.pop_back();
+    expect(!galactic::decode_payload(CommandLayer::session, 23, payload), "missing difficulty flag refused");
     const galactic::CommandPayload retreat = galactic::PendingBattleRetreat{99};
     expect(galactic::layer_of(retreat) == CommandLayer::session
             && galactic::opcode_of(retreat) == galactic::session_opcodes::pending_battle_retreat
@@ -345,7 +355,10 @@ void refusals() {
     expect(parse_fails(patched(8, galactic::galactic_replay_format_version + 1), codes::replay_version),
         "unknown format version: EAWR-SIM-0511");
     expect(parse_fails(patched(12, 9), codes::replay_version), "another rules version: EAWR-SIM-0511");
-    expect(parse_fails(patched(10, 64), codes::replay_malformed), "unknown header flags: EAWR-SIM-0510");
+    // Bits 0 to 7 of the 16 header flags have a meaning; every other one is refused. A new flag moves this bound.
+    for (unsigned bit = 8; bit < 16; ++bit)
+        expect(parse_fails(patched(10 + bit / 8, static_cast<std::uint8_t>(1U << (bit % 8))), codes::replay_malformed),
+            "unknown header flag bit " + std::to_string(bit) + ": EAWR-SIM-0510");
     expect(parse_fails(patched(10, 8), codes::replay_malformed), "networked bit without explicit transport is refused");
     for (const bool networked : {false, true}) {
         auto choice = replay; choice.setup.networked_transport = networked;
@@ -379,6 +392,90 @@ void refusals() {
         expect(parsed.setup.untagged_story_events && !galactic::parse_replay(good).value().setup.untagged_story_events,
             "the story-event rule survives the replay codec; an absent flag is off");
         expect(galactic::write_replay(parsed).value() == flagged, "a replay with the story-event rule is byte canonical");
+    }
+    {   // Fleet parking in space battles: header flag bit 6 (64), absent is off.
+        auto with = replay; with.setup.space_fleet_grouping = true;
+        const auto flagged = galactic::write_replay(with).value();
+        expect(flagged.size() == good.size() && flagged[10] == (good[10] | 64), "the fleet grouping rule is one header flag bit");
+        const auto parsed = galactic::parse_replay(flagged).value();
+        expect(parsed.setup.space_fleet_grouping && !galactic::parse_replay(good).value().setup.space_fleet_grouping,
+            "the fleet grouping rule survives the replay codec; an absent flag is off");
+        expect(galactic::write_replay(parsed).value() == flagged, "a replay with the fleet grouping rule is byte canonical");
+    }
+    {   // #13296: who wrote the journal's entries, tag 19. Without a mark the tag is absent.
+        using Runs = std::vector<galactic::NativeAuthorRun>;
+        using Writer = galactic::NativeWriter;
+        auto plain = replay;
+        for (std::uint64_t i = 1; i <= 6; ++i)
+            plain.native_effects.push_back({i / 3, i, galactic::NativeEffectPhase::barrier, galactic::NativeEffectKind::cash, {7}});
+        auto marked = plain;
+        marked.native_authors = {{1, 2, {Writer::ai, 0}}, {3, 1, {Writer::script, 1}}, {5, 1, {Writer::script, 1}}, {6, 1, {Writer::story, 0}}};
+        const auto without = galactic::write_replay(plain).value(), with = galactic::write_replay(marked).value();
+        const Bytes head{19, 0, 56, 0, 0, 0, 4, 0, 0, 0}; // the tag, 4 + 4 runs of 13 bytes, the count
+        const auto at = static_cast<std::size_t>(std::search(with.begin(), with.end(), head.begin(), head.end()) - with.begin());
+        expect(at < with.size() && with.size() == without.size() + head.size() + 4 * 13, "the writers are one extension of 13 bytes for each run");
+        if (at < with.size()) {
+            auto rest = with;
+            rest.erase(rest.begin() + static_cast<std::ptrdiff_t>(at), rest.begin() + static_cast<std::ptrdiff_t>(at + head.size() + 4 * 13));
+            rest[96] = static_cast<std::uint8_t>(rest[96] - 1); // the extension count after the header
+            expect(rest == without, "without a mark the replay is the bytes it always was");
+            const auto changed = [&](const std::size_t offset, const std::uint8_t value) { auto bytes = with; bytes[at + offset] = value; return bytes; };
+            expect(parse_fails(changed(0, 20), codes::replay_malformed), "an unknown extension after the writers is refused");
+            for (const std::uint8_t count : {0, 3, 5}) expect(parse_fails(changed(6, count), codes::replay_malformed), "a wrong count of runs is refused");
+            expect(parse_fails(changed(18, 0), codes::replay_order) && parse_fails(changed(18, 5), codes::replay_order), "an unknown writer is refused");
+            expect(parse_fails(changed(19, 1), codes::replay_order), "a service of the AI is refused");
+            expect(parse_fails(changed(14, 0), codes::replay_order), "an empty run is refused");
+            expect(parse_fails(changed(14, 9), codes::replay_order), "a run past the last entry is refused");
+            auto empty = with;
+            empty.erase(empty.begin() + static_cast<std::ptrdiff_t>(at + head.size()), empty.begin() + static_cast<std::ptrdiff_t>(at + head.size() + 4 * 13));
+            empty[at + 2] = 4; empty[at + 6] = 0;
+            expect(parse_fails(empty, codes::replay_malformed), "an extension without a run is refused");
+            for (std::size_t size = at; size < at + head.size() + 4 * 13; ++size)
+                expect(!galactic::parse_replay(Bytes(with.begin(), with.begin() + static_cast<std::ptrdiff_t>(size))), "truncated writers are refused");
+        }
+        const auto parsed = galactic::parse_replay(with), older = galactic::parse_replay(without);
+        expect(parsed && parsed.value() == marked && galactic::write_replay(parsed.value()).value() == with, "the writers survive the replay codec");
+        expect(older && older.value() == plain && older.value().native_authors.empty(), "a recording without the extension names no writer");
+        for (const auto& runs : {Runs{{3, 1, {Writer::ai, 0}}, {1, 1, {Writer::story, 0}}}, Runs{{1, 3, {Writer::ai, 0}}, {3, 1, {Writer::story, 0}}},
+                 Runs{{0, 1, {Writer::ai, 0}}}, Runs{{7, 1, {Writer::ai, 0}}}, Runs{{6, 2, {Writer::ai, 0}}}, Runs{{1, 0, {Writer::ai, 0}}},
+                 Runs{{1, 1, {Writer::ai, 0}}, {2, 1, {Writer::ai, 0}}}, Runs{{1, 1, {}}}, Runs{{1, 1, {Writer::story, 2}}}}) {
+            auto wrong = plain; wrong.native_authors = runs;
+            const auto written = galactic::write_replay(wrong);
+            expect(!written && written.error().code == codes::replay_order, "runs out of order or range, empty, split or without a writer are not written");
+        }
+        auto alone = replay; alone.native_authors = {{1, 1, {Writer::ai, 0}}};
+        expect(!galactic::write_replay(alone), "writers need a journal");
+    }
+    {   // WAR-01 (#11872): header flag bit 7 (128), absent asks.
+        auto with = replay; with.setup.auto_resolve_always = true;
+        const auto flagged = galactic::write_replay(with).value();
+        expect(flagged.size() == good.size() && flagged[10] == (good[10] | 128), "the auto-resolve choice is one header flag bit");
+        const auto parsed = galactic::parse_replay(flagged).value();
+        expect(parsed.setup.auto_resolve_always && !galactic::parse_replay(good).value().setup.auto_resolve_always,
+            "the auto-resolve choice survives the replay codec; an absent flag asks");
+        expect(galactic::write_replay(parsed).value() == flagged, "a replay with the auto-resolve choice is byte canonical");
+    }
+    {   // #3148: header extension tag 20 names the auto-resolve rules; the default writes nothing and reads back without it.
+        expect(galactic::parse_replay(good).value().setup.auto_resolve_selection == galactic::AutoResolveSelection{},
+            "a replay without the extension reads as the original");
+        auto with = replay; with.setup.auto_resolve_selection.solver = galactic::AutoResolveSolverId::modern;
+        with.setup.auto_resolve_selection.difficulty_modifiers = false;
+        with.setup.auto_resolve_selection.fingerprint = 0x123456789abcdef0ULL;
+        const auto bytes = galactic::write_replay(with).value();
+        expect(bytes.size() > good.size(), "rules that are not the default are written");
+        const auto parsed = galactic::parse_replay(bytes).value();
+        expect(parsed.setup.auto_resolve_selection == with.setup.auto_resolve_selection && galactic::write_replay(parsed).value() == bytes,
+            "the rules survive the replay codec byte for byte");
+        expect(galactic::GalacticSession::create(with.setup).value().state_sha256()
+            != galactic::GalacticSession::create(replay.setup).value().state_sha256(), "they are part of the hashed state");
+        for (int field = 0; field < 3; ++field) {
+            auto refused = replay; auto& value = refused.setup.auto_resolve_selection;
+            if (field == 0) value.solver = static_cast<galactic::AutoResolveSolverId>(2);
+            if (field == 1) value.version = 2;
+            if (field == 2) value.fingerprint = 1;
+            expect(!galactic::write_replay(refused) && !galactic::GalacticSession::create(refused.setup),
+                "rules this build cannot run are refused");
+        }
     }
     // Header: magic 8, version 2, flags 2, rules 4, identities 64, seed 8, final tick 8 = 96.
     expect(parse_fails(patched(96, 0xff), codes::replay_malformed), "a hostile player count: EAWR-SIM-0510");

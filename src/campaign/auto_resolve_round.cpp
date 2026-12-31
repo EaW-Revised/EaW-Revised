@@ -1,4 +1,5 @@
 #include "eawr/campaign/auto_resolve_round.hpp"
+#include "eawr/campaign/auto_resolve_solver.hpp"
 
 #include <algorithm>
 #include <map>
@@ -231,25 +232,25 @@ AutoResolveRoundOutcome combat(const AutoResolveStrength& strength, const units:
         }
         if (!context.players[side].present || context.players[side].human) continue;
         for (const auto& combatant : lists[side]) {
-            if (combatant.transport && strength.gathered.layer == BattleLayer::space) continue;
+            if (combatant.transport_object && strength.gathered.layer == BattleLayer::space) continue;
             if (!services.learning_type) invalid("AI allocation requires the validated learning-type service");
             learning_types.emplace(combatant.id, checked(services.learning_type(combatant)));
         }
     }
     if (strength.gathered.layer == BattleLayer::space) {
-        const auto count = static_cast<std::int64_t>(std::count_if(lists[lose].begin(), lists[lose].end(), [](const auto& value) { return value.transport; }));
+        const auto count = static_cast<std::int64_t>(std::count_if(lists[lose].begin(), lists[lose].end(), [](const auto& value) { return value.transport_object; }));
         auto allowed = count == 1 || !context.players[lose].playable ? std::int64_t{0}
             : plus(mul(checked(Fixed::from_integer(count)), sub(one(), rules.transport_losses)), number("0.5")).floor_to_integer();
         auto& list = lists[lose];
         for (auto it = list.begin(); it != list.end() && allowed > 0;) {
-            if (!it->transport || !contains_hero.at(it->id)) { ++it; continue; }
+            if (!it->transport_object || !contains_hero.at(it->id)) { ++it; continue; }
             auto allocation = entry(*it, lose, strength);
             --allowed; ++survivors[lose]; allocation.escaped_transport = true; retreat(lose);
             result.allocations.push_back(std::move(allocation));
             it = list.erase(it); // WAR-38: only escaping hero transports leave the queue here.
         }
         for (auto& combatant : list) {
-            if (!combatant.transport) continue;
+            if (!combatant.transport_object) continue;
             if (allowed > 0) { --allowed; retreat(lose); }
             else {
                 if (!services.post_transport_death_contains_hero)
@@ -273,7 +274,9 @@ AutoResolveRoundOutcome combat(const AutoResolveStrength& strength, const units:
         std::optional<AutoResolveAllocation> deferred;
         auto& list = lists[side];
         while (!list.empty()) {
-            auto chosen = std::find_if(list.begin(), list.end(), [&](const auto& value) { return contains_hero.at(value.id) || value.planet; });
+            auto chosen = std::find_if(list.begin(), list.end(), [&](const auto& value) {
+                return value.planet || services.named_hero_objects.contains(value.id) || contains_hero.at(value.id);
+            });
             if (chosen == list.end()) {
                 if (!pick) invalid("allocation requires the synchronized pick service");
                 const auto index = checked(pick(list.size()));
@@ -290,7 +293,7 @@ AutoResolveRoundOutcome combat(const AutoResolveStrength& strength, const units:
                 ? nullptr : &type(types, combatant.type);
             auto allocation = entry(combatant, side, strength);
             bool dies = false;
-            if (combatant.transport && strength.gathered.layer == BattleLayer::space) { /* WAR-45: already settled. */ }
+            if (combatant.transport_object && strength.gathered.layer == BattleLayer::space) { /* WAR-45: already settled. */ }
             else if (!combatant.planet && side == lose && !context.players[side].playable) dies = true;
             else if (superweapons.at(combatant.id)) {
                 dies = side == lose && strength.sides[win].superweapon_killer;
@@ -322,7 +325,7 @@ AutoResolveRoundOutcome combat(const AutoResolveStrength& strength, const units:
             if (dies) kill(allocation, side, strength);
             // WAR-48: learning happens at the pick, before weakest protection.
             if (context.players[side].present && !context.players[side].human
-                && !(combatant.transport && strength.gathered.layer == BattleLayer::space))
+                && !(combatant.transport_object && strength.gathered.layer == BattleLayer::space))
                 result.learning.push_back({allocation.owner, allocation.id, learning_types.at(allocation.id),
                     !allocation.killed && !allocation.base_destroyed});
             if (dies && side == win && combatant.id == strength.sides[side].weakest) deferred = std::move(allocation);
@@ -476,5 +479,29 @@ core::Result<AutoResolveRoundStep> initiate_auto_resolve_round(
         result.value().progress = result.value().state.retreating_player
             ? AutoResolveRoundProgress::done_with_retreat : AutoResolveRoundProgress::done;
     return result;
+}
+
+namespace {
+// WAR-28..51: the original game's round, as the first entry of the solver seam (#3148).
+class OriginalAutoResolveSolver final : public AutoResolveSolver {
+public:
+    sim::galactic::AutoResolveSolverId id() const noexcept override { return sim::galactic::AutoResolveSolverId::original; }
+    std::uint32_t version() const noexcept override { return sim::galactic::auto_resolve_original_version; }
+    core::Result<AutoResolveSolverResult> solve(const AutoResolveSolverRequest& r) const override {
+        auto step = r.fresh
+            ? initiate_auto_resolve_round(r.now_seconds, r.strength, r.types, r.bits, r.rules, r.context, r.services, r.random, r.overrun_loser)
+            : step_auto_resolve_round_transaction(r.previous, r.now_seconds, false, r.strength, r.types, r.bits, r.rules, r.context,
+                r.services, r.random, r.overrun_loser);
+        if (!step) return core::Result<AutoResolveSolverResult>::failure(step.error());
+        return core::Result<AutoResolveSolverResult>::success({std::move(step).value(), {}});
+    }
+};
+} // namespace
+
+const AutoResolveSolver& modern_auto_resolve_solver() noexcept;
+const AutoResolveSolver* find_auto_resolve_solver(const sim::galactic::AutoResolveSolverId id) noexcept {
+    static const OriginalAutoResolveSolver original;
+    if (id == sim::galactic::AutoResolveSolverId::modern) return &modern_auto_resolve_solver();
+    return id == original.id() ? &original : nullptr;
 }
 } // namespace eawr::campaign

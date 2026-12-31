@@ -85,8 +85,10 @@ struct LandPlacementQuery {
     // team, whose search names no unit. Without one the first place of a ring lies on the side of `from` (ours, for searches
     // the original does not have).
     std::optional<math::Fixed> facing{};
-    // Turns. On every ring only the places up to this far counter-clockwise of `facing` count (WLPA-57).
+    // Past this counter-clockwise sweep a push uses a fixed distance on every ring (WLPA-57).
+    // With no outside radius the search ends each ring at the sweep.
     std::optional<math::Fixed> sweep{};
+    math::Fixed outside_radius{};
     // The first ring lies this far out instead of on the wanted point itself (WLAB-16).
     math::Fixed start_radius{};
     math::Vec2 desired{};

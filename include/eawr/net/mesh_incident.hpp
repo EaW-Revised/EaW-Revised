@@ -216,6 +216,7 @@ public:
     // The removals `replaced` still has to tell the removed seats about, when a new session takes over from it after another seat's
     // return. A seat that is active here is back and is told nothing. Call after set_active().
     void keep_removals(const MeshIncident& replaced);
+    void forget_removal(PeerIndex seat);
     // The host of a pair (host_decides_pair): the other seat's own match is over although its link may be open again. Whatever is
     // running or pending with it ends here, and the seat leaves by the session's ordinary departure. Also after an incident that ended
     // without a decision (a leave result): the host of a pair keeps its match.

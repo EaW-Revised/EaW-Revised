@@ -4,12 +4,14 @@
 #include "eawr/sim/tactical/abilities.hpp"
 #include "eawr/sim/tactical/combat.hpp"
 #include "eawr/sim/tactical/durability.hpp"
+#include "eawr/sim/tactical/frame_time.hpp"
 #include "eawr/sim/tactical/land_deployment.hpp"
 #include "eawr/sim/tactical/motion.hpp"
 #include "eawr/sim/tactical/space.hpp"
 #include "eawr/sim/tactical/snapshot.hpp"
 #include "eawr/sim/world.hpp"
 #include "collection.hpp"
+#include "rocket_internal.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -24,6 +26,13 @@ class LandTerrain;
 }
 
 namespace eawr::sim::tactical::detail {
+
+// Keep hundredths for the random draw. Convert the chosen interval back
+// to nearest Q24 seconds before applying TC-05.
+[[nodiscard]] constexpr std::uint32_t recharge_frames(const std::uint32_t hundredths) noexcept {
+    const auto seconds = math::Fixed::from_raw((hundredths * math::Fixed::scale + 50) / 100);
+    return static_cast<std::uint32_t>(truncated_frames(seconds));
+}
 
 [[nodiscard]] std::optional<math::Vec3> lead_history(math::Vec3 now, math::Vec3 previous,
     math::Vec3 older, math::Vec3 aim, math::Vec3 muzzle, math::Fixed speed);
@@ -101,6 +110,7 @@ struct CombatUnit {
         return weapon.fires_in_ability(mode_ability[0]) && weapon.fires_in_ability(mode_ability[1]);
     }
     bool rocket_attack{}; // WRA-02: copied active modal flag
+    const LandWeaponClock* weapon_clock{};
     std::optional<DeployPoseState> deploy_pose{}; // WDP-02: the SPOILER_LOCK clip its weapon bones follow
     std::optional<math::Fixed> ability_attack_range{}; // WRA-03
     [[nodiscard]] std::optional<math::Fixed> attack_distance() const noexcept {
@@ -212,7 +222,7 @@ struct CombatWorld {
     std::vector<std::pair<EntityId, std::vector<EntityId>>> teams;
     [[nodiscard]] const CombatUnit* find(EntityId id) const noexcept;
     [[nodiscard]] bool hostile(PlayerId owner, PlayerId target) const noexcept {
-        return players_hostile(relationships, owner, target);
+        return players_hostile(relationships, owner, target, table);
     }
     // FO-04: an attack target that is a squadron's
     // team container stands for its live craft nearest `from` (spatial, the first in team order on
@@ -322,7 +332,34 @@ struct FormationAttackContext {
 // Clear only its target fields, and only after all fallible reach arithmetic succeeds.
 [[nodiscard]] core::Result<void> finish_squadron_target(const CombatWorld& world, const CombatUnit& unit,
     CombatState& state, const FormationAttackContext& formation, EntityId formation_target, bool same_cell);
+// Scalar targeting fields of CombatState without copying CombatState::weapons.
+struct TargetScan {
+    EntityId attack_target{};
+    bool direct{};
+    std::uint32_t attack_hardpoint{no_hardpoint};
+    std::uint64_t next_scan_frame{};
+    EntityId handed_target{};
+    std::uint32_t handed_hardpoint{no_hardpoint};
+    bool formationless{};
+
+    [[nodiscard]] static TargetScan from(const CombatState& state) noexcept {
+        return {state.attack_target, state.direct, state.attack_hardpoint, state.next_scan_frame,
+            state.handed_target, state.handed_hardpoint, state.formationless};
+    }
+    void apply_to(CombatState& state) const noexcept {
+        state.attack_target = attack_target;
+        state.direct = direct;
+        state.attack_hardpoint = attack_hardpoint;
+        state.next_scan_frame = next_scan_frame;
+        state.handed_target = handed_target;
+        state.handed_hardpoint = handed_hardpoint;
+        state.formationless = formationless;
+    }
+};
+
 [[nodiscard]] CombatState target_combat(const CombatWorld& world, const CombatUnit& unit, math::Fixed divert,
+    EntityId formation_target, math::Vec3 diversion_anchor, const FormationAttackContext* formation = nullptr);
+[[nodiscard]] TargetScan target_combat_scan(const CombatWorld& world, const CombatUnit& unit, math::Fixed divert,
     EntityId formation_target, math::Vec3 diversion_anchor, const FormationAttackContext* formation = nullptr);
 // WTA-29: notification already normalizes the attacker and admits UNIT_AI. No scan, draw,
 // turn, shot or movement destination; formed teams supply WMV-17's diversion context.
@@ -375,6 +412,7 @@ struct ObjectTurretPose {
 [[nodiscard]] math::Fixed target_soft_radius(const MotionTable* motion, const CombatUnit& target) noexcept;
 // A-07 / AT-10: the single-axis hard extents (X along bow/stern, Y across) the targeting range tests read.
 [[nodiscard]] std::pair<math::Fixed, math::Fixed> targeting_extents(const TargetFootprint& footprint, bool deployed) noexcept;
+[[nodiscard]] std::pair<math::Fixed, math::Fixed> hard_half_sizes(const MotionTable* motion, const CombatUnit& target) noexcept;
 // WWP-21: the soft radius of a unit of `type_id` outside a formation, from the same tables the
 // combat world reads (squadron craft and team containers included).
 [[nodiscard]] math::Fixed type_soft_radius(const CombatTable& table, const MotionTable* motion, TypeId type_id) noexcept;
@@ -397,23 +435,50 @@ struct TargetMinimumReach {
 [[nodiscard]] core::Result<TargetMinimumReach> target_minimum_reach(const MotionTable* motion, const CombatUnit& target,
     math::Vec3 from, math::Fixed minimum);
 [[nodiscard]] bool has_aim_hardpoint(const CombatUnit& target) noexcept;
+// WLAB-19/71, WDP-09. A read-only view over the selected shot and its barrel.
+// Targeting distance and cone extents belong to the gun. Grenade reach and
+// pitch come from the selected flight and speed. Only firing advances the cycle.
+struct ActiveWeapon {
+    const WeaponProfile* weapon{};
+    const ShotProfile* shot{};
+    std::uint32_t outcome{};
+    bool ion{};
+    bool available{};
+    const WeaponBonePose* bones{};
+    std::span<const math::Vec3> muzzles{};
+    std::size_t ordinal{}, marker{};
+    math::Fixed range{}, scatter_range{};
+
+    [[nodiscard]] bool is_grenade() const noexcept {
+        return shot && shot->flight && shot->flight->kind == FlightKind::grenade;
+    }
+    [[nodiscard]] std::optional<GrenadeLob> lob(const math::Vec3& from, const math::Vec3& to) const {
+        return is_grenade() ? grenade_lob(*shot->flight, shot->speed, from, to) : std::nullopt;
+    }
+    [[nodiscard]] bool straight_ahead() const noexcept {
+        return (weapon && weapon->hardpoint == object_weapon && weapon->fires_forward)
+            || (shot && shot->flight && shot->flight->kind == FlightKind::falling_bomb);
+    }
+};
+[[nodiscard]] ProjectileProfileKind fired_projectile_kind(std::uint32_t outcome) noexcept;
+[[nodiscard]] const std::optional<ShotProfile>& fired_projectile(const WeaponProfile& weapon,
+    ProjectileProfileKind kind, TypeId holder) noexcept;
+[[nodiscard]] ActiveWeapon body_weapon(const CombatProfile* attacker, bool alternate) noexcept;
+
 // LC-29 (debug build): the one reach test of land targeting, planar. A target whose squad moves in formation is measured
 // to its squad position, `distance` plus 10; one with a hardpoint to aim at (the ordered one while it stands, else the
 // attacker's best) to that hardpoint, plus the soft radius; any other to its position, plus the hard extent facing `from`.
 // A body gun that throws grenades has no use for `distance`: an arc from `from` itself, not from its muzzle, has to reach
-// the point aimed at (WPJ-43). `gun` is the gun that asks; without one the attacker's first body gun answers.
+// the point aimed at (WPJ-43). Supply the active gun or the first body gun for a squad-wide query.
 inline constexpr math::Fixed land_squad_reach_margin = math::Fixed::from_raw(10 * math::Fixed::scale);
 [[nodiscard]] core::Result<bool> land_in_reach(const CombatTable* table, const MotionTable* motion,
     const CombatProfile* attacker, const CombatUnit& target, const math::Vec3& from, math::Fixed distance,
-    std::uint32_t ordered_hardpoint, std::optional<std::uint32_t> priority_override = std::nullopt,
-    const WeaponProfile* gun = nullptr);
-// Whether that body gun throws grenades.
-[[nodiscard]] bool land_throws_grenades(const CombatProfile* attacker) noexcept;
+    std::uint32_t ordered_hardpoint, std::optional<std::uint32_t> priority_override, const ActiveWeapon& gun);
 // How far from the target a walk into that reach may be planned: `distance`, cut back until a grenade gun has an arc and
 // then two tenths more to brake in.
 [[nodiscard]] core::Result<math::Fixed> land_approach_distance(const CombatTable* table, const MotionTable* motion,
     const CombatProfile* attacker, const CombatUnit& target, const math::Vec3& from, math::Fixed distance,
-    std::uint32_t ordered_hardpoint, std::optional<std::uint32_t> priority_override = std::nullopt);
+    std::uint32_t ordered_hardpoint, std::optional<std::uint32_t> priority_override, const ActiveWeapon& gun);
 
 // One projectile's flight for one frame (docs/behaviour/space-damage.md DG-30 to DG-34): the
 // segment it flies this frame, the first eligible hostile unit in collection order,
@@ -452,6 +517,10 @@ struct ProjectileScratch {
 [[nodiscard]] core::Result<ProjectileStep> step_projectile(
     const CombatWorld& world, const Projectile& projectile, ProjectileScratch& scratch,
     MeshCollisionWork* mesh_work = nullptr, const RocketPathPolicy* path_policy = nullptr); // noncanonical diagnostics; deterministic injected policy
+
+// LR2-14: whether this frame's motion points at the shot's target: on each axis the displacement has the sign of the way
+// from the frame's start to the aimed hardpoint, else to the height-adjusted target. False once the target is gone.
+[[nodiscard]] core::Result<bool> heads_for_target(const CombatWorld& world, const ProjectileStep& flight);
 
 // A new projectile for a weapon_fired event of a weapon with a shot profile (DG-21 to DG-25).
 // `allow_diminishing_firepower` is the shooter's DG-05 mode flag, snapshotted at the shot; a

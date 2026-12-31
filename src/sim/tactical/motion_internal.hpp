@@ -130,7 +130,7 @@ private:
     math::TrigCache* trig_{};
 };
 
-// Get_Nearest_Open_Position (AV-19): 40 rings of (int)(2 pi r / occupation) + 1 points; a zero
+// The nearest-free-point search (AV-19): 40 rings of (int)(2 pi r / occupation) + 1 points; a zero
 // occupation gives FoC one point. FoC bounds the count by nothing but the soft radius, so
 // validate_motion rejects a footprint whose outer ring would exceed max_ring_points (not a
 // retail limit; a point costs a collision query) and the search caps the count for a

@@ -33,9 +33,9 @@ const AiType* company_type(const Host& host, const ViewUnit& unit) { return host
 
 bool fogged_for(const Host& host, const WorldView& view, const ViewUnit& unit, tactical::PlayerId player,
     const Constants& constants) {
-    // SK-45 / TCFA-11: only unforced space AI object queries use this authored switch.
-    // Land retains its existing policy until its own mode-specific flag is qualified.
-    const bool uses_fog = host.setup.domain == tactical::BattleDomain::space && constants.uses_fog_space;
+    // SK-45 / TCFA-11, WLAI-46: an unforced AI object query uses the authored switch of its mode, AIUsesFogOfWarSpace in
+    // space and AIUsesFogOfWarLand on land.
+    const bool uses_fog = host.setup.domain == tactical::BattleDomain::land ? constants.uses_fog_land : constants.uses_fog_space;
     if (host.ai(player) && !uses_fog) return false;
     return detail::object_fogged(view, unit, player, never_fogged(host.type(unit.type)));
 }
@@ -377,6 +377,29 @@ void ThreatGrid::partition(const AiBounds& bounds, std::int32_t x_cells, std::in
     setup_limit_ = 0;
 }
 
+// LR10-06: each land cell of a zone stands at its centre (index times the pitch) and lands in the threat cell under that
+// point, clamped to the grid; a zone's footprint is the set of those cells.
+void ThreatGrid::map_zones(const AiLandZones* zones) {
+    zone_cells_.clear();
+    if (zones == nullptr || x_cells_ <= 0 || y_cells_ <= 0) return;
+    const Real pitch = numeric::from_fixed(zones->spacing);
+    zone_cells_.reserve(zones->zones.size());
+    for (const auto& zone : zones->zones) {
+        std::vector<std::uint32_t> cells;
+        cells.reserve(zone.cells.size());
+        for (const auto key : zone.cells) {
+            const Real x = single(real(static_cast<std::int64_t>(key & 0xffffU)) * pitch);
+            const Real y = single(real(static_cast<std::int64_t>(key >> 16)) * pitch);
+            const auto column = std::clamp<std::int64_t>(truncate(single((x - left_) / cell_width_)), 0, x_cells_ - 1);
+            const auto row = std::clamp<std::int64_t>(truncate(single((top_ - y) / cell_height_)), 0, y_cells_ - 1);
+            cells.push_back(static_cast<std::uint32_t>(row * x_cells_ + column));
+        }
+        std::sort(cells.begin(), cells.end());
+        cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
+        zone_cells_.push_back(std::move(cells));
+    }
+}
+
 // PG-02: an object's entries are its targetable weapon hardpoints, or the object itself when it
 // has none. Each entry's zone is a square of side 2r around it, r the weapon's range (the
 // object's Targeting_Max_Attack_Distance), grown by speed times the look-ahead time, at least
@@ -545,6 +568,30 @@ void ThreatGrid::observe_fog(const Host& host, const std::int64_t frame) { sweep
 
 void ThreatGrid::baseline_fog(const Host& host) { sweep_fog(host, 0, false); }
 
+namespace {
+// PE-25 over a list of threat cells: each counted cell whose centre is fogged for the player adds the ticks since its last
+// fully-fogged stamp; the sum is averaged over the counted cells in seconds.
+template <class Cells> Real seen_average(const tactical::FogCells& fog, const std::size_t player, const std::vector<std::int64_t>& last_seen,
+    const std::int64_t frame, const Real left, const Real top, const Real width, const Real height, const std::int32_t columns,
+    Cells visit) {
+    std::int64_t cells = 0;
+    std::int64_t total = 0;
+    visit([&](const std::int64_t row, const std::int64_t column) {
+        ++cells;
+        const Real centre_x = single(left + single(single(real(column) + real(1) / real(2)) * width));
+        const Real centre_y = single(top - single(single(real(row) + real(1) / real(2)) * height));
+        const auto x = numeric::to_fixed(centre_x);
+        const auto y = numeric::to_fixed(centre_y);
+        // A centre outside the fixed-point range is outside the fog grid: fogged.
+        if (x && y && fog.revealed(player, math::Vec3{x.value(), y.value(), math::Fixed{}})) return;
+        total += frame - last_seen[static_cast<std::size_t>(row * columns + column)];
+    });
+    if (cells == 0 || total <= 0) return Real{};
+    const Real fps = real(static_cast<std::int64_t>(tactical::logical_frames_per_second));
+    return single(real(total) / single(real(cells) * fps));
+}
+} // namespace
+
 // PE-25: over the threat cells the rectangle touches, each cell whose centre is fogged for the
 // player adds the ticks since its last fully-fogged stamp; the total is averaged over every touched
 // cell and converted to seconds. A never-seen fogged cell counts the whole game age; an unfogged
@@ -561,28 +608,36 @@ Real ThreatGrid::time_since_seen(const Host& host, const Rect& rect, const tacti
         if (players[i].player_id == player) { index = i; break; }
     }
     if (index >= players.size() || index >= fog_watch_.size() || fog_watch_[index].last_seen.size() != cells_.size()) return Real{};
-    const std::vector<std::int64_t>& last_seen = fog_watch_[index].last_seen;
     const std::int64_t x0 = std::max<std::int64_t>(truncate(single((rect.x - left_) / cell_width_)), 0);
     const std::int64_t x1 = std::min<std::int64_t>(truncate(single((rect.x - left_ + rect.width) / cell_width_)), x_cells_ - 1);
     const std::int64_t y0 = std::max<std::int64_t>(truncate(single((top_ - (rect.y + rect.height)) / cell_height_)), 0);
     const std::int64_t y1 = std::min<std::int64_t>(truncate(single((top_ - rect.y) / cell_height_)), y_cells_ - 1);
-    std::int64_t cells = 0;
-    std::int64_t total = 0;
-    for (std::int64_t row = y0; row <= y1; ++row) {
-        for (std::int64_t column = x0; column <= x1; ++column) {
-            ++cells;
-            const Real centre_x = single(left_ + single(single(real(column) + real(1) / real(2)) * cell_width_));
-            const Real centre_y = single(top_ - single(single(real(row) + real(1) / real(2)) * cell_height_));
-            const auto x = numeric::to_fixed(centre_x);
-            const auto y = numeric::to_fixed(centre_y);
-            // A centre outside the fixed-point range is outside the fog grid: fogged.
-            if (x && y && fog->revealed(index, math::Vec3{x.value(), y.value(), math::Fixed{}})) continue;
-            total += frame - last_seen[static_cast<std::size_t>(row * x_cells_ + column)];
-        }
+    return seen_average(*fog, index, fog_watch_[index].last_seen, frame, left_, top_, cell_width_, cell_height_, x_cells_,
+        [&](const auto& cell) {
+            for (std::int64_t row = y0; row <= y1; ++row)
+                for (std::int64_t column = x0; column <= x1; ++column) cell(row, column);
+        });
+}
+
+// WLAI-06: the same average over a zone footprint.
+Real ThreatGrid::zone_time_since_seen(const Host& host, const std::size_t zone, const tactical::PlayerId player,
+    const std::int64_t frame) const {
+    const auto* footprint = zone_cells(zone);
+    if (!ready() || host.world == nullptr || footprint == nullptr) return Real{};
+    const tactical::FogCells* fog = host.world->fog_cells();
+    if (fog == nullptr) return Real{};
+    const auto players = host.world->players();
+    std::size_t index = players.size();
+    for (std::size_t i = 0; i < players.size(); ++i) {
+        if (players[i].player_id == player) { index = i; break; }
     }
-    if (cells == 0 || total <= 0) return Real{};
-    const Real fps = real(static_cast<std::int64_t>(tactical::logical_frames_per_second));
-    return single(real(total) / single(real(cells) * fps));
+    if (index >= players.size() || index >= fog_watch_.size() || fog_watch_[index].last_seen.size() != cells_.size()) return Real{};
+    return seen_average(*fog, index, fog_watch_[index].last_seen, frame, left_, top_, cell_width_, cell_height_, x_cells_,
+        [&](const auto& cell) {
+            for (const auto cell_index : *footprint)
+                cell(static_cast<std::int64_t>(cell_index / static_cast<std::uint32_t>(x_cells_)),
+                    static_cast<std::int64_t>(cell_index % static_cast<std::uint32_t>(x_cells_)));
+        });
 }
 
 std::vector<sim::EntityId> ThreatGrid::objects() const {
@@ -615,7 +670,7 @@ Real ThreatGrid::cell_threat(const Host& host, const WorldView& view, const std:
             if (company == nullptr || (company->category_bits & category) == 0) continue;
         }
         if (unit->owner == 0 || host.neutral(unit->owner)) continue;
-        if (host.allied(unit->owner, player) != friendly) continue;
+        if (host.allied(player, unit->owner) != friendly) continue;
         if (contribution) {
             if (index < contribution->count)
                 cell = single(cell + prepared->entries[contribution->offset + index]);
@@ -629,15 +684,9 @@ Real ThreatGrid::cell_threat(const Host& host, const WorldView& view, const std:
     return cell;
 }
 
-// PG-05: sum over the cells the rectangle touches of each covering entry's cell threat times
-// (1 - attenuator * (1 - health)), for visible live objects other than `excluded` whose company
-// type has the category and whose owner is not neutral and is (friendly) or is not allied to
-// `player`; times AI_SpaceAreaThreatScaleFactor.
-Real ThreatGrid::force(const Host& host, const WorldView& view, const Rect& rect, std::uint64_t category,
-    tactical::PlayerId player, bool friendly, Real attenuator, sim::EntityId excluded) const {
-    if (!ready()) return Real{};
-    const ForceKey key{category, player, friendly, attenuator.repr,
-        rect.x.repr, rect.y.repr, rect.width.repr, rect.height.repr, excluded};
+template <class Cells> Real ThreatGrid::cells_force(const Host& host, const WorldView& view, const ForceKey& key,
+    std::uint64_t category, tactical::PlayerId player, bool friendly, Real attenuator, sim::EntityId excluded,
+    Cells visit) const {
     const bool preparation = preparing(host, view);
     const Contributions* prepared = preparation ? contributions(category, attenuator, player) : nullptr;
     if (preparation) {
@@ -650,23 +699,46 @@ Real ThreatGrid::force(const Host& host, const WorldView& view, const Rect& rect
     if (!preparation) {
         if (const auto found = unscoped_.find(unscoped_.forces, view, host, std::pair{key, flags})) return *found;
     }
-    const std::int64_t x0 = std::max<std::int64_t>(truncate(single((rect.x - left_) / cell_width_)), 0);
-    const std::int64_t x1 = std::min<std::int64_t>(truncate(single((rect.x - left_ + rect.width) / cell_width_)), x_cells_ - 1);
-    const std::int64_t y0 = std::max<std::int64_t>(truncate(single((top_ - (rect.y + rect.height)) / cell_height_)), 0);
-    const std::int64_t y1 = std::min<std::int64_t>(truncate(single((top_ - rect.y) / cell_height_)), y_cells_ - 1);
     core::tick_profile::Scope scope(prepared ? "serial.goal.threat-cells" : "serial.goal.threat-cold-cells");
     Real total{};
-    for (std::int64_t row = y0; row <= y1; ++row) {
-        for (std::int64_t column = x0; column <= x1; ++column) {
-            const Real cell = cell_threat(host, view, static_cast<std::size_t>(row * x_cells_ + column), category, player,
-                friendly, attenuator, excluded, prepared);
-            total = single(total + cell);
-        }
-    }
+    visit([&](const std::size_t cell_index) {
+        const Real cell = cell_threat(host, view, cell_index, category, player, friendly, attenuator, excluded, prepared);
+        total = single(total + cell);
+    });
     const Real result = single(total * constants_.area_threat_scale);
     if (preparation) force_queries_.emplace(key, result);
     else unscoped_.store(unscoped_.forces, view, host, std::pair{key, flags}, result);
     return result;
+}
+
+// PG-05: sum over the cells the rectangle touches of each covering entry's cell threat times
+// (1 - attenuator * (1 - health)), for visible live objects other than `excluded` whose company
+// type has the category and whose owner is not neutral and is (friendly) or is not allied to
+// `player`; times AI_SpaceAreaThreatScaleFactor.
+Real ThreatGrid::force(const Host& host, const WorldView& view, const Rect& rect, std::uint64_t category,
+    tactical::PlayerId player, bool friendly, Real attenuator, sim::EntityId excluded) const {
+    if (!ready()) return Real{};
+    const ForceKey key{category, player, friendly, attenuator.repr,
+        rect.x.repr, rect.y.repr, rect.width.repr, rect.height.repr, excluded, 0};
+    return cells_force(host, view, key, category, player, friendly, attenuator, excluded, [&](const auto& cell) {
+        const std::int64_t x0 = std::max<std::int64_t>(truncate(single((rect.x - left_) / cell_width_)), 0);
+        const std::int64_t x1 = std::min<std::int64_t>(truncate(single((rect.x - left_ + rect.width) / cell_width_)), x_cells_ - 1);
+        const std::int64_t y0 = std::max<std::int64_t>(truncate(single((top_ - (rect.y + rect.height)) / cell_height_)), 0);
+        const std::int64_t y1 = std::min<std::int64_t>(truncate(single((top_ - rect.y) / cell_height_)), y_cells_ - 1);
+        for (std::int64_t row = y0; row <= y1; ++row)
+            for (std::int64_t column = x0; column <= x1; ++column) cell(static_cast<std::size_t>(row * x_cells_ + column));
+    });
+}
+
+// LR10-06/13: a zone's force is the same sum over its footprint cells.
+Real ThreatGrid::zone_force(const Host& host, const WorldView& view, const std::size_t zone, std::uint64_t category,
+    tactical::PlayerId player, bool friendly, Real attenuator, sim::EntityId excluded) const {
+    const auto* cells = zone_cells(zone);
+    if (!ready() || cells == nullptr) return Real{};
+    const ForceKey key{category, player, friendly, attenuator.repr, 0, 0, 0, 0, excluded, zone + 1};
+    return cells_force(host, view, key, category, player, friendly, attenuator, excluded, [&](const auto& cell) {
+        for (const auto index : *cells) cell(static_cast<std::size_t>(index));
+    });
 }
 
 // WTA-39: the cells the rectangle touches, rows from the top and columns from the left; no cache, so Lua workers may ask.
@@ -704,28 +776,42 @@ Real ThreatGrid::concentration(const Host& host, const WorldView& view, const Re
     const auto y1 = std::min<std::int64_t>(truncate(single((top_ - rect.y) / cell_height_)), y_cells_ - 1);
     Real total{};
     for (auto row = y0; row <= y1; ++row) {
-        for (auto column = x0; column <= x1; ++column) {
-            const auto cell_index = row * x_cells_ + column;
-            Real cell{};
-            for (const auto& [object, index] : cells_[static_cast<std::size_t>(cell_index)]) {
-                const auto tracked = tracked_.find(object);
-                if (tracked == tracked_.end() || index >= tracked->second.entries.size()) continue;
-                const auto& entry = tracked->second.entries[index];
-                const auto base = truncate(single(single(entry.y / cell_height_) + real(1) / real(2))) * x_cells_
-                    + truncate(single(single(entry.x / cell_width_) + real(1) / real(2)));
-                // PG-09: compare only; the unclamped flattened value never indexes memory.
-                if (base != cell_index) continue;
-                const auto* unit = view.find(object);
-                if (!unit || unit->owner == 0 || host.neutral(unit->owner)
-                    || host.allied(unit->owner, player) != friendly || fogged_for(host, view, *unit, player, constants_)) continue;
-                const auto* company = company_type(host, *unit);
-                if (company && (company->category_bits & category) != 0)
-                    cell = single(cell + power_metric(company));
-            }
-            total = single(total + cell);
-        }
+        for (auto column = x0; column <= x1; ++column)
+            total = single(total + cell_concentration(host, view, row * x_cells_ + column, category, player, friendly));
     }
     return total;
+}
+
+// WLAI-06: the same count over a zone footprint.
+Real ThreatGrid::zone_concentration(const Host& host, const WorldView& view, const std::size_t zone,
+    const std::uint64_t category, const tactical::PlayerId player, const bool friendly) const {
+    const auto* cells = zone_cells(zone);
+    if (!ready() || cells == nullptr) return Real{};
+    Real total{};
+    for (const auto index : *cells)
+        total = single(total + cell_concentration(host, view, static_cast<std::int64_t>(index), category, player, friendly));
+    return total;
+}
+
+Real ThreatGrid::cell_concentration(const Host& host, const WorldView& view, const std::int64_t cell_index,
+    const std::uint64_t category, const tactical::PlayerId player, const bool friendly) const {
+    Real cell{};
+    for (const auto& [object, index] : cells_[static_cast<std::size_t>(cell_index)]) {
+        const auto tracked = tracked_.find(object);
+        if (tracked == tracked_.end() || index >= tracked->second.entries.size()) continue;
+        const auto& entry = tracked->second.entries[index];
+        const auto base = truncate(single(single(entry.y / cell_height_) + real(1) / real(2))) * x_cells_
+            + truncate(single(single(entry.x / cell_width_) + real(1) / real(2)));
+        // PG-09: compare only; the unclamped flattened value never indexes memory.
+        if (base != cell_index) continue;
+        const auto* unit = view.find(object);
+        if (!unit || unit->owner == 0 || host.neutral(unit->owner)
+            || host.allied(player, unit->owner) != friendly || fogged_for(host, view, *unit, player, constants_)) continue;
+        const auto* company = company_type(host, *unit);
+        if (company && (company->category_bits & category) != 0)
+            cell = single(cell + power_metric(company));
+    }
+    return cell;
 }
 
 // PG-06.
@@ -1129,6 +1215,9 @@ struct TacticalWorld::Evaluator final : LookupResolver {
             return engine.grid_.force_visibility(host(), view(), parameters.category, context.player);
         }
         if (token == "TIMESINCESTORYPOPUP") return mode_age(); // no story dialog in a tactical battle
+        // PE-20a: the capture-control-points game type; no battle this host runs has a setup phase (PU-02).
+        if (token == "ISLANDCONTROLGAME") return real(host().setup.perception.land_control_game ? 1 : 0);
+        if (token == "ISSETUPPHASE") return Real{};
         return std::nullopt;
     }
 
@@ -1139,9 +1228,25 @@ struct TacticalWorld::Evaluator final : LookupResolver {
 
     // PE-21 player tokens.
     std::optional<Real> player(tactical::PlayerId id, const std::string& token, const Parameters& parameters) {
+        const bool land = host().setup.domain == tactical::BattleDomain::land;
+        // PE-21a: a land player's side force adds its landing transports' companies, behind this seam (WLAI-07, not hosted).
+        const auto landing_transport_force = [](bool) { return Real{}; };
         const auto force = [&](bool friendly) {
-            return total_force(parameters.category, id, friendly, parameters.attenuator);
+            const Real grid = total_force(parameters.category, id, friendly, parameters.attenuator);
+            return land ? to_single(grid + landing_transport_force(friendly)) : grid;
         };
+        if (land && token == "LANDEDFORCEUNNORMALIZED") return force(true);
+        if (land && token == "BASELEVEL") {
+            // PE-21a: a skirmish counts the player's own ground structures, a campaign the planet's (the conflict supplies it).
+            if (host().setup.perception.campaign_game) return real(host().setup.perception.base_level);
+            std::int64_t count = 0;
+            for (const sim::EntityId object : engine.grid_.objects()) {
+                const ViewUnit* unit = view().find(object);
+                const AiType* type = unit != nullptr && unit->owner == id ? host().type(unit->type) : nullptr;
+                if (type != nullptr && type->ground_structure) ++count;
+            }
+            return real(std::min<std::int64_t>(count, 5));
+        }
         if (token == "FRIENDLYFORCEUNNORMALIZED" || token == "FORCEUNNORMALIZED") return force(true);
         if (token == "ENEMYFORCEUNNORMALIZED") return force(false);
         if (token == "FRIENDLYFORCE" || token == "FORCE") return normalised(force(true), whole_force(0, true));
@@ -1275,6 +1380,11 @@ struct TacticalWorld::Evaluator final : LookupResolver {
         if (token == "DISTANCETONEARESTFRIENDLY") return distance_to_nearest(self, true, parameters);
         if (token == "DISTANCETONEARESTENEMY") return distance_to_nearest(self, false, parameters);
         if (token == "ISCONTESTABLE") return real(company != nullptr && company->capture_point ? 1 : 0);
+        if (token == "ADDITIONALPOPULATIONCAPACITY") { // PE-22a: the type's authored value
+            const auto& capacities = host().setup.content.population_capacities;
+            const auto found = capacities.find(self.type);
+            return real(found == capacities.end() ? 0 : found->second);
+        }
         if (token == "ISBUILDPAD") {
             const auto* pad = host().world != nullptr ? host().world->economy().pads.point(self.type) : nullptr;
             return real(pad != nullptr && pad->build_pad ? 1 : 0);
@@ -1308,10 +1418,23 @@ struct TacticalWorld::Evaluator final : LookupResolver {
         return reach_square(*subject.unit, host().type(subject.unit->type));
     }
 
+    // WLAI-05/06: on land a zone target reads its hint zone; an object's location reads the zone of the land cell under
+    // the object at the time of the read, and with none its force, concentration and time-since-seen are 0.
+    struct LandPlace { bool zoned{}; std::optional<std::size_t> zone; };
+    [[nodiscard]] LandPlace land_place(const Subject& subject) const {
+        const AiLandZones* zones = land_zones(host());
+        if (zones == nullptr) return {};
+        if (subject.kind == Kind::region) return {true, zone_of_target(*zones, *subject.region)};
+        return {true, zones->zone_at(subject.unit->position.x, subject.unit->position.y)};
+    }
+
     std::optional<Real> location(const Subject& subject, const std::string& token, const Parameters& parameters) {
         const Rect rect = rect_of(subject);
+        const LandPlace place = land_place(subject);
         const sim::EntityId excluded = subject.kind == Kind::location ? subject.unit->id : 0;
         const auto force = [&](bool friendly) {
+            if (place.zoned) return place.zone ? engine.grid_.zone_force(host(), view(), *place.zone, parameters.category,
+                context.player, friendly, parameters.attenuator, excluded) : Real{};
             return engine.grid_.force(host(), view(), rect, parameters.category, context.player, friendly,
                 parameters.attenuator, excluded);
         };
@@ -1324,7 +1447,14 @@ struct TacticalWorld::Evaluator final : LookupResolver {
         if (token == "FRIENDLYFORCENBTD") return normalised(force(true), player_force(true));
         if (token == "ENEMYFORCENBTD") return normalised(force(false), player_force(false));
         const auto concentration = [&](bool friendly) {
+            if (place.zoned) return place.zone ? engine.grid_.zone_concentration(host(), view(), *place.zone, parameters.category,
+                context.player, friendly) : Real{};
             return engine.grid_.concentration(host(), view(), rect, parameters.category, context.player, friendly);
+        };
+        const auto time_since_seen = [&] {
+            if (place.zoned) return place.zone ? engine.grid_.zone_time_since_seen(host(), *place.zone, context.player,
+                engine.frame_) : Real{};
+            return engine.grid_.time_since_seen(host(), rect, context.player, engine.frame_);
         };
         if (token == "FRIENDLYUNITCONCENTRATIONUNNORMALIZED") return concentration(true);
         if (token == "ENEMYUNITCONCENTRATIONUNNORMALIZED") return concentration(false);
@@ -1334,11 +1464,9 @@ struct TacticalWorld::Evaluator final : LookupResolver {
         if (token == "ENEMYUNITCONCENTRATIONNBTD") return normalised(concentration(false), player_force(false));
         // PE-25: the mean time since the fogged threat cells of the rectangle were last seen (raw
         // fog, also for an AI player); the plain token is that time over the game age.
-        if (token == "TIMELASTSEENUNNORMALIZED") {
-            return engine.grid_.time_since_seen(host(), rect, context.player, engine.frame_);
-        }
+        if (token == "TIMELASTSEENUNNORMALIZED") return time_since_seen();
         if (token == "TIMELASTSEEN") {
-            const Real seconds = engine.grid_.time_since_seen(host(), rect, context.player, engine.frame_);
+            const Real seconds = time_since_seen();
             if (engine.frame_ <= 0) return Real{};
             return to_single(to_single(seconds * real(static_cast<std::int64_t>(tactical::logical_frames_per_second)))
                 / real(engine.frame_));
@@ -1353,6 +1481,8 @@ struct TacticalWorld::Evaluator final : LookupResolver {
                     friendly, parameters);
             }
             const Target& region = *subject.region;
+            // A zone measures from its authored centre.
+            if (place.zoned) return nearest(region.x, region.y, Real{}, false, nullptr, friendly, parameters);
             return nearest(to_single(region.region.x + region.region.width / real(2)),
                 to_single(region.region.y + region.region.height / real(2)), Real{}, false, nullptr, friendly, parameters);
         }
@@ -1379,7 +1509,7 @@ struct TacticalWorld::Evaluator final : LookupResolver {
         const ViewUnit* nearest = nullptr;
         const auto objects = engine.grid_.objects();
         for (const detail::ViewPlayer& owner : view().players) {
-            if (host().neutral(owner.id) || host().allied(owner.id, context.player) != friendly) continue;
+            if (host().neutral(owner.id) || host().allied(context.player, owner.id) != friendly) continue;
             for (const sim::EntityId id : objects) {
                 const ViewUnit* other = view().find(id);
                 if (other == nullptr || other->owner != owner.id || (self_unit != nullptr && other->id == self_unit->id)) continue;
@@ -1529,7 +1659,8 @@ Context Engine::context_of(const PlayerAi& player, const Target* target) const {
 // ---- Targets (GS-10) ------------------------------------------------------------------------
 
 // Every object whose type has Has_Space_Evaluator, in object order, then a region per
-// AI_SpaceEvaluatorRegionSize square over the map, columns outer and rows inner.
+// AI_SpaceEvaluatorRegionSize square over the map, columns outer and rows inner. On land (WLAI-04/05) the objects whose
+// type has Has_Land_Evaluator, then the map's hint zones in map order.
 void Engine::build_targets(PlayerAi& player) {
     // S9a: the target table is a frozen shared memo, written only by the serial barrier prologue.
     if (staged()) throw std::logic_error("AI targets are frozen during a player turn");
@@ -1540,7 +1671,9 @@ void Engine::build_targets(PlayerAi& player) {
         const Target* existing = candidate.object != 0 ? target_of_object(candidate.object) : nullptr;
         if (candidate.object == 0) for (const auto& [id, target] : targets_) {
             static_cast<void>(id);
-            if (target.object == 0 && target.name == candidate.name) existing = &target;
+            // Two land zones may share a name; the zone index keeps them apart.
+            if (target.object == 0 && target.name == candidate.name && target.cell_x == candidate.cell_x
+                && target.cell_y == candidate.cell_y) existing = &target;
         }
         if (existing) { player.targets.push_back(existing->id); continue; }
         // S9-early: a galactic target takes its identity from the player whose list first names it.

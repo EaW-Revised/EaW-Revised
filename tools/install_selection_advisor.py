@@ -56,7 +56,10 @@ KNOWN_TEMPLATES = {
     "RevisedMpChat.xml": frozenset(),
     "RevisedMpRoster.xml": frozenset(),
     "RevisedTweaks.xml": frozenset(),
-    "RevisedFeatures.xml": frozenset({"f78aeba9ff901904b364d8ef85852b5c76a71c5e3e8080dfce1adf6db956a98d"}),
+    "RevisedFeatures.xml": frozenset({
+        "624a53bf6bd8e39d806da11aee852ac8f604e865c406e8a0670c4ca1461d5d13",
+        "f78aeba9ff901904b364d8ef85852b5c76a71c5e3e8080dfce1adf6db956a98d",
+        "0ff6d02aff0c4e6b1a7108df45814a83e1640a2266cfaa2b244324f915c1a224"}),
     "RevisedFixes.xml": frozenset(),
     "RevisedIncomeBreakdown.xml": frozenset(),
     "RevisedLightScale.xml": frozenset(),

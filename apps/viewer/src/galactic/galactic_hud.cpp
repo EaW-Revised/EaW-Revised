@@ -301,9 +301,7 @@ void GalacticMode::State::update_hud() {
     service_story_hud();
     service_story_movie();
     service_tutorial_arrows(); // WST-124
-    { const auto measured = measure_frame(FramePhase::hud_commands); update_command_bar(); }
-    if (!build_tray) build_tray = std::make_unique<GalacticBuildTray>();
-    build_tray->service(*this);
+    update_command_bar();
     { const auto measured = measure_frame(FramePhase::hud_fleets); update_fleet_hud(); }
     { const auto measured = measure_frame(FramePhase::hud_ground); update_ground_hud(); }
     { const auto measured = measure_frame(FramePhase::hud_orbit); update_orbit_hud(); }
@@ -1043,7 +1041,8 @@ Ref<Texture2D> GalacticMode::State::missing_shell_texture() {
     return shell_placeholder;
 }
 
-Ref<Texture2D> GalacticMode::State::shell_texture(const std::string_view name, const bool standalone_first) {
+Ref<Texture2D> GalacticMode::State::shell_texture(const std::string_view name, const bool standalone_first,
+    const std::string_view model) {
     const auto key = std::make_pair(std::string(name), standalone_first);
     if (const auto found = shell_texture_cache.find(key); found != shell_texture_cache.end()) return found->second;
     const auto slot = presentation::ui::resolve_ui_texture(name, command_atlas ? &command_atlas->directory : nullptr,
@@ -1051,7 +1050,15 @@ Ref<Texture2D> GalacticMode::State::shell_texture(const std::string_view name, c
     auto texture = command_textures->texture(slot, 1.0, 1.0);
     if (texture.is_null()) {
         UtilityFunctions::push_warning(String::utf8(("unresolved mounted UI texture: " + std::string(name)).c_str()));
-        pending_texture_notes.push_back(galactic_view::unresolved_ui_texture_note(name, command_catalog));
+        const auto note = [&] {
+            if (!model.empty()) {
+                if (const auto source = filesystem->stat(model))
+                    return galactic_view::unresolved_shell_texture_note(name, source.value(),
+                        slot.origin != presentation::ui::TextureOrigin::missing);
+            }
+            return galactic_view::unresolved_ui_texture_note(name, command_catalog);
+        };
+        pending_texture_notes.push_back(note());
         texture = missing_shell_texture();
     }
     shell_texture_cache.emplace(key, texture);
@@ -1074,6 +1081,13 @@ Ref<Texture2D> GalacticMode::State::radar_view_texture(const std::string_view na
 
 void GalacticMode::State::refresh_hud_facts() {
     if (!displayed_snapshot || !galaxy || hud_facts_snapshot == displayed_snapshot) return;
+    // Set as at the start, not through apply_selection: no sound, no camera move and no STORY_SELECT_PLANET into the campaign.
+    if (start_home.waiting) if (const auto home = start_home.service(input_planets(), map_input.selected)) {
+        selected_planet = map_input.selected = home;
+        ++selection_invalidations;
+        selected_hud = {};
+        selected_hud.space_tab = production_tabs.space();
+    }
     if (!options.hud_verify) { refresh_hud_facts_pass(); return; }
     // Verification: the facts the HUD now shows against the facts rebuilt from nothing for the same publication.
     const auto before = hud_facts;
@@ -2027,9 +2041,31 @@ bool GalacticMode::State::build_command_bar_shell() {
         }
         UtilityFunctions::push_warning(String::utf8(summary.c_str()));
     }
+    // A mod may keep the help point and button while removing the droid or
+    // blanking its part of the dashboard. Inspect only the active faction mesh.
+    bool has_advisor_art = false;
     for (const auto& mesh : look.meshes) {
-        setup.meshes.push_back({mesh.blend, shell_texture(mesh.texture), mesh.triangles, {}, mesh.uv_scroll_rate});
+        const auto texture = shell_texture(mesh.texture, true, look.model);
+        setup.meshes.push_back({mesh.blend, texture, mesh.triangles, {}, mesh.uv_scroll_rate});
+        if (!advisor_anchor_present || has_advisor_art || texture.is_null() ||
+            !String::utf8(mesh.name.c_str()).to_lower().begins_with("b_help_droid")) continue;
+        const auto pixels = texture->get_image();
+        if (pixels.is_null() || pixels->is_empty()) continue;
+        if (pixels->is_compressed() && pixels->decompress() != godot::OK) continue;
+        for (const auto& triangle : mesh.triangles) {
+            const auto& a = triangle.vertices[0].uv;
+            const auto& b = triangle.vertices[1].uv;
+            const auto& c = triangle.vertices[2].uv;
+            const auto u = (a.x + b.x + c.x) / 3.0F;
+            const auto v = (a.y + b.y + c.y) / 3.0F;
+            if (pixels->get_pixel(static_cast<int>((u - std::floor(u)) * pixels->get_width()),
+                    static_cast<int>((v - std::floor(v)) * pixels->get_height())).a > 0) {
+                has_advisor_art = true;
+                break;
+            }
+        }
     }
+    advisor_anchor_present = advisor_anchor_present && has_advisor_art;
     command_meshes = setup.meshes.size();
     command_mesh_names.clear();
     for (const auto& mesh : look.meshes) command_mesh_names.push_back(mesh.name);
@@ -2151,14 +2187,7 @@ void GalacticMode::State::setup_command_art(EawrHudButton& button, const data::u
 void GalacticMode::State::build_command_controls(const std::vector<std::string>& names, const std::set<std::string>& story_controls,
         const data::ui::TextDatabase* text, const bool first_build) {
     std::vector<core::LoadNote> notes;
-    const auto note = [&](const data::ui::CommandBarComponent& component, std::string tag, std::string value,
-                          std::string message) {
-        core::LoadNote entry; entry.code = galactic_view::command_menu_action(component.name) == galactic_view::CommandMenuAction::none
-            ? "EAWR-LOAD-UI-FILTER" : "EAWR-LOAD-UI-COMMAND"; entry.file = component.logical_path;
-        entry.line = component.line; entry.object = component.name; entry.tag = std::move(tag);
-        entry.authored_value = std::move(value); entry.action = core::LoadAction::runtime_degraded;
-        entry.message = std::move(message); notes.push_back(std::move(entry));
-    };
+    using galactic_view::command_control_note;
     for (const auto& name : names) {
         const auto* component = command_catalog.find(name);
         if (!component) continue;
@@ -2167,9 +2196,9 @@ void GalacticMode::State::build_command_controls(const std::vector<std::string>&
         const bool authored = filter || menu != galactic_view::CommandMenuAction::none
             || story_controls.contains(name); // state and flags come from the component
         if (!command_anchors.find(name)) {
-            if (filter) note(*component, "Group", name, "Filter button has no shell anchor");
+            if (filter) notes.push_back(command_control_note(*component, "Group", name, "Filter button has no shell anchor"));
             else if (menu != galactic_view::CommandMenuAction::none)
-                note(*component, "Type", name, "Command button has no shell anchor");
+                notes.push_back(command_control_note(*component, "Type", name, "Command button has no shell anchor"));
             continue;
         }
         auto* button = memnew(EawrHudButton);
@@ -2204,11 +2233,11 @@ void GalacticMode::State::build_command_controls(const std::vector<std::string>&
             const auto token = command_bar_token(*component, field);
             const auto resolved = command_texture(token);
             if (filter && !token.empty() && resolved.is_null())
-                note(*component, "Texture", token, "Filter button texture is unresolved");
+                notes.push_back(command_control_note(*component, "Texture", token, "Filter button texture is unresolved"));
             return resolved;
         };
         if (filter && command_bar_token(*component, data::ui::Field::icon_texture_name).empty())
-            note(*component, "Icon_Texture_Name", {}, "Filter button has no authored icon texture");
+            notes.push_back(command_control_note(*component, "Icon_Texture_Name", {}, "Filter button has no authored icon texture"));
         setup_command_art(*button, *component, texture);
         // WST-144: a flash without art of its own draws the selected art, else the icon.
         auto flash = texture(data::ui::Field::flash_texture_name);
@@ -2504,6 +2533,12 @@ void GalacticMode::State::service_story_hud() {
             enqueue_game_message(request.parameters.front());
             continue;
         }
+        if (request.consumer == sim::galactic::story::Consumer::control
+                && request.reward_name == sim::galactic::story::advisor_hints_request && request.parameters.size() == 2) {
+            // WGUI-104: this seat's player's requests only; the Droid Log checkbox shows the change on its next build.
+            static_cast<void>(galactic_view::set_mode_hints(advisor_hints, request.parameters[0], request.parameters[1] == "1"));
+            continue;
+        }
         // The feed pass has applied the request; these follow the HUD state (WST-142, WST-147, WST-145).
         if (request.reward_name == "ENABLE_FLEET_COMBINE")
             map_input.combine_off_for = story_hud.fleet_combine() ? std::nullopt : std::optional(galaxy->local.player);
@@ -2710,8 +2745,9 @@ bool GalacticMode::State::build_command_bar() {
     // GHUD-C04: ordinary GC encyclopedia uses the advisor popup's bone point,
     // including a point with no drawable mesh. Its position comes from the mod's shell.
     // The source position getter returns the shell origin for a missing bone.
-    encyclopedia_anchor = data::ui::shell_point(shell_model.value(), "text_galactic_help")
-        .value_or(assets::Vec2f{});
+    const auto advisor_point = data::ui::shell_point(shell_model.value(), "text_galactic_help");
+    advisor_anchor_present = advisor_point.has_value();
+    encyclopedia_anchor = advisor_point.value_or(assets::Vec2f{});
     // #9289 / WGP-127: the shell's own idle clip plays on an accepted advisor popup. A shell without a usable clip
     // (a mod's own shell with no clip file, or one whose bones the clip does not bind to) stays static: one notice.
     {
@@ -2962,15 +2998,14 @@ void GalacticMode::State::service_encyclopedia() {
     if (!hovered && !hovered_queue && build_tray) hovered_queue = build_tray->queue_row_under(*this, pointer);
     // GBT-21: the "+N" slot lists what stands behind it.
     constexpr std::uint64_t queue_overflow_flag = std::uint64_t{1} << 58;
-    std::vector<std::pair<sim::galactic::TypeId, std::size_t>> overflow_behind;
-    if (!hovered && !hovered_queue && build_tray) overflow_behind = build_tray->overflow_under(*this, pointer);
-    if (!overflow_behind.empty()) {
-        std::string key = std::to_string(selected_planet) + "|" + std::to_string(camera.width) + "x" + std::to_string(camera.height);
-        for (const auto& [type, count] : overflow_behind) key += "|" + std::to_string(type) + "x" + std::to_string(count);
-        if (!queue_overflow_looks || key != queue_overflow_key) {
+    const auto* overflow = !hovered && !hovered_queue && build_tray ? build_tray->overflow_under(pointer) : nullptr;
+    if (overflow) {
+        const auto& overflow_behind = overflow->counts;
+        if (!queue_overflow_looks || queue_overflow_content != *overflow) {
             presentation::ui::UnitCardLooks looks;
             looks.name = "+" + std::to_string(std::accumulate(overflow_behind.begin(), overflow_behind.end(), std::size_t{},
                 [](const std::size_t sum, const auto& row) { return sum + row.second; }));
+            std::string target_name;
             for (const auto& [type, count] : overflow_behind) {
                 std::string name = "?";
                 if (const auto found = production_names.find(type); found != production_names.end()) {
@@ -2981,9 +3016,15 @@ void GalacticMode::State::service_encyclopedia() {
                 }
                 if (!looks.description.empty()) looks.description += '\n';
                 looks.description += std::to_string(count) + " x " + name;
+                if (type == overflow->type) target_name = name;
+            }
+            if (overflow->cancellable) {
+                looks.description += "\nRight-click to cancel " + target_name;
+                if (overflow->price) looks.description += " (refund " + std::to_string(*overflow->price) + ")";
             }
             queue_overflow_looks = std::move(looks);
-            queue_overflow_key = std::move(key);
+            queue_overflow_content = *overflow;
+            queue_overflow_key = "overflow|" + std::to_string(++queue_overflow_revision);
         }
     }
     // PU-73 / GHUD-C04: queue details use the shared external unit-card hook,
@@ -3027,7 +3068,7 @@ void GalacticMode::State::service_encyclopedia() {
     encyclopedia_timing.service(bonus_hover ? planet_bonus_identity : weather_hover ? planet_weather_identity
         : corruption_hover ? (planet_corruption_flag | corruption_planet)
         : information_planet ? (corruption_information_flag | information_planet)
-        : !overflow_behind.empty() ? queue_overflow_flag
+        : overflow ? queue_overflow_flag
         : hover_panel_index ? (hover_panel_flag | hover_panel_index) : hovered, elapsed, admitted);
     if (!admitted) { encyclopedia_panel->hide(); return; }
     if (!encyclopedia_timing.shown) { encyclopedia_panel->hide(); encyclopedia_type = 0; return; }
@@ -3122,8 +3163,9 @@ void GalacticMode::State::service_encyclopedia() {
     if (encyclopedia_timing.shown == queue_overflow_flag) {
         // GBT-21: the "+N" slot's hover card; it keeps its text while it fades out.
         if (!queue_overflow_looks) { encyclopedia_panel->hide(); return; }
-        const auto key = "overflow|" + queue_overflow_key;
-        if (hover_panel_key != key || !encyclopedia_ability || encyclopedia_weather || encyclopedia_corruption
+        const auto& key = queue_overflow_key;
+        if (hover_panel_key != key || encyclopedia_width != camera.width || encyclopedia_height != camera.height
+            || !encyclopedia_ability || encyclopedia_weather || encyclopedia_corruption
             || encyclopedia_snapshot) {
             const auto placement = command_bar->placement();
             const auto point = presentation::ui::shell_to_screen({encyclopedia_anchor.x, encyclopedia_anchor.y, 0, 0}, placement);
@@ -3487,7 +3529,6 @@ void GalacticMode::State::update_command_bar_labels(const presentation::ui::Shel
         }
         const auto rect = command_bar_screen(placement, anchor->rect);
         label->set_position(rect.position);
-        label->set_size(rect.size);
         // The original anchors a text component at its bone origin plus Text_Offset: left-justified text starts
         // there, right-justified text ends there and unjustified text is centred on it (debug build).
         const bool left_justified = component->flag(data::ui::Field::left_justified);
@@ -3541,6 +3582,8 @@ void GalacticMode::State::update_command_bar_labels(const presentation::ui::Shel
         if (name == "Text_Planet") displayed_text = displayed_text.to_upper();
         set_command_bar_text(*label, displayed_text);
         configure_command_bar_text(placement, *label, *component, *anchor, false, true);
+        // GCLW-01: Godot clamps the box to its minimum. Use the new text and font, even when clearing the selection.
+        label->set_size(rect.size);
         label->set_colour(Color(tint.r / 255.0F, tint.g / 255.0F, tint.b / 255.0F, tint.a / 255.0F));
         // Text wider than its authored box overflows about the anchor, not about the box edge the alignment uses.
         if (const float needed = label->get_minimum_size().x; needed > rect.size.x) {
@@ -3867,8 +3910,9 @@ galactic_view::ClockGates GalacticMode::State::clock_gates() const {
     return gates;
 }
 
-void GalacticMode::State::update_command_bar() {
-    if (!command_bar || !displayed_snapshot) return;
+std::optional<GalacticMode::State::CommandBarFingerprint> GalacticMode::State::refresh_command_bar() {
+    const auto measured = measure_frame(FramePhase::hud_commands);
+    if (!command_bar || !displayed_snapshot) return std::nullopt;
     // WGUI-36: presentation goals can change without moving the retained economy/selection key.
     // Refresh their admission before that cache can return; authored Disabled always takes precedence.
     for (const auto& [name, button] : command_buttons) {
@@ -3934,10 +3978,10 @@ void GalacticMode::State::update_command_bar() {
             selected == hud_facts.end() ? std::nullopt : selected->second.observed_owner, native_toggles()};
     };
     const bool unchanged = hud_command_key == current_key();
-    if (unchanged && !options.hud_verify) return;
-    // Verification: an unchanged key still runs the whole update, and it must leave every control as it was.
-    const auto drawn = unchanged ? command_bar_fingerprint() : std::map<std::string, std::uint64_t>{};
-    if (!unchanged) ++hud_command_updates;
+    if (unchanged && !options.hud_verify) return std::nullopt;
+    std::optional<CommandBarFingerprint> retained;
+    if (unchanged) retained = command_bar_fingerprint();
+    else ++hud_command_updates;
     // WGUI-79: missing tutorial/MP profile admission (#1979) stays an explicit seam.
     clock_controls_enabled = clock_enabled;
     fast_forward_controls_enabled = fast_forward_enabled;
@@ -3951,7 +3995,16 @@ void GalacticMode::State::update_command_bar() {
     update_command_bar_pips(placement, clock, fiscal_available);
     // Admission may force the space tab or clamp the page during this refresh.
     hud_command_key = current_key();
-    if (unchanged) {
+    return retained;
+}
+
+void GalacticMode::State::update_command_bar() {
+    const auto retained = refresh_command_bar();
+    if (!build_tray) build_tray = std::make_unique<GalacticBuildTray>();
+    build_tray->service(*this);
+    // GBV-01: the tray moves slots and nearby controls. Compare finished layouts on both sides of the redraw.
+    if (retained) {
+        const auto& drawn = *retained;
         ++hud_verify_checks;
         if (const auto now = command_bar_fingerprint(); now != drawn) {
             ++hud_verify_mismatches;
@@ -3996,8 +4049,8 @@ void digest_text(galactic_view::HudDigest& digest, const EawrHudText* label) {
 
 // What the command bar's controls hold, for the verification run: the text, colour, place, visibility, enabled state,
 // pressed state, tooltip and textures of every control the update writes.
-std::map<std::string, std::uint64_t> GalacticMode::State::command_bar_fingerprint() const {
-    std::map<std::string, std::uint64_t> parts;
+GalacticMode::State::CommandBarFingerprint GalacticMode::State::command_bar_fingerprint() const {
+    CommandBarFingerprint parts;
     for (const auto& [name, label] : command_labels) {
         galactic_view::HudDigest digest; digest_text(digest, label); parts.emplace("label " + name, digest.value());
     }
@@ -4234,6 +4287,17 @@ void GalacticMode::State::service_approach(double delta) {
             entry.colour = {255, 24, 39, 255};
             approach_text.push_back(std::move(entry));
         }
+    }
+    // The forecast borrows the advisor surface without consuming the current line or its queue.
+    if (battle_dialog && battle_dialog->forecast_visible()) {
+        approach_label->hide();
+        if (approach_back) {
+            approach_back->hide();
+            approach_frame->hide();
+            approach_glow->hide();
+            approach_connector->hide();
+        }
+        return;
     }
     approach_delay = std::max(0.0, approach_delay - std::max(0.0, delta));
     if (approach_delay > 0) approach_alpha = static_cast<std::uint8_t>(std::min(255, int(approach_alpha) + 8));

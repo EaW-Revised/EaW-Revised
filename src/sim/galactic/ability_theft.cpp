@@ -113,6 +113,15 @@ void GalacticSession::Impl::execute_siphon(const GameCommand& command, const Cen
     })) return reject();
     const auto* current = find(economy_corruption->players, allegiance.current_player, [](const auto& row) { return row.player; });
     if (!current || !current->playable) return reject();
+    // WGCH-39/103: a special structure of a preventing type, on the ground or in space, refuses a generic hero (the mark of its current
+    // type) before anything else is asked of the planet's siphon.
+    if (production && generic_hero(actor.current_type)) {
+        const auto& preventing = setup.ability_host->siphon_preventing_types;
+        const auto* built = find(production->planets, target, [](const auto& row) { return row.planet; });
+        if (built && std::any_of(built->objects.begin(), built->objects.end(), [&](const auto& object) {
+                return object.kind == ProductionKind::structure
+                    && std::binary_search(preventing.begin(), preventing.end(), object.type); })) return reject();
+    }
     // WGCH-103: any new siphon is refused while the planet already carries one; this precedes the percentage draw.
     if (economic->siphon.active) return reject();
     if (ability_host->next_request == std::numeric_limits<std::uint64_t>::max()
@@ -125,15 +134,10 @@ void GalacticSession::Impl::execute_siphon(const GameCommand& command, const Cen
     const auto& ability = *profile.siphon;
     const auto* original = find(setup.ability_host->profiles, actor.original_type, [](const auto& row) { return row.type; });
     if (!original) return reject();
-    // WGCH-70/40: a consumed bearer is scheduled with the ability's own absence. An authored pair with a nonpositive
-    // endpoint, or none, selects the default hero absence (WGCH-21); equal endpoints are that value and take no draw; a wider
-    // pair is sampled after the percentage draw below (that draw order is unverified: no stock siphon authors a wider pair).
-    const bool absence_authored = ability.respawn_minimum.raw() > 0 && ability.respawn_maximum.raw() > 0;
-    const bool absence_sampled = absence_authored && ability.respawn_minimum != ability.respawn_maximum;
     std::optional<HeroDefeat> defeat;
     if (ability.causes_despawn) {
         if (!ability_consumption_handler) return reject();
-        defeat = prepare_ability_defeat(actor, absence_authored ? ability.respawn_minimum : math::Fixed{}, false);
+        defeat = prepare_ability_defeat(actor, {}, false);
         if (!defeat) return reject();
         // WGCH-70/210: the consumption schedules the return with the force flag, which skips the living-companion check of
         // WGM-79 (a teammate in the same carrier does not block it). The removal stays the hero and, as before, an emptied
@@ -174,16 +178,12 @@ void GalacticSession::Impl::execute_siphon(const GameCommand& command, const Cen
     if (!scaled) return stop(scaled.error());
     auto fraction = math::add(ability.minimum, scaled.value());
     if (!fraction) return stop(fraction.error());
-    if (defeat && absence_sampled) {
-        auto second = economy_draw(*economy_corruption, setup.seed);
-        if (!second) return stop(second.error());
-        auto span = math::subtract(ability.respawn_maximum, ability.respawn_minimum);
-        if (!span) return stop(span.error());
-        auto scaled_absence = math::multiply(span.value(), second.value());
-        if (!scaled_absence) return stop(scaled_absence.error());
-        auto sampled = math::add(ability.respawn_minimum, scaled_absence.value());
-        if (!sampled) return stop(sampled.error());
-        defeat->seconds = sampled.value();
+    if (defeat) {
+        // WGCH-70/40/210: a consumed bearer is scheduled with the ability's own absence, drawn after the percentage. Zero or less
+        // selects the default hero absence (WGCH-21).
+        const auto absence = draw_ability_absence(ability.respawn_minimum, ability.respawn_maximum);
+        if (!absence) return stop(absence.error());
+        defeat->seconds = absence.value();
     }
     if (ground_ability_story_handler) {
         const auto told = ground_ability_story_handler(actor.owner, target, ability.text_identity);

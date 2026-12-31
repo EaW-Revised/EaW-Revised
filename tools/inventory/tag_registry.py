@@ -64,8 +64,11 @@ ROW_FIELDS = {"applied", "area", "basis", "classes", "evidence", "missing_types"
 NO_TARGET_FIELDS = {"types", "status", "evidence"}
 UNIT_KINDS = {"station", "ship", "squadron", "craft"}
 TRACES = ("unrecorded",)
-# Scenes other than the standalone M2 skirmish start that a reviewed row may name as its only readers.
-REVIEWED_SCENES = ("campaign", "menu")
+# Scenes other than the standalone M2 skirmish start that a reviewed row may name as its only readers, each with the
+# statuses it may stand on. A land row may be partial: its consumers all run in land battles, and `missing_types` and the
+# ticket keep the gap (HardPoint Fire_When_Deployed has a land reader and no space one, #12076).
+REVIEWED_SCENES: dict[str, tuple[str, ...]] = {
+    "campaign": ("applied",), "menu": ("applied",), "land": ("applied", "partial")}
 APPLIED_FIELDS = {"code", "rules", "types", "trace_scope"}
 TRACE_SCOPE_FIELDS = {"ability_types", "exclude_behaviors", "exclude_space_behaviors", "object_types"}
 RULE_ID = re.compile(r"^[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*-\d+[a-z]?$")
@@ -368,7 +371,8 @@ def reviewed_other_scene(row: dict[str, Any]) -> bool:
     """A reviewed application only outside the M2 start (REVIEWED_SCENES), with a sourced rule for every consumer."""
     targets = row.get("applied")
     note = row.get("note")
-    return (row.get("scene") in REVIEWED_SCENES and row.get("status") == "applied"
+    scene = row.get("scene")
+    return (isinstance(scene, str) and row.get("status") in REVIEWED_SCENES.get(scene, ())
             and row.get("basis") == "reviewed" and isinstance(note, str) and bool(note.strip())
             and isinstance(targets, list) and bool(targets)
             and all(isinstance(target, dict) and isinstance(target.get("rules"), list)
@@ -452,8 +456,8 @@ def registry_problems(registry: dict[str, Any], universe: dict[tuple[str, str], 
         if row.get("basis", "reviewed") not in BASES:
             problems.append(f"{where}: basis {row.get('basis')!r} is not one of {', '.join(BASES)}")
         if "scene" in row and not reviewed_other_scene(row):
-            problems.append(f"{where}: scene must be {' or '.join(REVIEWED_SCENES)} with an applied, explicitly reviewed row, "
-                            "a scope note and rule IDs for every consumer")
+            problems.append(f"{where}: scene must be campaign or menu with an applied row, or land with an applied or partial "
+                            "row; the row is explicitly reviewed, with a scope note and rule IDs for every consumer")
         ticket = row.get("ticket")
         if ticket is not None and (not isinstance(ticket, int) or isinstance(ticket, bool) or ticket <= 0):
             problems.append(f"{where}: ticket must be an issue number")

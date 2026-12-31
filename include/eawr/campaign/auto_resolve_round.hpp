@@ -4,6 +4,7 @@
 #include "eawr/script/authoritative/clock_rng.hpp"
 
 #include <functional>
+#include <set>
 
 namespace eawr::campaign {
 
@@ -47,9 +48,12 @@ struct AutoResolveAttackServices {
     std::function<core::Result<std::string>(const AutoResolveCombatant&)> learning_type;
     // PostTransportDeathRoster seam (#2024, WAR-U04): after the ordinary lethal
     // path, does this transport still contain a named hero? Killed entries keep
-    // their queue positions; this explicit view controls their WAR-41 pick class.
+    // their queue positions; this view updates only the cargo part of WAR-41.
     std::function<core::Result<bool>(const AutoResolveCombatant&)> post_transport_death_contains_hero;
+    // WAR-41 only. An object's current type can differ from its original and combat types.
+    std::set<sim::EntityId> named_hero_objects;
 };
+[[nodiscard]] std::set<sim::EntityId> auto_resolve_named_hero_objects(const AutoResolveRoster&, const units::GalacticTypeTable&);
 // One inclusive-range request per random pick, including a singleton. The caller
 // binds its existing simulation RNG stream (AI-53); no per-side seed or slot.
 // Stage a copy of the caller's stream and commit it only with a successful result.

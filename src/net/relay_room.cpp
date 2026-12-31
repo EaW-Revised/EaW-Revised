@@ -1,4 +1,5 @@
 #include "relay_room.hpp"
+#include "relay_claim.hpp"
 #include "relay_directory.hpp"
 #include "relay_renewal.hpp"
 #include "relay_tls.hpp"
@@ -156,6 +157,7 @@ void RoomService::close_room(std::string id, unsigned reason, bool from_director
     const auto found = rooms_.find(id);
     if (found == rooms_.end()) return;
     auto& room = found->second;
+    end_claim(room, room_unknown);
     sink_.room_event(id, RoomEvent::closed, 0, reason);
     const auto frame = closed_frame(reason);
     for (std::uint32_t i = 0; i < room.capacity; ++i) {
@@ -184,10 +186,12 @@ void RoomService::begin_turn(Room& room, std::uint32_t index, Time now) {
 }
 void RoomService::finalize_attach(Room& room, std::uint32_t index, std::optional<GnsTurnCredentials> turn, Time now, Kind kind) {
     auto& slot = room.slots[index];
-    // Only a reattach finds the seat held; every other attach is the first one of its seat.
-    ++(slot.state == State::held ? totals_.reconnects : index == 0 ? totals_.rooms : totals_.joins);
-    slot.attaching = false; slot.turn_key.clear();
-    sink_.room_event(room.id, slot.state == State::held ? RoomEvent::seat_reattached : RoomEvent::seat_attached, index, 0);
+    // Only a reattach finds the seat held; every other attach is the first one of its seat. So is a newcomer's on a seat the
+    // host handed over, though it comes in as a reattach.
+    const bool returned = slot.state == State::held && !slot.handed_over;
+    ++(slot.handed_over ? totals_.joins : returned ? totals_.reconnects : index == 0 ? totals_.rooms : totals_.joins);
+    slot.handed_over = false; slot.attaching = false; slot.turn_key.clear();
+    sink_.room_event(room.id, returned ? RoomEvent::seat_reattached : RoomEvent::seat_attached, index, 0);
     slot.state = State::attached; slot.deadline = {}; slot.budget = Budget{}; slot.budget.window = now;
     if (turn && !turn->uri.empty()) issue(slot, turn->username); else turn.reset();
     sink_.send(slot.connection, attached_frame(room, index, turn, now, kind));
@@ -217,6 +221,7 @@ void RoomService::open(std::uint64_t connection, const std::string&, Reader& rea
     auto capability = random_code();
     if (!capability) { sink_.fail(connection, 1529); return; }
     Room room;
+    room.passworded = info->passworded; room.password = info->password;
     room.id = id; room.capacity = info->capacity; room.opened = now; room.budget.window = now;
     if (options_.aliases && alias_flag != 0 && !info->passworded) {
         auto alias = sink_.new_alias();
@@ -258,6 +263,7 @@ void RoomService::attach(std::uint64_t connection, const std::string& prefix, Re
             if ((slot.state != State::held && slot.state != State::attached) || slot.capability.empty()
                 || !secret_equal(slot.capability, capability) || slot.identity != identity) continue;
             if (slot.attaching) { sink_.fail(connection, room_unavailable); return; }
+            if (i == 0) end_claim(room, claim_host_away); // the host's old connection may never have shown it
             if (slot.connection) { // The old connection may be half open: the capability holder takes the seat over.
                 const auto old = slot.connection; bound_.erase(old); slot.connection = 0;
                 sink_.close(old, closed_frame(room_capability));
@@ -309,6 +315,13 @@ void RoomService::attach(std::uint64_t connection, const std::string& prefix, Re
     begin_turn(room, index, now);
 }
 void RoomService::disconnect(std::uint64_t connection, Time now) {
+    if (const auto claimant = claimants_.find(connection); claimant != claimants_.end()) {
+        // Whoever withdraws waits as after a no. Otherwise one address could ask and leave until the match's claims of the minute
+        // are used up, and keep everybody else out.
+        auto& room = rooms_.at(claimant->second.first);
+        pause_prefix(room, claimant->second.second, now);
+        end_claim(room, claim_gone, false); return;
+    }
     const auto bound = bound_.find(connection);
     if (bound == bound_.end()) return;
     const auto [id, index] = bound->second;
@@ -333,6 +346,7 @@ void RoomService::disconnect(std::uint64_t connection, Time now) {
         free_slot(room, index); announce(room); return;
     }
     slot.state = State::held; slot.deadline = now + options_.hold_timeout;
+    if (index == 0) end_claim(room, claim_host_away);
     announce(room);
 }
 void RoomService::leave(Room& room, std::uint32_t index, Time now) {
@@ -347,6 +361,7 @@ void RoomService::leave(Room& room, std::uint32_t index, Time now) {
         if (slot.refreshed && !slot.refreshed->username.empty()) sink_.revoke(slot.refreshed->username);
         slot.refreshed.reset(); slot.refresh_key.clear();
         bound_.erase(connection); slot.connection = 0; slot.capability.clear(); slot.state = State::left;
+        if (index == 0) end_claim(room, claim_host_away);
     }
     (void)now;
     sink_.close(connection, message(Kind::room_ack));
@@ -429,9 +444,7 @@ void RoomService::operate(std::uint64_t connection, const Bytes& bytes, Reader& 
             : room.revision != revision || joining || expected != attached || (expected & 1U) == 0 || expected == 1U ? room_unavailable : 0;
         auto reply = message(Kind::room_roster_locked); u32(reply, revision); u32(reply, expected); u32(reply, reason);
         if (reason) { sink_.send(connection, std::move(reply)); return; }
-        room.state = GnsRoomState::locked; ++totals_.matches;
-        sink_.room_event(id, RoomEvent::started, 0, 0);
-        sink_.directory_state(id, true, false);
+        start_match(room);
         announce(room); // The authoritative locked roster precedes its confirmation on the host stream.
         sink_.send(connection, std::move(reply)); return;
     }
@@ -441,12 +454,12 @@ void RoomService::operate(std::uint64_t connection, const Bytes& bytes, Reader& 
         // Start: pending reservations are dropped, nobody new may attach, and the directory hides the room.
         for (std::uint32_t i = 1; i < room.capacity; ++i)
             if (room.slots[i].state == State::reserved && !room.slots[i].attaching && room.slots[i].reserver != 0) free_slot(room, i);
-        room.state = GnsRoomState::locked; ++totals_.matches;
-        sink_.room_event(id, RoomEvent::started, 0, 0);
-        sink_.directory_state(id, true, false);
+        start_match(room);
         sink_.send(connection, ack_frame());
         announce(room); return;
     }
+    if (kind == Kind::claim_allow) { allow_claims(connection, room, index, reader); return; }
+    if (kind == Kind::claim_answer) { answer_claim(connection, room, index, reader, now); return; }
     sink_.fail(connection, 1521);
 }
 
@@ -542,6 +555,7 @@ void RoomService::poll(Time now) {
         if (found == rooms_.end()) continue;
         auto& room = found->second;
         if (now >= lease_end(room)) { close_room(id, lease_end(room) >= lease_hard_end(room) ? lease_ended_at_maximum : lease_not_renewed, false); continue; }
+        poll_claims(room, now);
         bool changed = false;
         // #11147: a lost seat of a started match stays free for its player as long as somebody is in the room. Its hold only
         // bounds how long a room with nobody attached waits for them.
@@ -556,6 +570,8 @@ void RoomService::poll(Time now) {
             } else if (slot.attaching && !slot.turn_key.empty() && now >= slot.turn_deadline) {
                 sink_.warn(error(1556, "TURN credentials were not ready in time; room member continues without relay candidates"));
                 finalize_attach(room, i, {}, now, slot.reply);
+            } else if (slot.handed_over && !slot.attaching && now >= slot.grant_ends) {
+                free_slot(room, i); changed = true; // the newcomer never came: the seat can be handed over again
             } else if (!occupied && slot.state == State::held && now >= slot.deadline) {
                 revoke_issued(slot);
                 sink_.room_event(id, RoomEvent::seat_expired, i, 0);

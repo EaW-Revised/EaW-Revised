@@ -192,6 +192,34 @@ void storage_contracts() {
     check(disk.store(k, true, program, validate) == cache::Status::stored, "subsequent activation recovers failed publication");
 }
 
+// STC-11: nothing is lost for an entry that cannot be written.
+void failed_writes_lose_nothing() {
+    Directory temporary;
+    const auto root = temporary.path / "cache";
+    cache::Cache disk(root, {248, 124, 2, 16}); // room for exactly two of these entries
+    auto first = identity(), second = identity(), third = identity();
+    second.logical = "second.fxo"; third.logical = "third.fxo";
+    const auto a = key(first), b = key(second), c = key(third);
+    const Bytes changed{0x00, 0x02, 0xfe, 0xff, 0xff, 0xff, 0, 0};
+    check(p1(changed) && changed != program, "a second valid program");
+    check(disk.store(a, true, program, p1) == cache::Status::stored && disk.store(b, true, program, p1) == cache::Status::stored,
+        "a full store");
+    fs::create_directory(root / ".pending"); // no new entry can be written
+    check(disk.store(a, true, changed, p1) == cache::Status::io_error, "a failed write is reported");
+    check(disk.lookup(a, true, p1).payload == program, "the old entry stays when the new one cannot be written");
+    check(disk.store(c, true, program, p1) == cache::Status::io_error, "a failed write into a full store is reported");
+    check(disk.lookup(a, true, p1).status == cache::Status::hit && disk.lookup(b, true, p1).status == cache::Status::hit,
+        "no entry makes room for one that is not written");
+    fs::remove(root / ".pending");
+    check(disk.store(a, true, changed, p1) == cache::Status::stored, "the new entry takes the old one's place");
+    check(disk.lookup(a, true, p1).payload == changed && disk.lookup(b, true, p1).payload == program,
+        "replacing an entry in a full store takes no other entry out");
+    write(root / ".pending", Bytes{1, 2, 3}); // what a stopped start leaves
+    check(disk.lookup(a, true, p1).payload == changed, "an unfinished write is never read");
+    check(disk.store(a, true, program, p1) == cache::Status::stored && disk.lookup(a, true, p1).payload == program
+        && !fs::exists(root / ".pending"), "the next write clears an unfinished one away");
+}
+
 void budgets_and_eviction() {
     Directory temporary;
     const auto root = temporary.path / "cache";
@@ -435,7 +463,7 @@ void symlink_refusals() {
 } // namespace
 
 int main() {
-    try { key_contracts(); storage_contracts(); budgets_and_eviction(); concurrent_writers(); cleared_directory(); adopted_directory(); symlink_refusals(); }
+    try { key_contracts(); storage_contracts(); budgets_and_eviction(); failed_writes_lose_nothing(); concurrent_writers(); cleared_directory(); adopted_directory(); symlink_refusals(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return checks.finish();
 }

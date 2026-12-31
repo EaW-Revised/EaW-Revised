@@ -1262,9 +1262,14 @@ void foc_start(const std::filesystem::path& fixtures) {
     expect(census && census.value().find("\"sensor_profiles\": " + std::to_string(sensors.size())) != std::string::npos,
            "the fixture census binds the sensor table");
 
-    const auto bytes = tactical::write_replay({skirmish::recording_setup(fixture, start), 30, {}});
+    auto m2_setup = skirmish::recording_setup(fixture, start);
+    const auto bytes = tactical::write_replay({m2_setup, 30, {}});
+    expect(m2_setup.fitted_space_fog, "a new M2 recording selects fitted fog even on an exact grid");
+    m2_setup.fitted_space_fog = false;
+    const auto legacy_bytes = tactical::write_replay({m2_setup, 30, {}});
     const auto committed = read_file(fixtures / "m2-start.eawr-replay");
-    expect(bytes && committed && bytes.value() == *committed, "the FoC start writes the committed replay");
+    expect(legacy_bytes && committed && legacy_bytes.value() == *committed,
+        "without tag 29 the FoC start still writes the committed replay");
     const auto session = tactical::TacticalSession::create(start.setup);
     expect(session && session.value().state_sha256() == m2_tick_zero_state,
         "the FoC start has the pinned hash (" + (session ? session.value().state_sha256() : std::string("no session")) + ")");

@@ -330,21 +330,41 @@ private:
         const Calc::Site site(calc_, "FD-10 avoidance");
         if (!frame_.obstacles.empty()) {
             const Fixed speed = length(state_.velocity);
-            // Two over the turn rate in radians, doubled for the leader.
-            Fixed frames = calc_.div(whole(720), calc_.mul(two_pi, profile_.rate_of_turn));
-            if (leading()) frames = calc_.mul(frames, whole(2));
-            const Vec3 look = scale(state_.velocity, frames);
-            const auto look_squared = squared_components(look.x, look.y, look.z);
+            const auto speed_raw = speed.raw();
+            const auto px = position_.x.raw();
+            const auto py = position_.y.raw();
+            const auto pz = position_.z.raw();
+            bool look_ready = false;
+            Vec3 look{};
+            math::detail::UInt192 look_squared{};
+            const auto compute_look = [&] {
+                // Two over the turn rate in radians, doubled for the leader.
+                Fixed frames = calc_.div(whole(720), calc_.mul(two_pi, profile_.rate_of_turn));
+                if (leading()) frames = calc_.mul(frames, whole(2));
+                look = scale(state_.velocity, frames);
+                look_squared = squared_components(look.x, look.y, look.z);
+                look_ready = true;
+            };
+            // Only defer look-ahead arithmetic when speed and turn rate are safely inside Q24 bounds
+            // so synthetic overflow/div-by-zero tests still report identically.
+            const bool can_defer_look = speed_raw >= 0 && speed_raw <= catch_up_ceiling * Fixed::scale
+                && profile_.rate_of_turn.raw() >= Fixed::scale / 100;
+            if (!can_defer_look) compute_look();
             for (const auto& obstacle : frame_.obstacles) {
-                const Fixed reach = calc_.add(obstacle.radius, speed);
-                const auto inside_box = [&](const Fixed own, const Fixed other) {
-                    return math::detail::unsigned_magnitude(own.raw() - other.raw())
-                        <= static_cast<std::uint64_t>(reach.raw());
-                };
-                if (!inside_box(position_.x, obstacle.position.x) || !inside_box(position_.y, obstacle.position.y)
-                    || !inside_box(position_.z, obstacle.position.z)) {
+                std::uint64_t reach_u{};
+                if (speed_raw >= 0 && obstacle.radius.raw() >= 0
+                    && obstacle.radius.raw() <= std::numeric_limits<std::int64_t>::max() - speed_raw) {
+                    reach_u = static_cast<std::uint64_t>(obstacle.radius.raw() + speed_raw);
+                } else {
+                    const Fixed reach = calc_.add(obstacle.radius, speed);
+                    reach_u = static_cast<std::uint64_t>(reach.raw());
+                }
+                if (math::detail::unsigned_magnitude(px - obstacle.position.x.raw()) > reach_u
+                    || math::detail::unsigned_magnitude(py - obstacle.position.y.raw()) > reach_u
+                    || math::detail::unsigned_magnitude(pz - obstacle.position.z.raw()) > reach_u) {
                     continue;
                 }
+                if (!look_ready) compute_look();
                 const Vec3 offset = sub(position_, obstacle.position);
                 const Fixed radius_squared = calc_.mul(obstacle.radius, obstacle.radius);
                 const auto dot = [&](const Vec3& a, const Vec3& b) {

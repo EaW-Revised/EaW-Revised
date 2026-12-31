@@ -20,8 +20,8 @@ template<typename T> core::Result<T> fail(std::string message) {
 bool destroyed(const ForceResult& row) {
     return row.disposition == ForceDisposition::destroyed || row.disposition == ForceDisposition::destroy_after_tactical;
 }
-}
-void refill_squadrons(const std::span<SquadronStrength> squadrons, const sim::math::Fixed threshold) {
+template<class Transfer>
+void refill(const std::span<SquadronStrength> squadrons, const sim::math::Fixed threshold, Transfer transfer) {
     for (std::size_t i = 0; i < squadrons.size(); ++i) {
         auto& row = squadrons[i];
         if (row.live == 0 || row.live >= row.total) continue;
@@ -29,6 +29,7 @@ void refill_squadrons(const std::span<SquadronStrength> squadrons, const sim::ma
             auto& donor = squadrons[j];
             if (donor.group != row.group || donor.live == 0 || donor.live >= donor.total) continue;
             const auto moved = std::min(row.total - row.live, donor.live);
+            transfer(i, j, moved);
             row.live += moved; donor.live -= moved;
         }
         if (row.live >= row.total) continue;
@@ -38,10 +39,133 @@ void refill_squadrons(const std::span<SquadronStrength> squadrons, const sim::ma
         row.live = refilled ? row.total : 0;
     }
 }
+void regroup(TacticalReturnPlan& plan, const std::span<const LandCompanyStrength> companies,
+    const sim::math::Fixed threshold, const std::vector<sim::EntityId>& gone) {
+    std::vector<SquadronStrength> rows;
+    std::vector<std::vector<gc::FleetMember>> cargo;
+    std::vector<const LandCompanyStrength*> sources;
+    std::map<std::pair<gc::PlayerId, gc::TypeId>, std::uint64_t> groups;
+    const auto removed = [&](auto id) { return std::binary_search(gone.begin(), gone.end(), id); };
+    const auto gather = [&](const LandCompanyStrength& company) {
+        if (company.members.empty() || removed(company.transport)) return;
+        auto living = company.living;
+        std::erase_if(living, [&](const auto& unit) { return removed(unit.id); });
+        if (living.empty()) return; // the loss commit removes a wiped transport
+        auto capacity = company.members.size();
+        if (company.support) {
+            capacity -= std::count(company.members.begin(), company.members.end(), company.support);
+            std::erase_if(living, [&](const auto& unit) {
+                if (unit.type != company.support) return false;
+                plan.regroup_losses.push_back(unit.id);
+                return true;
+            });
+        } else if (living.size() >= capacity) return;
+        const auto group = groups.emplace(std::pair{company.owner, company.company}, groups.size()).first->second;
+        rows.push_back({company.transport, group, static_cast<std::uint32_t>(living.size()),
+            static_cast<std::uint32_t>(capacity)});
+        cargo.push_back(std::move(living));
+        sources.push_back(&company);
+    };
+    for (const auto& company : companies) if (!company.support) gather(company);
+    for (auto it = companies.rbegin(); it != companies.rend(); ++it) if (it->support) gather(*it);
+    // Take passengers in cargo order and preserve their identities.
+    // A value above one rejects every partial company. Bound the fixed-point product for extreme mod values.
+    const auto limit = sim::math::Fixed::from_raw(sim::math::Fixed::scale);
+    refill(rows, std::clamp(threshold, sim::math::Fixed{}, limit), [&](std::size_t to, std::size_t from, std::uint32_t count) {
+        auto& donor = cargo[from];
+        for (std::size_t i = 0; i < count; ++i) {
+            plan.arrivals.push_back({rows[to].id, donor[i].id, donor[i].type});
+            cargo[to].push_back(donor[i]);
+        }
+        donor.erase(donor.begin(), donor.begin() + count);
+    });
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const auto& row = rows[i];
+        const auto& company = *sources[i];
+        if (row.live && cargo[i].size() < row.live) {
+            // Keep every survivor, including surplus types. Fill missing slots in authored order up to capacity.
+            std::map<gc::TypeId, std::size_t> aboard;
+            for (const auto& unit : cargo[i]) ++aboard[unit.type];
+            auto needed = row.live - cargo[i].size();
+            for (const auto type : company.members) {
+                if (type == company.support) continue;
+                if (auto& count = aboard[type]; count) { --count; continue; }
+                plan.arrivals.push_back({row.id, 0, type});
+                if (--needed == 0) break;
+            }
+        }
+        if (company.support) for (std::uint32_t n = 0; n < row.live; ++n)
+            plan.arrivals.push_back({row.id, 0, company.support});
+        if (!row.live) {
+            plan.regroup_losses.push_back(row.id);
+            for (const auto& unit : cargo[i]) plan.regroup_losses.push_back(unit.id);
+        }
+    }
+    std::sort(plan.regroup_losses.begin(), plan.regroup_losses.end());
+}
+core::Result<void> commit_regroup(gc::GalacticSession& galaxy, const TacticalReturnPlan& plan) {
+    if (auto moved = galaxy.regroup_companies(plan.arrivals); !moved) return moved;
+    if (!plan.regroup_losses.empty()) return galaxy.apply_battle_despawns(plan.regroup_losses);
+    return core::Result<void>::success();
+}
+} // namespace
+core::Result<void> regroup_after_auto_resolve(gc::GalacticSession& galaxy, gc::PlanetId planet,
+    const sim::tactical::CompanyReturnRules& rules) {
+    ConflictRecord surface;
+    surface.layer = BattleLayer::land;
+    surface.planet = planet;
+    const auto companies = land_company_strengths(surface, *galaxy.snapshot(), {}, {}, rules);
+    TacticalReturnPlan plan;
+    regroup(plan, companies, rules.threshold, {});
+    return commit_regroup(galaxy, plan);
+}
+void refill_squadrons(const std::span<SquadronStrength> squadrons, const sim::math::Fixed threshold) {
+    refill(squadrons, threshold, [](auto, auto, auto) {});
+}
 core::Result<gc::PlanetId> retreat_destination(const gc::GalacticSnapshot& snapshot, const gc::PlanetId source,
-    const gc::PlayerId owner, const bool surface) {
+    const gc::PlayerId owner, const bool surface, const std::optional<gc::PlayerId> source_orbit,
+    const bool base_first) {
     return gc::select_retreat_destination(snapshot.planets(), snapshot.control(), snapshot.fleets(), snapshot.movement(),
-        snapshot.actor_records(), source, owner, surface);
+        snapshot.actor_records(), source, owner, surface, source_orbit, base_first);
+}
+core::Result<gc::PlayerId> surface_retreat_orbit(const gc::GalacticSnapshot& snapshot, const gc::PlanetId planet,
+    const gc::PlayerId owner, const std::span<const sim::EntityId> gone, const std::optional<gc::PlayerId> station_lost_by) {
+    const auto lost = [&](const gc::FleetMember& member) { return std::binary_search(gone.begin(), gone.end(), member.id); };
+    std::optional<gc::PoliticalControlSetup> control;
+    if (snapshot.control()) {
+        control = *snapshot.control();
+        for (auto& row : control->planets) if (row.planet == planet) {
+            if (station_lost_by && row.starbase.owner == *station_lost_by) row.starbase = {};
+            std::erase_if(row.landed, [&](const auto& force) { return std::binary_search(gone.begin(), gone.end(), force.id); });
+        }
+    }
+    std::optional<gc::MovementSetup> movement;
+    if (snapshot.movement()) {
+        movement = *snapshot.movement();
+        for (auto& contents : movement->contents) std::erase_if(contents.children, lost);
+    }
+    std::vector<gc::Fleet> orbit;
+    for (const auto& fleet : snapshot.fleets()) if (fleet.orbit == planet) {
+        orbit.push_back(fleet); std::erase_if(orbit.back().members, lost);
+    }
+    return gc::surface_retreat_orbit_holder(control ? &*control : nullptr, planet, owner, orbit, movement ? &*movement : nullptr, snapshot.actor_records());
+}
+core::Result<gc::PlanetId> surface_retreat_destination(const gc::GalacticSnapshot& snapshot, const gc::PlanetId source,
+    const gc::PlayerId owner, const std::span<const sim::EntityId> destroyed) {
+    const auto orbit = surface_retreat_orbit(snapshot, source, owner, gone_after_return(snapshot, destroyed, {}), std::nullopt);
+    if (!orbit) return core::Result<gc::PlanetId>::failure(orbit.error());
+    std::optional<gc::PoliticalControlSetup> control;
+    if (snapshot.control()) control = *snapshot.control();
+    if (control && snapshot.production()) for (const auto& planet : snapshot.production()->planets) {
+        if (planet.planet != source) continue;
+        std::size_t lost{}, standing{};
+        for (const auto& object : planet.objects)
+            if (object.domain == gc::ProductionDomain::ground && object.kind == gc::ProductionKind::structure)
+                ++(std::binary_search(destroyed.begin(), destroyed.end(), object.id) ? lost : standing);
+        if (lost && !standing) for (auto& row : control->planets) if (row.planet == source) row.ground_base = {};
+    }
+    return gc::select_retreat_destination(snapshot.planets(), control ? &*control : nullptr, snapshot.fleets(), snapshot.movement(),
+        snapshot.actor_records(), source, owner, true, orbit.value());
 }
 namespace {
 void put(std::vector<std::uint8_t>& bytes, std::uint64_t value, unsigned size = 8) {
@@ -56,6 +180,87 @@ bool tactical_force_alive(const ConflictForce& force, const std::span<const sim:
     };
     for (const auto& unit : units) if (unit.entity_id == force.id || carried(carried, unit.contained)) return true;
     return false;
+}
+std::vector<LandCompanyStrength> land_company_strengths(const ConflictRecord& conflict,
+    const gc::GalacticSnapshot& snapshot, const std::span<const sim::tactical::UnitState> survivors,
+    const std::map<sim::EntityId, sim::tactical::PlayerId>& killers, const sim::tactical::CompanyReturnRules& rules) {
+    std::vector<LandCompanyStrength> rows;
+    if (conflict.layer != BattleLayer::land || !snapshot.control() || !snapshot.movement()
+        || !snapshot.production() || !snapshot.production()->nested_creation) return rows;
+    const auto& types = snapshot.production()->nested_creation->types;
+    const auto actors = snapshot.actor_records();
+    const auto& cargo = snapshot.movement()->contents;
+    const auto& excluded = rules.excluded;
+    const auto skip = [&](auto type) { return std::find(excluded.begin(), excluded.end(), type) != excluded.end(); };
+    std::set<sim::EntityId> heroes;
+    for (const auto& force : conflict.forces) if (force.hero) heroes.insert(force.id);
+    for (const auto& planet : snapshot.control()->planets) {
+        if (planet.planet != conflict.planet) continue;
+        // The galaxy still holds attacking transports in orbit until the control return.
+        // Include the first landing, raid fleet and called reserves, never unused reserves.
+        auto surface = planet.landed;
+        std::set<sim::EntityId> present;
+        for (const auto& force : surface) present.insert(force.id);
+        std::set<sim::EntityId> deployed;
+        for (const auto& force : conflict.forces)
+            if (force.role == ForceRole::deployed) deployed.insert(force.id);
+        const auto entered = [&](sim::EntityId id) {
+            ConflictForce unit;
+            unit.id = id;
+            return deployed.contains(id) || killers.contains(id) || tactical_force_alive(unit, survivors)
+                || tactical_force_alive(unit, conflict.tactical.units);
+        };
+        for (const auto& fleet : snapshot.fleets()) {
+            if (fleet.orbit != conflict.planet || fleet.motion.transit || fleet.owner != conflict.invader) continue;
+            const bool raid = conflict.raid && fleet.raid_destination == conflict.planet;
+            for (const auto& ship : fleet.members) {
+                if (present.contains(ship.id)) continue;
+                const auto aboard = std::lower_bound(cargo.begin(), cargo.end(), ship.id,
+                    [](const auto& row, auto id) { return row.container < id; });
+                if (aboard == cargo.end() || aboard->container != ship.id) continue;
+                if (raid || entered(ship.id) || std::any_of(aboard->children.begin(), aboard->children.end(),
+                        [&](const auto& child) { return entered(child.id); }))
+                    surface.push_back({ship.id, ship.type, fleet.owner});
+            }
+        }
+        for (const auto& force : surface) {
+            const auto actor = std::lower_bound(actors.begin(), actors.end(), force.id,
+                [](const auto& row, auto id) { return row.id < id; });
+            if (actor == actors.end() || actor->id != force.id || actor->combat_role != gc::ActorCombatRole::transport) continue;
+            const auto type = std::lower_bound(types.begin(), types.end(), actor->original_type,
+                [](const auto& row, auto id) { return row.type < id; });
+            if (type == types.end() || type->type != actor->original_type || type->role != gc::NestedCreationRole::company
+                || type->members.empty()) continue;
+            const auto aboard = std::lower_bound(cargo.begin(), cargo.end(), force.id,
+                [](const auto& row, auto id) { return row.container < id; });
+            if (aboard == cargo.end() || aboard->container != force.id || aboard->children.empty()) continue;
+            LandCompanyStrength row;
+            row.transport = force.id;
+            row.owner = force.owner;
+            row.company = type->type;
+            if (const auto found = rules.support_types.find(row.company); found != rules.support_types.end())
+                row.support = found->second;
+            if (!skip(row.company) && !heroes.contains(force.id)) row.members = type->members;
+            for (const auto& child : aboard->children) {
+                if (skip(child.type) || heroes.contains(child.id)) row.members.clear();
+                // A passenger never deployed has no battle loss. Search contained passengers too.
+                ConflictForce unit;
+                unit.id = child.id;
+                const auto killer = killers.find(child.id);
+                if (killer != killers.end() && killer->second == sim::tactical::despawned_marker) {
+                    row.members.clear();
+                    continue;
+                }
+                const bool lost = killer != killers.end() ? killer->second != sim::tactical::unlinked_marker
+                    : tactical_force_alive(unit, conflict.tactical.units) && !tactical_force_alive(unit, survivors);
+                if (!lost) row.living.push_back(child);
+                else row.fallen.push_back({child.id, killer != killers.end() && !sim::tactical::is_leave_marker(killer->second)
+                    ? killer->second : gc::PlayerId{}});
+            }
+            rows.push_back(std::move(row));
+        }
+    }
+    return rows;
 }
 core::Result<std::vector<MidBattleObject>> collect_midbattle_objects(const ConflictRecord& conflict,
     const std::span<const sim::tactical::UnitState> units, const MidBattleReserveGather& reserves) {
@@ -121,7 +326,8 @@ LinkedResolution linked_resolution(const ConflictRecord& conflict, const gc::Pla
     return value == 1 ? LinkedResolution::retreat_player : value == 2 ? LinkedResolution::retreat_ai : LinkedResolution::destroy_ai;
 }
 core::Result<TacticalReturnPlan> plan_tactical_return(const ConflictRecord& conflict,
-    BattleResult result, const gc::GalacticSnapshot& snapshot, const bool story_victory) {
+    BattleResult result, const gc::GalacticSnapshot& snapshot, const bool story_victory,
+    const std::span<const LandCompanyStrength> companies, const sim::math::Fixed threshold) {
     const auto side = [&](const gc::PlayerId player) { return player == conflict.invader || player == conflict.defender; };
     // WST-120 / WGM-55: a story battle also holds campaign players of neither side, and one of them can win or withdraw.
     const auto takes_part = [&](const gc::PlayerId player) {
@@ -137,6 +343,9 @@ core::Result<TacticalReturnPlan> plan_tactical_return(const ConflictRecord& conf
         if (result.forces[i].id != conflict.forces[i].id) return fail<TacticalReturnPlan>("tactical return force order differs");
         if (destroyed(result.forces[i])) losses.emplace(result.forces[i].id, result.forces[i].final_blow_player);
     }
+    if (conflict.layer == BattleLayer::land) for (const auto& company : companies)
+        for (const auto& soldier : company.fallen)
+            if (auto& killer = losses[soldier.id]; !killer) killer = soldier.killer;
     // WGM-55..57/WAR-87: ordinary container death closes over persistent contents.
     // This bounded return commit is ordered; it is not a per-entity tick service.
     if (snapshot.movement()) {
@@ -217,7 +426,16 @@ core::Result<TacticalReturnPlan> plan_tactical_return(const ConflictRecord& conf
     // planet is not designated, so a battle that destroyed everything of it reports no retreat. The one exclusion is a data fact of
     // the movement rules: a fleet with no hyperspace-eligible member has no departure speed (an orbital structure stand-in), so it
     // cannot take the retreat path at all and stays. Never decided by the skips-combat flag (#10002).
-    const auto gone = gone_after_return(snapshot, out.destroyed, out.despawned);
+    auto gone = gone_after_return(snapshot, out.destroyed, out.despawned);
+    if (conflict.layer == BattleLayer::land && !companies.empty()) {
+        regroup(out, companies, threshold, gone);
+        gone.insert(gone.end(), out.regroup_losses.begin(), out.regroup_losses.end());
+        std::sort(gone.begin(), gone.end());
+        // WGP-104: regrouping removes a force without a kill or a casualty notice.
+        for (auto& row : out.result.forces)
+            if (std::binary_search(out.regroup_losses.begin(), out.regroup_losses.end(), row.id))
+                row.disposition = ForceDisposition::despawned;
+    }
     const auto lost = [&](const sim::EntityId id) {
         return losses.contains(id) || std::binary_search(gone.begin(), gone.end(), id);
     };
@@ -256,6 +474,14 @@ core::Result<TacticalReturnPlan> plan_tactical_return(const ConflictRecord& conf
         if (conflict.forces[i].owner == *out.result.retreat_player && out.result.forces[i].disposition == ForceDisposition::survived
             && std::find(out.retreat_fleets.begin(), out.retreat_fleets.end(), conflict.forces[i].parent) != out.retreat_fleets.end())
             out.result.forces[i].disposition = ForceDisposition::retreated;
+    if (conflict.layer == BattleLayer::land && !losing_raid && out.result.retreat_player) {
+        // The conquest that comes first takes the beaten defender's station away.
+        const auto orbit = surface_retreat_orbit(snapshot, conflict.planet, *out.result.retreat_player, gone,
+            out.result.winner == conflict.invader ? std::optional(conflict.defender) : std::nullopt);
+        if (!orbit) return core::Result<TacticalReturnPlan>::failure(orbit.error());
+        out.surface_orbit = orbit.value();
+        out.surface_base_first = !conflict.linked_mission_options.empty() && !conflict.corruption_mission;
+    }
     if (both_leave) {
         for (auto at = snapshot.fleets().rbegin(); at != snapshot.fleets().rend(); ++at)
             if (at->owner == conflict.invader && at->orbit == conflict.planet && !at->motion.transit && mobile_fleet(*at))
@@ -278,6 +504,7 @@ core::Result<void> apply_tactical_return(gc::GalacticSession& galaxy, const Conf
     auto applied = galaxy.apply_battle_return_losses(plan.destroyed, plan.killers, gone);
     if (!applied) return applied;
     if (!gone.empty()) { applied = galaxy.apply_battle_despawns(gone); if (!applied) return applied; }
+    if (auto grouped = commit_regroup(galaxy, plan); !grouped) return grouped;
     // TSW-10: the battle's planet fact reaches the galaxy exactly once, here, as the planet's ruins. The request refuses a
     // planet that is already destroyed, so a second return of the same planet cannot commit it twice.
     if (plan.result.planet_destroyed) {
@@ -308,7 +535,9 @@ core::Result<void> apply_tactical_return(gc::GalacticSession& galaxy, const Conf
             if (std::any_of(snapshot->fleets().begin(), snapshot->fleets().end(), [&](const auto& fleet) { return fleet.id == id; })) live.push_back(id);
         // #10517: a side that forfeits (nothing at the planet that can leave, a station given up) has no departure to make.
         if (surface || !live.empty()) {
-            const auto selected = retreat_destination(*snapshot, conflict.planet, *plan.result.retreat_player, surface);
+            // WGM-201 / WAR-57: a losing raid leaves the orbit as well, with what it lifts, so this planet is no choice for it.
+            const auto selected = retreat_destination(*snapshot, conflict.planet, *plan.result.retreat_player, surface && live.empty(),
+                plan.surface_orbit, plan.surface_base_first);
             if (!selected) return core::Result<void>::failure(selected.error());
             applied = galaxy.apply_retreat_return(*plan.result.retreat_player, conflict.planet, selected.value(), surface, live);
             if (!applied) return applied;

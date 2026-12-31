@@ -30,6 +30,13 @@ Corulag, Coruscant, Manaan and Taris).
 - GND-01 to GND-05 are worked out per cell when the map loads: at most four layers, lowest first, with one bit per corner.
   Layers under one that covers the whole cell are left out, so a cell of a paved map reads one texture. The ground program
   computes the weights per pixel; `terrain::blend_weights` is the same arithmetic on the processor.
+- Layers whose materials show the same picture share one copy of it on the graphics card; size, turn, tilt and tint stay with
+  each layer. Missing files share one grey stand-in. The report names both counts (`layers`, `layer_textures`).
+- Those pictures stay block-compressed (BC3), as the relief textures do (`--eawr-ground-colours unpacked` is for checks): a
+  BC3 file of the wanted size or larger, with all its smaller levels, is copied, so it shows its own smaller levels as the original
+  does; every other file gets levels averaged from its unpacked texels and is compressed once. A map for which that would take longer than unpacking one picture per
+  layer keeps them unpacked; `layers_compressed` in the report says which it was. On a GTX 970 a Remake map with 34 of these
+  pictures loaded in 14.9 s instead of 17.4 s, and they took 45 instead of 181 MiB.
 - GND-06: a hole is no layer here either, and a cell with four holes is not drawn (LWD-24 in [land-water-draw.md](land-water-draw.md)).
   Not followed: a hole does not count when a cell looks for its lowest slot. In the original the ground therefore fades out
   towards a hole with the lowest number (LWD-27); ours stays solid up to the line of the cell, because it is not blended.

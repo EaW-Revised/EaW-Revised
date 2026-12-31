@@ -41,7 +41,6 @@ struct RenderingServer {
     RID instance_create() { return create(); }
     RID skeleton_create() { return create(); }
     void skeleton_allocate_data(RID rid, int count, bool) { bones[rid.value] = count; }
-    int skeleton_get_bone_count(RID rid) const { return bones.at(rid.value); }
     void instance_attach_skeleton(RID rid, RID skeleton) { assert(live.contains(rid.value) && bones.contains(skeleton.value)); }
     void skeleton_bone_set_transform(RID rid, int index, const Transform3D&) { assert(index < bones.at(rid.value)); }
     RID create() { ++serial; if (serial == fail_on) return {}; live.insert(serial); return {serial}; }
@@ -104,6 +103,7 @@ public:
         struct { std::set<sim::EntityId> forgotten; void forget(sim::EntityId entity) { forgotten.insert(entity); } } fading_objects_;
         std::map<sim::EntityId, int> tread_offsets_;
         std::map<sim::EntityId, std::uint32_t> silhouettes_; // occlusion silhouettes (legacy #9822): forget_instance_pose clears them
+        std::set<sim::EntityId> mirrored_entities_; // drawn in the water's mirror picture
         std::set<sim::AssetId> non_casting_;
         std::unordered_set<sim::EntityId> billboard_candidates_;
         void note_billboard_candidate(sim::EntityId entity, sim::AssetId asset) { // as renderer.cpp
@@ -126,6 +126,7 @@ public:
             distance_fades_[target] = 1;
             sort_places_[target] = 1; // a removed object leaves no place in the order behind (BML-06)
             object_spheres_[target] = 1; // nor its size (DEV-64)
+            mirrored_entities_.insert(target); // nor its part in the mirror picture (LWD-17)
         }
         static bool apply_skin_pose(RenderingServer&, Instance& instance, const PendingPose& pose,
                                     std::span<const std::uint8_t>, void*, SkinWriteCensus*, std::size_t) {
@@ -173,6 +174,13 @@ int main() {
     auto result = renderer.reserve_proxy_instances(proxies);
     assert(result.outcome == ProxyOutcome::refused_budget && result.bytes > 0 && server->live.empty());
     assert(budget.snapshot(ResourceKind::gpu_proxy).reserved_bytes == 0);
+    // A count that overflows Godot's 12-float stride never reaches the server.
+    budget.set_limit(ResourceKind::gpu_proxy, std::numeric_limits<std::size_t>::max(), true);
+    renderer.impl_->resources_[1].bone_count = std::numeric_limits<std::int32_t>::max() / 12U + 1U;
+    result = renderer.reserve_proxy_instances(proxies);
+    assert(result.outcome == ProxyOutcome::allocation_failed && server->live.empty());
+    assert(budget.snapshot(ResourceKind::gpu_proxy).reserved_bytes == 0);
+    renderer.impl_->resources_[1].bone_count = 3;
     budget.set_limit(ResourceKind::gpu_proxy, 1024 * 1024, true);
     // Refuse after a real instance and skeleton have already been created.
     int attempts = 0;
@@ -182,7 +190,7 @@ int main() {
     assert(result.outcome == ProxyOutcome::allocation_failed && server->live.empty());
     assert(renderer.impl_->instances_.empty() && renderer.impl_->skin_poses_.empty());
     assert(renderer.impl_->light_scales_.empty() && renderer.impl_->colorizations_.empty() && renderer.impl_->holograms_.empty() && renderer.impl_->opacities_.empty() && renderer.impl_->distance_fades_.empty() && renderer.impl_->silhouettes_.empty());
-    assert(renderer.impl_->sort_places_.empty() && renderer.impl_->object_spheres_.empty());
+    assert(renderer.impl_->sort_places_.empty() && renderer.impl_->object_spheres_.empty() && renderer.impl_->mirrored_entities_.empty());
     assert(budget.snapshot(ResourceKind::gpu_proxy).reserved_bytes == 0);
     // A backend RID failure (separate from budget pressure) rolls back too.
     server->fail_on = server->serial + 4; // second proxy's skeleton

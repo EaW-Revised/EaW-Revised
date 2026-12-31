@@ -522,6 +522,24 @@ eawr_target_project_warnings(land_ai_pad_tests)
 eawr_add_game_data_test(NAME land_ai_pad_build_stock COMMAND land_ai_pad_tests --installed)
 set_tests_properties(land_ai_pad_build_stock PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" LABELS "game-data" TIMEOUT 1800)
 
+# The land AI trace (land_ai_trace.cpp): stock AI against stock AI on one stock land map,
+# each lobby faction pair. Observation only: the smoke run checks that both AI players start and step; the baseline
+# writes the ten-minute summaries under the build tree's land-ai-trace/ folder for comparison between land AI changes.
+add_executable(land_ai_trace land_ai_trace.cpp)
+target_link_libraries(land_ai_trace PRIVATE eawr::script_foc eawr::skirmish eawr::platform eawr::platform_live_ai)
+target_compile_features(land_ai_trace PRIVATE cxx_std_20)
+eawr_target_project_warnings(land_ai_trace)
+eawr_add_game_data_test(NAME land_ai_trace_smoke COMMAND land_ai_trace
+    "${CMAKE_CURRENT_BINARY_DIR}/land-ai-trace-smoke" --ticks=900 --check)
+set_tests_properties(land_ai_trace_smoke PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" LABELS "game-data" TIMEOUT 1800)
+foreach(pair Empire:Rebel Empire:Underworld Rebel:Underworld)
+    string(REPLACE ":" "_" pair_name "${pair}")
+    eawr_add_game_data_test(NAME land_ai_trace_baseline_${pair_name} COMMAND land_ai_trace
+        "${CMAKE_CURRENT_BINARY_DIR}/land-ai-trace" --ticks=18000 --pairs=${pair} --check)
+    set_tests_properties(land_ai_trace_baseline_${pair_name} PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:"
+        LABELS "game-data;long;batch-only" TIMEOUT 7200)
+endforeach()
+
 add_executable(land_pad_approach_tests land_pad_approach_stock_tests.cpp)
 target_link_libraries(land_pad_approach_tests PRIVATE eawr::skirmish eawr::platform)
 target_compile_features(land_pad_approach_tests PRIVATE cxx_std_20)
@@ -595,6 +613,13 @@ set_tests_properties(land_factory_buy_stock PROPERTIES SKIP_REGULAR_EXPRESSION "
 eawr_add_game_data_test(NAME land_artillery_drop_stock COMMAND land_factory_buy_tests --artillery)
 set_tests_properties(land_artillery_drop_stock PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" LABELS "game-data" TIMEOUT 1800)
 
+add_executable(land_ai_purchase_stock_tests land_ai_purchase_stock_tests.cpp)
+target_link_libraries(land_ai_purchase_stock_tests PRIVATE eawr::script_foc eawr::skirmish eawr::platform eawr::platform_live_ai)
+target_compile_features(land_ai_purchase_stock_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(land_ai_purchase_stock_tests)
+eawr_add_game_data_test(NAME land_ai_purchase_stock COMMAND land_ai_purchase_stock_tests --installed)
+set_tests_properties(land_ai_purchase_stock PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" LABELS "game-data" TIMEOUT 1800)
+
 add_executable(land_combat_tests land_combat_tests.cpp land_two_seat_tests.cpp)
 target_link_libraries(land_combat_tests PRIVATE eawr::checkpoint eawr::skirmish eawr::platform eawr::net eawr::presentation)
 target_compile_features(land_combat_tests PRIVATE cxx_std_20)
@@ -634,6 +659,14 @@ target_link_libraries(land_reveal_tests PRIVATE eawr::skirmish eawr::platform)
 target_compile_features(land_reveal_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(land_reveal_tests)
 add_test(NAME land_reveal_contracts COMMAND land_reveal_tests)
+
+add_executable(land_ai_company_types_tests land_ai_company_types_tests.cpp)
+target_link_libraries(land_ai_company_types_tests PRIVATE eawr::script_foc eawr::skirmish eawr::platform)
+target_compile_features(land_ai_company_types_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(land_ai_company_types_tests)
+add_test(NAME land_ai_company_types_contracts COMMAND land_ai_company_types_tests)
+set_tests_properties(land_ai_company_types_contracts PROPERTIES TIMEOUT 120)
+
 add_executable(land_pad_loader_tests land_pad_loader_tests.cpp)
 target_link_libraries(land_pad_loader_tests PRIVATE eawr::script_foc eawr::skirmish eawr::platform)
 target_compile_features(land_pad_loader_tests PRIVATE cxx_std_20)

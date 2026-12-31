@@ -2,6 +2,8 @@
 #include "eawr/presentation/ui/land_garrison_sounds.hpp"
 #include "eawr/core/load_profile.hpp"
 #include "battle_audio.hpp"
+#include "eawr/presentation/animation/unit_clips.hpp"
+#include "eawr/core/text.hpp"
 #include "audio_output.hpp"
 
 #include "eawr/presentation/space/debris.hpp"
@@ -230,15 +232,21 @@ std::optional<audio::EventQueue::Handle> BattleAudio::play(const audio::SfxEvent
     }
     // OPC-24: a class a script switched off takes no new sound.
     if (!script_switches_.allows(*sfx)) { ++script_refused_; return std::nullopt; }
-    ++requested_[reason + ":" + sfx->name];
+    static thread_local std::string request_key;
+    request_key.clear();
+    request_key.reserve(reason.size() + 1U + sfx->name.size());
+    request_key.append(reason);
+    request_key.push_back(':');
+    request_key.append(sfx->name);
+    if (const auto existing = requested_.find(request_key); existing != requested_.end()) ++existing->second;
+    else requested_.emplace(request_key, 1U);
     auto& allocation = allocations_[reason];
     ++allocation.requested;
     auto& pressure = pressure_event(*sfx);
     ++pressure.requested;
     ++pressure_second().requested;
-    const auto backend = event_backend();
     // SND-19: replacement detaches before any gate and cannot be undone by refusal.
-    if (attached != sim::invalid_entity_id && sfx->kills_previous_object_sfx) events_.detach(attached, backend);
+    if (attached != sim::invalid_entity_id && sfx->kills_previous_object_sfx) events_.detach(attached, event_backend());
     auto admission = options_.admission;
     admission.speech_stream = speech_stream_.active();
     // BA-10: missing spatial settings preserve sound through the existing 2D admission path.
@@ -268,19 +276,25 @@ std::optional<audio::EventQueue::Handle> BattleAudio::play(const audio::SfxEvent
         log.add_u64(static_cast<std::uint64_t>(accepted.result));
         log.add_u64(accepted.handle.value_or(0U));
     }
+    static thread_local std::string result_key;
+    result_key.assign(audio::to_string(accepted.result));
     if (accepted.handle) {
         ++allocation.admitted; ++events_admitted_; tally(audio_trace::Count::play_admitted);
         ++pressure.admitted;
         ++pressure_second().admitted;
     } else {
         ++allocation.refused;
-        ++pressure.admission_refused[std::string(audio::to_string(accepted.result))];
+        if (const auto existing = pressure.admission_refused.find(result_key); existing != pressure.admission_refused.end())
+            ++existing->second;
+        else pressure.admission_refused.emplace(result_key, 1U);
         if (accepted.result == audio::Start::Result::instance_limit) {
             ++pressure.refused_instance_limit;
             ++pressure_second().refused_instance_limit;
         }
     }
-    ++results_[reason][std::string(audio::to_string(accepted.result))];
+    auto& reason_results = results_[reason];
+    if (const auto existing = reason_results.find(result_key); existing != reason_results.end()) ++existing->second;
+    else reason_results.emplace(result_key, 1U);
     if (accepted.handle) {
         // PA-01: the project data marks the events that carry the distance-gain floor; no call site names one.
         event_states_[*accepted.handle] = {reason, attached, loop_child, engine_loop, hidden, sfx,
@@ -645,7 +659,7 @@ void BattleAudio::update_voices(const audio::Vec3& listener, const LiveSessionVi
         }
         // WST-13: a cloaked enemy's engine or ambient loop is silent for a player who cannot detect it.
         const bool fogged = instance && ((instance->visible_to & local_bit) == 0U
-            || (instance->stealth_invisible && sim::tactical::players_hostile(latest->players(), live.local_player(), instance->owner)));
+            || (instance->stealth_invisible && latest->relations().hostile(live.local_player(), instance->owner)));
         const bool model_hidden = (!unit && !fogged && !(instance && instance->script_hidden)) || (instance && instance->arrival_hidden());
         // TL-14: Hide(true) also silences the object's attached sound, as the original's attached-sound flag does.
         const bool script_silent = live.script_sound_silent(state.attached, instance && instance->script_hidden);
@@ -824,16 +838,32 @@ void BattleAudio::cinematic_focus(const LiveSessionView& live) {
 void BattleAudio::engine_loops(const tactical::TacticalSnapshot& snapshot, const std::span<const sim::EntityId> visible) {
     const auto now = snapshot.completed_tick();
     const auto stamp = now + 1;
+    struct TypeSoundSlot {
+        sim::tactical::TypeId id{};
+        const TypeSounds* sounds{};
+        bool valid{};
+    };
+    std::array<TypeSoundSlot, 128> sound_cache{};
+    const auto cached_type_of = [&](const sim::tactical::TypeId id) -> const TypeSounds* {
+        auto& slot = sound_cache[static_cast<std::size_t>((id ^ (id >> 7)) & 127U)];
+        if (slot.valid && slot.id == id) return slot.sounds;
+        slot.id = id;
+        slot.sounds = type_of(id);
+        slot.valid = true;
+        return slot.sounds;
+    };
+    auto vis_it = visible.begin();
     for (const auto& instance : snapshot.instances()) {
         ++engine_visits_;
-        const TypeSounds* const type = type_of(instance.type_id);
+        const TypeSounds* const type = cached_type_of(instance.type_id);
         if (type == nullptr || type->squadron || !instance.locomotor_speed_per_frame
             || (!type->engine_idle && !type->engine_moving)) continue;
         auto& state = engine_states_[instance.entity_id];
         state.seen = stamp;
         const auto& sounds = *type;
         const bool online = !instance.durability || instance.durability->engines_online;
-        const bool hidden = !std::binary_search(visible.begin(), visible.end(), instance.entity_id)
+        while (vis_it != visible.end() && *vis_it < instance.entity_id) ++vis_it;
+        const bool hidden = (vis_it == visible.end() || *vis_it != instance.entity_id)
             || instance.arrival_hidden();
         const auto point = audio::Vec3{to_double(instance.fixed_transform.rows[0][3]),
             to_double(instance.fixed_transform.rows[1][3]), to_double(instance.fixed_transform.rows[2][3])};
@@ -1421,7 +1451,7 @@ audio::OutcomeSuperweapon BattleAudio::outcome_superweapon(const tactical::Tacti
     for (const auto& player : snapshot.players()) {
         audio::OutcomePlayer row;
         row.local = player.player_id == local;
-        row.enemy = !row.local && tactical::players_hostile(snapshot.players(), local, player.player_id);
+        row.enemy = !row.local && snapshot.relations().hostile(local, player.player_id);
         row.superweapon = std::any_of(weapons.begin(), weapons.end(), [&](const auto& weapon) { return weapon.owner == player.player_id; });
         row.killer = row.local && std::any_of(snapshot.instances().begin(), snapshot.instances().end(), [&](const auto& unit) {
             return unit.owner == local && tsw_killer_types_.contains(unit.type_id);
@@ -1804,7 +1834,7 @@ void BattleAudio::retreat_cues(const tactical::TacticalSnapshot& snapshot, const
     // RP-01: an accepted player retreat start; the forced retreat has its own path and no cue.
     if (previous.phase == RetreatPhase::idle && state.phase == RetreatPhase::countdown && !state.forced) {
         const bool own = state.player == local;
-        const bool enemy = !own && tactical::players_hostile(snapshot.players(), local, state.player);
+        const bool enemy = !own && snapshot.relations().hostile(local, state.player);
         const auto* typed = own ? retreat_roster_type(snapshot, state, true) : nullptr;
         const auto name = ui::retreat_start_cue(own, enemy, retreat_faction(live.player_faction(local)),
             typed ? typed->retreat_start->name : std::string_view{});
@@ -1878,7 +1908,7 @@ void BattleAudio::present_outcome_cues(const LiveSessionView& live, const LiveSe
         outcome_shown_ = true;
         const bool won = live.battle_end()->result == ui::BattleResult::victory;
         const bool hostile = !battle.latest || !battle.latest->outcome()
-            || tactical::players_hostile(battle.latest->players(), live.local_player(), battle.latest->outcome()->winner);
+            || battle.latest->relations().hostile(live.local_player(), battle.latest->outcome()->winner);
         // WBF-38: allied winner gets win HUD audio; neutral observers get no result HUD audio.
         const auto superweapon = battle.latest ? outcome_superweapon(*battle.latest, live.local_player()) : audio::OutcomeSuperweapon{};
         const auto* cue = superweapon.enemy_present ? tsw_outcome_events_[!won ? 2 : superweapon.local_killer ? 0 : 1]
@@ -2346,6 +2376,7 @@ void BattleAudio::present_reached_audio(const LiveSessionView& live, const LiveS
             lap(audio_trace::Lap::t_engine);
             present_economy_cues(*snapshot, live, local);
             lap(audio_trace::Lap::t_econ);
+            const auto spawns = snapshot->ability_spawns();
             for (const tactical::Projectile& projectile : snapshot->projectiles()) {
                 const auto due = projectiles_seen_.observe(projectile, snapshot->completed_tick());
                 if (!due.shot && !due.fire) continue;
@@ -2368,11 +2399,12 @@ void BattleAudio::present_reached_audio(const LiveSessionView& live, const LiveS
                 // BA-86: a Harmonic Bomb payload is not a weapon shot. Its own
                 // activation/target cues are delivered through the ability route.
                 // Other ability payloads keep their fire cue until sourced.
-                const auto spawns = snapshot->ability_spawns();
-                const auto spawn = std::lower_bound(spawns.begin(), spawns.end(), projectile.id,
-                    [](const auto& entry, const std::uint64_t id) { return entry.id < id; });
-                if (spawn != spawns.end() && spawn->id == projectile.id
-                    && spawn->kind == tactical::AbilityKind::harmonic_bomb) continue;
+                if (!spawns.empty()) {
+                    const auto spawn = std::lower_bound(spawns.begin(), spawns.end(), projectile.id,
+                        [](const auto& entry, const std::uint64_t id) { return entry.id < id; });
+                    if (spawn != spawns.end() && spawn->id == projectile.id
+                        && spawn->kind == tactical::AbilityKind::harmonic_bomb) continue;
+                }
                 const auto* shooter = space::find_instance(*snapshot, projectile.shooter);
                 if (shooter == nullptr) continue;
                 // WSW-22/33: planetary wrappers have their own pulse receipts, even without a projectile.
@@ -2501,8 +2533,21 @@ void BattleAudio::present_land_sfx(const LiveSessionView& live, const std::vecto
     auto delivered = land_sfx_through_.value_or(0);
     // Clip playback samples the presented tick, often one behind the latest snapshot.
     const auto previous_delivery = land_flyby_through_;
+    const auto once = [&](const audio::SfxEvent* sound, const audio::Vec3& at, const char* reason) {
+        if (sound && sound->play_count != -1) play(sound, at, false, reason);
+    };
+    // Presentation can reach a timed ending while the completed snapshot stays the same.
+    const auto wreck_ends = [&] {
+        for (const WreckEnd& end : live.wreck_ends_after(wreck_end_heard_)) {
+            wreck_end_heard_ = end.sequence;
+            const auto cue = wreck_end_cues_.find(audio::detail::animation_sfx_lower(end.type));
+            if (cue != wreck_end_cues_.end())
+                once(cue->second, audio::Vec3{end.position[0], end.position[1], end.position[2]}, "land_wreck_end");
+        }
+    };
     if (!audio::advance_land_sfx(land_sfx_through_, now, live.time().paused())) {
         if (live.time().paused()) land_flyby_through_ = now;
+        else wreck_ends();
         return;
     }
     land_flyby_through_ = static_cast<std::uint64_t>(std::max(0.0, frame.presented_tick));
@@ -2516,10 +2561,6 @@ void BattleAudio::present_land_sfx(const LiveSessionView& live, const std::vecto
     const auto silent = [&](const sim::EntityId id) {
         return silent_sources_.contains(id) || live.script_sound_silent(id, false);
     };
-    const auto once = [&](const audio::SfxEvent* sound, const audio::Vec3& at, const char* reason) {
-        if (sound && sound->play_count != -1) play(sound, at, false, reason);
-    };
-
     // WPJ-35/37: retain multiplicity, but consume each successfully created
     // terminal only once. The effects receipt stores a float particle pose.
     audio::LandTerminals created;
@@ -2678,7 +2719,8 @@ void BattleAudio::present_land_sfx(const LiveSessionView& live, const std::vecto
         ++engine_visits_;
         auto& state = land_loops_[id];
         state.tick = now;
-        const auto* prior = previous ? space::find_instance(*previous, id) : nullptr;
+        // LDA-06. A deployed stride leaves the engine idle, including the last displacement on arrival.
+        const auto* prior = previous && !live.land_deployed_gait(id) ? space::find_instance(*previous, id) : nullptr;
         // WLAN-25: a blocked unit plays neither loop; the switch stops the one it had with its own fade.
         const auto* engine = live.land_engine_loops_blocked(id) ? nullptr : audio::land_engine_sound(*sounds, prior, unit);
         const auto stop = [&](const auto* cue) { stop_engine_loop(id, cue); };
@@ -2699,12 +2741,7 @@ void BattleAudio::present_land_sfx(const LiveSessionView& live, const std::vecto
         present_death_clip_sounds(live);
         present_transport_sounds(live);
     }
-    for (const WreckEnd& end : live.wreck_ends_after(wreck_end_heard_)) {
-        wreck_end_heard_ = end.sequence;
-        const auto cue = wreck_end_cues_.find(audio::detail::animation_sfx_lower(end.type));
-        if (cue != wreck_end_cues_.end())
-            once(cue->second, audio::Vec3{end.position[0], end.position[1], end.position[2]}, "land_wreck_end");
-    }
+    wreck_ends();
     // advance_land_sfx already gates this periodic service to one pass per new snapshot.
     ambient_moving(latest, live, live.snapshot_index().visible());
 }
@@ -2893,7 +2930,8 @@ bool BattleAudio::present_pad_event(const LiveSessionView& live, const tactical:
         // WBP-20: local completion reads only the replaced construction
         // child's tactical/generic cue, resolved during audio preparation.
         const auto* builder = live.economy().player(event.player);
-        if (event.player == local && builder && !builder->ai) {
+        // EX-60: a script start carries no local cue.
+        if (event.player == local && builder && !builder->ai && !(starting && event.sequence != 0)) {
             play(cue, std::nullopt, false,
                 starting ? "pad_build_started" : "pad_build_complete");
         }
@@ -3049,6 +3087,12 @@ void BattleAudio::present_combat_audio(const LiveSessionView& live, const LiveSe
         }
         for (const tactical::Event& event : record.events) {
             if (present_tsw_event(live, record, event)) continue;
+            if (event.kind == tactical::EventKind::overwhelming_odds) {
+                // SND-65: only the player concerned hears it, never an ally, the enemy or a spectator.
+                if (event.player == local && !live.view_only() && victory_near_)
+                    play(victory_near_, std::nullopt, false, "victory_near");
+                continue;
+            }
             if (event.kind == tactical::EventKind::special_weapon_fired || event.kind == tactical::EventKind::special_weapon_ready) {
                 const auto snapshot = live.snapshot_at(record.tick);
                 const auto* source = snapshot ? space::find_instance(*snapshot, event.unit) : nullptr;
@@ -3097,6 +3141,15 @@ void BattleAudio::present_combat_audio(const LiveSessionView& live, const LiveSe
             if (seen == last_seen_.end()) continue;
             const auto type = types_.find(seen->second.type);
             if (type == types_.end()) continue;
+            const auto wreck_sound = [&]() -> const audio::SfxEvent* {
+                const auto& sounds = type->second;
+                if (sounds.death_clones.empty()) return sounds.death;
+                const auto key = animation::wreck_effect_key(sounds.death_clones, sounds.name,
+                    tactical::damage_kind_name(event.damage_kind), live.death_clone_draw(event.unit, record.tick));
+                if (key == core::to_lower(sounds.name)) return sounds.death;
+                const auto cue = wreck_start_cues_.find(key);
+                return cue == wreck_start_cues_.end() ? nullptr : cue->second;
+            };
             const auto hardpoint_death = [&](const std::uint32_t hardpoint, const char* reason) {
                 if (hardpoint >= type->second.hardpoint_deaths.size()) return;
                 const double yaw = seen->second.yaw_degrees * 3.14159265358979323846 / 180.0;
@@ -3119,19 +3172,18 @@ void BattleAudio::present_combat_audio(const LiveSessionView& live, const LiveSe
                 const bool spins = std::any_of(record.events.begin(), record.events.end(), [&event](const auto& other) {
                     return other.kind == tactical::EventKind::spin_away_started && other.unit == event.unit;
                 });
-                const auto* sound = audio::unit_death_sound(type->second, spins);
                 if (spins) {
-                    play(sound, seen->second.position, false, "spin_death",
+                    play(audio::unit_death_sound(type->second, spins), seen->second.position, false, "spin_death",
                          sim::invalid_entity_id, event.unit);
                     continue;
                 }
-                play(sound, seen->second.position, false, "death");
+                play(wreck_sound(), seen->second.position, false, "death");
                 seen_deaths_[event.unit] = record.tick;
                 last_seen_.erase_slot(seen);
                 continue;
             }
             if (event.kind == tactical::EventKind::spin_away_ended) {
-                play(type->second.death, seen->second.position, false, "death");
+                play(wreck_sound(), seen->second.position, false, "death");
                 last_seen_.erase_slot(seen);
                 continue;
             }
@@ -3140,6 +3192,12 @@ void BattleAudio::present_combat_audio(const LiveSessionView& live, const LiveSe
         audio::present_unit_losses(record.unit_losses, local, types_,
             [this](const audio::SfxEvent* cue, const std::optional<audio::Vec3> position,
                    const bool hidden, const char* reason) { play(cue, position, hidden, reason); });
+    }
+    for (const WreckEnd& end : live.wreck_ends_after(wreck_end_heard_)) {
+        wreck_end_heard_ = end.sequence;
+        const auto cue = wreck_end_cues_.find(core::to_lower(end.type));
+        if (cue != wreck_end_cues_.end())
+            play(cue->second, audio::Vec3{end.position[0], end.position[1], end.position[2]}, false, "wreck_end");
     }
 }
 

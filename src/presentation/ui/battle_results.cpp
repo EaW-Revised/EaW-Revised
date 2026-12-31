@@ -7,24 +7,22 @@
 namespace eawr::presentation::ui {
 
 BattleResults battle_results(const sim::tactical::TacticalSnapshot& snapshot,
+    const sim::tactical::SnapshotRelations relations,
     const sim::tactical::PlayerId local_player,
     const std::function<ResultType(sim::tactical::TypeId)>& type_info) {
     BattleResults result;
     result.cheats_used = snapshot.debug_use().count != 0;
-    const auto players = snapshot.players();
-    const auto local = std::find_if(players.begin(), players.end(),
+    const auto local = std::find_if(relations.begin(), relations.end(),
         [local_player](const auto& player) { return player.player_id == local_player; });
-    if (local == players.end()) return result;
+    if (local == relations.end() || local->neutral) return result;
     std::array<std::map<sim::tactical::TypeId, std::uint64_t>, 2> grouped;
     for (const auto& loss : snapshot.losses()) {
+        // WBF-45: only the local owner and owners hostile from the local perspective.
+        const bool own = loss.owner == local_player;
+        if (!own && !relations.hostile(local_player, loss.owner)) continue;
         const auto info = type_info(loss.type);
         if (!info.scored) continue;
-        const auto owner = std::find_if(players.begin(), players.end(),
-            [&](const auto& player) { return player.player_id == loss.owner; });
-        if (owner == players.end() || owner->neutral) continue;
-        // WBF-45: the local pane is the local owner; allied owners belong to neither pane.
-        if (owner->player_id != local_player && owner->team_id == local->team_id) continue;
-        const std::size_t side = owner->player_id == local_player ? 0 : 1;
+        const std::size_t side = own ? 0 : 1;
         grouped[side][loss.type] += loss.count;
         result.totals[side] += loss.count;
         result.score_cost[side] += static_cast<double>(info.score_cost.raw()) / sim::math::Fixed::scale * static_cast<double>(loss.count);

@@ -1,4 +1,5 @@
 #include "../../support/check.hpp"
+#include "../../../apps/viewer/src/surface_bind_poses.hpp"
 #include "eawr/presentation/space/compose_slot_pages.hpp"
 #include "eawr/presentation/space/population_index.hpp"
 #include "eawr/presentation/space/parked_places.hpp"
@@ -7,6 +8,7 @@
 #include "../../../src/presentation/godot/texture_budget.hpp"
 #include "../../../src/presentation/godot/texture_stream.hpp"
 #include "../../../apps/viewer/src/land_damage_assets.hpp"
+#include "../../../apps/viewer/src/map_prop_textures.hpp"
 #include "../../../src/presentation/godot/legacy/mesh_shield.hpp"
 #include "../../../src/presentation/godot/legacy/tree.hpp"
 
@@ -50,9 +52,40 @@ struct Piece final {
     math::Mat3x4 local{math::identity_matrix()};
     bool shield{};
     bool attached{};
+    std::optional<std::uint32_t> socket{};
+    [[nodiscard]] std::optional<std::uint32_t> attachment_bone() const { return socket; }
 };
 struct Clip final { std::size_t ship{}; };
 const auto hull = [](const Piece& piece) { return !piece.shield && !piece.attached; };
+
+void test_surface_bind_poses() {
+    using eawr::presentation::godot_backend::SurfaceBindPoses;
+    SurfaceBindPoses poses;
+    eawr::assets::Model model;
+    model.bones.resize(2);
+    for (auto& bone : model.bones) bone.relative_transform = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    model.bones[1].parent = 0;
+    model.bones[0].relative_transform[3] = 3.0F;
+    auto owner = std::make_shared<const eawr::assets::Model>(model);
+    std::weak_ptr<const eawr::assets::Model> geometry = owner;
+    auto first = poses.get(owner);
+    auto second = poses.get(owner);
+    expect(first && first == second && first->at(1).model_asset[12] == 3.0F,
+        "surfaces of the same immutable model share their initial pose");
+    owner.reset();
+    expect(geometry.expired() && !poses.get({}), "a live surface pose must not keep the geometry alive");
+    model.bones[0].relative_transform[3] = -4.0F;
+    owner = std::make_shared<const eawr::assets::Model>(model);
+    auto fresh = poses.get(owner);
+    expect(fresh && fresh != first && fresh->at(1).model_asset[12] == -4.0F
+        && first && first->at(1).model_asset[12] == 3.0F, "a replacement model samples its own hierarchy");
+    std::weak_ptr<const SurfaceBindPoses::Bones> weak = fresh;
+    fresh.reset();
+    expect(weak.expired() && poses.get(owner), "only live surface records retain a pose");
+    model.bones[0].parent = 1;
+    owner = std::make_shared<const eawr::assets::Model>(model);
+    expect(!poses.get(owner) && !poses.get(owner), "invalid hierarchies retain the unposed fallback");
+}
 
 void test_linear_frame_budget() {
     // Interleaved surfaces exercise the index independently of composition order.
@@ -173,6 +206,30 @@ void test_append_equals_rebuild() {
     }
     incremental.truncate(5);
     expect(incremental.ship_count() == 5 && incremental.entities(5).empty(), "truncate drops the appended rows");
+}
+
+void test_entries_of_a_piece() {
+    struct Entry final { EntityId entity{}; int value{}; };
+    const std::vector<Entry> entries{{3, 1}, {7, 2}, {7, 3}, {9, 4}};
+    const auto values = [&](const EntityId entity) {
+        std::vector<int> found;
+        for (const auto& entry : space::entries_of(entries, entity)) found.push_back(entry.value);
+        return found;
+    };
+    expect(values(3) == std::vector{1} && values(9) == std::vector{4}, "the first and the last piece are found");
+    expect(values(7) == std::vector{2, 3}, "a piece with two entries gives both, in order");
+    expect(values(1).empty() && values(8).empty() && values(10).empty(), "a piece without an entry gives none");
+    expect(space::entries_of(std::vector<Entry>{}, 3).empty(), "an empty list gives none");
+
+    std::vector<int> grown;
+    std::size_t moves = 0;
+    for (int value = 0; value < 1000; ++value) {
+        const auto before = grown.capacity();
+        space::reserve_geometric(grown, grown.size() + 1);
+        if (grown.capacity() != before) ++moves;
+        grown.push_back(value);
+    }
+    expect(moves <= 11, "adding one at a time moves the values a few times, not every time");
 }
 
 void test_compose_slot_growth() {
@@ -518,6 +575,64 @@ void test_identity_piece_conversion() {
         for (std::size_t index = 0; index < pieces.size(); ++index)
             expect(pieces[index].instance == expected[index].instance,
                    "converted piece matches full composition across workers, hidden slots and batch boundaries");
+    }
+}
+
+void test_animated_mounts() {
+    using namespace eawr::presentation::animation;
+    const auto fixed = [](const int n) { return math::Fixed::from_raw(n * math::Fixed::scale); };
+    auto root = math::identity_matrix();
+    root.rows[0][3] = fixed(80);
+    root.rows[1][1] = fixed(2);
+    const std::array<std::optional<math::Mat3x4>, 2> roots{root, root};
+    const auto convert = [](math::Mat3x4 m) { std::swap(m.rows[1], m.rows[2]); return m; };
+    for (const std::size_t workers : {0U, 1U, 2U, 4U, 8U}) {
+        Executor executor(workers);
+        std::vector<std::vector<BonePose>> poses(2);
+        poses[0].resize(2);
+        auto& front = poses[0][0].model_asset;
+        front = Player::identity_matrix();
+        front[0] = front[5] = 0;
+        front[1] = 1;
+        front[4] = -1;
+        front[13] = 4;
+        auto& rear = poses[0][1].model_asset;
+        rear = Player::identity_matrix();
+        rear[12] = -7;
+        std::vector<Piece> pieces(257);
+        for (auto& piece : pieces) piece.live = 0;
+        pieces[0].socket = pieces[64].socket = 0; // two surfaces, same mount at bind identity
+        pieces[65].socket = 1;
+        pieces[65].local.rows[0][3] = fixed(11);
+        pieces[128] = pieces[65];
+        pieces[128].live = 1; // restored with no pose
+        pieces[256].socket = 2; // invalid socket in a populated pose
+        const auto listed = every(pieces);
+        std::vector<std::uint8_t> errors;
+        const auto compose = [&] {
+            expect(space::compose_population_pieces(std::span<Piece>(pieces), listed, roots, errors,
+                workers ? &executor : nullptr, convert, poses), "mounted pieces compose");
+        };
+        compose();
+        auto expected = root;
+        expected.rows[0][0] = expected.rows[1][1] = {};
+        expected.rows[0][1] = fixed(-1);
+        expected.rows[1][0] = fixed(2);
+        expected.rows[1][3] = fixed(8);
+        expect(pieces[0].instance.fixed_transform == convert(expected)
+            && pieces[64].instance.fixed_transform == convert(expected),
+            "all mount surfaces inherit rotation and translation before basis conversion");
+        expect(pieces[1].instance.fixed_transform == convert(root)
+            && pieces[65].instance.fixed_transform.rows[0][3] == fixed(73)
+            && pieces[128].instance.fixed_transform.rows[0][3] == fixed(91),
+            "hull, separate rear socket and unsampled slot use independent frames");
+        expect(errors[256] && std::count(errors.begin(), errors.end(), 1) == 1, "only the invalid socket fails");
+        front[13] = -3;
+        rear[12] = 5;
+        compose();
+        expect(pieces[0].instance.fixed_transform.rows[2][3] == fixed(-6)
+            && pieces[65].instance.fixed_transform.rows[0][3] == fixed(85)
+            && pieces[65].local.rows[0][3] == fixed(11), "new samples replace the previous pose without changing bind data");
     }
 }
 
@@ -1245,6 +1360,36 @@ void test_pending_texture_gate() {
     expect(gate.due(1, true) && gate.due(1, true) && !gate.due(1, false), "a waiting asset in the view is served at once");
 }
 
+void test_map_prop_textures() {
+    using eawr::presentation::godot_backend::map_prop_surfaces;
+    using Assets = std::vector<eawr::sim::AssetId>;
+    struct Slot final {
+        EntityId live_entity{};
+        bool launch_slot{}, death_clone{}, projectile_slot{}, placement_preview{}, breakoff{};
+    };
+    const std::array<EntityId, 3> props{3, 7, 11};
+    std::vector<Slot> slots{{}, {4}, {7}, {3}, {11}, {3}};
+    std::vector<Assets> surfaces{{1}, {2}, {6, 8, 6}, {8, 5}, {9}};
+    expect(map_prop_surfaces(slots, surfaces, props) == Assets{6, 8, 5, 9},
+        "FW-24: only unfogged live props count, in first surface order, stopping at the shorter table");
+    expect(map_prop_surfaces(slots, surfaces, {}).empty(), "no classified props means no warm-up");
+    slots = {{3, true}, {7, false, true}, {11, false, false, true},
+             {7, false, false, false, true}, {3, false, false, false, false, true}};
+    expect(map_prop_surfaces(slots, surfaces, props).empty(), "auxiliary slots never request prop textures");
+    slots.assign(257, Slot{4});
+    slots[255] = slots[256] = Slot{7};
+    surfaces.assign(257, Assets{1});
+    surfaces.back() = {2};
+    expect(map_prop_surfaces(slots, surfaces, props) == Assets{1}, "only the first 256 placements are inspected");
+    slots.assign(2, Slot{7});
+    surfaces = {Assets(511, 1), {2, 3}};
+    expect(map_prop_surfaces(slots, surfaces, props) == Assets{1, 2}, "duplicates spend the 512 reference budget");
+    surfaces.front().clear();
+    for (unsigned id = 1; id <= 65; ++id) surfaces.front().push_back(id);
+    const auto limited = map_prop_surfaces(slots, surfaces, props);
+    expect(limited.size() == 64 && limited.back() == 64, "at most 64 distinct surfaces reach optional admission");
+}
+
 void test_land_damage_assets() {
     using Stages = std::vector<eawr::presentation::ui::DamageStage>;
     eawr::presentation::godot_backend::LandDamageAssets damage;
@@ -1266,14 +1411,17 @@ void test_land_damage_assets() {
 }
 
 int main() {
+    test_surface_bind_poses();
     test_linear_frame_budget();
     test_append_equals_rebuild();
+    test_entries_of_a_piece();
     test_gathered_pieces_equal_full_walk();
     test_compose_slot_growth();
     test_compose_slot_rollback();
     test_attachment_marks();
     test_attachment_marks_extend_equals_configure();
     test_identity_piece_conversion();
+    test_animated_mounts();
     test_exact_parallel_compose();
     test_parallel_visibility_and_palettes();
     test_view_cull_sweep();
@@ -1284,6 +1432,7 @@ int main() {
     test_turned_part_of_a_stretched_object();
     test_texture_stream();
     test_land_damage_assets();
+    test_map_prop_textures();
     test_texture_stream_unused();
     test_streamed_texture_after_drop();
     test_wanted_chains();

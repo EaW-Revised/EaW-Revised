@@ -83,7 +83,9 @@ private:
 // the sender may service the transfer only every few hundred ms and pause for seconds (#11982). TransferPacer cannot be used here:
 // its round trip holds those gaps. This one reads only the network's own counters (LinkStats::network) and never the game's replies.
 //
-//  - limit: a new queue on the path (ping 8 ms over its 30 s minimum) or 40% of the rate not arriving marks the link's measured
+//  - wait one round trip plus ACK time before measuring, including when the transfer starts;
+//  - hold at 8 ms over the 30 s minimum ping. This much variation is common on TURN even with full delivery;
+//  - limit: a new queue on the path (ping 12 ms over its minimum) or 40% of the rate persistently missing marks the link's measured
 //    rate; the transfer goes to 80% of it (40% to empty a deep queue) and stays there for 4 s before it tries more;
 //  - up: otherwise one step per reaction time of the ping (it is filtered over about 300 ms), sized to add at most about 16 ms of
 //    queue in that time. A game packet then waits at most 40 ms on an uplink of 5 Mbit or more (agreed limit);

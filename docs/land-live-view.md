@@ -30,16 +30,16 @@ The input format is `eawr-land-inputs-v1`:
 | Field | Value |
 |---|---|
 | `format` | `"eawr-land-inputs-v1"` |
-| `unverified_passability_bits` | Object mapping each authored passability name to a distinct unsigned single bit; must include `Clear` and every membership named by the movement-class table. R2/R3 remain unverified. |
+| `unverified_passability_bits` | Optional override for synthetic maps. Omit it for the fixed terrain bits used by menu starts (WLPA-01). An override maps each name to a distinct unsigned single bit and must include `Clear` and every nonzero membership in the movement-class table. |
 | `collision_class_order` | Object mapping authored collision-class names to independent unsigned ordering values; these are not terrain bits. LR3-10's external gate remains explicit. |
 | `contacts` | Array of complexity quota, reset interval, prediction seconds and minimum prediction distance. These are explicit service inputs, not measured retail defaults. |
 | `capacities` | Array of `[player, last_known_capacity]` pairs, with one distinct entry per occupied seat. The menu adapter uses the unverified constant 50 (`unverified_last_known_capacity`), not a measured retail value; its contacts use the named `unverified_contact_*` constants. |
 | `occupations` | Array of objects with `object`, `primary_passability`, `secondary_passability`, `primary_cells` and `secondary_cells`. An explicit empty array supplies no static occupations. |
 
 Keep binding files under ignored `out/`. The adapter incorporates these inputs
-and the authored profiles into land content identity. The GPU fixture generates
-explicit **unverified test assignments**, proving the wiring without claiming
-retail enum qualification. Walk-transition objects retain the adapter's
+and the authored profiles into land content identity. The GPU fixture uses
+the map bits and supplies its own collision order and contact settings.
+Walk-transition objects retain the adapter's
 animation-completion gate; this view does not fabricate clip completion.
 
 Land model slots share the existing model upload, skin pose, fade and death-clone

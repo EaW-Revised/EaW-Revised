@@ -44,7 +44,7 @@ core::Result<tactical::TacticalContent> conflict_entry_content(const tactical::T
     phase.emplace(gc_profile::Phase::cec_rest);
     // Selected-force campaign entry also supports ordinary spawn tables and no
     // optional campaign rules extension; neither changes the battle's fog policy.
-    auto fog = skirmish::fog_rules(inputs, skirmish::SpaceFogContext::campaign);
+    auto fog = skirmish::fog_rules(inputs, {skirmish::SpaceFogContext::campaign, setup.fitted_space_fog});
     if (!fog) return core::Result<tactical::TacticalContent>::failure(fog.error());
     tactical::TacticalContent content;
     content.load_notes = std::move(bound.value().load_notes);
@@ -53,6 +53,8 @@ core::Result<tactical::TacticalContent> conflict_entry_content(const tactical::T
     content.durability = std::move(bound.value().durability);
     content.motion = std::move(bound.value().motion);
     content.combat = std::move(bound.value().combat);
+    // Replays and restores take only the recorded relations. Older setups use teams.
+    if (setup.campaign) content.combat.campaign_relations = setup.campaign->relations;
     content.abilities = std::move(bound.value().abilities);
     content.fog = std::move(fog).value();
     content.map_box = skirmish::map_box(inputs);
@@ -204,6 +206,7 @@ core::Result<ConflictEntry> build_conflict_entry(const ConflictRecord& record,
     start.setup.first_free_entity_id = next;
     start.setup.skirmish = skirmish::recording_setup(selected_fixture, start).skirmish;
     start.setup.skirmish->campaign_origin = true;
+    start.setup.fitted_space_fog = true;
     // Background owner bindings are not commandable lobby seats (SKSU contract).
     std::erase_if(start.setup.skirmish->slots, [&](const auto& slot) {
         return !takes_part(slot.player);

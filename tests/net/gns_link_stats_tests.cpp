@@ -20,13 +20,14 @@ void cadence() {
     expect(!sampler.cached() && !sampler.due(start + 999ms), "Invalid estimate consumes its cadence slot");
     sampler.observe(start + 1s, std::nullopt);
     expect(!sampler.cached(), "Failed native query cannot fabricate stats");
-    sampler.observe(start + 2s, 0);
+    sampler.observe(start + 2s, 0, {}, true);
     const auto first = sampler.cached();
-    expect(first && first->sample_count == 1 && first->last_rtt == 0us
+    expect(first && first->fast_local && first->sample_count == 1 && first->last_rtt == 0us
         && first->smoothed_rtt == 0us && first->jitter == 0us, "Zero is a valid first native estimate");
     sampler.observe(start + 2999ms, 80);
     expect(sampler.cached()->sample_count == 1, "Poll frequency cannot increase the observation cadence");
     sampler.observe(start + 3s, 0);
+    expect(!sampler.cached()->fast_local, "A zero ping does not retain a previous route's LAN classification");
     expect(sampler.cached()->sample_count == 2, "Equal cadence observations still count");
     for (unsigned i = 0; i < 100; ++i) static_cast<void>(sampler.cached());
     expect(sampler.cached()->sample_count == 2 && sampler.due(start + 4s), "Getters cannot move the cadence clock");

@@ -44,7 +44,8 @@ void TacticalHud::set_world_hover(const std::optional<std::pair<std::uint64_t, s
     state.team_dock_encyclopedia = false;
     state.ability_hover_type.clear();
     state.world_hover = hovered;
-    const bool admitted = hovered && model::world_encyclopedia_admitted(hovered->second, state.objects);
+    const bool admitted = hovered && model::world_encyclopedia_admitted(
+        hovered->second, state.objects, state.options.land_radar);
     state.cards->set_external_hover(admitted ? hovered->first : 0,
         admitted ? std::optional(state.encyclopedia_type(hovered->second)) : std::nullopt);
 }
@@ -63,7 +64,7 @@ void TacticalHud::set_production_hover(const EawrProductionPanel::Hover* hovered
     // PU-73: a queued type retains the full detail header; price alone does
     // not turn it into the reduced production-card presentation (CARD-14).
     state.cards->set_external_hover(hovered->identity, content,
-        {hovered->queue ? content.build_cost : std::nullopt, {}, false});
+        {hovered->queue ? hovered->refund : std::nullopt, {}, false});
 }
 
 void TacticalHud::set_ability_hover(const std::string& type, const std::uint32_t ability,

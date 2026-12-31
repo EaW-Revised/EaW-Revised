@@ -164,6 +164,14 @@ void wire_format() {
 
 void creates_and_extends_a_fleet() {
     eawr::platform::ThreadWorkerAdapter executor(1);
+    for (std::uint8_t slot = 0; slot < 3; ++slot) {
+        auto session = take(gc::GalacticSession::create(fixture()));
+        done(session.submit(launch(0, 1, {51}, 0, slot)));
+        const auto step = take(session.step(executor));
+        const auto* row = fleet_of(*step.snapshot, 51);
+        expect(row && row->orbit_slot == slot && row->motion.position == eawr::sim::math::Vec3{f(30), f(10), {}}
+            && row->motion.facing == eawr::sim::math::Vec3{{}, f(1), {}}, "surface launch uses the planet offset in every slot");
+    }
     auto world = take(gc::GalacticSession::create(fixture()));
     done(world.submit(launch(0, 1, {30, 31}, 0, 2)));
     auto tick = take(world.step(executor));
@@ -710,9 +718,8 @@ void surface_transfer_wire_and_outcomes() {
     }
 }
 
-void surface_transfer_conflict_gather_retains_other_request() {
-    // GGS-08: equal-route fleets arrive in stable identity order. The first
-    // executes its conflict branch; the other is gathered before its own turn.
+void surface_transfer_simultaneous_conflicts() {
+    // Both reach the endpoint this tick. Each executes its own conflict branch.
     auto setup = fixture();
     for (auto& row : setup.movement->access)
         if (row.player == 1 && row.planet == 2) row.potential_conflict = true;
@@ -729,16 +736,16 @@ void surface_transfer_conflict_gather_retains_other_request() {
     first = fleet_of(*snapshot, 30); other = fleet_of(*snapshot, 31);
     expect(first && other && first->orbit == 2 && other->orbit == 2
         && !first->motion.transit && !other->motion.transit
-        && !first->motion.land_on_arrival && other->motion.land_on_arrival,
-        "arriving conflict fleet clears its request; gathered fleet retains its request");
-    expect(!surface_unit(*snapshot, 30) && !surface_unit(*snapshot, 31), "conflict gathering attempts no landing");
+        && !first->motion.land_on_arrival && !other->motion.land_on_arrival,
+        "both arrivals clear their landing requests");
+    expect(!surface_unit(*snapshot, 30) && !surface_unit(*snapshot, 31), "conflicting arrivals attempt no landing");
     if (!first || !other) return;
     done(game.submit({{28, gc::SeatId{1}, 3}, gc::MoveFleet{first->id, {2, 1}, {}}}));
     done(game.submit({{28, gc::SeatId{1}, 4}, gc::MoveFleet{other->id, {2, 1}, {}}}));
     for (unsigned tick = 28; tick != 56; ++tick) snapshot = take(game.step(pool)).snapshot;
     expect(fleet_of(*snapshot, 30) && !surface_unit(*snapshot, 30)
-        && !fleet_of(*snapshot, 31) && surface_unit(*snapshot, 31),
-        "later ordinary arrival consumes only the gathered fleet's retained landing request");
+        && fleet_of(*snapshot, 31) && !surface_unit(*snapshot, 31),
+        "neither later arrival consumes a stale landing request");
 }
 
 void surface_transfer_checkpoint_replay_and_workers() {
@@ -883,7 +890,7 @@ int case_galactic_surface_launch_tests() {
     try {
         wire_format();
         surface_transfer_wire_and_outcomes();
-        surface_transfer_conflict_gather_retains_other_request();
+        surface_transfer_simultaneous_conflicts();
         surface_transfer_checkpoint_replay_and_workers();
         creates_and_extends_a_fleet();
         refusals_leave_the_surface_intact();

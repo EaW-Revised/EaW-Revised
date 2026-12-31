@@ -127,6 +127,19 @@ struct GalacticBuildFeedback {
 [[nodiscard]] std::string strategic_result_event(std::span<const Field> fields,
     bool won, std::string_view opposing_faction);
 
+// WST-48: a movie can silence the prompt itself, leaving no prompt track to release on retreat.
+struct MovieBattleState {
+    bool prompt{};
+    bool loading{};
+    bool mounted{};
+    bool prompt_music{};
+};
+enum class MovieMusicReturn { resume, wait, battle };
+[[nodiscard]] constexpr MovieMusicReturn movie_music_return(MovieBattleState state) noexcept {
+    if (state.loading || state.mounted || state.prompt_music) return MovieMusicReturn::battle;
+    return state.prompt ? MovieMusicReturn::wait : MovieMusicReturn::resume;
+}
+
 // Presentation modes are not simulation/replay numbers.
 class GalacticMusicDirector final {
 public:

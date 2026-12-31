@@ -3,6 +3,7 @@
 
 #include "eawr/assets/assets.hpp"
 #include "eawr/data/retail_values.hpp"
+#include "eawr/sim/tactical/frame_time.hpp"
 #include "eawr/vfs/vfs.hpp"
 
 #include <algorithm>
@@ -395,6 +396,7 @@ void Loader::load_land_body(Object& object, UnitType& unit, const bool landing_t
     unit.telekinesis_target = land_behavior(object, "TELEKINESIS_TARGET");
     load_unit_abilities(object, unit);
     if (model != nullptr) {
+        load_weapon_animation(object, unit, *model);
         load_standing_weapon(object, unit, *model);
         load_deployed_weapon(object, unit, *model);
     }
@@ -504,8 +506,8 @@ void Loader::load_land_body(Object& object, UnitType& unit, const bool landing_t
             if (rule.maximum >= rule.minimum && rule.chance.raw() > 0) unit.cable = std::move(rule);
         } else {
             rule.maximum = field("Confuse_Range");
-            rule.duration = count_frames("Confuse_Time_In_Secs", sim::tactical::logical_frames_per_second);
-            rule.travel = count_frames("Confuse_Travel_Time_In_Secs", sim::tactical::logical_frames_per_second);
+            rule.duration = sim::tactical::truncated_frames(field("Confuse_Time_In_Secs"), std::numeric_limits<std::uint32_t>::max());
+            rule.travel_seconds = std::max(Fixed{}, field("Confuse_Travel_Time_In_Secs"));
             if (rule.maximum.raw() > 0 && rule.duration) unit.confusion = std::move(rule);
         }
     }
@@ -603,6 +605,19 @@ void Loader::load_damage_stages(Object& object, UnitType& unit) {
     }
 }
 
+void Loader::load_pad_proximity(Object& object, UnitType& unit) {
+    // LC-92 (debug build): the "new construction allowed here" test reads the TYPE's capture radius whether or not the
+    // object is a capture point, and the type constructor defaults the radius to 200 and the transition time to 2.
+    auto radius = object.fixed("Capture_Point_Radius", report_, false);
+    if (!radius) report_.note(unit.id, "Capture_Point_Radius", {}, "absent on a build pad: the type constructor default 200 applies (LC-92)");
+    // xml-fallback: Capture_Point_Radius
+    unit.capture_radius = radius.value_or(Fixed::from_raw(200 * Fixed::scale));
+    auto transition = object.fixed("Capture_Point_Transition_Time_Seconds", report_, false);
+    if (!transition) report_.note(unit.id, "Capture_Point_Transition_Time_Seconds", {}, "absent on a build pad: the type constructor default 2 applies (unused by a pad that does not capture)");
+    // xml-fallback: Capture_Point_Transition_Time_Seconds
+    unit.capture_seconds = transition.value_or(Fixed::from_raw(2 * Fixed::scale));
+}
+
 void Loader::load_land_pad(Object& object, UnitType& unit) {
     // LE-LOADER: the pad behaviours come from the land or shared behaviour list. A pad needs no CAPTURE_POINT (stock faction pads
     // and structure pads have none), so the capture inputs are read for every build pad, not only for capture points.
@@ -620,16 +635,7 @@ void Loader::load_land_pad(Object& object, UnitType& unit) {
         unit.capture_seconds = object.fixed("Capture_Point_Transition_Time_Seconds", report_, true);
         unit.ownership_sticks = flag(object, "Ownership_Sticks", false).value_or(false);
     } else if (unit.build_pad) {
-        // U1 (debug build): the "new construction allowed here" test reads the TYPE's capture radius whether or not the
-        // object is a capture point, and the type constructor defaults the radius to 200 and the transition time to 2.
-        auto radius = object.fixed("Capture_Point_Radius", report_, false);
-        if (!radius) report_.note(unit.id, "Capture_Point_Radius", {}, "absent on a build pad: the type constructor default 200 applies (U1)");
-        // xml-fallback: Capture_Point_Radius
-        unit.capture_radius = radius.value_or(Fixed::from_raw(200 * Fixed::scale));
-        auto transition = object.fixed("Capture_Point_Transition_Time_Seconds", report_, false);
-        if (!transition) report_.note(unit.id, "Capture_Point_Transition_Time_Seconds", {}, "absent on a build pad: the type constructor default 2 applies (unused by a pad that does not capture)");
-        // xml-fallback: Capture_Point_Transition_Time_Seconds
-        unit.capture_seconds = transition.value_or(Fixed::from_raw(2 * Fixed::scale));
+        load_pad_proximity(object, unit);
     }
     if (unit.under_construction) {
         unit.constructed_type = trim(object.text("Tactical_Buildable_Constructed"));
@@ -667,6 +673,7 @@ void Loader::load_land_static(Object& object) {
     row.dummy_tooltip = land_behavior(object, "DUMMY_TOOLTIP");
     row.immune_to_damage = flag(object, "Immune_To_Damage", false).value_or(false);
     row.valid_target = flag(object, "Is_Valid_Target", false).value_or(true);
+    row.has_land_evaluator = flag(object, "Has_Land_Evaluator", false).value_or(false);
     row.hq_victory_relevant = flag(object, "HQ_Win_Condition_Relevant", false).value_or(false);
     row.victory_relevant = flag(object, "Victory_Relevant", false).value_or(false);
     row.land_victory_relevant = flag(object, "Land_Victory_Relevant", false).value_or(false);
@@ -798,6 +805,131 @@ BonePoint posed_point(BonePoint point, const std::vector<sim::math::Mat3x4>& pos
 }
 } // namespace
 
+// Land shots need the local transforms on the selected bone's ancestry, including
+// the socket of a separately modelled gun. Meshes and unrelated tracks stay out.
+void Loader::load_weapon_animation(Object& object, UnitType& unit, const Frames& model) {
+    using Rig = sim::tactical::LandWeaponAnimation;
+    if (!input_.filesystem || model.frames.empty() || (unit.muzzle_bones.empty() && unit.hardpoints.empty())) return;
+    auto rig = std::make_shared<Rig>();
+    rig->root = model.frames.front();
+    rig->scale = unit.scale_factor.value_or(Fixed::from_raw(Fixed::scale));
+    rig->movement_speed = object.retail_float("Movement_Animation_Speed", report_).value_or(Fixed{});
+    rig->walk_speed = object.retail_float("Walk_Animation_Speed", report_).value_or(Fixed{});
+    const auto stopped = object.retail_float("Stopped_Rate_Of_Turn", report_);
+    const auto rotation = object.retail_float("Rotation_Animation_Speed", report_);
+    if (stopped && rotation && *stopped > Fixed{} && *rotation > Fixed{}) {
+        if (const auto ratio = sim::math::divide(*stopped, *rotation)) rig->pivot_speed = ratio.value();
+    }
+    // LR6-22. These are the same flight inputs as the land renderer. LR6-15: an absent tag has the type default.
+    const bool flies = iequals(locomotor_behavior(object), "FLYING_LOCOMOTOR"); // only a flyer banks
+    const auto bank = object.retail_float("Bank_Turn_Angle", report_);
+    if (!bank) {
+        if (flies) report_.note(object.effective->object_id, "Bank_Turn_Angle", {}, "LR6-15: absent on a flyer: the type default 70 applies");
+    }
+    rig->bank_limit = bank.value_or(Fixed::from_integer(70).value()); // xml-fallback: Bank_Turn_Angle
+    const auto roll = object.retail_float("Max_Rate_Of_Roll", report_);
+    if (!roll && flies) report_.note(object.effective->object_id, "Max_Rate_Of_Roll", {}, "LR6-15: absent on a flyer: the type default 2 applies");
+    rig->roll_rate = roll.value_or(Fixed::from_integer(2).value());
+    rig->overlay = flag(object, "Attack_Animation_Is_Overlay", false).value_or(false);
+    std::vector<std::uint32_t> indices(model.frames.size(), Rig::absent), bones;
+    const auto add = [&](const BonePoint& point) {
+        if (!point.owner_bone_index || *point.owner_bone_index >= indices.size() || !point.position) return Rig::absent;
+        auto at = *point.owner_bone_index;
+        while (at && at < indices.size() && indices[at] == Rig::absent) {
+            indices[at] = static_cast<std::uint32_t>(bones.size());
+            bones.push_back(at);
+            at = static_cast<std::uint32_t>(model.model->bones[at].parent);
+        }
+        return indices[*point.owner_bone_index];
+    };
+    for (const auto& point : unit.muzzle_bones) if (point.position) rig->muzzles.push_back(add(point));
+    if (unit.object_turret) {
+        rig->turret = add(unit.object_turret->turret);
+        rig->barrel = add(unit.object_turret->barrel);
+    }
+    for (const auto& hp : unit.hardpoints) {
+        auto& mount = rig->mounts.emplace_back();
+        if (!hp.weapon) continue;
+        mount.a = add(hp.fire_a.position ? hp.fire_a : hp.attachment);
+        mount.b = add(hp.fire_b);
+        mount.yaw = add(hp.manual_turret);
+        mount.pitch = add(hp.manual_barrel);
+        if (hp.fire_a.from_attached_model || hp.fire_b.from_attached_model || hp.manual_turret.from_attached_model) {
+            mount.socket = add(hp.attachment);
+            if (mount.socket != Rig::absent) mount.bind = model.frames[*hp.attachment.owner_bone_index];
+        }
+    }
+    if (bones.empty()) return;
+    for (const auto index : bones) {
+        const auto parent = model.model->bones[index].parent;
+        rig->parents.push_back(parent > 0 ? indices[static_cast<std::size_t>(parent)] : Rig::absent);
+    }
+    constexpr std::array<std::string_view, Rig::count> names{"idle", "move", "walkmove", "movestart", "move_endone",
+        "move_endtwo", "move_endthree", "move_endfour", "attack", "attackidle",
+        "turnl_begin", "turnl", "turnl_half", "turnl_quarter", "turnl_end",
+        "turnr_begin", "turnr", "turnr_half", "turnr_quarter", "turnr_end", "deploy"};
+    const auto stem = object.text("Land_Model_Anim_Override_Name");
+    bool loaded = false;
+    const auto read = [&](const std::string& path) -> std::optional<Rig::Sequence> {
+        const auto animation = assets::load_animation(*input_.filesystem, path);
+        if (!animation || !assets::clip_fits_skeleton(*model.model, animation.value())) return {};
+        const auto& clip = animation.value();
+        const auto fps = clip_frames_per_second(clip);
+        if (!fps || *fps <= Fixed{} || !clip.playable_frame_count) return {};
+        Rig::Sequence sequence;
+        sequence.frames = clip.playable_frame_count;
+        sequence.fps = *fps;
+        // UA-14: track order, independent of the embedded track name and index.
+        for (const auto index : bones) {
+            const auto& track = clip.tracks[index - 1];
+            if (track.samples.size() < sequence.frames) return {};
+            auto& channel = sequence.tracks.emplace_back();
+            channel.base = track.rests_in_base_pose;
+            for (std::uint32_t frame = 0; frame < sequence.frames; ++frame) {
+                const auto key = animation_key(track.samples[frame]);
+                if (!key) break;
+                channel.keys.push_back(*key);
+            }
+            if (channel.keys.size() != sequence.frames) return {};
+            if (std::all_of(channel.keys.begin(), channel.keys.end(), [&](const auto& k) { return k == channel.keys.front(); }))
+                channel.keys = std::vector<Rig::Key>{channel.keys.front()};
+        }
+        const auto& source = clip.source;
+        report_.input({path, source.source_id, source.layer_id, input_.digest ? input_.digest(path) : std::string{}});
+        return sequence;
+    };
+    for (std::size_t kind = 0; kind < names.size(); ++kind) {
+        auto path = clip_path(unit.model_path, stem, names[kind]);
+        if (path.empty()) continue;
+        for (unsigned variant = 0; variant < (kind == Rig::attack ? 100U : 1U); ++variant) {
+            path[path.size() - 6] = static_cast<char>('0' + variant / 10);
+            path[path.size() - 5] = static_cast<char>('0' + variant % 10);
+            if (!input_.filesystem->stat(path)) break;
+            auto sequence = read(path);
+            if (!sequence) continue;
+            if (rig->clips[kind].frames) rig->further_attacks.push_back(std::move(*sequence));
+            else rig->clips[kind] = std::move(*sequence);
+            loaded = true;
+        }
+    }
+    // A procedural parent still moves its children on a skeleton without an idle clip.
+    const bool mounted = rig->turret != Rig::absent && std::any_of(rig->mounts.begin(), rig->mounts.end(),
+        [](const Rig::Mount& mount) { return mount.socket != Rig::absent; });
+    if (!rig->clips[Rig::idle].frames && (mounted || (rig->overlay && rig->clips[Rig::attack].frames))) {
+        for (const auto index : bones) {
+            auto& local = rig->local_bind.emplace_back();
+            for (std::size_t row = 0; row < 3; ++row) {
+                for (std::size_t column = 0; column < 4; ++column) {
+                    const auto value = bone_value(model.model->bones[index], row, column, rounded_model(model.model->source));
+                    if (!value) return;
+                    local.rows[row][column] = value.value();
+                }
+            }
+        }
+    }
+    if (loaded || mounted || iequals(locomotor_behavior(object), "FLYING_LOCOMOTOR")) unit.land_rig.data = std::move(rig);
+}
+
 // WDP-08: a gun that never moves stands in its IDLE clip, so it fires from those bones. Only a clip that holds its weapon
 // bones still is read; one that moves them leaves the bind points.
 void Loader::load_standing_weapon(Object& object, UnitType& unit, const Frames& model) {
@@ -870,7 +1002,7 @@ std::uint32_t Loader::land_ability_clip_frames(const UnitType& unit, Object& obj
     // An authored event frame counts on the same clip.
     const auto frames = authored_frame ? authored_frame : almost_finished ? (playable > 2 ? playable - 2 : 0) : (sword ? playable / 2 + 1 : playable);
     const auto elapsed = static_cast<std::uint64_t>(frames) * Fixed::scale * sim::tactical::logical_frames_per_second;
-    const auto step = static_cast<std::uint64_t>(fps->raw()) * (sword ? 3U : 1U);
+    const auto step = static_cast<std::uint64_t>(fps->raw()) * (sword ? sim::tactical::LandAttackProfile::sword_throw_rate : 1U);
     return static_cast<std::uint32_t>(std::min<std::uint64_t>(
         elapsed / step + (elapsed % step != 0), sim::tactical::max_ability_frames));
 }
@@ -952,6 +1084,7 @@ LandLocomotionData Loader::land_locomotion(Object& object) {
     member.hard_x = object.retail_float("Custom_Hard_XExtent", report_);
     member.hard_y = object.retail_float("Custom_Hard_YExtent", report_);
     member.formation_spacing = object.retail_float("FormationSpacing", report_);
+    member.prediction_interval = object.retail_float("MovementPredictionInterval", report_);
     member.min_speed_fraction_for_turn = object.retail_float("Min_Speed_Fraction_For_Turn", report_);
     member.close_enough_angle = object.retail_float("Close_Enough_Angle_For_Move_Start", report_);
     // WLPA-73: an engine-fixed name set; absent = None. LSL-06: an unknown name fails only that key, so the
@@ -1026,6 +1159,90 @@ LandLocomotionData Loader::land_locomotion(Object& object) {
         }
     }
     return member;
+}
+
+// WLAB-42: the bolts of Force lightning end on the bodies its victims leave, and the cast ends with the last of them. UA-07,
+// UA-08, UA-13, UA-17 say which body a death leaves and for how long. Only a body that leaves before the longest lightning clip
+// ends matters, so any other type keeps no value, and tables without such a clip read nothing here.
+void Loader::load_lightning_bodies() {
+    std::uint32_t longest = 0;
+    for (const auto& unit : tables_.units)
+        for (const auto& attack : unit.land_attacks)
+            if (attack.kind == sim::tactical::AbilityKind::force_lightning) longest = std::max(longest, attack.cast_frames);
+    if (longest == 0) return;
+    Report probe; // the types report their own tags when they load
+    std::optional<Fixed> infantry_persistence;
+    if (const auto constants = data::load_document(*input_.filesystem, "data/xml/gameconstants.xml"))
+        for (const auto& node : constants.value().root.children)
+            if (iequals(node.name, "Override_Death_Persistence_Duration") && !data::retail::is_placeholder(node.raw_text)) {
+                data::tag_trace::used(&node);
+                infantry_persistence = units::detail::real(probe, "GameConstants", node.name, node.raw_text);
+            }
+    // Whole frames, the half rounded up; no more than `longest`, which already means that the body outlasts every cast.
+    const auto frames_of = [&](const Fixed seconds) -> std::uint32_t {
+        if (seconds.raw() <= 0) return 0;
+        if (seconds.raw() / Fixed::scale > longest / sim::tactical::logical_frames_per_second) return longest;
+        const auto ticks = (seconds.raw() * sim::tactical::logical_frames_per_second + Fixed::scale / 2) / Fixed::scale;
+        return static_cast<std::uint32_t>(std::min<std::int64_t>(ticks, longest));
+    };
+    // UA-08: the original's own fade time, a quarter of a second, for a body whose type names none.
+    constexpr auto default_fade = Fixed::from_raw(Fixed::scale / 4);
+    // The frames the body of type `id` stays, at most `longest`.
+    const auto stay = [&](const std::string& id, const UnitType& victim) -> std::uint32_t {
+        auto body = resolve(*input_.catalog, id, data::Category::game_object, victim.id, "Death_Clone", probe);
+        if (!body) return longest;
+        auto persistence = body->fixed("Death_Persistence_Duration", probe, false);
+        const bool infantry = std::any_of(victim.category_mask.begin(), victim.category_mask.end(),
+            [](const auto& name) { return iequals(name, "Infantry"); });
+        if (infantry && infantry_persistence) persistence = infantry_persistence;
+        const auto fade = tokens(body->text("Death_Explosions_End")).empty()
+            ? frames_of(body->fixed("Death_Fade_Time", probe, false).value_or(default_fade)) : 0U;
+        // Without a persistence it never leaves by itself.
+        const auto rest = !persistence || persistence->raw() < 0 ? longest : std::min(frames_of(*persistence) + fade, longest);
+        const bool removed = boolean(body->text("Remove_Upon_Death")).value_or(false); // at once, unless its clip plays
+        if (rest == longest && !removed) return longest;
+        const auto model = body->text(domain_tag(input_.domain, DomainTag::model_name));
+        auto clip = lower(trim(body->text("Specific_Death_Anim_Type")));
+        if (clip.empty()) clip = "die";
+        // The original draws one variant unless the type names one. The draw is not part of the battle state, so the longest counts.
+        const auto named = read_integer(body->text("Specific_Death_Anim_Index"), probe, id, "Specific_Death_Anim_Index");
+        const bool fixed_variant = named && *named >= 0 && *named != 0xffff;
+        bool plays = false;
+        std::uint32_t played = 0;
+        auto path = model.empty() ? std::string{} : clip_path(model_path(model), body->text("Land_Model_Anim_Override_Name"), clip);
+        for (std::uint32_t variant = 0; !path.empty() && variant < 100; ++variant) {
+            const auto digits = path.size() - 6; // "00.ala"
+            path[digits] = static_cast<char>('0' + variant / 10);
+            path[digits + 1] = static_cast<char>('0' + variant % 10);
+            if (!input_.filesystem->stat(path)) break;
+            if (fixed_variant && static_cast<std::uint32_t>(*named) != variant) continue;
+            const auto source = assets::load_animation(*input_.filesystem, path);
+            const auto fps = source ? clip_frames_per_second(source.value()) : std::nullopt;
+            if (!fps || fps->raw() <= 0) continue;
+            plays = true;
+            const auto elapsed = static_cast<std::uint64_t>(source.value().playable_frame_count) * Fixed::scale
+                * sim::tactical::logical_frames_per_second;
+            const auto step = static_cast<std::uint64_t>(fps->raw());
+            played = std::max(played, static_cast<std::uint32_t>(std::min<std::uint64_t>(elapsed / step + (elapsed % step != 0), longest)));
+        }
+        return removed && !plays ? 0U : std::min(played + rest, longest);
+    };
+    for (auto& unit : tables_.units) {
+        std::vector<std::string> bodies;
+        for (const auto damage : {sim::tactical::damage_kind_name(sim::tactical::DamageKind::force_lightning), std::string_view("Damage_Misc")}) {
+            for (const auto& entry : unit.death_clones) {
+                const auto comma = entry.find(',');
+                if (comma == std::string::npos || !iequals(trim(entry.substr(0, comma)), damage)) continue;
+                if (auto type = trim(entry.substr(comma + 1)); !type.empty()) bodies.push_back(std::move(type));
+            }
+            if (!bodies.empty()) break;
+        }
+        if (bodies.empty()) bodies.push_back(unit.id);
+        // Of several alternatives the original draws one; the longest never frees a caster too soon.
+        std::uint32_t frames = 0;
+        for (const auto& id : bodies) frames = std::max(frames, stay(id, unit));
+        if (frames < longest) unit.lightning_body_frames = frames;
+    }
 }
 
 // LR7-01/04/05/13/14/27. Read each side of a record on its own: the other hero can arrive with another load.
@@ -1448,6 +1665,7 @@ void Loader::load_land_company(Object& object, const bool starting_unit) {
                 report_.note(company.id, "Max_Speed", selected_team, "team type authors no Max_Speed; the engine default is used");
             company.team_max_speed = team_speed.value_or(Fixed::from_raw(Fixed::scale / 4)); // xml-fallback: Max_Speed
             company.team_formation_spacing = team->retail_float("FormationSpacing", report_);
+            company.team_prediction_interval = team->retail_float("MovementPredictionInterval", report_);
             // WLPA-82/95: the container's own class and jiggle distance. An absent class is None (no body).
             company.team_max_jiggle = team->retail_float("MaxJiggleDistance", report_);
             if (const auto* node = team->single("UnitCollisionClass")) {

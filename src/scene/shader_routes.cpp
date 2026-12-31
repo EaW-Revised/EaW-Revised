@@ -1,4 +1,5 @@
 #include "eawr/scene/shader_routes.hpp"
+#include "scene_internal.hpp"
 #include "eawr/scene/mesh_levels.hpp"
 
 #include "eawr/assets/effect_name.hpp"
@@ -259,7 +260,10 @@ ShaderAudit audit_model_shaders(const vfs::Vfs& filesystem, bool (*translated)(s
         }
     }
     for (auto& [key, entry] : routes) audit.routes.push_back(std::move(entry));
-    for (auto& [key, entry] : found) audit.unhandled.push_back(std::move(entry));
+    for (auto& [key, entry] : found) {
+        entry.unmarked_effect = unmarked_game_effect(filesystem, entry.shader);
+        audit.unhandled.push_back(std::move(entry));
+    }
     std::stable_sort(audit.unhandled.begin(), audit.unhandled.end(), [](const ShaderAuditEntry& a, const ShaderAuditEntry& b) {
         if (a.layer != b.layer) return a.layer < b.layer;
         if (a.meshes != b.meshes) return a.meshes > b.meshes;
@@ -342,7 +346,11 @@ std::vector<core::LoadNote> shader_audit_notes(const ShaderAudit& audit) {
             + std::to_string(entry.models) + " models";
         note.phase = core::LoadPhase::load;
         note.message = "The shader " + entry.shader + " is not supported, so the model layers that use it will not be drawn "
-            "in game. First model: " + entry.example_model;
+            "in game.";
+        if (!entry.unmarked_effect.empty())
+            note.message += " The gaps policy skips " + entry.unmarked_effect
+                + " because the game ships this effect and the mounted file declares no vertex-program marker.";
+        note.message += " First model: " + entry.example_model;
         notes.push_back(std::move(note));
     }
     return notes;

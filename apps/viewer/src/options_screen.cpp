@@ -156,7 +156,7 @@ struct TweakRow final {
     const char* caption;
     bool check; // a check box; otherwise a list with its own label (`id` + "_LABEL")
 };
-constexpr std::array<TweakRow, 13> tweak_rows{{
+constexpr std::array<TweakRow, 15> tweak_rows{{
     {model::RevisedFeature::energy_bars, "IDC_SHOW_ENERGY_BARS", "TEXT_EAWR_SHOW_ENERGY_BARS", true},
     {model::RevisedFeature::hover_owner_names, "IDC_HOVER_OWNER_NAMES", "TEXT_EAWR_HOVER_OWNER_NAMES", true},
     {model::RevisedFeature::reinforcement_areas, "IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING", "TEXT_EAWR_REINFORCEMENT_AREAS", true},
@@ -166,6 +166,8 @@ constexpr std::array<TweakRow, 13> tweak_rows{{
     {model::RevisedFeature::pending_battle_retreat, "IDC_PENDING_RETREAT_BUTTON", "TEXT_EAWR_PENDING_RETREAT_SETTING", true},
     {model::RevisedFeature::space_fleet_grouping, "IDC_SPACE_FLEET_GROUPING", "TEXT_EAWR_SPACE_FLEET_GROUPING", true},
     {model::RevisedFeature::animated_loading_background, "IDC_ANIMATED_LOADING_BACKGROUND", "TEXT_EAWR_ANIMATED_LOADING_BACKGROUND", true},
+    {model::RevisedFeature::auto_resolve_difficulty, "IDC_AR_DIFFICULTY", "TEXT_AR_DIFFICULTY", true},
+    {model::RevisedFeature::modern_auto_resolve, "IDC_AR_RULE", "TEXT_AR_RULE", false},
     {model::RevisedFeature::selection_hotkeys, "IDC_SELECTION_HOTKEYS", "TEXT_EAWR_SELECTION_HOTKEYS", false},
     {model::RevisedFeature::unit_icon_colours, "IDC_UNIT_ICON_COLOURS", "TEXT_EAWR_UNIT_ICON_COLOURS", false}, // #9033 WU-21a
     {model::RevisedFeature::gc_battle_colours, "IDC_GC_BATTLE_COLOURS", "TEXT_EAWR_GC_BATTLE_COLOURS", false},
@@ -252,7 +254,7 @@ void choose_row(model::PlayerSettings& draft, const std::string_view id, const i
         || id == "IDC_SLIDER_DIALOG_VOLUME" || id == "IDC_SLIDER_MUSIC_VOLUME";
 }
 
-// The video page's controls whose change enables Apply (retail's Set_Settings_Dirty).
+// The video page's controls whose change enables Apply (as in retail).
 [[nodiscard]] bool is_video_edit(const std::string& id) {
     return id == "IDC_RESOLUTION_LIST" || id == "IDC_WINDOWED_MODE" || id == "IDC_VSYNC_ENABLED"
         || id == "IDC_ANTI_ALIAS_SLIDER";
@@ -533,6 +535,10 @@ void EawrOptionsScreen::reload_settings() {
     model::SettingsLoad loaded = store_.load();
     settings_notes_ = std::move(loaded.notes);
     committed_ = std::move(loaded.settings);
+    if (options_.campaign_rules) {
+        profile_rules_ = committed_;
+        options_.campaign_rules(committed_);
+    }
     if (!file_existed_) {
         // No file yet: the video page starts from the window the player has, not from FoC's 800x600.
         const DisplayFacts facts = display_facts();
@@ -913,6 +919,10 @@ void EawrOptionsScreen::rebuild_page() {
             combo.id_name = "IDC_DEPTH_PREPASS";
             combo.rect.y = 118;
             performance.controls.push_back(combo);
+            label("IDC_SYSTEM_MEMORY_TEXTURES_LABEL", "TEXT_EAWR_SYSTEM_MEMORY_TEXTURES", {12, 154, width / 2 - 18, 24});
+            combo.id_name = "IDC_SYSTEM_MEMORY_TEXTURES";
+            combo.rect.y = 152;
+            performance.controls.push_back(combo);
         } else {
             label("IDC_TWEAKS_TITLE", "TEXT_EAWR_TWEAKS", {12, 12, width - 24, 24});
             // RevisedTweaks.xml moves the colours row, and the lists under it, away from these reference positions.
@@ -1102,7 +1112,8 @@ void EawrOptionsScreen::rebuild_page() {
         scroll->add_child(rows);
         float content_bottom = 0.0F;
         for (const char* id : {"IDC_PARTICLE_THREADS_LABEL", "IDC_PARTICLE_THREADS", "IDC_SIMULATION_THREADS_LABEL",
-                               "IDC_SIMULATION_THREADS", "IDC_DEPTH_PREPASS_LABEL", "IDC_DEPTH_PREPASS"}) {
+                               "IDC_SIMULATION_THREADS", "IDC_DEPTH_PREPASS_LABEL", "IDC_DEPTH_PREPASS",
+                               "IDC_SYSTEM_MEMORY_TEXTURES_LABEL", "IDC_SYSTEM_MEMORY_TEXTURES"}) {
             if (Control* control = state.controls[id]) {
                 const Vector2 pos = control->get_position() - scroll->get_position();
                 control->reparent(rows);
@@ -1248,12 +1259,14 @@ void EawrOptionsScreen::disable(Control& control, const std::string& id, const s
 void EawrOptionsScreen::update_performance_dirty() {
     dirty_ = draft_.video.particle_threads != committed_.video.particle_threads
         || draft_.video.simulation_threads != committed_.video.simulation_threads
-        || draft_.video.depth_prepass != committed_.video.depth_prepass;
+        || draft_.video.depth_prepass != committed_.video.depth_prepass
+        || draft_.video.system_memory_textures != committed_.video.system_memory_textures;
     if (auto* apply = Object::cast_to<BaseButton>(state_->controls["IDC_APPLY"])) {
         apply->set_disabled(!dirty_);
         const bool depth_only = draft_.video.depth_prepass != committed_.video.depth_prepass
             && draft_.video.particle_threads == committed_.video.particle_threads
-            && draft_.video.simulation_threads == committed_.video.simulation_threads;
+            && draft_.video.simulation_threads == committed_.video.simulation_threads
+            && draft_.video.system_memory_textures == committed_.video.system_memory_textures;
         apply->set_tooltip_text(text(!dirty_ ? "Nothing to apply yet."
             : depth_only ? "Depth pre-pass takes effect after restarting the game."
                          : "Changes take effect in the next battle or after restarting the game."));
@@ -1452,6 +1465,18 @@ void EawrOptionsScreen::wire_page() {
             depth->select(draft_.video.depth_prepass ? 0 : 1);
             depth->set_tooltip_text(text("Takes effect after restarting the game. Launch flags override this setting."));
         }
+        if (has("IDC_SYSTEM_MEMORY_TEXTURES")) {
+            auto* memory = Object::cast_to<EawrUiCombo>(state.controls["IDC_SYSTEM_MEMORY_TEXTURES"]);
+            memory->add_item(text("On"));
+            memory->add_item(text("Off"));
+            memory->select(draft_.video.system_memory_textures ? 0 : 1);
+            memory->set_tooltip_text(text("For graphics cards with little memory.\n"
+                "On: keeps more texture detail by using up to 512 MB of normal\n"
+                "memory when the card is full, if enough is free. The game can\n"
+                "then run much slower.\n"
+                "Off: large battles use less detailed textures instead.\n"
+                "Takes effect in the next battle. Launch flags override this setting."));
+        }
         if (has("IDC_APPLY")) {
             auto* apply = Object::cast_to<BaseButton>(state.controls["IDC_APPLY"]);
             apply->set_disabled(true);
@@ -1461,6 +1486,21 @@ void EawrOptionsScreen::wire_page() {
     }
     case Page::tweaks: {
         const model::PlayerSettings shown = resolved_tweaks(draft_);
+        if (has("IDC_AR_RULE")) {
+            if (auto* combo = Object::cast_to<EawrUiCombo>(state.controls["IDC_AR_RULE"])) {
+                combo->add_item(text(resources_->text ? data::to_utf8(resources_->text->text("TEXT_AR_ORIGINAL")) : "Original"));
+                combo->add_item(text(resources_->text ? data::to_utf8(resources_->text->text("TEXT_AR_MODERN")) : "Modern"));
+                combo->select(shown.gameplay.modern_auto_resolve ? 1 : 0);
+            }
+        }
+        if (has("IDC_AR_DIFFICULTY")) {
+            auto* difficulty = check("IDC_AR_DIFFICULTY");
+            difficulty->set_pressed_no_signal(shown.gameplay.auto_resolve_difficulty);
+            difficulty->set_disabled(!shown.gameplay.modern_auto_resolve);
+        }
+        if (options_.multiplayer) for (const auto* id : {"IDC_AR_RULE", "IDC_AR_DIFFICULTY"})
+            if (has(id)) disable(*state.controls[id], id, resources_->text
+                ? data::to_utf8(resources_->text->text("TEXT_AR_SOLO")) : "Available in solo campaigns only.");
         if (auto* combo = Object::cast_to<EawrUiCombo>(state.controls["IDC_GC_BATTLE_COLOURS"])) {
             combo->add_item(text(resources_->text ? data::to_utf8(resources_->text->text("TEXT_EAWR_GC_FACTION_UNITS")) : "Faction units, player icons"));
             combo->add_item(text(resources_->text ? data::to_utf8(resources_->text->text("TEXT_EAWR_GC_PLAYER_UNITS")) : "Player-coloured units"));
@@ -1824,6 +1864,13 @@ void EawrOptionsScreen::on_value_changed(const double value, String id) {
 void EawrOptionsScreen::on_item_selected(const int64_t index, String id) {
     if (loading_ || !state_) return;
     const std::string name = utf8(id);
+    if (page_ == Page::tweaks && name == "IDC_AR_RULE" && !options_.multiplayer && (index == 0 || index == 1)) {
+        choose_row(draft_, name, static_cast<int>(index));
+        if (auto* difficulty = Object::cast_to<BaseButton>(state_->controls["IDC_AR_DIFFICULTY"]))
+            difficulty->set_disabled(index == 0 || ActiveSettings::features().rule(model::RevisedFeature::auto_resolve_difficulty).fixed.has_value());
+        update_tweaks_dirty();
+        return;
+    }
     if (page_ == Page::tweaks && name == "IDC_UNIT_ICON_COLOURS" && (index == 0 || index == 1)) {
         choose_row(draft_, name, static_cast<int>(index));
         update_tweaks_dirty();
@@ -1883,6 +1930,11 @@ void EawrOptionsScreen::on_item_selected(const int64_t index, String id) {
     }
     if (page_ == Page::performance && name == "IDC_DEPTH_PREPASS" && (index == 0 || index == 1)) {
         draft_.video.depth_prepass = index == 0;
+        update_performance_dirty();
+        return;
+    }
+    if (page_ == Page::performance && name == "IDC_SYSTEM_MEMORY_TEXTURES" && (index == 0 || index == 1)) {
+        draft_.video.system_memory_textures = index == 0;
         update_performance_dirty();
         return;
     }
@@ -2073,6 +2125,7 @@ void EawrOptionsScreen::commit_page(const bool leave) {
         committed_.video.particle_threads = draft_.video.particle_threads;
         committed_.video.simulation_threads = draft_.video.simulation_threads;
         committed_.video.depth_prepass = draft_.video.depth_prepass;
+        committed_.video.system_memory_textures = draft_.video.system_memory_textures;
         break;
     case Page::tweaks:
         for (const auto& row : tweak_rows) model::commit_tweak(committed_, draft_, row.feature);
@@ -2089,11 +2142,19 @@ void EawrOptionsScreen::commit_page(const bool leave) {
     draft_ = committed_;
     forget_import();
     std::string error;
-    settings_save_failed_ = !store_.save(committed_, error);
+    auto stored = committed_;
+    if (profile_rules_) {
+        if (previous_gameplay.modern_auto_resolve != committed_.gameplay.modern_auto_resolve
+            || previous_gameplay.auto_resolve_difficulty != committed_.gameplay.auto_resolve_difficulty)
+            *profile_rules_ = committed_;
+        for (const auto feature : {model::RevisedFeature::modern_auto_resolve, model::RevisedFeature::auto_resolve_difficulty})
+            model::commit_tweak(stored, *profile_rules_, feature);
+    }
+    settings_save_failed_ = !store_.save(stored, error);
     if (settings_save_failed_) notes_.push_back("settings not saved: " + error);
     apply_committed(previous_video);
     // The viewer's other readers (the next battle's buses, the live speed step) see the same record.
-    ActiveSettings::set(committed_);
+    ActiveSettings::set(stored);
     if (options_.gameplay_committed) options_.gameplay_committed(previous_gameplay, committed_.gameplay);
     dirty_ = false;
     if (leave) leave_to_hub();
@@ -2130,11 +2191,16 @@ void EawrOptionsScreen::defaults_page() {
         draft_.video.particle_threads = defaults.video.particle_threads;
         draft_.video.simulation_threads = defaults.video.simulation_threads;
         draft_.video.depth_prepass = defaults.video.depth_prepass;
+        draft_.video.system_memory_textures = defaults.video.system_memory_textures;
         rebuild_page();
         update_performance_dirty();
         return;
     case Page::tweaks:
-        for (const auto& row : tweak_rows) model::reset_tweak(draft_, ActiveSettings::features(), row.feature);
+        for (const auto& row : tweak_rows) {
+            if (options_.multiplayer && (row.feature == model::RevisedFeature::modern_auto_resolve
+                || row.feature == model::RevisedFeature::auto_resolve_difficulty)) continue;
+            model::reset_tweak(draft_, ActiveSettings::features(), row.feature);
+        }
         rebuild_page();
         update_tweaks_dirty();
         return;

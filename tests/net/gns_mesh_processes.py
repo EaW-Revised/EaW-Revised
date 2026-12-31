@@ -219,7 +219,7 @@ def unannounced_case(executable, kind):
 
 
 UNANNOUNCED_CASES = {
-    "handover_empty": ("empty_low", "empty_high"),
+    "handover_empty": ("empty_low", "empty_high", "empty_both"),
     "handover_early": ("early_low", "early_high", "early_taken"),
 }
 

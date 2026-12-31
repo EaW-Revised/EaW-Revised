@@ -133,7 +133,7 @@ namespace sim_headless::cli {
         } else if (argument == "--skirmish" && !saw_skirmish) {
             saw_skirmish = true;
             options.skirmish = argv[++index];
-            if (options.skirmish != "m2") {
+            if (options.skirmish != "m2" && options.skirmish != "parking" && options.skirmish != "about-face") {
                 return std::nullopt;
             }
         } else if (argument == "--game-root" && !saw_game_root) {
@@ -232,6 +232,8 @@ namespace sim_headless::cli {
         return options;
     }
     if (saw_skirmish) {
+        if ((options.skirmish == "parking" || options.skirmish == "about-face") && (!saw_census || !options.ai_report_path.empty() || saw_replay_out || saw_tag_trace))
+            return std::nullopt;
         if (!options.ai_report_path.empty()) {
             if (saw_replay || saw_trace || saw_events || saw_snapshot || saw_tag_trace || !saw_game_root) return std::nullopt;
             return options;

@@ -208,6 +208,7 @@ guard differ from a move only for craft.
   only as a star base, within the ship's attack reach and outside its minimum distance; the ship
   must also see it (fog and cloak), and until it does it keeps its own choice. A ship
   marked against opportunity fire (POF-02) locks it too, as that mark only stops its own scan.
+  Without a locomotor (T-08), a ship that loses sight forgets its lock but continues its ordered approach.
   A ship's plain attack in space takes the same route: the order itself only unlocks the ship's
   current target and hands its target to the weapon hardpoints that hold fire while targeting
   (space-weapon-fire A-01, A-02). This rule locks it, with the hardpoint the order names, as soon as
@@ -427,4 +428,4 @@ Evidence tags HO-nn are opaque IDs from the FoC debug build; their map stays pri
 
 ### OR-28 with DEV-66
 
-When Keep fleets together is enabled, both arc passes use the ship's parking room and test resting same-layer circles as in AV-19. The signed arc order, hazard filter and time windows remain unchanged. The fallback route clips its endpoint with the same rule.
+When Keep fleets together is enabled, both arc passes use the ship's parking room and test resting ships of the same layer as in AV-19. Use the bearing from the ship to each candidate. Scale angular steps by the side share after the hull floor, rounding down to whole degrees with a minimum of two. The signed arc order, hazard filter and time windows remain unchanged. The route checks the final node against resting ships and retries once with full circles if its last turn makes the slot unsafe.

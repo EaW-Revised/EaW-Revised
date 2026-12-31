@@ -1,4 +1,5 @@
 #include "eawr/sim/tactical/economy_load.hpp"
+#include "eawr/sim/tactical/combat_modifiers.hpp"
 
 #include "eawr/sim/math/trig.hpp"
 #include "eawr/sim/tactical/motion.hpp"
@@ -88,6 +89,9 @@ namespace {
 
 // Credits and prices stay below 2^32 whole credits, far above any skirmish's.
 constexpr std::int64_t max_credits_raw = (std::int64_t{1} << 32) * math::Fixed::scale;
+
+// PU-06: a project limit, the same as a command bonus percentage has.
+constexpr std::int64_t max_losing_team_bonus_raw = 8 * math::Fixed::scale;
 
 // numerator / denominator (denominator > 0) as a Q24 raw value, rounded to nearest, ties even.
 [[nodiscard]] constexpr std::int64_t q24_ratio(const std::int64_t numerator, const std::int64_t denominator) noexcept {
@@ -305,7 +309,7 @@ void economy_load::normalize(EconomyRules& rules, core::LoadNoteBuffer& notes, c
         // WBR-01: reveal contributions have no authored cap; checked aggregation
         // and sensor multiplication diagnose numeric overflow at their consumers.
         for (std::size_t stat = 0; stat < profile.bonus.percentages.size(); ++stat)
-            clamp(profile.bonus.percentages[stat], -8 * unit, 8 * unit, "EAWR-LOAD-0356", name(profile.type),
+            clamp(profile.bonus.percentages[stat], -command_bonus_limit, command_bonus_limit, "EAWR-LOAD-0356", name(profile.type),
                 "command_bonus", "command bonus outside supported bounds", {profile.slot, stat});
     }
     for (auto& point : rules.pads.capture) {
@@ -423,6 +427,8 @@ void economy_load::normalize(EconomyRules& rules, core::LoadNoteBuffer& notes, c
     disabled.erase(std::unique(disabled.begin(), disabled.end()), disabled.end());
     if (!std::equal(disabled.begin(), disabled.end(), rules.disabled_types.begin(), rules.disabled_types.end()))
         rules.disabled_types = std::move(disabled);
+    clamp(rules.losing_team_bonus, 0, max_losing_team_bonus_raw, "EAWR-LOAD-0359", "GameConstants",
+        "Multiplayer_Losing_Team_Bonus_Credit_Percentage", "the losing-team bonus is out of range");
     clamp(rules.collision_distance, 0, coordinate, "EAWR-LOAD-0365", "economy rules",
         "Space_Reinforcement_Collision_Check_Distance", "the reinforcement collision distance is out of range");
     clamp(rules.vulnerability, -4 * unit, 0, "EAWR-LOAD-0365", "economy rules",
@@ -442,6 +448,10 @@ core::Result<EconomyRules> prepare_economy(const EconomyRules& source,
 }
 
 core::Result<void> validate_economy(const EconomyRules& rules, const std::span<const Player> players) {
+    if (rules.losing_team_bonus.raw() < 0 || rules.losing_team_bonus.raw() > max_losing_team_bonus_raw)
+        return invalid("the losing-team bonus is out of range");
+    if (std::adjacent_find(rules.ground_structures.begin(), rules.ground_structures.end(), std::greater_equal<>{}) != rules.ground_structures.end())
+        return invalid("ground structure types must strictly increase");
     for (std::size_t index = 1; index < rules.faction_space_caps.size(); ++index)
         if (rules.faction_space_caps[index - 1].first >= rules.faction_space_caps[index].first)
             return invalid("faction unit caps must strictly increase");
@@ -709,6 +719,60 @@ core::Result<void> change_credits(PlayerEconomy& state, const EconomyPlayer& pla
     state.credits = balance.value();
     if (player.credit_cap && state.credits > *player.credit_cap) state.credits = *player.credit_cap;
     return core::Result<void>::success();
+}
+
+core::Result<void> share_losing_team_bonus(const std::span<TeamIncome> accounts, const math::Fixed rate, const bool needs_starbase) {
+    using Void = core::Result<void>;
+    for (auto& account : accounts) account.bonus = {};
+    if (rate.raw() <= 0) return Void::success();
+    struct Group {
+        TeamId team{};
+        math::Fixed income{};
+        std::int64_t members{};
+        PlayerId first{};
+        bool starbase{}; // of the first player
+    };
+    constexpr std::size_t group_count = 3;
+    std::array<Group, group_count> groups{};
+    std::size_t found = 0;
+    for (const auto& account : accounts) {
+        auto group = std::find_if(groups.begin(), groups.begin() + found, [&](const Group& row) { return row.team == account.team; });
+        if (group == groups.begin() + found) {
+            if (found == group_count) return Void::success(); // a fourth side: nobody gets anything
+            *group = {account.team, {}, 0, account.player, account.starbase};
+            ++found;
+        }
+        const auto sum = math::add(group->income, account.income);
+        if (!sum) return Void::failure(sum.error());
+        group->income = sum.value();
+        ++group->members;
+        if (account.player < group->first) {
+            group->first = account.player;
+            group->starbase = account.starbase;
+        }
+    }
+    if (found != group_count) return Void::success();
+    const auto highest = std::max({groups[0].income, groups[1].income, groups[2].income});
+    for (const auto& group : groups) {
+        if (group.income == highest || (needs_starbase && !group.starbase)) continue;
+        const auto difference = math::subtract(highest, group.income);
+        if (!difference) return Void::failure(difference.error());
+        const auto bonus = math::multiply(difference.value(), rate);
+        if (!bonus) return Void::failure(bonus.error());
+        for (auto& account : accounts) {
+            if (account.team != group.team || account.beaten) continue;
+            if (group.members == 1) account.bonus = bonus.value();
+            else if (group.income.raw() <= 0) account.bonus = math::Fixed::from_raw(bonus.value().raw() / group.members);
+            else {
+                const auto share = math::divide(account.income, group.income);
+                if (!share) return Void::failure(share.error());
+                const auto part = math::multiply(bonus.value(), math::Fixed::from_raw(math::Fixed::scale - share.value().raw()));
+                if (!part) return Void::failure(part.error());
+                account.bonus = part.value();
+            }
+        }
+    }
+    return Void::success();
 }
 
 math::Fixed production_share(const math::Fixed price, const std::uint32_t built, const std::uint32_t frames) noexcept {

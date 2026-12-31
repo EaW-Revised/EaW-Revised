@@ -75,13 +75,13 @@ struct ObjectiveStyle final {
 // (_DEFEND when the local player is the sandbox's defender, else _ATTACK). #9404 (the debug build) compares the
 // player identities; #9475 extends this to the defending battle team for Revised co-op. No faction is composed into the key.
 // Seam: a hero-leader battle replaces the line with PROTECT/KILL_<side>_LEADER, and weather, planet-bonus and spawn
-// objectives add numbered lines (Set_Sandbox_Objectives); none of those is built yet.
+// objectives add numbered lines; none of those is built yet.
 [[nodiscard]] inline std::string objective_primary_key(const bool space, const bool defender) {
     return std::string("TEXT_TACTICAL_PRIMARY_") + (space ? "SPACE" : "LAND") + (defender ? "_DEFEND" : "_ATTACK");
 }
 
 // The panel's height in reference units for `lines` wrapped text lines: the header line, the divider gap, the text
-// lines and twice the inner margin (Rebuild_Objectives).
+// lines and twice the inner margin.
 [[nodiscard]] inline float objective_panel_height(const ObjectiveStyle& style, const int lines) noexcept {
     return style.header_size.y + style.header_size.x + style.line_size.y * static_cast<float>(lines < 0 ? 0 : lines)
         + style.offset.y * 2.0F;

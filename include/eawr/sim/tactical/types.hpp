@@ -136,6 +136,13 @@ struct Player {
     friend constexpr bool operator==(const Player&, const Player&) noexcept = default;
 };
 
+// SSU-11: one row per tactical player. Bits use roster positions, independent of sparse IDs.
+// A defined pair with neither an ally nor an enemy bit is neutral.
+struct CampaignRelations {
+    std::uint64_t bit{}, defined{}, allies{}, enemies{};
+    friend bool operator==(const CampaignRelations&, const CampaignRelations&) = default;
+};
+
 // An attack that names no hardpoint: it is on the unit (#531). The same value as hull_target and
 // no_hardpoint, which name it where damage and shots do.
 inline constexpr std::uint32_t attack_hull = 0xffffffffU;
@@ -544,6 +551,7 @@ struct ReinforcePayload {
 
 struct PadBuildPayload {
     TypeId type{};
+    bool scripted{}; // EX-60: a script's Build on a pad no AI owns starts at once and charges nothing; opcode 73, script host only
     friend constexpr bool operator==(const PadBuildPayload&, const PadBuildPayload&) noexcept = default;
 };
 struct CreditGrantPayload {
@@ -892,7 +900,7 @@ struct ScriptCancelHyperspacePayload {
 // console press never works from a stale prediction), and the winning player for `victory` and `end_battle`; `type` is
 // the object type `remove_type` names. No units except for heal: the session picks its own targets in its own deterministic order.
 enum class MovementPart : std::uint32_t {
-    reset, routebox, parking, hullfactor, turnfactor, formation, groupdodge, formationturn, together, slowturn, minturnspeed, scatter
+    reset, routebox, parking, hullfactor, turnfactor, formation, groupdodge, formationturn, together, slowturn, minturnspeed, scatter, sides
 };
 enum class BattleCheatKind : std::uint32_t {
     movement = 10, // value selects MovementPart, type carries the enum, boolean or unsigned Q24 raw value.
@@ -933,7 +941,13 @@ struct BattleCheatPayload {
 // sequence, before all with a higher one. The others of the tick keep their order by player and sequence on each side of it.
 enum class StoryCommand : std::uint8_t {
     victory_wait = 1, victory_release = 2, victory = 3, retreat = 4, resume_arrival = 5, ability_lock = 6, reinforcements = 7,
-    fog = 8, change_owner = 9,
+    fog = 8, change_owner = 9, switch_control = 10,
+};
+struct StoryDifficulty {
+    static constexpr auto one = math::Fixed::from_raw(math::Fixed::scale);
+    static constexpr auto economy_limit = (std::int64_t{1} << 32) * math::Fixed::scale;
+    math::Fixed hull{one}, shields{one}, damage{one}, credits{one}, build_time{one};
+    friend bool operator==(const StoryDifficulty&, const StoryDifficulty&) = default;
 };
 struct ScriptStoryPayload {
     StoryCommand action{StoryCommand::victory_wait};
@@ -943,6 +957,7 @@ struct ScriptStoryPayload {
     std::string ability{}; // ability_lock only
     std::uint32_t count{}; // change_owner only, at least one
     bool placed{};
+    StoryDifficulty difficulty{}; // switch_control only, flag is true for AI
     friend bool operator==(const ScriptStoryPayload&, const ScriptStoryPayload&) noexcept = default;
 };
 // TL-23 (Lua Force_Ability_Recharge): on each listed unit the ability's recharge starts now, with its authored length
@@ -953,7 +968,7 @@ struct ScriptRechargePayload {
     std::uint32_t frames{};
     friend constexpr bool operator==(const ScriptRechargePayload&, const ScriptRechargePayload&) noexcept = default;
 };
-// TL-24 (Lua Make_Ally / Make_Enemy): `player`'s stance toward `other`, kept by a story battle as a team change (StoryWorld).
+// TL-24 (Lua Make_Ally / Make_Enemy): `player`'s stance toward `other`, also changes the other's team for fog and victory.
 struct ScriptStancePayload {
     PlayerId player{}, other{};
     bool ally{};
@@ -1072,6 +1087,12 @@ struct PlayerCommand {
     friend bool operator==(const PlayerCommand&, const PlayerCommand&) = default;
 };
 
+// TM-10a. Only local player input is polled between ticks. Funded AI orders stay with their tick.
+[[nodiscard]] constexpr bool paused_economy_payload(const CommandPayload& payload) noexcept {
+    if (const auto* buy = std::get_if<BuyPayload>(&payload)) return !buy->prepaid;
+    return std::holds_alternative<CancelPayload>(payload) || std::holds_alternative<ReinforcePayload>(payload);
+}
+
 [[nodiscard]] inline PlayerCommand retreat_command(const CommandKey key, const RetreatAction action) {
     return {key, {}, RetreatPayload{action}};
 }
@@ -1178,6 +1199,10 @@ enum class EventKind : std::uint8_t {
     // WAB-11, AB-65: a timed ability of `unit` ran out, or its team's ion shot ended; sequence carries AbilityKind.
     // A craft names its squadron's container, as the two events above do.
     ability_finished = 31,
+    // 32 is reserved for another change.
+    // WGT-30, SND-65: coordinator-reserved. `player`, the invader or the defender of a campaign's network battle, now has
+    // overwhelming odds. It accompanies that player's whole-map reveal, at most once for each of the two.
+    overwhelming_odds = 33,
 };
 
 // UA-07: the internal damage kind of a hit, the system Death_Clone entries are keyed by (DG-05). It is not the armor table's

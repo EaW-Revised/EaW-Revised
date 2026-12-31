@@ -1,0 +1,114 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Copy only the entries you change to Data/XML/RevisedAutoResolve.xml.
+     Fractions use decimal ratios (0.25 means 25%). See docs/mod-auto-resolve.md. -->
+<RevisedAutoResolve>
+    <!-- Exchange length in seconds and population cost when a unit has none. -->
+    <Rules step_seconds="1" default_population="1"/>
+    <!-- Time limit (at most 3600 steps), fallback shield pulse interval (0 disables fallback pulses), minimum pyrrhic fleet size. -->
+    <Rules seconds="600" recharge_seconds="3" pyrrhic_units="8" difficulty="true"/>
+    <!-- Concentrated fire, retreat threshold, shots during retreat and pursuit. -->
+    <Rules focus="0.50" quit="0.40" retreat_fire="0.50" pursuit="0.50"/>
+    <!-- Damaged fire floor, crippled hull floor and relative equality tolerance. -->
+    <Rules minimum_fire="0.40" cripple="0.10" equal="0.10"/>
+    <!-- One-sided strength ratio, trial fire, random variation and maximum hull loss.
+         Luck stays at full spread while even and fades to zero at dominance. -->
+    <Rules dominance="2" trial_fire="0.75" luck="0.05" one_sided_loss="0.20"/>
+    <!-- Victory criteria compare starting strengths and the winner's losses. -->
+    <Rules heroic_strength="0.60" heroic_loss="0.50" upset_strength="0.80" upset_loss="0.25"/>
+    <Rules decisive_strength="1.20" decisive_loss="0.25" pyrrhic_loss="0.40"/>
+    <!-- Casualty cutoffs and the interval for an even starting share. -->
+    <Rules low="0.25" medium="0.66" even_low="0.45" even_high="0.55"/>
+
+    <!-- Pursuit required per caught transport, missing damage multiplier,
+         then each side's bar share when neither side has strength. -->
+    <Rules catch_threshold="1" default_cell="1" empty_share="0.50"/>
+    <!-- Target half width as a share of selection size and minimum usable width.
+         The fallback applies only if no type has a usable size. -->
+    <Rules half_width_share="0.25" minimum_half_width="2" default_half_width="20"/>
+
+    <!-- Land battles. Every value in this group is provisional: none is calibrated yet.
+         Target half width as a share of the authored ground footprint, or of the selection size for a type without a footprint,
+         minimum usable width, and the width if no type has a usable size.
+         Then the share of its blast radius by which a shot that harms through its blast alone may miss and still hit. -->
+    <Land half_width_share="1" select_box_share="0.25" minimum_half_width="0.5" default_half_width="8" blast_share="0.50"/>
+    <!-- The longest land battle, how long an invader needs to take each further landing point,
+         how many seconds of the bomber's fire one bombing run is worth, and how many times
+         its first garrison a building can send out again when its data names no end. -->
+    <Land seconds="900" advance_seconds="30" bombing_seconds="5" reserve_waves="4"/>
+
+    <!-- All corrections default to 1. Substitute names from your data before enabling.
+    <Unit Name="ExampleShip" Attack="1" Durability="1"/>
+    <Class Attacker="ExampleCategory" Target="OtherCategory" Factor="1"/>
+    -->
+
+    <!-- Panel slots take localization keys. -->
+    <Texts low="TEXT_AR_LOW" medium="TEXT_AR_MEDIUM" high="TEXT_AR_HIGH"/>
+    <Texts heroic="TEXT_AR_HEROIC" decisive="TEXT_AR_DECISIVE"
+           pyrrhic="TEXT_AR_PYRRHIC" close="TEXT_AR_CLOSE"/>
+    <Texts crushing_defeat="TEXT_AR_CRUSHED" decisive_defeat="TEXT_AR_ROUTED"
+           valiant_defeat="TEXT_AR_VALIANT" close_defeat="TEXT_AR_BEATEN"/>
+    <Texts superior_loss="TEXT_AR_REVERSAL" inferior_win="TEXT_AR_UPSET"/>
+    <!-- Display only. Percentages use 0..100. Coordinates are 1080p design pixels. -->
+    <ForecastMenu open_ms="250" close_ms="350" fade_in_ms="100"
+        fade_out_ms="90" anchor="droid" trigger="hover"
+        face="encyclopedia_header_text" verdict_face="IDC_TITLE_STATIC" count_face="encyclopedia_icon"
+        open_sound="inherit_button_hover" close_sound="none"
+        play_shell_idle="true"/>
+    <ForecastIntel unknown_half_pp="20" partial_half_pp="10" without_intel="range"
+        enemy_types="map" zone_percent="50"/>
+    <ForecastLayout width="500" min_height="224" padding="10"
+        column_step="244" heading_x="13" heading_y="20"
+        verdict_x="157" comment_y="48" strength_width="180"
+        bar_y="65" bar_height="10" loss_y="93"
+        loss_width="170" divider_y="111" divider_height="2"
+        header_y="124" header_height="28" header_inset="8"
+        first_row_y="161" row_step="52" visible_rows="3"
+        cells_across="4" icon_size="49" icon_x="6"
+        cell_step="56" count_width="34" count_height="20"
+        medal_size="21" medal_x="-4" medal_y="25"
+        edge_grow="2" glow_grow="11" body_opacity="100" body_floor="90" unframed_gap="44"
+        reference_height="1080" min_scale_percent="75" safe_inset="8"
+        button_gap="10" offset_x="0" offset_y="0"
+        label_size="16" verdict_size="19" count_size="14"
+        outline="1" muted_percent="75"/>
+    <ForecastPiece name="body" source="help_back.Blank_Texture_Name[0]"/>
+    <ForecastPiece name="edge" source="help_back.Icon_Alternate_Texture_Name[0]"/>
+    <ForecastPiece name="glow" source="help_back.Icon_Alternate_Texture_Name[1]"/>
+    <ForecastPiece name="divider" source="help_back.Icon_Alternate_Texture_Name[0]"/>
+    <ForecastPiece name="header" source="e_topbar2.tga"/>
+    <ForecastPiece name="population" source="e_topbar.tga"/>
+    <ForecastPiece name="hero_frame" source="g_hero_icon.Selected_Texture_Name[0]"/>
+    <ForecastPiece name="own_hero" source="g_hero.Icon_Alternate_Texture_Name[0]"/>
+    <ForecastPiece name="enemy_hero" source="g_hero.Icon_Alternate_Texture_Name[1]"/>
+    <ForecastPiece name="track" source="st_health_bar.Bar_Texture_Name[0]"/>
+    <ForecastPiece name="stronger" source="st_health_bar.Bar_Overlay_Name[10]"/>
+    <ForecastPiece name="even" source="st_health_bar.Bar_Overlay_Name[4]"/>
+    <ForecastPiece name="weaker" source="st_health_bar.Bar_Overlay_Name[3]"/>
+    <ForecastPiece name="blue" source="st_shields_medium.Bar_Overlay_Name[10]"/>
+    <ForecastPiece name="missing" source="i_button_temporary.tga"/>
+    <ForecastPiece name="unknown" source="i_button_unknown.tga"/>
+    <Texts heading="TEXT_AR_HEADING"/>
+    <Texts strength="TEXT_AR_STRENGTH"/>
+    <Texts uncertain="TEXT_AR_UNCERTAIN"/>
+    <Texts unknown="TEXT_AR_UNKNOWN"/>
+    <Texts stronger="TEXT_AR_STRONGER"/>
+    <Texts even="TEXT_AR_EVEN"/>
+    <Texts weaker="TEXT_AR_WEAKER"/>
+    <Texts own_fleet="TEXT_AR_OWN_FLEET"/>
+    <Texts enemy_fleet="TEXT_AR_ENEMY_FLEET"/>
+    <Texts own_total="TEXT_AR_OWN_TOTAL"/>
+    <Texts enemy_total="TEXT_AR_ENEMY_TOTAL"/>
+    <Texts own_single="TEXT_AR_OWN_SINGLE"/>
+    <Texts enemy_single="TEXT_AR_ENEMY_SINGLE"/>
+    <Texts land_own_fleet="TEXT_AR_LAND_OWN" land_enemy_fleet="TEXT_AR_LAND_ENEMY"/>
+    <Texts land_own_total="TEXT_AR_LAND_OWN_TOTAL" land_enemy_total="TEXT_AR_LAND_ENEMY_TOTAL"/>
+    <Texts land_own_single="TEXT_AR_LAND_OWN_SINGLE" land_enemy_single="TEXT_AR_LAND_ENEMY_SINGLE"/>
+    <Texts land_inferior_win="TEXT_AR_LAND_UPSET"/>
+    <Texts multiplier="TEXT_AR_MULTIPLIER"/>
+    <Texts more="TEXT_AR_MORE"/>
+    <Texts expected_losses="TEXT_AR_EXPECTED_LOSSES"/>
+    <Texts yours="TEXT_AR_YOURS"/>
+    <Texts enemy="TEXT_AR_ENEMY"/>
+    <Texts wait="TEXT_AR_WAIT"/>
+    <Texts changed="TEXT_AR_CHANGED"/>
+</RevisedAutoResolve>

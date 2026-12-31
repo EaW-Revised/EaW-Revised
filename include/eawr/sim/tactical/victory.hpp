@@ -43,7 +43,7 @@ inline constexpr std::uint32_t obliteration_victory_frames = 30;
 // nor state. All lists are strictly ascending.
 struct VictoryRules {
     VictoryCondition condition{VictoryCondition::none};
-    // The star base types that count (VT-03): BEHAVIOR_DUMMY_STAR_BASE types that are
+    // The star base types that count (VT-03): DUMMY_STAR_BASE types that are
     // Victory_Relevant in space.
     std::vector<TypeId> starbase_types;
     // Players of playable factions (the lobby players). Only their star bases count (VT-03) and

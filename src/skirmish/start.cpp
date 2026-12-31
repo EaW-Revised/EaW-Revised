@@ -773,15 +773,14 @@ private:
         const auto& factions = inputs_.factions;
         std::map<std::size_t, PlayerId> player_of; // faction index -> its player
         std::optional<PlayerId> neutral_player;
-        for (std::size_t index = 0; index < factions.size(); ++index) {
+        const auto install = [&](std::size_t index) {
             const StartFaction& faction = factions[index];
-            if (faction.playable || !faction.multiplayer_player) continue;
             if (map_first_) {
                 const auto installed = std::find_if(start_.players.begin(), start_.players.end(), [&](const auto& p) { return detail::iequals(p.faction, faction.name); });
                 if (installed != start_.players.end()) {
                     player_of[index] = installed->player.player_id;
                     if (faction.neutral && !neutral_player) neutral_player = installed->player.player_id;
-                    continue;
+                    return;
                 }
             }
             StartPlayer player;
@@ -793,7 +792,9 @@ private:
             start_.players.push_back(std::move(player));
             ++next_player;
             ++next_team;
-        }
+        };
+        for (std::size_t index = 0; index < factions.size(); ++index)
+            if (!factions[index].playable && factions[index].multiplayer_player) install(index);
         const auto neutral_faction = std::find_if(factions.begin(), factions.end(),
             [](const StartFaction& faction) { return faction.neutral; });
 
@@ -910,6 +911,19 @@ private:
         }
         for (const auto& spawn : pending)
             if (auto added = add_unit(spawn.owner, spawn.type->id, UnitRole::placed, *spawn.source); !added) return added;
+        // SSU-11: seats and admitted map owners keep their IDs. On oversized maps, put unused
+        // multiplayer players back in data order with the other optional campaign factions.
+        if (map_first_ && map_filter_) {
+            if (factions.size() > sim::tactical::max_players) {
+                std::set<PlayerId> owners;
+                for (const auto& unit : start_.units) owners.insert(unit.state.owner);
+                std::erase_if(start_.players, [&](const StartPlayer& player) {
+                    return !player.lobby && !owners.contains(player.player.player_id);
+                });
+            }
+            for (std::size_t index = 0; index < factions.size() && start_.players.size() < sim::tactical::max_players; ++index)
+                install(index);
+        }
         return Void::success();
     }
 
@@ -1393,6 +1407,7 @@ core::Result<SkirmishStart> build_selected_start(const Fixture& fixture, const S
 
 sim::tactical::TacticalSetup recording_setup(const Fixture& fixture, const SkirmishStart& start) {
     auto setup = start.setup;
+    setup.fitted_space_fog = setup.domain == sim::tactical::BattleDomain::space && fixture.fitted_space_fog;
     setup.space_fleet_grouping = setup.domain == sim::tactical::BattleDomain::space && fixture.space_fleet_grouping;
     setup.match_identity = start.identity;
     sim::tactical::ReplaySkirmishSetup metadata;
@@ -1454,6 +1469,7 @@ core::Result<Fixture> replay_fixture(const Fixture& base, const StartInputs& inp
     auto fixture = base;
     fixture.seed = setup.seed;
     fixture.space_fleet_grouping = setup.space_fleet_grouping;
+    fixture.fitted_space_fog = setup.fitted_space_fog;
     fixture.match = replay_match_options(setup, inputs.match_defaults);
     if (setup.skirmish) {
         fixture.map = setup.skirmish->map;

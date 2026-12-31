@@ -35,7 +35,8 @@ struct FleetProjectionInputs {
 
 // The projection's cards, presence rows and presence planets; the work receipts are left out.
 [[nodiscard]] inline bool same_fleet_projection(const sim::galactic::FleetIntelligence& a, const sim::galactic::FleetIntelligence& b) {
-    return a.cards == b.cards && a.presence == b.presence && a.presence_planets == b.presence_planets;
+    return a.cards == b.cards && a.foreign_panels == b.foreign_panels
+        && a.presence == b.presence && a.presence_planets == b.presence_planets;
 }
 
 // The planet of the first difference between two projections, for a verification report; nullopt when they agree.
@@ -45,6 +46,12 @@ struct FleetProjectionInputs {
         if (!(a.cards[index] == b.cards[index])) return std::min(a.cards[index].planet, b.cards[index].planet);
     if (a.cards.size() != b.cards.size())
         return a.cards.size() > b.cards.size() ? a.cards[b.cards.size()].planet : b.cards[a.cards.size()].planet;
+    for (std::size_t index = 0; index < std::min(a.foreign_panels.size(), b.foreign_panels.size()); ++index)
+        if (!(a.foreign_panels[index] == b.foreign_panels[index]))
+            return std::min(a.foreign_panels[index].planet, b.foreign_panels[index].planet);
+    if (a.foreign_panels.size() != b.foreign_panels.size())
+        return a.foreign_panels.size() > b.foreign_panels.size() ? a.foreign_panels[b.foreign_panels.size()].planet
+            : b.foreign_panels[a.foreign_panels.size()].planet;
     for (std::size_t index = 0; index < std::min(a.presence.size(), b.presence.size()); ++index)
         if (!(a.presence[index] == b.presence[index])) return std::min(a.presence[index].planet, b.presence[index].planet);
     if (a.presence.size() != b.presence.size())
@@ -61,6 +68,8 @@ struct FleetProjectionInputs {
         inputs.icon_rank, inputs.indices, inputs.hero_rank, inputs.departing, inputs.unknown_look);
     if (snapshot.fleet_control()) apply_local_transport_traits(result.cards, snapshot.fleets(), snapshot.fleet_control()->types);
     std::stable_sort(result.cards.begin(), result.cards.end(),
+        [](const auto& a, const auto& b) { return a.planet < b.planet; });
+    std::sort(result.foreign_panels.begin(), result.foreign_panels.end(),
         [](const auto& a, const auto& b) { return a.planet < b.planet; });
     return result;
 }
@@ -128,6 +137,10 @@ public:
                 return std::binary_search(last_changed_.begin(), last_changed_.end(), planet);
             };
             std::erase_if(result_.cards, [&](const auto& card) { return dirty(card.planet); });
+            std::erase_if(result_.foreign_panels, [&](const auto& panel) { return dirty(panel.planet); });
+            for (auto& panel : part.foreign_panels) result_.foreign_panels.push_back(std::move(panel));
+            std::sort(result_.foreign_panels.begin(), result_.foreign_panels.end(),
+                [](const auto& a, const auto& b) { return a.planet < b.planet; });
             std::erase_if(result_.presence, [&](const auto& row) { return dirty(row.planet); });
             std::erase_if(result_.presence_planets, dirty);
             for (auto& card : part.cards) result_.cards.push_back(std::move(card));

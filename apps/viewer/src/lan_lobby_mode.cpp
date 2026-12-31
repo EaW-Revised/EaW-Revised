@@ -105,6 +105,9 @@ constexpr double default_wait_seconds = 60.0;
            << ", \"cheats_permitted\": " << (shot.cheats_permitted ? "true" : "false")
            << ", \"pending_retreat\": " << (shot.pending_retreat ? "true" : "false")
            << ", \"pending_retreat_tooltip\": " << json(shot.pending_retreat_tooltip)
+           << ", \"modern_auto_resolve\": " << (shot.modern_auto_resolve ? "true" : "false")
+           << ", \"auto_resolve_difficulty\": " << (shot.auto_resolve_difficulty ? "true" : "false")
+           << ", \"auto_resolve_rows\": " << strings_json(shot.auto_resolve_rows)
            << ", \"credits_min\": " << shot.credits_min << ", \"credits_max\": " << shot.credits_max
            << ", \"credits_position\": " << shot.credits_position << ", \"credits_caption\": " << json(shot.credits_caption)
            << ", \"credits_enabled\": " << (shot.credits_enabled ? "true" : "false")
@@ -224,6 +227,16 @@ constexpr double default_wait_seconds = 60.0;
         row.passworded = true;
     }
     return row;
+}
+
+// The same with the free seats in front: <free seats>|<room spec>
+[[nodiscard]] std::optional<net::RunningGameRow> parse_running_game(const std::string& spec, const std::size_t position) {
+    const auto bar = spec.find('|');
+    if (bar == std::string::npos) return std::nullopt;
+    const auto free = number(spec.substr(0, bar));
+    const auto room = parse_online_room(spec.substr(bar + 1), position);
+    if (!free || *free == 0 || *free > 8 || !room) return std::nullopt;
+    return net::RunningGameRow{room->room, room->metadata, room->passworded, *free};
 }
 
 // name|colour[|place[|game]]
@@ -372,6 +385,7 @@ LanLobbyMode::Options LanLobbyMode::from_command_line() {
         } else if (argument == "--eawr-lan-game-port") {
             if (const auto parsed = port(value)) options.game_port = *parsed;
         } else if (argument == "--eawr-online-room") options.online_rooms.push_back(value);
+        else if (argument == "--eawr-online-running") options.online_running.push_back(value);
         else if (argument == "--eawr-online-password") options.online_passwords.push_back(value);
         else if (argument == "--eawr-online-list-failed") options.online_list_failed = value == "true" || value == "1";
         else if (argument == "--eawr-lan-fake") options.fake = value;
@@ -607,13 +621,19 @@ bool LanLobbyMode::ready(Node3D& host) {
             return source;
         };
     }
-    if (!state.options.online_rooms.empty() || state.options.online_list_failed) {
+    if (!state.options.online_rooms.empty() || !state.options.online_running.empty() || state.options.online_list_failed) {
         state.fixed_online = std::make_shared<net::FixedOnlineLobbySource>();
         std::vector<net::OnlineRoomRow> rooms;
         for (const std::string& spec : state.options.online_rooms) {
             if (auto row = parse_online_room(spec, rooms.size())) rooms.push_back(std::move(*row));
             else state.failure = "bad --eawr-online-room: " + spec;
         }
+        std::vector<net::RunningGameRow> running;
+        for (const std::string& spec : state.options.online_running) {
+            if (auto row = parse_running_game(spec, rooms.size() + running.size())) running.push_back(std::move(*row));
+            else state.failure = "bad --eawr-online-running: " + spec;
+        }
+        state.fixed_online->set_running(running);
         for (const std::string& spec : state.options.online_passwords) {
             // <room name>=<password>; the password stays in the fixture.
             const auto equals = spec.find('=');

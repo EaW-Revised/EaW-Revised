@@ -991,7 +991,7 @@ struct Vfs::Impl::PatchSources final : patch::Sources {
         return found == written.end() ? std::vector<patch::Mark>{} : found->second;
     }
     std::string feature(const std::size_t writer) override { return files.features[writer].id(); }
-    std::vector<std::string> scripts(const std::string& name) override {
+    std::vector<std::string> scripts(const std::string& name, const bool mounted) override {
         if (!by_script) {
             by_script.emplace();
             for (const auto& [path, unused] : files.by_path) {
@@ -1003,7 +1003,13 @@ struct Vfs::Impl::PatchSources final : patch::Sources {
         }
         std::vector<std::string> texts;
         if (const auto found = by_script->find(name); found != by_script->end())
-            for (const auto& path : found->second) if (auto text = current(path)) texts.push_back(std::move(*text));
+            for (const auto& path : found->second) {
+                // A stronger full copy can hide the library visible to the patch under SMP-04.
+                const auto* asset = mounted ? &files.assets[files.by_path.at(path).front()] : target(path);
+                if (!asset) continue;
+                if (asset->merged) texts.push_back(*asset->merged);
+                else if (auto text = shipped(*asset)) texts.push_back(std::move(*text));
+            }
         return texts;
     }
 };
@@ -1051,6 +1057,7 @@ void Vfs::Impl::merge_patches() {
             feature.state = PatchState::failed;
             feature.problem = std::move(outcome.problem);
         }
+        feature.identical_append = outcome.identical_append;
         feature.notes = std::move(outcome.notes);
         feature.edits = std::move(outcome.edits);
         for (auto& [path, merged] : outcome.files) {

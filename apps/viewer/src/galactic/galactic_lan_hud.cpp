@@ -23,8 +23,9 @@ namespace eawr::presentation::godot_backend {
 
 void GalacticMode::State::service_lan_hud() {
     if (!host) return;
-    if (!options.lan_match) { service_lan_roster_fixture(); return; }
+    if (!options.lan_match) { service_lan_roster_fixture(); service_lan_door_fixture(); return; }
     const auto view = options.lan_match->view();
+    if (lan_door_model.take_newcomers(options.lan_players, view, options.lan_factions)) lan_roster.built = lan_roster.battle_rows_built = false; // names are not in the signature
     if (auto* chat = EawrMatchChat::active(); chat && displayed_snapshot && galaxy && battle_text) {
         if (!lan_roster.words_loaded) {
             lan_roster.words = galactic_view::lan_roster_words(battle_text);
@@ -67,6 +68,25 @@ void GalacticMode::State::service_lan_hud() {
     auto notice_view = view;
     if (disconnect.shown) notice_view.phase = GalacticLanPhase::running;
     auto text = lan_notice_model.notice(notice_view, options.lan_players, now_ms);
+    if (!lan_door.words_loaded && battle_text) {
+        lan_door_model.words = galactic_view::lan_door_words(battle_text);
+        lan_door.words_loaded = true;
+    }
+    if (options.lan_door) {
+        const auto& door = *options.lan_door;
+        options.lan_door->pump(view, now_ms);
+        using Listing = GalacticSeatDoor::Listing;
+        const char* message = nullptr;
+        switch (door.listing()) {
+        case Listing::ok: break;
+        case Listing::unsupported: message = "TEXT_EAWR_JOIN_UNSUPPORTED"; break;
+        case Listing::retrying: message = door.open() ? "TEXT_EAWR_JOIN_RETRY" : "TEXT_EAWR_JOIN_CLOSE_RETRY"; break;
+        case Listing::no_seats: message = "TEXT_EAWR_JOIN_FULL"; break;
+        }
+        if (message && battle_text) text += (text.empty() ? "" : "\n") + battle_text(message);
+    }
+    if (const auto line = lan_door.words_loaded ? lan_door_model.notice(view, now_ms) : std::string{}; !line.empty())
+        text += (text.empty() ? "" : "\n") + line;
     if (speed_guard.target()) text += std::string(text.empty() ? "" : "\n") + "Waiting for the shared clock.";
     // #5355: while the shared galactic speed is not 1x, say what really runs (lockstep follows the slowest seat).
     const auto* clock = displayed_snapshot ? &displayed_snapshot->clock() : nullptr;
@@ -76,6 +96,22 @@ void GalacticMode::State::service_lan_hud() {
     lan_pace_meter.sample(view.completed_tick, now_ms, requested, galaxy_running);
     if (galaxy_running) if (const auto line = galactic_view::lan_speed_line(requested, lan_pace_meter.ticks_per_second()); !line.empty())
         text += (text.empty() ? "" : "\n") + line;
+    show_lan_notice(text);
+    service_lan_rejoin(view, now_ms);
+    service_lan_disconnect(disconnect);
+    service_lan_roster(view);
+    if (options.lan_door && lan_door.words_loaded) {
+        const auto& request = options.lan_door->request();
+        // The disconnect dialog comes first; the question waits behind it, its time running.
+        auto question = lan_door_model.dialog(request, view, request ? lan_door_seats(view) : std::vector<galactic_view::LanDoorSeat>{});
+        if (disconnect.shown) question.shown = false;
+        service_lan_door(question);
+        // Not hidden for somebody the match may be waiting for: that wait is what the dialog can be about.
+        service_lan_entry(lan_door_model.waiting(view, disconnect.shown));
+    }
+}
+
+void GalacticMode::State::show_lan_notice(const std::string& text) {
     if (!lan_notice_label) {
         auto* layer = memnew(godot::CanvasLayer);
         layer->set_layer(90);
@@ -97,9 +133,187 @@ void GalacticMode::State::service_lan_hud() {
         }
         lan_notice_label->set_visible(!text.empty());
     }
-    service_lan_rejoin(view, now_ms);
-    service_lan_disconnect(disconnect);
-    service_lan_roster(view);
+}
+
+std::vector<galactic_view::LanDoorSeat> GalacticMode::State::lan_door_seats(const GalacticLanView& view) const {
+    std::vector<galactic_view::LanDoorSeat> seats;
+    // The host reads the name the new person chose from, not the data's own word for the faction.
+    for (auto& row : lan_roster_view(view)) {
+        auto faction = content && galactic_view::affiliation_for_owner(*content, row.player) ? faction_display_name(row.player) : std::move(row.faction);
+        seats.push_back({row.seat, std::move(faction), std::move(row.name), row.player, !row.free_label.empty(), !row.human});
+    }
+    return seats;
+}
+
+void GalacticMode::State::service_lan_door_fixture() {
+    static const godot::String wanted = [] {
+        const auto arguments = godot::OS::get_singleton()->get_cmdline_user_args();
+        const auto at = arguments.find("--eawr-galactic-door-fixture");
+        return at >= 0 && at + 1 < arguments.size() ? arguments[at + 1] : godot::String();
+    }();
+    if (wanted.is_empty() || !battle_text) return;
+    if (!lan_door.words_loaded) { lan_door_model.words = galactic_view::lan_door_words(battle_text); lan_door.words_loaded = true; }
+    GalacticLanView view;
+    view.phase = GalacticLanPhase::running;
+    if (wanted == godot::String("stayer")) { // what everybody reads when somebody is in
+        view.newcomers = {{{2}, "Nova", 1}}; view.newcomers_joined = 1;
+        show_lan_notice(lan_door_model.notice(view, 0));
+        return;
+    }
+    if (wanted == godot::String("newcomer")) { // the new person's own way in
+        if (!lan_disconnect.words_loaded) { lan_disconnect.words = galactic_view::lan_disconnect_words(battle_text); lan_disconnect.words_loaded = true; }
+        view.entering = true; view.phase = GalacticLanPhase::connecting;
+        view.rejoin.stage = GalacticLanRejoinStage::receiving; view.rejoin.elapsed_ms = 12'000;
+        view.rejoin.received_bytes = 3U << 20U; view.rejoin.total_bytes = 5U << 20U;
+        service_lan_rejoin(view, 0);
+        return;
+    }
+    if (wanted == godot::String("host-progress")) {
+        view.entries = {{GalacticLanEntryStage::loading, {2}, "Nova", {}, 0}}; view.entry = view.entries.back();
+        show_lan_notice(lan_door_model.notice(view, 0));
+        service_lan_entry(lan_door_model.waiting(view));
+        return;
+    }
+    if (wanted == godot::String("host-battle")) { // the host said yes to two people; both wait for a battle, and each can be refused
+        view.entries = {{GalacticLanEntryStage::waiting_battle, {2}, "Nova", {}, 0}, {GalacticLanEntryStage::waiting_battle, {3}, "Orion", {}, 0}};
+        view.entry = view.entries.back();
+        show_lan_notice(lan_door_model.notice(view, 0));
+        service_lan_entry(lan_door_model.waiting(view));
+        return;
+    }
+    view.removed_by_host = {{3}};
+    service_lan_door(lan_door_model.dialog(GalacticSeatDoor::Request{"Nova", 1, 38'000, false, 2}, view,
+        std::vector<galactic_view::LanDoorSeat>{{{1}, "Rebel Alliance", "Leia", 1, false}, {{2}, "Galactic Empire", "Piett", 2, true}, {{3}, "Zann Consortium", "Nova", 3, true}}));
+}
+
+// A button is never narrower than its caption: one too long for its place (long names in a mod) ends in dots. The button is in the tree, so its font is known.
+static void fit_caption(EawrUiButton* item, const float width) {
+    for (godot::String text = item->get_text(); item->_get_minimum_size().x > width && text.length() > 4;) {
+        text = text.left(text.length() - 1);
+        item->set_text(text.strip_edges() + godot::String("..."));
+    }
+}
+
+// Hot join C5: "<name> wants to play <faction>": what the name stood for here, the time left, Accept and Refuse.
+void GalacticMode::State::service_lan_door(const galactic_view::LanDoorDialog& dialog) {
+    auto& ui = lan_door;
+    if (!host || !hud || !kit_theme_builder) return;
+    if (!dialog.shown) { if (ui.root) ui.root->set_visible(false); return; }
+    using godot::String;
+    const auto size = hud->get_size();
+    if (size.x < 64 || size.y < 64) return;
+    const float scale = std::clamp(size.y / 720.0F, 0.75F, 3.0F);
+    const auto px = [scale](const float value) { return std::round(value * scale); };
+    if (!ui.root) ui.root = lan_dialog_root("GalacticLanDoor");
+    if (ui.hud_size != size || !ui.theme.is_valid()) {
+        ui.theme = kit_theme_builder(size);
+        ui.root->set_theme(ui.theme);
+    }
+    if (!ui.panel || ui.hud_size != size || ui.number != dialog.number) {
+        if (ui.panel) {
+            ui.root->remove_child(ui.panel);
+            ui.panel->queue_free();
+        }
+        ui.hud_size = size; ui.number = dialog.number;
+        ui.shown_title.clear(); ui.shown_detail.clear(); ui.shown_timing.clear();
+        const float panel_w = std::min(px(560.0F), size.x - px(16)), pad = px(18), line_h = px(24), inner = panel_w - 2 * pad, button_h = px(36);
+        auto* panel = memnew(EawrUiFrame);
+        panel->set_name("GalacticLanDoorPanel");
+        panel->set_mouse_filter(godot::Control::MOUSE_FILTER_STOP);
+        float y = pad;
+        const auto label = [&](const char* name, const float height) {
+            auto* item = memnew(EawrUiLabel);
+            item->set_name(name);
+            item->set_role("Global_Default");
+            item->set_wrap(true);
+            item->set_mouse_filter(godot::Control::MOUSE_FILTER_IGNORE);
+            item->set_position({pad, y}); item->set_size({inner, height});
+            panel->add_child(item);
+            y += height + px(6);
+            return item;
+        };
+        const auto button = [&](const String& name, const std::string& caption, const float x, const float width) {
+            auto* item = memnew(EawrUiButton);
+            item->set_name(name);
+            item->set_fit_to_rect(true);
+            item->set_toggle_mode(true);
+            item->set_text(String::utf8(caption.c_str()));
+            item->set_position({x, y}); item->set_size({width, button_h});
+            panel->add_child(item);
+            return item;
+        };
+        ui.title = label("GalacticLanDoorTitle", dialog.title.size() > 56 ? line_h * 2 : line_h); // long faction names in a mod
+        ui.detail = label("GalacticLanDoorDetail", line_h * 3);
+        ui.timing = label("GalacticLanDoorTiming", line_h);
+        const float half = (inner - px(10)) / 2;
+        ui.accept = button("GalacticLanDoorAccept", lan_door_model.words.accept, pad, half);
+        ui.refuse = button("GalacticLanDoorRefuse", lan_door_model.words.refuse, pad + half + px(10), half);
+        y += button_h + pad;
+        panel->set_position({std::round((size.x - panel_w) / 2), std::round(std::max(0.0F, (size.y - y) / 2))});
+        panel->set_size({panel_w, y});
+        ui.root->add_child(panel);
+        ui.panel = panel;
+    }
+    ui.root->set_position({0, 0});
+    ui.root->set_size(size);
+    ui.root->set_visible(true);
+    const auto set_text = [](godot::Control* item, std::string& shown, const std::string& text) {
+        if (shown == text) return;
+        shown = text;
+        static_cast<EawrUiLabel*>(item)->set_text(String::utf8(text.c_str()));
+    };
+    set_text(ui.title, ui.shown_title, dialog.title);
+    set_text(ui.detail, ui.shown_detail, dialog.detail);
+    set_text(ui.timing, ui.shown_timing, dialog.timing);
+    const auto pressed = [](godot::Control* item) {
+        auto* button = static_cast<EawrUiButton*>(item);
+        if (!button->is_pressed()) return false;
+        button->set_pressed_no_signal(false);
+        return true;
+    };
+    const bool accepted = pressed(ui.accept), refused = pressed(ui.refuse);
+    if (!options.lan_door) return;
+    if (refused) options.lan_door->refuse();
+    else if (accepted) options.lan_door->accept();
+}
+
+void GalacticMode::State::service_lan_entry(const std::vector<galactic_view::LanDoorWaiting>& people) {
+    auto& ui = lan_entry;
+    if (!host || !hud || !kit_theme_builder || !lan_notice_label) return;
+    const auto size = hud->get_size();
+    const bool was_shown = ui.root && ui.root->is_visible();
+    // Each button belongs to the person it names. A press as it came into view, or after that person's entry ended, belongs to nobody.
+    for (std::size_t row = 0; row < ui.refuse.size(); ++row) {
+        auto* button = static_cast<EawrUiButton*>(ui.refuse[row]);
+        const bool pressed = button->is_pressed() && was_shown;
+        button->set_pressed_no_signal(false);
+        if (pressed && options.lan_door && std::find(people.begin(), people.end(), ui.people[row]) != people.end()) options.lan_door->cancel_entry(ui.people[row].seat);
+    }
+    if (people.empty() || size.x < 64 || size.y < 64) { if (ui.root) ui.root->set_visible(false); return; }
+    const float scale = std::clamp(size.y / 720.0F, 0.75F, 3.0F);
+    const auto px = [scale](const float value) { return std::round(value * scale); };
+    if (!ui.root) ui.root = lan_dialog_root("GalacticLanEntry");
+    if (ui.hud_size != size || ui.people != people) {
+        if (ui.hud_size != size) ui.root->set_theme(kit_theme_builder(size));
+        ui.hud_size = size; ui.people = people;
+        ui.root->set_position({0, 0}); ui.root->set_size(size);
+        for (auto* old : ui.refuse) { ui.root->remove_child(old); old->queue_free(); }
+        ui.refuse.clear();
+        for (const auto& person : people) {
+            auto* button = memnew(EawrUiButton);
+            button->set_name(godot::String("GalacticLanEntryRefuse") + godot::String::num_int64(static_cast<int64_t>(ui.refuse.size())));
+            button->set_fit_to_rect(true);
+            button->set_toggle_mode(true);
+            button->set_text(godot::String::utf8(person.caption.c_str()));
+            ui.root->add_child(button);
+            fit_caption(button, px(280));
+            button->set_size({px(280), px(36)});
+            ui.refuse.push_back(button);
+        }
+    }
+    float y = lan_notice_label->get_position().y + lan_notice_label->get_minimum_size().y + px(8);
+    for (auto* button : ui.refuse) { button->set_position({lan_notice_label->get_position().x, y}); y += px(42); }
+    ui.root->set_visible(true);
 }
 
 godot::Control* GalacticMode::State::lan_dialog_root(const char* name) {
@@ -282,13 +496,15 @@ void GalacticMode::State::service_lan_disconnect(const galactic_view::LanDisconn
 // Hot join PR A: the Rejoin entry of a player who lost the connection and its progress screen. The press goes through
 // GalacticLanMatch::request_rejoin, the same call the acceptance run makes; the screen text is lan_rejoin_screen (pure, tested).
 void GalacticMode::State::service_lan_rejoin(const GalacticLanView& view, const std::uint64_t now_ms) {
-    if (!host || !hud || !options.lan_match || !kit_theme_builder) return;
+    if (!host || !hud || !kit_theme_builder) return;
     if (view.rejoin.synced_count > lan_rejoin.synced_seen) {
         lan_rejoin.synced_seen = view.rejoin.synced_count;
         lan_rejoin.synced_until_ms = now_ms + 8000;
     }
     if (!lan_disconnect.words_loaded) return; // the words come from the text table, loaded in service_lan_hud
-    const auto screen = galactic_view::lan_rejoin_screen(view, options.lan_players, now_ms < lan_rejoin.synced_until_ms);
+    lan_rejoin.came_in = lan_rejoin.came_in || view.entering;
+    const auto screen = galactic_view::lan_rejoin_screen(view, options.lan_players, now_ms < lan_rejoin.synced_until_ms,
+        lan_rejoin.came_in && view.rejoin.synced_count == 1); // a later one is an ordinary return
     if (!screen.shown && !lan_rejoin.panel) return;
     using godot::String;
     const auto size = hud->get_size();
@@ -395,14 +611,14 @@ void GalacticMode::State::service_lan_rejoin(const GalacticLanView& view, const 
         button->set_pressed_no_signal(false);
         if (screen.button) {
             ++lan_rejoin.pressed_count;
-            static_cast<void>(options.lan_match->request_rejoin());
+            if (options.lan_match) static_cast<void>(options.lan_match->request_rejoin());
         }
     }
     auto* alone = static_cast<EawrUiButton*>(lan_rejoin.alone);
     alone->set_visible(screen.alone);
     if (alone->is_pressed()) {
         alone->set_pressed_no_signal(false);
-        if (screen.alone) options.lan_match->continue_alone();
+        if (screen.alone && options.lan_match) options.lan_match->continue_alone();
     }
     auto* quit = static_cast<EawrUiButton*>(lan_rejoin.quit);
     quit->set_visible(screen.quit);

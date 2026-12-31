@@ -1,4 +1,8 @@
 #include "cli_internal.hpp"
+#include "scenario_internal.hpp"
+#include "eawr/sim/tactical/fighters.hpp"
+#include "eawr/sim/tactical/pathfind.hpp"
+#include <chrono>
 #include "replay_check.hpp"
 #include "eawr/core/degradation_ledger.hpp"
 #include "eawr/core/json_text.hpp"
@@ -14,6 +18,7 @@
 #include "skirmish_prepare.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <set>
@@ -553,9 +558,280 @@ int run_scenario_mode(const Options& options) {
     return publish(outputs);
 }
 
+// DEV-66 measurement. Keep a close pair, then collect a scattered pair on
+// each axis. The ordered final yaw is zero, so model X is across and Y along.
+static int parking_census(const Options& options) {
+    namespace t = eawr::sim::tactical;
+    using eawr::sim::math::Fixed;
+    const auto fixed = [](std::int64_t n) { return Fixed::from_raw(n * Fixed::scale); };
+    const auto real = [](Fixed n) { return static_cast<double>(n.raw()) / Fixed::scale; };
+    const auto fail = [](const eawr::core::Diagnostic& diagnostic) {
+        std::cerr << eawr::core::format_diagnostic(diagnostic) << '\n';
+        return 3;
+    };
+    std::ostringstream report;
+    report << "[";
+    bool first = true;
+    const bool reverse = options.skirmish == "about-face";
+    for (bool mod : {false, true}) {
+        if (mod && (reverse || options.mod_root.empty())) continue;
+        auto source = options;
+        if (!mod) source.mod_root.clear();
+        auto loaded = load_tables(source, false);
+        if (!loaded) return fail(loaded.error());
+        eawr::scene::VfsAssetCache cache(*loaded.value()->filesystem);
+        eawr::units::LoadInput input;
+        input.catalog = &loaded.value()->catalog->catalog;
+        input.filesystem = &*loaded.value()->filesystem;
+        input.model = cache.access().model;
+        input.script_named_types = false;
+        input.types = {"Star_Destroyer", mod ? "Acclamator" : "Acclamator_Assault_Ship",
+            "Tartan_Patrol_Cruiser"};
+        auto tables = eawr::units::load_unit_tables(input);
+        if (!tables) return fail(tables.error());
+        auto motion = eawr::units::motion_table(tables.value());
+        if (!motion) return fail(motion.error());
+        if (!mod) {
+            // Identical fleet orders in the same process, alternating which
+            // layout runs first. Exclude content loading and session creation.
+            eawr::skirmish::SetupMapQuery query;
+            query.minimum_capacity = 8;
+            const auto maps = eawr::skirmish::setup_maps(*input.filesystem, *input.catalog, query);
+            if (!maps) return fail(maps.error());
+            const auto map = std::find_if(maps.value().begin(), maps.value().end(),
+                [](const auto& entry) { return entry.unavailable.empty(); });
+            if (map == maps.value().end()) {
+                std::cerr << "No stock eight-player space map\n";
+                return 3;
+            }
+            const auto box = eawr::skirmish::map_box_of(*input.filesystem, *input.catalog, map->path);
+            if (!box) return fail(box.error());
+            t::TacticalSetup battle;
+            battle.content_identity = eawr::units::content_identity(tables.value());
+            battle.space_fleet_grouping = true;
+            std::vector<t::PlayerCommand> orders;
+            const auto type = eawr::battle::type_id("Tartan_Patrol_Cruiser");
+            for (t::PlayerId player = 1; player <= 8; ++player) {
+                battle.players.push_back({player, player, 1, t::player_flag_commandable});
+                for (unsigned group = 0; group < 3; ++group) {
+                    const auto lane = static_cast<std::int64_t>((player - 1) * 3 + group);
+                    const auto y = lane * 440 - 5060;
+                    // Each player sends one compact group to the map edge
+                    // (clamped places) and two scattered groups into open space.
+                    const bool edge = group == 0 && box.value().move_bounds.has_value();
+                    const auto target = reverse ? fixed(-2400) : edge ? box.value().move_bounds->max_x : fixed(2400);
+                    t::PlayerCommand move{{2, player, reverse ? group + 1 : group}, {}, t::MovePayload{{target, fixed(y), {}}}};
+                    for (int ship = 0; ship < 6; ++ship) {
+                        const auto id = static_cast<eawr::sim::EntityId>(battle.units.size() + 1);
+                        // Keep every reversing group compact enough for FM-04.
+                        const auto x = reverse ? 2400 + (ship / 2 - 1) * 140 : -4800 + ship * (edge ? 140 : 640);
+                        const auto row = reverse ? y + (ship % 2 ? 70 : -70) : y;
+                        battle.units.push_back({id, type, player, {fixed(x), fixed(row), {}}});
+                        battle.units.back().garrison_enabled = false;
+                        move.units.push_back(id);
+                    }
+                    orders.push_back(std::move(move));
+                }
+            }
+            struct Probe final : t::PathSearchProbe {
+                std::uint64_t points{}, repairs{}, adjusted{}, groups{}, checks{};
+                std::chrono::steady_clock::time_point started;
+                double slowest_pass{};
+                void fleet_check_started() noexcept override { started = std::chrono::steady_clock::now(); }
+                void fleet_checked(eawr::sim::EntityId, const t::CollisionWorld&, std::size_t count, std::size_t) noexcept override {
+                    ++groups;
+                    slowest_pass = std::max(slowest_pass,
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
+                    checks += count;
+                }
+                void fleet_passed(eawr::sim::EntityId, Fixed, Fixed) noexcept override { ++adjusted; }
+                std::uint64_t now() noexcept override { return 0; }
+                void searched(const t::PathSearchStats& stats) noexcept override {
+                    points += stats.endpoint_points;
+                    if (stats.fleet_repair) ++repairs;
+                }
+            };
+            for (int round = 0; round < (reverse ? 12 : 6); ++round) for (int arm = 0; arm < 2; ++arm) {
+                const auto trial = round % 6;
+                if (round == 6 && arm == 0) {
+                    orders.resize(1);
+                    battle.units.resize(orders.front().units.size());
+                }
+                battle.circle_parking = !reverse && arm == trial % 2;
+                battle.legacy_fleet_wheel = reverse && arm == trial % 2;
+                auto session = t::TacticalSession::create(battle, {}, {}, motion.value(), {}, {}, {}, {}, {}, box.value());
+                if (!session) return fail(session.error());
+                for (const auto& order : orders)
+                    if (auto result = session.value().submit(order); !result) return fail(result.error());
+                eawr::sim::InlineExecutor executor;
+                Probe probe;
+                double longest = 0;
+                const unsigned samples = reverse ? static_cast<unsigned>(orders.size()) + 16 : 16;
+                std::vector<double> tick_ms(samples);
+                unsigned last_plan = 0;
+                std::uint64_t peak_checks = 0;
+                unsigned slow_tick = 0;
+                std::uint64_t peak = 0, total = 0, repairs = 0, slow_repairs = 0;
+                for (unsigned tick = 0; tick < samples; ++tick) {
+                    const auto previous = probe.checks;
+                    if (reverse && tick == 2 && session.value().space_movement_rules().sides != t::SpaceMovementRules{}.sides)
+                        return 3;
+                    probe.points = probe.repairs = 0;
+                    t::set_path_search_probe(&probe);
+                    const auto begin = std::chrono::steady_clock::now();
+                    const auto result = session.value().step(executor);
+                    const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+                    t::set_path_search_probe(nullptr);
+                    if (!result) return fail(result.error());
+                    tick_ms[tick] = elapsed;
+                    peak_checks = std::max(peak_checks, probe.checks - previous);
+                    if (reverse && !last_plan && tick >= 2 && std::all_of(orders.begin(), orders.end(), [&](const auto& order) {
+                        return std::all_of(order.units.begin(), order.units.end(), [&](const auto id) {
+                            const auto path = session.value().motion_state(id);
+                            return path && path->kind == t::MotionKind::path && !path->nodes.empty();
+                        });
+                    })) last_plan = tick;
+                    if (elapsed > longest) { longest = elapsed; slow_tick = tick; slow_repairs = probe.repairs; }
+                    repairs += probe.repairs;
+                    total += probe.points;
+                    peak = std::max(peak, probe.points);
+                }
+                if (!first) report << ",";
+                first = false;
+                report << "\n{";
+                if (reverse) {
+                    report << "\"tick_ms\":[";
+                    for (unsigned i = 0; i < samples; ++i) report << (i ? "," : "") << tick_ms[i];
+                    report << "],\"pass_ms\":" << probe.slowest_pass << ",\"last_plan\":" << last_plan << ",\"peak_checks\":" << peak_checks << ",";
+                }
+                if (reverse) report << "\"wheel\":" << battle.legacy_fleet_wheel
+                    << ",\"checked\":" << probe.groups << ",\"checks\":" << probe.checks << ",\"adjusted\":" << probe.adjusted << ",";
+                report << "\"map\":" << eawr::core::json_quote(map->path) << ",\"groups\":" << orders.size()
+                       << ",\"ships\":" << battle.units.size() << ",\"trial\":" << trial
+                       << ",\"circle\":" << battle.circle_parking << ",\"max_ms\":" << longest
+                       << ",\"tick\":" << slow_tick << ",\"peak_points\":" << peak << ",\"points\":" << total
+                       << ",\"slow_tick_repairs\":" << slow_repairs << ",\"repairs\":" << repairs << "}";
+            }
+        }
+        if (reverse) continue;
+        for (const auto& name : input.types) {
+            const auto* type = tables.value().find(name);
+            const auto id = eawr::battle::type_id(name);
+            const bool squad = type && type->kind == eawr::units::UnitKind::squadron;
+            if (!type || (!squad && !motion.value().find(id))) {
+                std::cerr << "No mobile body for " << name << '\n';
+                continue;
+            }
+            for (int layout = 0; layout < (squad ? 1 : 3); ++layout) for (bool circle : {true, false}) {
+                const bool along = layout == 2;
+                t::TacticalSetup setup;
+                setup.content_identity = eawr::units::content_identity(tables.value());
+                setup.players = {{1, 1, 1, t::player_flag_commandable}};
+                setup.space_fleet_grouping = setup.debug_permitted = true;
+                const auto spread = layout == 0 ? 500 : 3000;
+                for (int sign : {-1, 1}) {
+                    const auto dx = along ? sign * spread : 0;
+                    const auto dy = along ? 0 : sign * spread;
+                    setup.units.push_back({sign < 0 ? 1U : 2U, id, 1, {fixed(-4500 + dx), fixed(dy), {}}});
+                    setup.units.back().garrison_enabled = false;
+                }
+                // Some mods field two craft as one Tartan squadron. Move two
+                // teams together and observe the two ships in the first team.
+                const auto* hull = type;
+                eawr::sim::EntityId left_id = 1, right_id = 2;
+                if (squad) {
+                    scenario_detail::Labels labels;
+                    for (std::size_t n = 0; n < 2; ++n) {
+                        const auto company = setup.units[n];
+                        auto team = scenario_detail::squadron_craft(*type, tables.value(), company, {}, setup, name, labels);
+                        if (!team) return fail(team.error());
+                        setup.squadrons.push_back(std::move(team).value());
+                    }
+                    const auto& pair = setup.squadrons.front().members;
+                    if (pair.size() != 2 || type->members[0].craft != type->members[1].craft) return 3;
+                    left_id = pair[0];
+                    right_id = pair[1];
+                    hull = tables.value().find(type->members[0].craft);
+                    if (!hull) return 3;
+                }
+                auto session = t::TacticalSession::create(setup, {}, {}, motion.value());
+                if (!session) return fail(session.error());
+                if (circle) {
+                    t::PlayerCommand change{{0, 1, 0}, {}, t::BattleCheatPayload{t::BattleCheatKind::movement,
+                        static_cast<std::uint32_t>(t::MovementPart::sides), Fixed::scale}};
+                    change.debug = true;
+                    if (auto result = session.value().submit(change); !result) return fail(result.error());
+                }
+                t::PlayerCommand order{{2, 1, circle ? 1U : 0U}, {1, 2}, t::MovePayload{{}, false, false, Fixed{}}};
+                if (squad) order.payload = t::MovePayload{};
+                if (auto result = session.value().submit(order); !result) return fail(result.error());
+                eawr::sim::InlineExecutor executor;
+                auto previous = setup.units;
+                unsigned still = 0;
+                for (unsigned tick = 0; tick < 30000 && still < 120; ++tick) {
+                    if (auto result = session.value().step(executor); !result) return fail(result.error());
+                    const auto left = session.value().unit_state(left_id);
+                    const auto right = session.value().unit_state(right_id);
+                    if (!left || !right) {
+                        std::cerr << "Parking pair lost a ship for " << name << " on tick " << tick << '\n';
+                        return 3;
+                    }
+                    if (squad) {
+                        const auto* team = session.value().find_squadron_state(1);
+                        still = tick > 5 && team && team->mode == t::SquadronMode::idle ? still + 1 : 0;
+                    } else {
+                        still = *left == previous[0] && *right == previous[1] && left->position != setup.units[0].position
+                            && right->position != setup.units[1].position ? still + 1 : 0;
+                    }
+                    previous[0] = *left;
+                    previous[1] = *right;
+                }
+                const auto a = previous[0].position;
+                const auto b = previous[1].position;
+                const double dx = real(b.x) - real(a.x), dy = real(b.y) - real(a.y);
+                const double distance = std::hypot(dx, dy);
+                if (distance == 0 || !still) {
+                    std::cerr << "Parking pair failed to settle for " << name << " layout " << layout << '\n';
+                    continue;
+                }
+                const auto reach = [&](const t::UnitState& ship, double sign) {
+                    const auto pose = eawr::sim::math::to_matrix(ship.rotation, {});
+                    const auto& rows = pose.value().rows;
+                    double extent = 0;
+                    const auto project = [&](const auto& p) {
+                        const auto axis = [&](std::size_t i) {
+                            return -real(p.y) * real(rows[i][0]) + real(p.x) * real(rows[i][1]) + real(p.z) * real(rows[i][2]);
+                        };
+                        extent = std::max(extent, sign * (dx * axis(0) + dy * axis(1)) / distance);
+                    };
+                    for (const auto& mesh : hull->collision_meshes)
+                        for (const auto& p : mesh.triangles.vertices()) project(p);
+                    if (hull->collision_meshes.empty() && hull->collision) {
+                        for (auto x : {hull->collision->min.x, hull->collision->max.x})
+                            for (auto y : {hull->collision->min.y, hull->collision->max.y})
+                                for (auto z : {hull->collision->min.z, hull->collision->max.z}) project(eawr::sim::math::Vec3{x, y, z});
+                    }
+                    return extent * real(hull->scale_factor.value_or(fixed(1)));
+                };
+                const auto gap = distance - reach(previous[0], 1) - reach(previous[1], -1);
+                std::cout << "parking " << mod << ' ' << name << ' ' << layout << ' ' << circle << ' '
+                          << distance << ' ' << gap << '\n';
+                if (!first) report << ",";
+                first = false;
+                report << "\n{\"mod\":" << mod << ",\"unit\":" << eawr::core::json_quote(name)
+                       << ",\"squadron\":" << squad << ",\"layout\":" << layout << ",\"circle\":" << circle << ",\"still\":" << still
+                       << ",\"a\":[" << real(a.x) << ',' << real(a.y) << "],\"b\":[" << real(b.x) << ',' << real(b.y)
+                       << "],\"centre\":" << distance << ",\"gap\":" << gap << "}";
+            }
+        }
+    }
+    return publish({{"parking census", options.census_path, report.str() + "\n]\n"}});
+}
+
 // --skirmish m2: tick zero from the FoC installation (FoC over base EaW, read-only).
 int run_skirmish(const Options& options) {
     namespace skirmish = eawr::skirmish;
+    if (options.skirmish == "parking" || options.skirmish == "about-face") return parking_census(options);
     const auto fail = [](const eawr::core::Diagnostic& diagnostic) {
         std::cerr << eawr::core::format_diagnostic(diagnostic) << '\n';
         return 3;

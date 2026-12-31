@@ -223,6 +223,9 @@ struct Archive {
         }
         // WNO-45: bound only for the types fog never hides, keeping other configuration bytes.
         if (v.never_fogged) { std::string tag{"ai-never-fogged-v1"}; fields(tag, v.never_fogged); }
+        // PE-21a / GS-11a: bound only for the types a land skirmish BaseLevel counts and for reinforcement points.
+        if (v.ground_structure) { std::string tag{"ai-ground-structure-v1"}; fields(tag, v.ground_structure); }
+        if (v.reinforcement_point) { std::string tag{"ai-reinforcement-point-v1"}; fields(tag, v.reinforcement_point); }
         // HA-03: bind a hero candidate's refusal only for types that can be one, and the script of the type only where it has one.
         bool hero = v.hero_candidate || v.hero_object_script, weapon = v.special_weapon_candidate || v.special_weapon_object_script;
         if (hero || weapon) { std::string tag{"ai-hero-candidate-v1"}; fields(tag, hero, weapon); }
@@ -247,6 +250,8 @@ struct Archive {
         else check(!v.desire_request);
     }
     void item(TaskForce::Purchase& v) { fields(v.type, v.token); }
+    // `last_target` has two meanings, by the plan it belongs to. In a battle plan it is unit -> attack target (Target_In_Range). In a galactic
+    // plan it is the mark of Add_Force. Validation accepts the old fleet flag and the owner-bearing form.
     void item(TaskForce& v) { fields(v.id, v.plan, v.definition, v.name, v.units, v.types, v.sources, v.producers, v.pooled, v.pool_tokens, v.thread, v.had_units, v.damaged_pending, v.last_target, v.galactic_stage, v.galactic_fleet); }
     void item(Plan& v) { fields(v.id, v.instance, v.definition, v.goal, v.player, v.target, v.target_object, v.target_destroyed_signalled, v.taskforces, v.result, v.removable, v.exited, v.purge, v.start_tick, v.requires_production, v.reserved_pads); }
     void item(TickCost& v) { fields(v.tick, v.freestore, v.plans, v.plan_instances, v.freestore_runs, v.goals_evaluated, v.maintenances, v.plans_attached, v.plans_deferred, v.plans_pumped, v.reinforcement_candidates, v.reinforcement_search_ns); }
@@ -311,6 +316,26 @@ struct GoalStateCodec {
         if (engine.host_->setup.domain == tactical::BattleDomain::space && engine.data_.constants.uses_fog_space) {
             std::string fog_domain = "eawr-space-ai-fog-v1";
             ar.item(fog_domain);
+        }
+        // WLAI-46: the land policy likewise. WLAI-04/05: a land battle's goal-target types and hint zones are immutable
+        // setup that a restored AI must find again in the same order.
+        if (engine.host_->setup.domain == tactical::BattleDomain::land) {
+            if (engine.data_.constants.uses_fog_land) {
+                std::string fog_domain = "eawr-land-ai-fog-v1";
+                ar.item(fog_domain);
+            }
+            if (const auto* zones = engine.host_->setup.land_zones.get()) {
+                std::string targets = "eawr-land-ai-targets-v1";
+                auto types = engine.host_->setup.land_evaluator_types;
+                auto spacing = zones->spacing;
+                auto width = zones->width, height = zones->height;
+                ar.fields(targets, types, spacing, width, height);
+                ar.count(zones->zones.size());
+                for (const auto& zone : zones->zones) {
+                    auto name = zone.name; auto x = zone.x; auto y = zone.y; auto cells = zone.cells;
+                    ar.fields(name, x, y, cells);
+                }
+            }
         }
         // Parsed function code is part of the native configuration too. The
         // required external closure digest covers all transitive XML/Lua/type inputs.
@@ -764,7 +789,10 @@ struct GoalStateCodec {
         }
         ar.fields(g.left_, g.top_, g.right_, g.bottom_, g.cell_width_, g.cell_height_, g.min_radius_,
             g.x_cells_, g.y_cells_, g.constants_, g.cells_, g.setup_scanned_, g.setup_limit_);
-        if (ar.reading) g.constants_.uses_fog_space = configuration.uses_fog_space;
+        if (ar.reading) {
+            g.constants_.uses_fog_space = configuration.uses_fog_space;
+            g.constants_.uses_fog_land = configuration.uses_fog_land;
+        }
         const auto size = ar.count(g.tracked_.size());
         if (!ar.reading) for (auto& [id, row] : g.tracked_) {
             auto copied = id; ar.fields(copied, row.entries, row.next_service, row.last_position, row.last_rotation, row.has_position);
@@ -1214,7 +1242,8 @@ core::Result<void> GoalStateContributor::validate(const Engine& e, const detail:
                         if (task.galactic_assembly_request) check(assembly_requests.insert(task.galactic_assembly_request).second);
                         check(task.joined || task.failed || waiting); // countdown precedes member insertion
                         if (task.joined && !task.finished) {
-                            check(p.assigned.contains(task.object) && p.assigned.at(task.object) == task.taskforce);
+                            // #11911: another TaskForce that listed the unit too (Add_Force) may have released it, which gives it back
+                            // to the free store, and a new plan may have taken it since. So `assigned` need not name this TaskForce.
                             const auto& members = taskforces.at(task.taskforce)->units;
                             check(std::find(members.begin(), members.end(), task.object) != members.end());
                         }
@@ -1262,6 +1291,8 @@ core::Result<void> GoalStateContributor::validate(const Engine& e, const detail:
             if (galactic) {
                 const auto* owner = e.player_ai(running.at(tf.plan)->player);
                 check(owner && e.galactic_taskforce_issued(id) && galactic_id_slot(id) == owner->slot);
+                // #11911: marks of Add_Force, never an attack target. A save from before Add_Force has none.
+                for (const auto& [object, mark] : tf.last_target) check(write_added_mark(object, read_added_mark(object, mark)) == mark);
             } else check(id < e.next_taskforce_id_);
             if (tf.galactic_stage) {
                 const auto* world = dynamic_cast<const GalacticWorld*>(e.host_->ai_world.get());
@@ -1547,6 +1578,7 @@ core::Result<void> Engine::restore_tactical_native(std::span<const std::uint8_t>
                 && staged.staggered_clock_.paused_frames == 0)));
         std::map<tactical::PlayerId, math::Fixed> credits;
         GoalStateCodec::runtime(ar, staged, credits); GoalStateCodec::grid(ar, staged.grid_, data_.constants);
+        staged.grid_.map_zones(land_zones(*host_));
         GoalStateCodec::positioning(ar, staged);
         GoalStateCodec::order_locks(ar, staged);
         if (const auto seats = GoalStateCodec::enemy_seats(staged); !seats.empty()) {
@@ -1583,6 +1615,7 @@ core::Result<void> Engine::restore_tactical_native(std::span<const std::uint8_t>
         grid_ = std::move(staged.grid_);
         grid_.baseline_fog(*host_); // the completed tick's fog is the next sweep's reference
         host_->credit_changes = std::move(credits);
+        read_target_owners(); // every change up to this tick was told before the save
         scripts_ = &scripts;
         mark_native_state_changed();
         return core::Result<void>::success();
@@ -1601,6 +1634,12 @@ core::Result<std::string> native_configuration(const AiSetup& setup) {
             perception.defender, perception.base_level, perception.campaign_defender);
         // PE-06: only a conflict with an attacker adds it, so a skirmish configuration keeps its bytes.
         if (auto attacker = perception.campaign_attacker) ar.item(attacker);
+        // PE-20a: only a capture-control-points battle adds the flag.
+        if (perception.land_control_game) { std::string tag{"land-control-game-v1"}; ar.item(tag); }
+        // PE-22a: only a battle with authored capacities adds them.
+        if (!content.population_capacities.empty()) {
+            std::string tag{"ai-population-capacity-v1"}; ar.fields(tag, content.population_capacities);
+        }
         auto local = setup.local_player;
         ar.item(local);
         for (auto player : setup.players) ar.fields(player.player, player.faction, player.neutral,

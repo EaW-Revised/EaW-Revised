@@ -62,9 +62,14 @@ struct MpRoster {
     // versions are refused); a saved game's roster reads it back from the saved setup (absent: off).
     bool pending_retreat{};
     // WST-D1: the host's rule "story events without the `Multiplayer` flag run too"; one 0/1 byte after the retreat rule in every
-    // setup offer (version 9).
+    // setup offer (since version 9).
     bool untagged_story_events{};
     bool space_fleet_grouping{};
+    // WAR-01, WGP-71: the host chose Auto-resolve "Always"; becomes GalacticSetup::auto_resolve_always on every peer. One 0/1 byte after
+    // the story-event rule in every setup offer (version 10).
+    bool auto_resolve_always{};
+    // #3148: which auto-resolve rules settle a battle. Recorded as replay header extension tag 20 and hashed, only when not the default.
+    AutoResolveSelection auto_resolve_selection{};
     std::vector<MpRosterPlayer> players; // strictly ascending player ID
     std::vector<Seat> seats;             // strictly ascending seat ID; humans first by convention, AI/script seats after
     std::vector<TeamLead> teams;         // strictly ascending human side ID

@@ -195,6 +195,19 @@ public:
     // PG-09: company power per admitted entry whose rounded base cell is queried.
     [[nodiscard]] Real concentration(const Host& host, const WorldView& view, const Rect& rect,
         std::uint64_t category, tactical::PlayerId player, bool friendly) const;
+    // WLAI-05/06, LR10-06: a land hint zone's footprint, the threat cells holding its land-cell centres (clamped to the
+    // grid), ascending. Derived from the setup's zones and the grid geometry at partition and at restore; never saved.
+    void map_zones(const AiLandZones* zones);
+    [[nodiscard]] const std::vector<std::uint32_t>* zone_cells(std::size_t zone) const noexcept {
+        return zone < zone_cells_.size() ? &zone_cells_[zone] : nullptr;
+    }
+    // The force, concentration and time-since-seen reads over a zone footprint instead of a rectangle's cells.
+    [[nodiscard]] Real zone_force(const Host& host, const WorldView& view, std::size_t zone, std::uint64_t category,
+        tactical::PlayerId player, bool friendly, Real attenuator, sim::EntityId excluded) const;
+    [[nodiscard]] Real zone_concentration(const Host& host, const WorldView& view, std::size_t zone,
+        std::uint64_t category, tactical::PlayerId player, bool friendly) const;
+    [[nodiscard]] Real zone_time_since_seen(const Host& host, std::size_t zone, tactical::PlayerId player,
+        std::int64_t frame) const;
     // PG-06: the combat power of every object of `player`'s allies (friendly) or enemies;
     // player 0 counts every player's.
     [[nodiscard]] Real total_force(const Host& host, const WorldView& view, std::uint64_t category,
@@ -246,8 +259,9 @@ private:
     void sweep_fog(const Host& host, std::int64_t frame, bool stamp);
     std::vector<FogWatch> fog_watch_;
     using TotalKey = std::tuple<std::uint64_t, tactical::PlayerId, bool, std::uint64_t>;
+    // The last field is 0 for a rectangle and the zone index + 1 for a zone footprint.
     using ForceKey = std::tuple<std::uint64_t, tactical::PlayerId, bool, std::uint64_t,
-        std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, sim::EntityId>;
+        std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, sim::EntityId, std::uint64_t>;
     using ContributionKey = std::pair<std::uint64_t, std::uint64_t>;
     struct Contribution {
         const ViewUnit* unit{};
@@ -272,6 +286,14 @@ private:
         return executor_ != nullptr && preparation_host_ == &host && preparation_view_ == &view;
     }
     void clear_queries() noexcept;
+    // PG-05 over a list of cell indices, cached under `key` like the rectangle read.
+    template <class Cells> [[nodiscard]] Real cells_force(const Host& host, const WorldView& view, const ForceKey& key,
+        std::uint64_t category, tactical::PlayerId player, bool friendly, Real attenuator, sim::EntityId excluded,
+        Cells visit) const;
+    // PG-09 for one cell.
+    [[nodiscard]] Real cell_concentration(const Host& host, const WorldView& view, std::int64_t cell_index,
+        std::uint64_t category, tactical::PlayerId player, bool friendly) const;
+    std::vector<std::vector<std::uint32_t>> zone_cells_;
     const sim::PartitionExecutor* executor_{};
     const Host* preparation_host_{};
     const WorldView* preparation_view_{};
@@ -336,11 +358,23 @@ ThreatCenter local_threat_center(const std::vector<const ViewUnit*>& objects, Re
 struct Target {
     std::uint64_t id{};              // engine-wide ID (handle_ai_target)
     sim::EntityId object{};          // a unit target; 0 for a region
-    std::int32_t cell_x{}, cell_y{}; // a region target's column and row
+    std::int32_t cell_x{}, cell_y{}; // a region target's column and row; a land zone target's zone index and 0
     Rect region;                     // a region target's rectangle
     Real x{}, y{};                   // a region target's centre
-    std::string name;                // OBJECT_<id> or CELL_<x>_<y> (PE-12)
+    std::string name;                // OBJECT_<id>, CELL_<x>_<y> (PE-12) or a land zone's authored name (WLAI-05)
 };
+
+// WLAI-05: the hint zones of a land host, null on any other; a land host's region targets are its zones.
+[[nodiscard]] inline const AiLandZones* land_zones(const Host& host) noexcept {
+    return host.setup.domain == sim::tactical::BattleDomain::land ? host.setup.land_zones.get() : nullptr;
+}
+// The rectangle of a zone's land cells, each a pitch wide around its centre (an empty zone: its centre point).
+[[nodiscard]] Rect zone_rect(const AiLandZones& zones, const AiZone& zone);
+// A land zone target keeps its zone's map-order index in cell_x.
+[[nodiscard]] inline std::optional<std::size_t> zone_of_target(const AiLandZones& zones, const Target& target) noexcept {
+    if (target.object != 0 || target.cell_x < 0 || static_cast<std::size_t>(target.cell_x) >= zones.zones.size()) return std::nullopt;
+    return static_cast<std::size_t>(target.cell_x);
+}
 
 // FT-01/FT-03: FindTarget's choice among the scores of the candidates that passed the flag and
 // distance filters, in target-list order. The best is the first strictly above every earlier
@@ -461,14 +495,31 @@ struct Goal {
 
 // WGA-341: a ship of a galactic plan that stands in several TaskForces. Each of them makes a task for it; the plan holds one ship and
 // one price. The TaskForces' entries and the tasks made of them carry this in their saved, in the galaxy otherwise unused, pool
-// token: 0 for every other entry and an odd number for a ship to buy. A task that looks for a ship that is there carries `chances`,
-// whether the ship is shared or not: how many ships of its type the plan held when the task was made, less those that another task of
-// the plan got since. A lost ship does not change it. At zero the task buys a ship of its own and carries `lost`.
+// token: 0 for every other entry and an odd number for a ship to buy. A task that waits for a ship from the free store carries a count,
+// also one that the plan meant as a purchase: how many ships of its type were there when the task was made, less those that refused it
+// or that another task of the plan got since. A lost ship does not change it. At zero the task buys: a planned purchase as it was
+// planned, any other task a ship of its own, and then it carries `lost`.
 struct SharedShip {
     static constexpr std::uint64_t lost = ~std::uint64_t{}; // odd, and no unit's number
     static constexpr std::uint64_t counted = std::uint64_t{1} << 63;
-    [[nodiscard]] static std::uint64_t chances(std::uint64_t ships) noexcept { return counted + 2 * ships; }
+    static constexpr std::uint64_t most = 0xffff; // of one kind of ship in a count
+    // The count, from bit 1: ships that the plan holds (16 bits), other ships that have not refused the task yet (16 bits), whether the
+    // task is a planned purchase (1 bit), and for one that stands in several TaskForces its unit plus one (29 bits).
+    struct Count { std::uint64_t held{}, others{}; bool planned{}; std::uint64_t shared_unit{}; };
+    [[nodiscard]] static std::uint64_t chances(const Count& count) noexcept {
+        return counted + (std::min(count.held, most) << 1) + (std::min(count.others, most) << 17)
+            + (std::uint64_t{count.planned} << 33) + ((count.shared_unit & 0x1fffffff) << 34);
+    }
     [[nodiscard]] static bool has_chances(std::uint64_t token) noexcept { return token >= counted && !to_buy(token); }
+    [[nodiscard]] static Count count(std::uint64_t token) noexcept {
+        if (!has_chances(token)) return {};
+        return {(token >> 1) & most, (token >> 17) & most, ((token >> 33) & 1) != 0, (token >> 34) & 0x1fffffff};
+    }
+    // The token that says which shared ship to buy a task was made for, also while it still waits for one from the free store.
+    [[nodiscard]] static std::uint64_t bought_unit(std::uint64_t token) noexcept {
+        if (const auto unit = count(token).shared_unit) return bought(static_cast<std::size_t>(unit - 1));
+        return to_buy(token) && token != lost ? token : 0;
+    }
     [[nodiscard]] static std::uint64_t bought(std::size_t unit) noexcept { return 2 * static_cast<std::uint64_t>(unit) + 1; }
     [[nodiscard]] static bool to_buy(std::uint64_t token) noexcept { return token % 2 != 0; }
     // Only from a save made before `chances`: how many looks of the plan for the type there are beyond its ships.
@@ -565,7 +616,12 @@ struct TaskForce {
     std::size_t definition{};
     std::string name;
     std::vector<sim::EntityId> units;         // members, in joining order
-    std::vector<tactical::TypeId> types;      // what Produce_Force builds
+    // Pending orders have parallel sources and producers. After production, a
+    // mixed tactical list keeps sources in plan order (0 member, 2 non-member)
+    // without producers. Older settled lists have no sources and stay grouped
+    // by members in joining order, then purchases.
+    // In the galaxy the original order survives production. A zero is a vacant slot.
+    std::vector<tactical::TypeId> types;
     std::vector<std::uint8_t> sources;
     std::vector<sim::EntityId> producers;
     struct Purchase {
@@ -577,10 +633,100 @@ struct TaskForce {
     std::int64_t thread{-1};                  // thread slot of <name>_Thread
     bool had_units{};
     bool damaged_pending{};                   // one Unit_Damaged queued since the last pump
-    std::map<sim::EntityId, sim::EntityId> last_target; // unit -> attack target (Target_In_Range)
+    // unit -> attack target (Target_In_Range), in battle plans. A galactic plan has none: there it marks what Add_Force put on the
+    // list, with its fleet flag and owner (AddedObjectMark).
+    std::map<sim::EntityId, sim::EntityId> last_target;
     sim::galactic::PlanetId galactic_stage{}; // WGA-226/254: retained authored force staging
     sim::EntityId galactic_fleet{}; // WGA-227: actual retained orbital fleet
+
+    [[nodiscard]] bool mixed_roster() const {
+        return producers.empty() && sources.size() == types.size()
+            && std::find(sources.begin(), sources.end(), 2) != sources.end()
+            && std::find(sources.begin(), sources.end(), 0) != sources.end();
+    }
+    [[nodiscard]] std::size_t pending_orders() const {
+        return mixed_roster() ? 0 : std::min(types.size(), sources.size());
+    }
+
+    // Older saves kept only the orders. Keep those members as an untyped prefix
+    // when new units join, so a missing slot remains distinct from an explicit zero.
+    [[nodiscard]] std::size_t untyped_members() const {
+        const auto slots = mixed_roster() ? static_cast<std::size_t>(std::count(sources.begin(), sources.end(), 0))
+            : types.size() - std::min(sources.size(), types.size());
+        return units.size() - std::min(slots, units.size());
+    }
+
+    void join_tactical(sim::EntityId unit, tactical::TypeId type) {
+        if (mixed_roster()) {
+            types.push_back(type);
+            sources.push_back(0);
+        } else types.insert(types.begin() + std::min(types.size(), sources.size() + units.size()), type);
+        units.push_back(unit);
+    }
+
+    void erase_tactical_member(std::size_t index) {
+        const auto untyped = untyped_members();
+        if (index < untyped) return;
+        index -= untyped;
+        if (!mixed_roster()) {
+            types.erase(types.begin() + sources.size() + index);
+            return;
+        }
+        for (auto slot = sources.begin(); slot != sources.end(); ++slot) {
+            if (*slot != 0 || index-- != 0) continue;
+            types.erase(types.begin() + (slot - sources.begin()));
+            sources.erase(slot);
+            if (std::find(sources.begin(), sources.end(), 0) == sources.end()) sources.clear();
+            return;
+        }
+    }
+
+    void recover_galactic_types(const std::vector<BuildTask>& tasks, const BuildTask* failing = nullptr);
+    void remove_galactic_type(const std::vector<BuildTask>& tasks, sim::EntityId unit);
+    void fail_type(tactical::TypeId type) {
+        // After removing a match the cursor advances past the next live entry.
+        bool skip = false;
+        for (auto& entry : types) {
+            if (!entry) continue;
+            if (skip) { skip = false; continue; }
+            if (entry == type) { entry = 0; skip = true; }
+        }
+    }
+    [[nodiscard]] bool has_types() const {
+        return std::any_of(types.begin(), types.end(), [](auto type) { return type != 0; });
+    }
 };
+
+struct AddedObjectMark {
+    bool fleet;
+    std::optional<tactical::PlayerId> owner;
+};
+[[nodiscard]] inline sim::EntityId write_added_mark(sim::EntityId object, AddedObjectMark mark) {
+    if (!mark.owner) return mark.fleet ? object : 0; // older saves and orders without an owner
+    return (sim::EntityId{1} << 63) | (sim::EntityId{mark.fleet} << 62) | *mark.owner;
+}
+[[nodiscard]] inline AddedObjectMark read_added_mark(sim::EntityId object, sim::EntityId value) {
+    if (!(value >> 63)) return {value == object, std::nullopt};
+    return {bool(value & (sim::EntityId{1} << 62)), static_cast<tactical::PlayerId>(value)};
+}
+
+// #11911: TaskForce.Add_Force(object) of a galactic plan, the whole effect of the call. The object is one more entry of the list, a fleet
+// and an object that is listed already too. `fleet` is the fleet the object is in, 0 for none and for a fleet itself.
+inline void add_to_force(TaskForce& force, const sim::EntityId object, const sim::EntityId fleet, AddedObjectMark mark) {
+    if (std::find(force.units.begin(), force.units.end(), object) == force.units.end()) force.last_target[object] = write_added_mark(object, mark);
+    force.units.push_back(object);
+    force.had_units = true;
+    if (!force.galactic_fleet) force.galactic_fleet = fleet;
+}
+// A unit that the galactic TaskForce itself asked for joins the list. One that Add_Force listed before stands there twice from now on.
+inline void join_force(TaskForce& force, const sim::EntityId object) {
+    if (force.last_target.erase(object) != 0 || std::find(force.units.begin(), force.units.end(), object) == force.units.end())
+        force.units.push_back(object);
+}
+[[nodiscard]] inline bool added_fleet(const TaskForce& force, const sim::EntityId object) {
+    const auto mark = force.last_target.find(object);
+    return mark != force.last_target.end() && read_added_mark(object, mark->second).fleet;
+}
 
 struct Plan {
     std::uint64_t id{};
@@ -730,7 +876,7 @@ enum class RuntimeTable : std::uint8_t { plans, taskforces, blocks, instances };
 // resolves to a foreign row). Sequential turns apply it in place; S-T4 stages it for the commit, in
 // ascending acting-player order, onto the row as it is then.
 struct CrossOwnerOp {
-    enum class Kind : std::uint8_t { taskforce_join, taskforce_pool, plan_release_pad, block_finish };
+    enum class Kind : std::uint8_t { taskforce_join, taskforce_pool, plan_release_pad, block_finish, taskforce_failed_type };
     Kind kind{};
     std::uint64_t id{};      // the foreign row's identity: TaskForce, plan or block
     std::uint64_t first{};   // join: unit; pool: type; consume: type; release: pad
@@ -899,6 +1045,11 @@ struct PlayerAi {
     std::map<std::uint64_t, std::uint64_t> reserved_pool_tokens; // purchase token -> goal
     std::map<std::uint64_t, Real> reserved_credits;
     std::vector<BuildTask> tasks;
+    [[nodiscard]] bool assembling(std::uint64_t force) const {
+        return galactic && std::any_of(tasks.begin(), tasks.end(), [force](const BuildTask& task) {
+            return task.taskforce == force && !task.finished && task.galactic_assembly != BuildTask::GalacticAssembly::none;
+        });
+    }
     std::uint64_t next_goal_id{1};
     // GFS-A21/A24: per-player synchronized draws in either mode.
     AiRandom sync;
@@ -969,7 +1120,8 @@ struct NativeRecordLess {
 
 class Engine {
 public:
-    Engine(std::shared_ptr<Host> host, AiData data, std::vector<PlanDef> plans);
+    Engine(std::shared_ptr<Host> host, AiData data, std::vector<PlanDef> plans,
+    const std::vector<std::string>& registered_names = {});
     // WGS-66: exact native child continuation; immutable content is rebuilt,
     // references are validated, and restore never services gameplay.
     [[nodiscard]] core::Result<std::vector<std::uint8_t>> save_tactical_native(
@@ -1231,6 +1383,7 @@ public:
     // accepts that too), with its taskforce, block and registered movement; the restore accepts it, every live user keeps refusing it.
     [[nodiscard]] core::Result<void> validate_galactic_movement(std::uint64_t request,
         std::uint64_t plan, std::uint64_t taskforce, std::uint64_t block, bool registered, bool restoring = false) const;
+    void galactic_assembly_retreat(tactical::PlayerId, const std::function<bool(sim::EntityId)>&, authoritative::ScriptScheduler&);
     // WGA-202/204: qualified retained listener delivery, without parent service.
     [[nodiscard]] core::Result<void> deliver_galactic_space_conflict(std::uint64_t request,
         std::uint64_t plan, std::uint64_t taskforce, std::uint64_t block, bool begin, authoritative::ScriptScheduler&);
@@ -1319,6 +1472,9 @@ public:
     // WTA-02: whether the goal system runs the player, so its execution service runs the
     // freestore's tests (before_service's execution hook).
     [[nodiscard]] bool runs_player(tactical::PlayerId player) const;
+    // WGS-136: retire the old controller at the serial story barrier, keeping the shared battle world.
+    void replace_tactical_player(const AiPlayer& setup, authoritative::ScriptScheduler& scripts,
+        std::set<std::uint64_t>& retired);
     // GS-11: whether a target matches application flags (upper-case names) for the player.
     [[nodiscard]] bool target_matches(tactical::PlayerId player, const std::set<std::string>& flags, const Target* target) const;
     // The first seller of `type` the player may buy from now. A pure read of the index this barrier prepared; asking
@@ -1527,6 +1683,12 @@ private:
     // GS-31: the active goals whose reservations the current tactical maintenance pass released and has not kept yet. Empty
     // outside a pass, so never persisted.
     std::set<std::uint64_t> released_goals_;
+    [[nodiscard]] PlayerAi tactical_player(const AiPlayer& setup) const;
+    // WGA-526: the build time each producer queue owes to the goals the current galactic maintenance pass has kept or started
+    // and that have no plan yet. Engaged only while a pass runs, so never persisted.
+    using PassProduction = std::map<std::pair<sim::EntityId, sim::galactic::ProductionDomain>, math::Fixed>;
+    std::optional<PassProduction> pass_production_;
+    void hold_pass_production(const PlayerAi&, const Goal&);
     void build_targets(PlayerAi& player);
     void update_targets();
     [[nodiscard]] std::optional<Real> run_equation(const Equation& equation, const Context& context) const;
@@ -1564,15 +1726,20 @@ private:
     // WGA-521..524: takes the turns of the player's planet build queues since the last call and starts the purchases they choose.
     // Returns the indices of the tasks that still wait for a planet.
     [[nodiscard]] std::set<std::size_t> service_galactic_build_queues(PlayerAi&);
+    [[nodiscard]] bool galactic_free_ship_has_room(const galactic_ai::NativeActions&, const PlayerAi&, const BuildTask&) const;
     [[nodiscard]] bool start_galactic_build(PlayerAi&, BuildTask&, const Plan&, sim::EntityId producer);
     void give_extra_price(PlayerAi&, BuildTask&, const Plan&);
-    // WGA-341: the ships of one type that a plan reserved: still there for a request, lost before a request got them, or given to one.
-    struct GalacticPlanShips { std::uint64_t present{}, gone{}, given{}; };
+    // WGA-341: the ships of one type that a plan reserved: still there for a request, lost before a request got them, or given to one;
+    // and the other ships of the type in the player's free store.
+    struct GalacticPlanShips { std::uint64_t present{}, gone{}, given{}, others{}; };
     [[nodiscard]] GalacticPlanShips galactic_plan_ships(const PlayerAi&, const Plan&, tactical::TypeId) const;
+    void register_galactic_request(PlayerAi&, const Plan&, BuildTask&);
     void service_galactic_assembly(PlayerAi&);
     void begin_galactic_maintenance(PlayerAi&);
     void salvage_galactic_goal(PlayerAi&, std::uint64_t goal);
     [[nodiscard]] bool production_time_allowed(const PlayerAi& player, const Goal& goal) const;
+    [[nodiscard]] bool production_overdue(const PlayerAi& player, const Goal& goal) const;
+    [[nodiscard]] Real goal_production_seconds(const PlayerAi& player, const Goal& goal) const;
     [[nodiscard]] bool test_valid(PlayerAi& player, Goal& goal);
     [[nodiscard]] bool test_target_contrast(PlayerAi& player, Goal& goal);
     void reserve(PlayerAi& player, Goal& goal);
@@ -1613,6 +1780,8 @@ private:
     void service_reinforcements(PlayerAi& player);
     void service_blocks();
     void service_taskforce_events();
+    void service_target_owners();
+    void read_target_owners();
     void track_damage(const World& world);
     // AI-32/WLD-10: ObjectScript_PointDefense, once a second per AI-owned Crusader.
     void service_point_defence();
@@ -1636,6 +1805,9 @@ private:
     // WGA-351: a galactic task that just failed tells its TaskForce with its type, and also when nothing is left. Call it after `failed` is set.
     void signal_production_failed(const PlayerAi&, const BuildTask&);
     void fail_galactic_assembly_members(const TaskForce&, std::optional<sim::EntityId>);
+    void queue_battle_call(const Plan&, const TaskForce&, std::string_view, authoritative::ScriptScheduler&);
+    void end_galactic_assembly(PlayerAi&, TaskForce&, sim::EntityId lost);
+    void return_unjoined_actor(PlayerAi&, const BuildTask&);
     void return_galactic_actor(const TaskForce&, sim::EntityId);
     [[nodiscard]] bool defines_function(std::uint64_t instance, const std::string& name) const;
     void record(const Plan* plan, tactical::PlayerId player, std::string event, std::string detail = {});
@@ -1861,6 +2033,8 @@ private:
     // Pending script events of this barrier and the engine's own orders for the next tick.
     std::vector<authoritative::ScriptEvent> events_;
     std::vector<authoritative::ScriptCommand> orders_;
+    // EX-40: the owner of each tactical plan's target after the last completed tick, by plan. Not saved: a load reads it from the battle.
+    std::map<std::uint64_t, tactical::PlayerId> target_owners_;
     std::uint64_t event_tick_{};
     std::uint64_t sequence_{}; // owned across before/after service
     authoritative::ScriptScheduler* scripts_{};

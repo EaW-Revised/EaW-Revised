@@ -36,11 +36,6 @@ void BattleEffects::release() {
     }));
     released_ = true;
     backend_->set_emitter_reuse(false);
-    for (auto& [name, look] : healing_lightning_) {
-        static_cast<void>(name);
-        if (look.batch.resource != 0) backend_->destroy_emitter(look.batch.resource);
-        look.batch.resource = 0;
-    }
     for (const LiveEffect& effect : effects_) static_cast<void>(registry_->release(effect.handle));
     effects_.clear();
     registry_->evict_idle();
@@ -114,8 +109,7 @@ void BattleEffects::write_report(std::ostream& output) const {
            << ",\"prepare_ms\":" << warm.prepare_ms << ",\"lookup_ms\":" << warm.lookup_ms
            << ",\"prepared_shaders\":" << warm.prepared_shaders << ",\"live_shaders\":" << warm.live_shaders
            << ",\"backend_live_rids\":" << backend_->live_rids() << "}";
-    output << ", \"healing_pulses\": " << healing_pulses_ << ", \"healing_particles\": " << healing_particles_
-           << ", \"healing_bolt_samples\": " << healing_bolt_samples_ << ", \"healing_bolts_peak\": " << healing_bolts_peak_;
+    output << ", \"healing_pulses\": " << healing_pulses_ << ", \"healing_particles\": " << healing_particles_;
     output << ", \"laser_z_scales\": [" << laser_scales_.beam << ',' << laser_scales_.kite << ']'
            << ", \"max_beam_width\": " << max_beam_width_ << ", \"max_kite_width\": " << max_kite_width_;
     output << ", \"laser_depth\": {\"clips\": [" << effect_clips_[0] << ',' << effect_clips_[1] << ']';
@@ -220,6 +214,15 @@ void BattleEffects::write_report(std::ostream& output) const {
     const auto point = [&output](const particles::Vec3 value) {
         output << '[' << value.x << ',' << value.y << ',' << value.z << ']';
     };
+    output << ", \"move_feedback_origins\": [";
+    bool first_move = true;
+    for (const auto& row : spawn_log_) {
+        if (!row.frame || !row.key.starts_with("move_feedback:")) continue;
+        if (!first_move) output << ',';
+        point(row.frame->origin);
+        first_move = false;
+    }
+    output << ']';
     output << ", \"contacts\": {\"attached\": " << contact_attached_ << ", \"missing\": " << contact_missing_
            << ", \"hidden\": " << contact_hidden_ << ", \"removed\": " << contact_removed_ << ", \"samples\": [";
     for (std::size_t index = 0; index < contact_samples_.size(); ++index) {

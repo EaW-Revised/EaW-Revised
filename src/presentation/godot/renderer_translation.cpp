@@ -248,6 +248,10 @@ struct GodotRenderer::Impl::TranslatedValues final {
     ObjectInputs events{};
     std::uint64_t revision{};
     bool from_model{};
+    bool transform_checked{};
+    bool last_direct{};
+    bool last_mirrored{};
+    bool last_singular{};
     Transform3D bone{}; // of a piece without a skeleton, as it was sent last
 };
 struct GodotRenderer::Impl::TranslationState final {
@@ -291,6 +295,24 @@ struct GodotRenderer::Impl::TranslationState final {
     // Generation owns the immutable programs. Map nodes stay put until the renderer drops the generation.
     std::map<const shader_material::Program*, RegisterPlan> plans;
     std::map<sim::AssetId, Prepared> surfaces;
+    // Direct-mapped cache for per-instance lookup of `surfaces` (invalidated in O(1) via surface_generation).
+    struct SurfaceSlot final {
+        sim::AssetId asset{};
+        std::uint64_t generation{};
+        Prepared* prepared{};
+    };
+    std::uint64_t surface_generation{1U};
+    std::array<SurfaceSlot, 256> surface_cache{};
+    [[nodiscard]] Prepared* find_surface(const sim::AssetId asset) noexcept {
+        if (surfaces.empty()) return nullptr;
+        auto& slot = surface_cache[static_cast<std::size_t>((asset ^ (asset >> 8)) & 255U)];
+        if (slot.generation == surface_generation && slot.asset == asset) return slot.prepared;
+        const auto found = surfaces.find(asset);
+        slot.asset = asset;
+        slot.generation = surface_generation;
+        slot.prepared = found == surfaces.end() ? nullptr : &found->second;
+        return slot.prepared;
+    }
     // Loading only. A texture is a search hint, never a sufficient test for equality.
     using HullKey = std::pair<const shader_material::Program*, std::string>;
     std::multimap<HullKey, sim::AssetId> hulls;
@@ -509,11 +531,36 @@ void GodotRenderer::write_translation_memory(std::ostream& output) const {
         plans += sizeof(plan) + storage(plan.material_names) + storage(plan.instance_names)
             + storage(plan.material) + storage(plan.instance);
     }
+    // SH-42 counting (proposal 2): structures that outlive an asset's release. `texture_recipe_keys` never shrinks while
+    // the renderer lives (keep_texture inserts a node per distinct content digest pair); `texture_recipe_dead` counts the
+    // nodes whose recipe is gone. Every battle and the galaxy build their own renderer and drop it at their end, and the
+    // map goes with it, so the count is bounded by the distinct textures of one session and needs no sweep. `failed_second_materials` are retained see-through partners whose material upload refused
+    // (renderer_translation.cpp make_second_material); they stay with the asset until it is freed. `preparing_instances`
+    // are hidden partner instances still awaiting their service count. Shader-cache figures come from GodotShaderCache.
+    std::size_t recipe_dead = 0U;
+    for (const auto& [key, weak] : impl_->texture_recipes_) { static_cast<void>(key); if (weak.expired()) ++recipe_dead; }
+    std::size_t failed_seconds = 0U;
+    for (const auto& [asset, resource] : impl_->resources_) {
+        static_cast<void>(asset);
+        if (resource.second && !resource.second->material.is_valid()) ++failed_seconds;
+    }
+    const auto cache = impl_->shader_cache_ ? impl_->shader_cache_->memory() : GodotShaderCache::Memory{};
+    // SH-42 #13184 verification: old answer (from the re-tokenised source) vs the stored engine_supplied flag,
+    // for every uniform of every cached shader. mismatches must be 0.
+    const auto flag = impl_->shader_cache_ ? impl_->shader_cache_->flag_check() : GodotShaderCache::FlagCheck{};
     output << "  \"translation_memory\":{\"scope\":\"live at report, object and vector bytes excluding allocator and engine\""
         << ",\"evaluators\":" << evaluators.size() << ",\"partners\":" << partners.size()
         << ",\"surfaces\":" << fixed << ",\"evaluation\":" << evaluation_bytes << ",\"inputs\":" << inputs
         << ",\"register_values\":" << values << ",\"binding_arrays\":" << bindings << ",\"binding_name_characters\":" << names
         << ",\"second_materials\":" << second << ",\"instance_values\":" << instances << ",\"register_plans\":" << plans
+        << ",\"texture_recipe_keys\":" << impl_->texture_recipes_.size() << ",\"texture_recipe_dead\":" << recipe_dead
+        << ",\"failed_second_materials\":" << failed_seconds << ",\"preparing_instances\":" << impl_->preparing_.size()
+        << ",\"cache_entries\":" << cache.entries << ",\"cache_source_bytes\":" << cache.source_bytes
+        << ",\"cache_refused_full\":" << cache.refused_full
+        << ",\"cache_uniform_entries\":" << cache.uniform_entries << ",\"cache_uniform_vector_bytes\":" << cache.uniform_vector_bytes
+        << ",\"cache_uniform_characters\":" << cache.uniform_characters
+        << ",\"flag_check_shaders\":" << flag.shaders << ",\"flag_check_uniforms\":" << flag.uniforms
+        << ",\"flag_check_supplied\":" << flag.supplied << ",\"flag_check_mismatches\":" << flag.mismatches
         << ",\"programs\":[";
     bool first = true;
     for (const auto& [program, row] : usage) {
@@ -615,6 +662,7 @@ void GodotRenderer::Impl::reset_translation_material(const sim::AssetId asset) {
 }
 void GodotRenderer::Impl::retire_translation(const sim::AssetId asset) {
     if (translation_->surfaces.erase(asset)) {
+        ++translation_->surface_generation;
         // A later upload is allowed to reuse this asset number.
         translation_->hulls.clear();
         batch_mark_asset(asset);
@@ -779,6 +827,7 @@ core::Result<bool> GodotRenderer::Impl::upload_translation(const sim::AssetId as
                 retained.second_shadow_receiver = receives && (retained.uploaded_blend ? program.shadow_receiver : program.blend_on_shadow_receiver);
                 log_translation(route::lower_technique(*translation_->generation, selected->shader, *retained.surface));
                 translation_->surfaces[asset] = std::move(retained); ++translation_->work.uploaded;
+                ++translation_->surface_generation;
                 auto& kept = translation_->surfaces.at(asset);
                 // S-42: the original draws this phase after the ground and before silhouettes, water and everything see-through.
                 if (scene == ShaderScene::world && program.opaque_phase && shader_material::blends_with_depth(program, kept.surface->instance))
@@ -1220,9 +1269,9 @@ void GodotRenderer::Impl::report_translation_batches() const {
 }
 void GodotRenderer::Impl::update_translation(RenderingServer& rendering, const sim::EntityId entity,
     Instance& instance, const Resource& resource, const bool moved) {
-    const auto found = translation_->surfaces.find(instance.asset_id);
-    if (found == translation_->surfaces.end()) return;
-    auto& prepared = found->second;
+    auto* const prepared_ptr = translation_->find_surface(instance.asset_id);
+    if (prepared_ptr == nullptr) return;
+    auto& prepared = *prepared_ptr;
     auto& surface = *prepared.surface;
     auto& work = translation_->work;
     if (instance.batch_hidden) ++work.grouped;
@@ -1250,18 +1299,38 @@ void GodotRenderer::Impl::update_translation(RenderingServer& rendering, const s
     }
     if (!instance.translated_values) instance.translated_values = std::make_shared<TranslatedValues>();
     auto& saved = *instance.translated_values;
+    const bool bone_changed = !(saved.bone == instance.bone_transform);
+    const bool transform_changed = moved || bone_changed || !saved.transform_checked;
     // A piece without a skeleton is placed by object times bone, in MODEL_MATRIX and here (SAC-38). The effect's own world matrix is this
     // one times the place of the mesh in the rest pose, here and in the shader (SAC-36).
-    const Transform3D place = world_transform(instance);
-    const auto determinant = place.basis.determinant();
-    const bool direct = surface.program->derive_transform
-        && determinant > 0 && std::isfinite(determinant) && place.is_finite()
-        && scene.previous[static_cast<std::size_t>(Engine::projection)].size != 0U;
-    if (direct) ++work.model_surfaces;
-    else if (prepared.plan->reads & motion) {
-        ++work.cpu_surfaces;
-        if (determinant < 0) ++work.mirrored;
-        if (determinant == 0 || !std::isfinite(determinant)) ++work.singular;
+    const bool has_projection = scene.previous[static_cast<std::size_t>(Engine::projection)].size != 0U;
+    Transform3D place;
+    bool place_computed = false;
+    bool direct = false;
+    if (!transform_changed) {
+        direct = saved.last_direct && has_projection;
+        if (direct) ++work.model_surfaces;
+        else if (prepared.plan->reads & motion) {
+            ++work.cpu_surfaces;
+            if (saved.last_mirrored) ++work.mirrored;
+            if (saved.last_singular) ++work.singular;
+        }
+    } else {
+        place = world_transform(instance);
+        place_computed = true;
+        const auto determinant = place.basis.determinant();
+        const bool positive_finite = determinant > 0 && std::isfinite(determinant) && place.is_finite();
+        saved.transform_checked = true;
+        saved.last_direct = surface.program->derive_transform && positive_finite;
+        saved.last_mirrored = determinant < 0;
+        saved.last_singular = determinant == 0 || !std::isfinite(determinant);
+        direct = saved.last_direct && has_projection;
+        if (direct) ++work.model_surfaces;
+        else if (prepared.plan->reads & motion) {
+            ++work.cpu_surfaces;
+            if (saved.last_mirrored) ++work.mirrored;
+            if (saved.last_singular) ++work.singular;
+        }
     }
     if (direct && translation_->camera_columns.shared()) {
         work.scene_camera_calls += translation_->camera_columns.publish(prepared.scene != ShaderScene::world, scene.revision,
@@ -1302,13 +1371,17 @@ void GodotRenderer::Impl::update_translation(RenderingServer& rendering, const s
     const auto reads = direct ? prepared.plan->remaining : prepared.plan->reads;
     ObjectInputs events;
     if (reads & object) {
-        if (const auto light = light_scales_.find(entity); light != light_scales_.end()) events.light = light->second;
-        if (const auto colour = colorizations_.find(entity); colour != colorizations_.end()) events.colour = colour->second;
+        if (!light_scales_.empty()) {
+            if (const auto light = light_scales_.find(entity); light != light_scales_.end()) events.light = light->second;
+        }
+        if (!colorizations_.empty()) {
+            if (const auto colour = colorizations_.find(entity); colour != colorizations_.end()) events.colour = colour->second;
+        }
         events.opacity = instance.opacity;
         if (prepared.plant && wind_) events.bend = bend(*prepared.plant, instance.object_transform, wind_->wind, wind_->scene_time);
     }
     unsigned changed = scene.changes(saved.revision);
-    if (moved || !(saved.bone == instance.bone_transform)) changed |= motion;
+    if (moved || bone_changed) changed |= motion;
     if (events != saved.events) changed |= object;
     const bool switch_path = surface.program->derive_transform && (!saved.revision || saved.from_model != direct);
     if (switch_path) changed |= first_upload;
@@ -1340,6 +1413,10 @@ void GodotRenderer::Impl::update_translation(RenderingServer& rendering, const s
             return surface.update(inputs.values(), events.colour);
         }
         prepared.last->revision = 0U;
+        if (!place_computed) {
+            place = world_transform(instance);
+            place_computed = true;
+        }
         Current inputs;
         current(inputs, translation_->camera, view_transform_, prepared.merged ? Transform3D() : place * prepared.mesh, translation_->sun_toward,
             surface.program->bone_inputs);

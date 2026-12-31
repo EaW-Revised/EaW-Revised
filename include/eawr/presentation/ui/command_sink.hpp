@@ -46,6 +46,7 @@ enum class TacticalVerb : std::uint8_t {
     tactical_superweapon = 17, // HCB-47: the Death Star switch; one unit, `tsw_stage`.
     land_garrison, // LC-97: entrant roots in units, host in target, entrance bone in index.
     land_unload,   // LC-98: one host in units; target is one resident, or none for all.
+    land_strike, // HCB-46a: player-owned support action, no selected units.
 };
 
 // Where an intent came from. Presentation-only: it never enters a command, so a HUD button and
@@ -86,6 +87,7 @@ struct TacticalIntent {
     // tactical_superweapon (HCB-47, TSW-07): the stage the click asks for; the sim checks it again at execution.
     sim::tactical::TswStage tsw_stage{sim::tactical::TswStage::start_power_up};
     std::optional<sim::math::Fixed> final_yaw{}; // O-6: space compass move, one heading for the group.
+    sim::tactical::LandStrikeKind strike{sim::tactical::LandStrikeKind::bombardment};
     friend bool operator==(const TacticalIntent&, const TacticalIntent&) = default;
 };
 
@@ -214,13 +216,15 @@ public:
     // command is due. With an intent epoch provider, drains all current intents
     // and preserves their producer epochs for LAN admission. Thread-safe.
     [[nodiscard]] std::vector<sim::tactical::PlayerCommand> take(std::uint64_t next_tick);
-    // #10201 (the paused frame): removes and returns, in sequence order, the queued reinforcement call-ins, restamped to
+    // #10201 (the paused frame): removes and returns, in sequence order, the queued purchases, cancels and call-ins, restamped to
     // `completed_tick`, and leaves every other command, the open tick and the reservations (apart from marking these
     // handed off) as they are. Returns nothing with an intent epoch provider (LAN admission). Thread-safe.
-    [[nodiscard]] std::vector<sim::tactical::PlayerCommand> take_reinforcements(std::uint64_t completed_tick);
-    // The consumer's answer: the `ran` call-ins took effect in the published paused frame, so their reservations end; the
+    [[nodiscard]] std::vector<sim::tactical::PlayerCommand> take_paused_economy(std::uint64_t completed_tick, bool call_ins_only = false);
+    // The consumer's answer: the `ran` commands took effect in the published paused frame, so their reservations end; the
     // `declined` ones go back to the queue, in sequence order, as if never taken.
-    void settle_reinforcements(std::span<const sim::tactical::PlayerCommand> ran, std::vector<sim::tactical::PlayerCommand> declined);
+    // Admission errors retire reservations too. Held orders may have advanced the sequence even with no source input.
+    void settle_paused_economy(std::span<const sim::tactical::PlayerCommand> ran, std::vector<sim::tactical::PlayerCommand> declined,
+        std::span<const sim::tactical::PlayerCommand> refused = {}, std::uint64_t first_free = 0, bool preserve_issue_keys = false);
 
     // Revoke only locally queued unit gestures; handed-off commands remain authoritative.
     void discard_unit_orders(sim::EntityId entity);
@@ -317,8 +321,10 @@ public:
     // issued command disarms the mode, except Waypoint remains armed for another point. With no selection nothing is issued. Returns whether an
     // intent was issued. A `drag` (O-2) changes only a point move (a move or an attack-move): it moves
     // at the drag's press point, turns in place, or is cancelled (nothing issued, the mode stays).
+    // For local destination feedback, point_order reports the submitted point action (move,
+    // attack_move or guard), or none for an attack, escort, turn or unissued command.
     [[nodiscard]] core::Result<bool> world_command(const WorldPick& pick, CommandOrigin origin = CommandOrigin::world_click,
-        OrderModifiers modifiers = {}, const RightDrag* drag = nullptr);
+        OrderModifiers modifiers = {}, const RightDrag* drag = nullptr, OrderMode* point_order = nullptr);
 
 private:
     [[nodiscard]] core::Result<void> send(TacticalIntent intent);

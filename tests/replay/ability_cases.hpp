@@ -91,6 +91,7 @@ void test_projectile_defence_producers();
 void test_skirmish_automatic_jammer_by_mode();
 void test_nebula_exit_ready_once();
 void test_sensor_jamming_time();
+void test_jammer_presentation();
 void test_projectile_defence_transaction();
 void test_leech_shields();
 void test_leech_hit_saturation();

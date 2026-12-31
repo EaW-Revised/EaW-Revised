@@ -59,7 +59,7 @@ core::Result<void> parse_commands(
             return fail<Parsed>(diagnostic_codes::version, "unsupported command flags/reserved bits" + at,
                 logical_path);
         }
-        const auto prefix = detail::payload_prefix_size(opcode);
+        auto prefix = detail::payload_prefix_size(opcode);
         if (opcode == 0 || opcode > detail::max_command_opcode) {
             return fail<Parsed>(diagnostic_codes::version,
                 "unsupported opcode " + std::to_string(opcode) + at, logical_path);
@@ -300,6 +300,18 @@ core::Result<void> parse_commands(
                 story.ability.assign(name.begin(), name.end());
             } else if (story.action == StoryCommand::change_owner && (!reader.read_u64(story.type) || !reader.read_u32(story.count))) {
                 return fail<Parsed>(diagnostic_codes::invalid_command, "truncated script-story owner payload" + at, logical_path);
+            } else if (story.action == StoryCommand::switch_control) {
+                prefix += 5U * sizeof(std::int64_t);
+                const auto required = detail::command_common_size + prefix + detail::unit_list_header_size;
+                if (body_size != required && body_size != required + 16U)
+                    return fail<Parsed>(diagnostic_codes::malformed, "invalid control switch body length" + at, logical_path);
+                auto& d = story.difficulty;
+                for (auto* value : {&d.hull, &d.shields, &d.damage, &d.credits, &d.build_time}) {
+                    std::int64_t raw{};
+                    if (!reader.read_i64(raw))
+                        return fail<Parsed>(diagnostic_codes::invalid_command, "truncated control switch multipliers" + at, logical_path);
+                    *value = math::Fixed::from_raw(raw);
+                }
             }
             command.payload = std::move(story);
         } else if (opcode == detail::opcode_script_recharge) {
@@ -498,8 +510,9 @@ core::Result<void> parse_commands(
             }
             area.ability = AbilityKind::barrage;
             command.payload = area;
-        } else if (opcode == detail::opcode_pad_build) {
+        } else if (opcode == detail::opcode_pad_build || opcode == detail::opcode_script_pad_build) {
             PadBuildPayload pad;
+            pad.scripted = opcode == detail::opcode_script_pad_build;
             if (!reader.read_u64(pad.type)) {
                 return fail<Parsed>(diagnostic_codes::malformed, "truncated pad build payload" + at, logical_path);
             }

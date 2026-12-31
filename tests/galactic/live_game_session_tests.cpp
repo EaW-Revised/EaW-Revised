@@ -1426,7 +1426,9 @@ struct PendingChoiceFixture {
     bool armed{}; // set before start: the child gets units and can be won
     eawr::sim::tactical::TacticalContent content;
     // The first `refused_contents` tactical content requests are refused (the refusal tests); 0 lets a Fight open its child.
-    explicit PendingChoiceFixture(const bool capability_refusal, const bool forced_tactical = false, const unsigned refused_contents = 2) {
+    explicit PendingChoiceFixture(const bool capability_refusal, const bool forced_tactical = false, const unsigned refused_contents = 2,
+        const eawr::campaign::BattleLayer layer = eawr::campaign::BattleLayer::space) {
+        entry.layer = layer;
         namespace cp = eawr::campaign;
         if (capability_refusal) services->tactical_capability = [](const auto&) {
             eawr::core::Diagnostic refusal;
@@ -1452,6 +1454,10 @@ struct PendingChoiceFixture {
                 }
                 return eawr::core::Result<eawr::sim::tactical::TacticalContent>::success(content);
             }, {}, eawr::campaign::ScriptRequirement::none);
+            if (entry.layer == cp::BattleLayer::land) {
+                cp::GameSession::ConflictLayerServices land; land.tactical_refusal = "land tactical provider is unavailable";
+                if (auto installed = game.install_conflict_layer(cp::BattleLayer::land, std::move(land)); !installed) return installed;
+            }
             return game.queue_conflict(entry, {cp::ConflictRoute::pending_tactical, forced_tactical});
         };
     }
@@ -1463,6 +1469,22 @@ struct PendingChoiceFixture {
         return value;
     }
 };
+// #14112: no land conflict can be fought and its prompt has no Begin, so its frame publishes no reason why it cannot be fought.
+void land_choice_publishes_no_refusal() {
+    for (const bool capability_refusal : {true, false}) {
+        PendingChoiceFixture fixture{capability_refusal, false, 2, eawr::campaign::BattleLayer::land};
+        fixture.initial.auto_resolve_selection.solver = galactic::AutoResolveSolverId::modern;
+        auto created = LiveGameSession::start(fixture.initial, fixture.options());
+        expect(bool(created), "land prompt fixture starts"); if (!created) return;
+        auto& live = *created.value();
+        live.advance_to(1); expect(live.wait_for(1, 5s), "the land conflict is announced");
+        const auto frame = live.frame();
+        expect(frame.pending_conflict && frame.pending_conflict->conflict.layer == eawr::campaign::BattleLayer::land
+                && !frame.tactical_available && frame.tactical_refusal.empty() && frame.tactical_refusal_code.empty(),
+            "a land conflict has no fight and no sentence about it");
+        live.stop();
+    }
+}
 void pending_choice_publication() {
     namespace cp = eawr::campaign;
     PendingChoiceFixture fixture{true};
@@ -2524,7 +2546,7 @@ void invasion_accept_command() {
             "invasion accept rejects truncated, trailing and zero-conflict payloads");
     expect(galactic::session_opcodes::invasion_accept == 16 && galactic::session_opcodes::gui_click == 17 && galactic::session_opcodes::corruption_dialog_opened == 18
             && galactic::session_opcodes::seat_admit == 19 && galactic::session_opcodes::debug_console == 20 && galactic::session_opcodes::battle_view_ready == 21
-            && galactic::session_opcodes::pending_battle_retreat == 22 && galactic::session_opcodes::first_reserved == 23
+            && galactic::session_opcodes::pending_battle_retreat == 22 && galactic::session_opcodes::first_reserved == 24
             && galactic::session_opcodes::debug_set_fleet_orbit == 63 && galactic::session_opcodes::story_speech_done == 64
             && galactic::session_opcodes::conflict_zoom_done == 65 && galactic::session_opcodes::story_battle_speech_done == 66
             && galactic::session_opcodes::story_escape == 67 && galactic::session_opcodes::story_land_mission_begin == 68,
@@ -2573,6 +2595,7 @@ int case_galactic_live_game_session_tests() {
     invasion_accept_command();
     summary_startup_reconciliation();
     pending_choice_publication();
+    land_choice_publishes_no_refusal();
     pending_choice_exclusion();
     replay_parity();
     solo_hash_policy_on_demand();

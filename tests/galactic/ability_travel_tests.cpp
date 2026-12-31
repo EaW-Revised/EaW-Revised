@@ -569,6 +569,66 @@ void siphon_generic_capture(const eawr::sim::PartitionExecutor& pool) {
     auto kept = take(Game::create(named)); submit(kept, move(named)); (void)take(kept.step(pool)); finish(kept, pool);
     expect(economy_row(kept.galaxy(), enemy_planet)->siphon.active, "a named hero is not captured by that planet flag");
 }
+// #13587 (WGCH-39/103): a special structure of a preventing type, on the ground or in space, refuses a generic hero's siphon.
+gc::GalacticSetup prevented_setup(gc::ProductionDomain domain, bool named = false, bool generic = true) {
+    auto config = siphon_setup(false); auto& host = *config.ability_host;
+    host.profiles[0].named = named; if (generic) host.generic_hero_types = {1000};
+    host.siphon_preventing_types = {4000};
+    for (const gc::TypeId type : {4000U, 4001U}) config.census->types.push_back({type, {}, 0});
+    config.production->planets[0].objects = {{9001, 4000, 1, {}, domain, gc::ProductionKind::structure}};
+    return config;
+}
+void siphon_prevention() {
+    using Domain = gc::ProductionDomain;
+    std::vector<std::string> baseline;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        eawr::platform::ThreadWorkerAdapter pool(workers); std::vector<std::string> states;
+        const auto play = [&](const gc::GalacticSetup& config, bool siphons, const std::string& why) {
+            auto game = take(Game::create(config)); submit(game, move(config)); (void)take(game.step(pool));
+            // A save in flight: the loaded game decides the same on arrival.
+            const auto ids = cp::game_identities(config); const auto saved = take(cp::save_game_checkpoint(game, ids));
+            auto loaded = take(cp::load_game_checkpoint(saved, ids, {}, pool)); galactic_test::mark_saved(game);
+            for (auto* played : {&game, &loaded.session}) {
+                finish(*played, pool);
+                const auto row = economy_row(played->galaxy(), enemy_planet);
+                expect(row && row->siphon.active == siphons, why);
+                expect(alive(played->galaxy(), first) == !siphons && alive(played->galaxy(), second), "a refused hero stays: " + why);
+                expect(played->galaxy().ability_state()->results.empty() == !siphons, "a refusal settles nothing: " + why);
+                expect(played->galaxy().snapshot()->economy_corruption()->random_draws == (siphons ? 1U : 0U), "a refusal takes no draw: " + why);
+                states.push_back(take(played->step(pool)).state_hash.get());
+            }
+            expect(states.back() == states[states.size() - 2], "a loaded game ends as the one that went on: " + why);
+        };
+        for (const bool human : {true, false}) {
+            const auto seat = [&](gc::GalacticSetup config) { config.economy_corruption->players[1].human = human; return config; };
+            for (const auto domain : {Domain::ground, Domain::space}) {
+                const std::string where = domain == Domain::ground ? "ground structure" : "space structure";
+                play(seat(prevented_setup(domain)), false, where + " stops a generic hero");
+                play(seat(prevented_setup(domain, true)), false, where + " stops a hero with both marks");
+                play(seat(prevented_setup(domain, true, false)), true, where + " does not stop a named hero");
+                play(seat(prevented_setup(domain, false, false)), true, where + " does not stop a hero with neither mark");
+            }
+            auto other = seat(prevented_setup(Domain::ground)); other.production->planets[0].objects[0].type = 4001;
+            play(other, true, "a structure of another type stops nobody");
+            auto base = seat(prevented_setup(Domain::ground)); base.production->planets[0].objects.clear();
+            base.production->planets[1].objects = {{9001, 4000, 2, {}, Domain::ground, gc::ProductionKind::structure}};
+            play(base, true, "a structure on another planet stops nobody");
+            // The structure falls while the hero is on its way: what stands on arrival counts.
+            for (const bool destroyed : {false, true}) {
+                const auto config = seat(prevented_setup(Domain::ground)); auto session = take(gc::GalacticSession::create(config));
+                session.set_ability_consumption_handler([](const gc::HeroDefeat&) { return eawr::core::Result<void>::success(); });
+                submit(session, move(config)); (void)take(session.step(pool));
+                if (destroyed) take(session.sabotage_script_structure(enemy_planet, 9001));
+                finish(session, pool);
+                const auto row = economy_row(session, enemy_planet);
+                expect(row && row->siphon.active == destroyed, "a destroyed structure no longer stops the hero");
+                states.push_back(take(session.step(pool)).state_hash.get());
+            }
+        }
+        if (baseline.empty()) baseline = states;
+        expect(states == baseline, "siphon prevention is identical on 1/2/4/8 workers");
+    }
+}
 // #13528 (WGCH-39): the planet captures a siphon bearer by the generic mark alone, not by the lack of a name.
 void siphon_capture_marks() {
     std::vector<std::string> baseline;
@@ -715,8 +775,10 @@ void siphon_sibling_refusal(const eawr::sim::PartitionExecutor& pool) {
 void siphon_authored_respawn(const eawr::sim::PartitionExecutor& pool) {
     struct Case { Fx low, high; };
     const auto frames = [](Fx seconds) { return static_cast<std::uint64_t>(seconds.trunc_to_integer()) * 30U; };
-    for (const auto& c : {Case{ability_fixture::whole(300), ability_fixture::whole(300)}, Case{}, Case{ability_fixture::whole(0), ability_fixture::whole(300)},
-        Case{ability_fixture::whole(100), ability_fixture::whole(200)}}) {
+    const auto whole = [](std::int64_t seconds) { return ability_fixture::whole(seconds); };
+    // The last pair draws a time that is zero or less but for one draw in a hundred thousand.
+    for (const auto& c : {Case{whole(300), whole(300)}, Case{}, Case{whole(0), whole(300)}, Case{whole(100), whole(200)}, Case{whole(-5), whole(-1)},
+        Case{whole(-100000), whole(1)}}) {
         auto config = siphon_setup(false);
         auto& ability = *config.ability_host->profiles[0].siphon; ability.respawn_minimum = c.low; ability.respawn_maximum = c.high;
         auto game = take(Game::create(config)); submit(game, move(config)); (void)take(game.step(pool)); finish(game, pool);
@@ -725,8 +787,9 @@ void siphon_authored_respawn(const eawr::sim::PartitionExecutor& pool) {
             "a consumed siphon bearer is scheduled to return although its companion lives on");
         if (heroes.size() != 1) continue;
         const auto delay = heroes[0].deadline - heroes[0].start_frame;
-        const bool authored = c.low.raw() > 0 && c.high.raw() > 0;
-        if (!authored) expect(delay == frames(ability_fixture::whole(360)), "an unauthored or nonpositive absence selects the default hero absence");
+        expect(game.galaxy().snapshot()->economy_corruption()->random_draws == (c.low != c.high && c.high.raw() > 0 ? 2U : 1U),
+            "the percentage takes a draw, and a wider pair with a maximum above zero a second one");
+        if (c.high.raw() <= 0 || c.low.raw() < 0) expect(delay == frames(ability_fixture::whole(360)), "an unauthored absence, or one of zero or less, selects the default hero absence");
         else if (c.low == c.high) expect(delay == frames(c.low), "an authored fixed absence schedules the return after exactly that time");
         else expect(delay >= frames(c.low) && delay <= frames(c.high), "an authored range samples the absence inside it");
     }
@@ -740,18 +803,22 @@ void siphon_authored_respawn(const eawr::sim::PartitionExecutor& pool) {
     expect(game.return_state().heroes.size() == 1 && placed == 0, "the consumed bearer waits out its absence");
     for (unsigned tick = 0; tick < 200 && !game.return_state().heroes.empty(); ++tick) (void)take(game.step(pool));
     expect(placed == 1 && placed_hero == first && game.return_state().heroes.empty(), "the bearer is returned when its absence ends");
-    // The wider pair draws a second synchronized value: identical on 1/2/4/8 workers.
-    std::vector<std::uint64_t> deadlines;
-    for (const unsigned workers : {1U, 2U, 4U, 8U}) {
-        eawr::platform::ThreadWorkerAdapter threads(workers);
-        auto wide = siphon_setup(false);
-        auto& range = *wide.ability_host->profiles[0].siphon;
-        range.respawn_minimum = ability_fixture::whole(100); range.respawn_maximum = ability_fixture::whole(200);
-        auto again = take(Game::create(wide)); submit(again, move(wide)); (void)take(again.step(threads)); finish(again, threads);
-        deadlines.push_back(again.return_state().heroes.empty() ? 0 : again.return_state().heroes[0].deadline);
+    // The wider pair draws a second synchronized value: identical on 1/2/4/8 workers, for a human and a computer player.
+    for (const bool human : {true, false}) for (const auto& c : {Case{whole(100), whole(200)}, Case{whole(0), whole(300)}}) {
+        std::vector<std::pair<std::uint64_t, std::string>> seen;
+        for (const unsigned workers : {1U, 2U, 4U, 8U}) {
+            eawr::platform::ThreadWorkerAdapter threads(workers);
+            auto wide = siphon_setup(false); wide.economy_corruption->players[1].human = human;
+            auto& range = *wide.ability_host->profiles[0].siphon; range.respawn_minimum = c.low; range.respawn_maximum = c.high;
+            auto again = take(Game::create(wide)); submit(again, move(wide)); (void)take(again.step(threads)); finish(again, threads);
+            const auto& heroes = again.return_state().heroes;
+            expect(heroes.size() == 1 && heroes[0].deadline - heroes[0].start_frame <= frames(c.high)
+                && heroes[0].deadline - heroes[0].start_frame >= frames(c.low), "a sampled absence lies inside its pair for every player");
+            seen.emplace_back(heroes.empty() ? 0 : heroes[0].deadline, again.state_sha256());
+        }
+        expect(std::all_of(seen.begin(), seen.end(), [&](const auto& value) { return value == seen.front(); }),
+            "a sampled absence is identical on 1/2/4/8 workers");
     }
-    expect(deadlines.front() != 0 && std::all_of(deadlines.begin(), deadlines.end(), [&](auto value) { return value == deadlines.front(); }),
-        "a sampled absence is identical on 1/2/4/8 workers");
 }
 void siphon_workers_and_validation() {
     const auto low = fraction(1, 4), high = fraction(3, 4);
@@ -787,7 +854,7 @@ int case_galactic_ability_travel_tests() {
         eawr::platform::ThreadWorkerAdapter pool(1);
         final_and_save(pool); clear_and_stale(pool); paths_launch_merge(pool); destruction_uses_qualified_bearer(pool);
         consumed_spy_arrival();
-        siphon_viewer_admission(pool); siphon_arrival(pool); siphon_percentage_out_of_range(); siphon_neutralized(pool); siphon_replaced(pool); siphon_history(pool); siphon_landing_story(); siphon_advisor(pool); siphon_activation(pool); siphon_refusals(pool); siphon_generic_capture(pool); siphon_capture_marks();
+        siphon_viewer_admission(pool); siphon_arrival(pool); siphon_percentage_out_of_range(); siphon_neutralized(pool); siphon_replaced(pool); siphon_history(pool); siphon_landing_story(); siphon_advisor(pool); siphon_activation(pool); siphon_refusals(pool); siphon_generic_capture(pool); siphon_capture_marks(); siphon_prevention();
         siphon_sibling_refusal(pool); siphon_authored_respawn(pool);
         siphon_workers_and_validation();
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

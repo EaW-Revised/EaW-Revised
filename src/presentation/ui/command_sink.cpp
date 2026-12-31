@@ -34,6 +34,7 @@ bool consumes(const TacticalIntent& pending, const TacticalIntent& request) {
     if (request.verb == TacticalVerb::cancel)
         return pending.queue == request.queue && pending.queue_entry_id == request.queue_entry_id;
     if (request.verb == TacticalVerb::intentional_quit) return true;
+    if (request.verb == TacticalVerb::land_strike) return pending.strike == request.strike;
     if (!overlap) return false;
     switch (request.verb) {
     case TacticalVerb::land_garrison:
@@ -207,6 +208,7 @@ core::Result<tactical::CommandPayload> command_payload(const TacticalIntent& int
             return Payload::failure(failure(diagnostic_codes::invalid_intent, "an unload needs one host"));
         // LC-98: the target names the one occupant a card releases; none releases all.
         return Payload::success(tactical::LandUnloadPayload{intent.target, intent.target == sim::invalid_entity_id});
+    case TacticalVerb::land_strike: return Payload::success(tactical::LandStrikePayload{intent.strike, intent.destination});
     case TacticalVerb::beacon: return Payload::success(tactical::BeaconPayload{intent.destination});
     case TacticalVerb::move: return Payload::success(tactical::MovePayload{intent.destination, intent.through_hazards, intent.append, intent.final_yaw});
     case TacticalVerb::attack:
@@ -348,8 +350,9 @@ core::Result<void> CommandScheduler::issue(const TacticalIntent& intent) {
     // #530: a buy names its one station; a cancel or reinforce names no unit.
     const bool economy = intent.verb == TacticalVerb::buy || intent.verb == TacticalVerb::cancel
         || intent.verb == TacticalVerb::reinforce || intent.verb == TacticalVerb::pad_build || intent.verb == TacticalVerb::pad_sell;
-    const bool quitting = intent.verb == TacticalVerb::intentional_quit || intent.verb == TacticalVerb::beacon;
-    if (quitting && !units.empty()) {
+    const bool player_command = intent.verb == TacticalVerb::intentional_quit || intent.verb == TacticalVerb::beacon
+        || intent.verb == TacticalVerb::land_strike;
+    if (player_command && !units.empty()) {
         return core::Result<void>::failure(failure(diagnostic_codes::invalid_intent, "this player command names no unit"));
     }
     if ((intent.verb == TacticalVerb::buy || intent.verb == TacticalVerb::pad_build || intent.verb == TacticalVerb::pad_sell || intent.verb == TacticalVerb::repair_hardpoint) && units.size() != 1) {
@@ -359,7 +362,7 @@ core::Result<void> CommandScheduler::issue(const TacticalIntent& intent) {
         && intent.verb != TacticalVerb::pad_sell && !units.empty()) {
         return core::Result<void>::failure(failure(diagnostic_codes::invalid_intent, "a cancel or reinforce names no unit"));
     }
-    if (units.empty() && !economy && !quitting) {
+    if (units.empty() && !economy && !player_command) {
         return core::Result<void>::failure(failure(diagnostic_codes::invalid_intent, "an order needs at least one unit"));
     }
     if (!units.empty() && units.front() == sim::invalid_entity_id) {
@@ -383,7 +386,7 @@ core::Result<void> CommandScheduler::issue(const TacticalIntent& intent) {
         queue_.back().origin = tactical::CommandOrigin::seat;
         queue_.back().issuing_seat = controller_seat_;
     }
-    const bool reserves = economy || quitting || intent.verb == TacticalVerb::ability
+    const bool reserves = economy || player_command || intent.verb == TacticalVerb::ability
         || intent.verb == TacticalVerb::land_garrison || intent.verb == TacticalVerb::land_unload
         || intent.verb == TacticalVerb::repair_hardpoint || intent.verb == TacticalVerb::special_fire
         || intent.verb == TacticalVerb::tactical_superweapon;
@@ -459,12 +462,14 @@ std::vector<tactical::PlayerCommand> CommandScheduler::take(const std::uint64_t 
     return commands;
 }
 
-std::vector<tactical::PlayerCommand> CommandScheduler::take_reinforcements(const std::uint64_t completed_tick) {
+std::vector<tactical::PlayerCommand> CommandScheduler::take_paused_economy(std::uint64_t completed_tick, bool call_ins_only) {
     std::vector<tactical::PlayerCommand> commands;
     const std::lock_guard lock(mutex_);
     if (intent_epoch_) return commands;
-    const auto taken = std::stable_partition(queue_.begin(), queue_.end(), [](const tactical::PlayerCommand& command) {
-        return !(std::holds_alternative<tactical::ReinforcePayload>(command.payload) && !command.debug);
+    const auto taken = std::stable_partition(queue_.begin(), queue_.end(), [call_ins_only](const tactical::PlayerCommand& command) {
+        if (call_ins_only) return command.debug || !std::holds_alternative<tactical::ReinforcePayload>(command.payload);
+        return command.debug || command.origin != tactical::CommandOrigin::ordinary
+            || !tactical::paused_economy_payload(command.payload);
     });
     commands.assign(std::make_move_iterator(taken), std::make_move_iterator(queue_.end()));
     queue_.erase(taken, queue_.end());
@@ -477,13 +482,17 @@ std::vector<tactical::PlayerCommand> CommandScheduler::take_reinforcements(const
     return commands;
 }
 
-void CommandScheduler::settle_reinforcements(const std::span<const tactical::PlayerCommand> ran,
-    std::vector<tactical::PlayerCommand> declined) {
+void CommandScheduler::settle_paused_economy(const std::span<const tactical::PlayerCommand> ran,
+    std::vector<tactical::PlayerCommand> declined, const std::span<const tactical::PlayerCommand> refused,
+    std::uint64_t first_free, const bool preserve_issue_keys) {
     const std::lock_guard lock(mutex_);
     bool changed = false;
-    for (const auto& command : ran) {
-        changed |= std::erase_if(reservations_, [&](const auto& row) { return row.sequence == command.key.sequence; }) != 0;
+    for (const auto batch : {ran, refused}) {
+        for (const auto& command : batch)
+            changed |= std::erase_if(reservations_, [&](const auto& row) { return row.sequence == command.key.sequence; }) != 0;
     }
+    for (const auto& command : ran) first_free = std::max(first_free, command.key.sequence + 1U);
+    next_sequence_ = std::max(next_sequence_, first_free);
     for (auto& command : declined) {
         for (auto& row : reservations_) if (row.sequence == command.key.sequence) {
             row.handed_off = false; row.execution_tick.reset();
@@ -491,6 +500,18 @@ void CommandScheduler::settle_reinforcements(const std::span<const tactical::Pla
         const auto at = std::lower_bound(queue_.begin(), queue_.end(), command.key.sequence,
             [](const tactical::PlayerCommand& queued, const std::uint64_t sequence) { return queued.key.sequence < sequence; });
         queue_.insert(at, std::move(command));
+    }
+    // A move left behind by a purchase still has to follow the issuer's last admitted key on resume.
+    // Keep the remaining queue in issue order and move each reservation with its command.
+    if (!preserve_issue_keys && !queue_.empty() && queue_.front().key.sequence < first_free) {
+        for (auto& command : queue_) {
+            const auto previous = command.key.sequence;
+            command.key.sequence = next_sequence_++;
+            for (auto& row : reservations_) if (row.sequence == previous) {
+                row.sequence = command.key.sequence;
+                changed = true;
+            }
+        }
     }
     if (changed) ++reservation_revision_;
 }
@@ -543,7 +564,8 @@ core::Result<void> OrderInput::ability(const std::uint32_t ability_crc, const Wo
 }
 
 core::Result<bool> OrderInput::world_command(const WorldPick& pick, const CommandOrigin origin,
-    const OrderModifiers modifiers, const RightDrag* drag) {
+    const OrderModifiers modifiers, const RightDrag* drag, OrderMode* point_order) {
+    if (point_order) *point_order = OrderMode::none;
     if (selection_.empty()) return core::Result<bool>::success(false);
     TacticalIntent intent;
     intent.origin = origin;
@@ -604,7 +626,13 @@ core::Result<bool> OrderInput::world_command(const WorldPick& pick, const Comman
     }
     intent.append = intent.verb == TacticalVerb::move && (mode == OrderMode::waypoint || (modifiers.alt && !modifiers.ctrl));
     intent.through_hazards = intent.verb == TacticalVerb::move && modifiers.through_hazards;
+    // OF-06: use the resolved intent. A guard gesture can also attack or escort a unit.
+    const auto point = intent.verb == TacticalVerb::move ? OrderMode::move
+        : intent.verb == TacticalVerb::attack_move ? OrderMode::attack_move
+        : intent.verb == TacticalVerb::guard && intent.target == sim::invalid_entity_id ? OrderMode::guard
+        : OrderMode::none;
     if (auto sent = send(std::move(intent)); !sent) return core::Result<bool>::failure(sent.error());
+    if (point_order) *point_order = point;
     if (mode_ != OrderMode::waypoint) mode_ = OrderMode::none;
     return core::Result<bool>::success(true);
 }

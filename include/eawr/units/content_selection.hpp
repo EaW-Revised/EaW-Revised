@@ -5,6 +5,7 @@
 #include "eawr/units/unit_tables.hpp"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <map>
 
@@ -12,6 +13,16 @@ namespace eawr::units {
 
 // AG-12: one source-order winner per name CRC, shared by every derived table.
 // Equal source ordinals (including synthetic tables) retain input order.
+class ContentTypeSelection;
+
+// A carrier's launch rows at each tech level, reserves included, chosen as motion_table chooses them; all empty for a type
+// that launches nothing. For a reader that needs the hangars alone (#3148): motion_table builds every movement profile.
+struct Hangar {
+    std::array<std::vector<sim::tactical::SpawnEntryProfile>, 6> tiers;
+    std::uint32_t delay_frames{};
+};
+[[nodiscard]] Hangar hangar_of(const ContentTypeSelection&, const UnitType&);
+
 class ContentTypeSelection {
 public:
     explicit ContentTypeSelection(const UnitTables& tables) {

@@ -45,7 +45,7 @@ void TacticalHud::set_team_dock(const model::TeamResearchView& view,
         state.team_dock_types.push_back(model::team_research_type(type, upgrade->level_up, object.value()));
     };
     for (const auto& ledger : view.ledgers) {
-        if (!sim::tactical::players_allied(view.players, view.local, ledger.player)) continue;
+        if (!view.players.allied(view.local, ledger.player)) continue;
         for (const auto& entry : ledger.completed) admit(entry.type);
         for (const auto& queue : ledger.queues) for (const auto& entry : queue) admit(entry.type);
     }

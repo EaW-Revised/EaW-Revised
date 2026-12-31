@@ -289,6 +289,7 @@ int main() {
         refresh_render_viewport_sizes();
         if (live.recover != (gib == 9)) return 7;
         if (live.recover) refresh_render_viewport_sizes();
+        if (live.decision.settings.msaa_samples != (gib == 9 ? 8U : 4U)) return 10; // never fewer than while loading
         if (battle.prepared.samples != battle.viewport.samples) {
             std::fprintf(stderr, "%u GiB loading planet: prepared=%d drawn=%d\n",
                 gib, battle.prepared.samples, battle.viewport.samples);
@@ -533,6 +534,7 @@ int main() {
             const struct { unsigned rid; int bone_transform{}; } instance{i};
             const auto reads = plan.reads;
             const bool moved = false, direct = false;
+            const bool bone_changed = !(saved.bone == instance.bone_transform);
             ObjectInputs events;
             __SKIP__
             surface.instance.vertex.words = {tick, cloud, sun + i + (mixed ? tick : 0U)};

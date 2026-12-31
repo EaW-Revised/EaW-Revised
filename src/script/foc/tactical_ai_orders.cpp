@@ -167,7 +167,7 @@ core::Result<authoritative::TacticalOrder> translate_order(const authoritative::
         return OrderResult::success({static_cast<tactical::PlayerId>(player.value()), {unit->id},
             tactical::ScriptDespawnPayload{keep_link != nullptr && *keep_link, keep_link != nullptr}});
     }
-    if (command.verb == verb_stop) { // TL-21: the player's stop order for the one object
+    if (command.verb == verb_stop || command.verb == verb_pad_sell) { // TL-21: the player's stop order for the one object; WBP-30: its sale
         if (arguments.size() != 2) return bad("expects issuer and unit");
         const auto* issuer = std::get_if<LuaNumber>(&arguments[0].data);
         const Handle* unit = as_handle(arguments[1], handle_game_object);
@@ -175,7 +175,20 @@ core::Result<authoritative::TacticalOrder> translate_order(const authoritative::
         const auto player = numeric::to_exact_integer(*issuer);
         if (!player || player.value() < 0 || player.value() > std::numeric_limits<tactical::PlayerId>::max())
             return bad("malformed issuer");
+        if (command.verb == verb_pad_sell)
+            return OrderResult::success({static_cast<tactical::PlayerId>(player.value()), {unit->id}, tactical::PadSellPayload{}});
         return OrderResult::success({static_cast<tactical::PlayerId>(player.value()), {unit->id}, tactical::StopPayload{}});
+    }
+    if (command.verb == verb_campaign_credit_release) { // WGA-54
+        if (arguments.size() != 2) return bad("expects issuer and credits");
+        const auto* issuer = std::get_if<LuaNumber>(&arguments[0].data);
+        const auto* credits = std::get_if<LuaNumber>(&arguments[1].data);
+        if (issuer == nullptr || credits == nullptr) return bad("malformed credit release");
+        const auto player = numeric::to_exact_integer(*issuer);
+        const auto amount = numeric::to_fixed(*credits);
+        if (!player || player.value() < 0 || player.value() > std::numeric_limits<tactical::PlayerId>::max() || !amount)
+            return bad("malformed credit release");
+        return OrderResult::success({static_cast<tactical::PlayerId>(player.value()), {}, tactical::CampaignCreditReleasePayload{amount.value()}});
     }
     if (command.verb == verb_stance) { // TL-24
         if (arguments.size() != 4) return bad("expects issuer, player, other and ally");
@@ -469,10 +482,10 @@ core::Result<authoritative::TacticalOrder> translate_order(const authoritative::
         const Handle* type = as_handle(arguments[2], handle_type);
         if (type == nullptr) return bad("malformed production type");
         if (command.verb == verb_buy || command.verb == verb_pad_build) {
-            if (arguments.size() != 3 && !(command.verb == verb_buy && arguments.size() == 4
-                && std::get_if<bool>(&arguments[3].data) != nullptr)) return bad("buy expects producer and type");
+            const bool flagged = arguments.size() == 4 && std::get_if<bool>(&arguments[3].data) != nullptr;
+            if (arguments.size() != 3 && !flagged) return bad("buy expects producer and type");
             if (command.verb == verb_pad_build) {
-                return OrderResult::success(make_order({unit->id}, tactical::PadBuildPayload{type->id}));
+                return OrderResult::success(make_order({unit->id}, tactical::PadBuildPayload{type->id, flagged && std::get<bool>(arguments[3].data)}));
             }
             return OrderResult::success(make_order({unit->id}, tactical::BuyPayload{type->id,
                 arguments.size() == 4 && std::get<bool>(arguments[3].data)}));

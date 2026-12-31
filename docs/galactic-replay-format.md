@@ -24,7 +24,13 @@ spy profiles and runtime fields; ability setup encoding 10 adds each profile's i
 session applies from the live census without persisted state; the observer section owns timed visibility sources. Older project formats are rejected.
 Ability setup encoding 15 ends with the types that carry the authored generic-hero mark (WGCH-52): a `u32` count, then
 ascending unique `u64` type IDs. Checkpoint galaxy section 92 stores it. A recording with an earlier ability setup is refused as
-`ability setup version N was written by an older build (this build reads 15)`, not as an invalid extension.
+`ability setup version N was written by an older build (this build reads 15 to 17)`, not as an invalid extension.
+Ability setup encoding 16 adds to each sabotage ability, after its cost factor, its minimum and maximum absence (two fixed `i64`)
+(WGCH-70/77). It is written only when a sabotage ability of the setup authors one;
+every other setup keeps encoding 15 and its bytes. Encoding 15 reads as "not authored".
+Ability setup encoding 17 is encoding 16 with one more list at the end: the types that author `Prevents_Minor_Credit_Siphons`
+(WGCH-39/103), a `u32` count, then ascending unique `u64` type IDs. It is written only when that list is not empty; every other setup
+keeps encoding 15 or 16 and its bytes, and those read as "none". In 17 every sabotage ability has its two absence values.
 
 Format 12 appends each control planet's ground layout after its built structures: a `u32`
 count followed by ascending unique object IDs (`u64`) and marker indices (`u32`). The
@@ -118,7 +124,7 @@ has allocated its identities when it checks the returned value.
 |---:|---:|---|---|
 | 0 | 8 | magic | ASCII `EAWRGCR` followed by zero |
 | 8 | 2 | format_version | 16 |
-| 10 | 2 | flags | bit 0: debug commands; bit 1: header extensions; bit 2: explicit transport; bit 3: networked transport (requires bit 2); other bits zero |
+| 10 | 2 | flags | bit 0: debug commands; bit 1: header extensions; bit 2: explicit transport; bit 3: networked transport (requires bit 2); bit 4: retreat rule; bit 5: untagged story events; bit 6: fleet grouping rule; bit 7: auto-resolve always; other bits zero |
 | 12 | 4 | rules_version | the galactic rules version of the build, 7 |
 | 16 | 32 | content_identity | identity of the content tables the galaxy was built from |
 | 48 | 32 | campaign_identity | identity of the campaign definition |
@@ -140,7 +146,7 @@ When flag bit 1 is set, an extension table follows the 96-byte fixed header, bef
 table: uint32 extension count, then uint16 tag, uint32 byte length and payload per entry. This is
 a GC-only extension-tag space, separate from tactical replay tags. The supported-tag table
 bounds the entry count, with entries in strictly increasing tag order: graph rules (1), fleet control (2), player
-economy setup (3), movement (4), seat control (5), opt-in base-income fiscal setup (6), production (7), political control (8), census (10), trusted outcomes (11), observers (12), income (13), victory (14), corruption economy (15), and native effects (16). Unknown, duplicate or unordered tags and malformed lengths fail. The graph
+economy setup (3), movement (4), seat control (5), opt-in base-income fiscal setup (6), production (7), political control (8), census (10), trusted outcomes (11), observers (12), income (13), victory (14), corruption economy (15), native effects (16), the live ability host (17), the summary policy (18) and the writers of the native effects (19). Unknown, duplicate or unordered tags and malformed lengths fail. The graph
 payload is int64 Q24 `MaximumFleetMovementDistance`, uint32 route count, then uint64
 route ID and int64 Q24 `HS_Speed_Factor` for each route in route-table order. Every route ID/count
 must match the route table; speed factors must be positive. Legacy setups omit the extension and
@@ -222,6 +228,29 @@ recording section carries the entries, so a save holds the journal once);
 world and native state hashes still cover the resulting owned state. Galaxy checkpoint sections
 are version 6; older galaxy checkpoints are refused. Replay format 1 adds the optional
 tag 16 through its existing extension table, preserving ordinary command bytes.
+
+### Writers of the journal (tag 19)
+
+Optional tag 19 says who wrote the entries of tag 16. The live game notes it where the entry is made; the replay needs it to
+give a script's call the entry that the call itself wrote. The payload is a uint32 run count and then, for each run of consecutive
+entries of one writer:
+
+| Bytes | Field |
+| ---: | --- |
+| 4 | entries without a mark since the end of the previous run (since the start, for the first run) |
+| 4 | entries in the run, not zero |
+| 1 | writer: 1 the AI, 2 the story, 3 a script service of the step, 4 a service of the resident scripts |
+| 4 | the number of the script service, zero for the AI and the story |
+
+A script service is one capture and publication of the ordered world host, with the ordered commit of its orders. The services of a
+step are numbered from 1 in the order in which they publish, and the resident scripts, which run before the galactic mode of the next step
+at the same frontier, count anew. A script without that host has the number 0. What anyone else writes, such as the debug console or
+a player's command, has no mark, and without any mark the tag is absent.
+
+The reader refuses an empty payload or run, a run past the last entry, an unknown writer, a number for the AI or the story, and two runs
+that could be one. An older recording has no tag: its writers are unknown, and the replay tells the entries apart by their kind and order, as
+before. No state hash covers the writers. A save keeps them with its recording. A save made during a replay leaves out those of the entries
+that are still to be applied; a replay that goes on from it treats these entries like an older recording's.
 
 Native kind **10** is the retained explicit invasion owner. Its payload contains
 u64 version **1** and u64 operation. Operation **1** is barrier admission:
@@ -383,7 +412,8 @@ A reserved number without an implementation is refused like an unknown one.
 | session | 5 save request, 6 resign, 7 battle choice, 8 battle vote, 9 dialog acknowledge, 10 victory retry or continue, 11 seat leave, 12 seat rejoin | 5/7/11/12 implemented; remaining numbers reserved for save/battle/coop work |
 | session | 16 invasion accept | implemented (GCMP-04, WGP-89): u64 conflict, never zero; decided at execution from the agreed session state, so a refusal is journaled and replays identically |
 | session | 17 GUI click | implemented (WST-37): u8 length (1..96) then that many printable ASCII bytes, no spaces, the authored component name; the executing session raises it as `STORY_CLICK_GUI` to the issuing human seat's plots, so it changes only story state. Number provisional until the coordinator confirms |
-| session | 17..61 | reserved for the wave-3 walks |
+| session | 23 set auto-resolve | Solo human only. The payload holds solver u8, version u32, fingerprint u64 and difficulty flag u8 (0 or 1). An admitted battle retains its choice. Multiplayer keeps the agreed header rule. |
+| session | 24..61 | reserved for the wave-3 walks |
 | session | 62 debug set planet owner, 63 debug set fleet orbit | implemented; only with header flag bit 0 |
 | galactic | 1 create fleet, 2 add members, 3 remove members, 4 merge fleets, 5 move fleet, 6 set orbit slot, 7 production, 8 land transports, 9..11 legacy production reservations, 12 black-market prepare, 13 black-market buy, 14 special action prepare, 15 special action execute, 16 special action cancel, 17 galactic ability | 1/2/3/4/6/7 implemented; others reserved |
 | galactic | 18..127 | reserved for the wave-3 walks |
@@ -854,6 +884,13 @@ uint64 transports; WST-57, a story script's `Invade`). In both the player is the
 the owner of the plot or of the fleet, or 0 when nobody can land. Both are written once the invasion order has run,
 also when it lands nothing because a plot took it over or the player does not own the fleet: the plots still hear that
 landing. Replay queues the same invasion, whose later service is its own invasion entry, and tells the plots.
+Operation `9` (planet site, uint32 new owner and uint64 planet) is 13 bytes including the operation, or 14 with a final
+uint8 1 when a script told conquest and count. Other lengths and marker values are invalid. Operation `10` records departure
+of the old owner's forces. For a script gift the departure now precedes the marked site for the same planet.
+The site identifies the incoming player for the departure. Any first-capture credit follows that site before the
+next script call. In older recordings the marked site precedes departure and credits follow the whole batch.
+Playback keeps that timing, including the final owners visible to the first count listener.
+Unmarked script transfers retain their old behavior. Planet rewards use their own notices group.
 Operation `7` carries an optional trailing uint8 1 (a plot took the landing over or refused it, so nothing was queued)
 and is followed by operation 20 when the plots heard the landing. Then that answer decides in a replay, and the plots
 hear the landing when the replayed story reaches the reward. Recordings from before this have neither, keep their
@@ -1001,7 +1038,9 @@ Header flag bit 4 (value 16, DEV-43) records the room's agreed rule "Retreat is 
 the pending-battle prompt" (`GalacticSetup::pending_retreat_allowed`); absent means off, so a replay or
 save made without it is byte-identical to before. The session state section hashes the rule (a
 two-byte tag at the end of the session record) only when it is on, so every state without it hashes
-as before. The remaining header offsets are unchanged. The session state section writes
+as before. Value 128 records in the same way that the room's Auto-resolve choice is "Always"
+(`GalacticSetup::auto_resolve_always`, WAR-01; absent means the room asks; its own two-byte tag, 10).
+The remaining header offsets are unchanged. The session state section writes
 one byte after the seed: 0 for omitted, 1 for local and 2 for networked.
 State encoding 17, galaxy checkpoint section 50 and galactic rules 7 refuse prior
 encodings. Snapshot schema 9 includes the resolved transport byte after its
@@ -1012,3 +1051,13 @@ their hashes are upgraded together with the C++ corpus generators.
 ### Fleet grouping
 
 Setup flag 64 records DEV-66 and contributes uint16 9 to canonical setup when present. Absence means off. Campaign staging gc6 and setup offer v11 put the rule after the untagged story event flag. Resumed rooms use the saved value.
+
+## Auto-resolve rules extension, tag 20 (legacy EAWR-3148)
+
+Present only when a campaign's auto-resolve rules are not the default (the original solver, version 1, no fingerprint, difficulty
+modifiers on), so a replay or save without it reads as the default. Payload, 14 bytes: uint8 solver (0 original, 1 modern), uint32 solver
+version, uint64 tuning fingerprint, uint8 difficulty modifiers (0 or 1). The reader rejects an explicit default, an unknown solver
+or version and a nonzero fingerprint for original. Replay checks a modern selection against the mounted
+RevisedAutoResolve.xml rules; a solo replay also checks the changes in command 23. Text redirects do not affect that check. A solo save restores
+with the current rules and reports a changed selection. Canonical setup appends uint16 11 and the same
+four fields to the session record, again only when not the default. The galaxy checkpoint section keeps its version.

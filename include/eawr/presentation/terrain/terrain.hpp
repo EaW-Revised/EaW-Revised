@@ -307,8 +307,12 @@ struct ScrollRows final {
 };
 [[nodiscard]] ScrollRows scroll_rows(const TextureScroll& scroll) noexcept;
 // LWD-01: the plane on the ground's grid, only the cells with a corner below the water or in a hole; COLOR.a carries LWD-02. No
-// mesh when there is no such cell. `visible_only` leaves out the cells whose opacity is 0 at every corner.
-[[nodiscard]] assets::Model water_model(const WaterPlane& plane, const assets::Map& map, bool visible_only = false);
+// mesh when there is no such cell. `visible_only` leaves out the cells whose opacity is 0 at every corner. One mesh per block of
+// `block` x `block` cells (at most 128) that has any; blocks share the places and the opacity of their common line.
+inline constexpr std::size_t water_block = 128;
+inline constexpr std::size_t water_tile = 16;
+[[nodiscard]] assets::Model water_model(
+    const WaterPlane& plane, const assets::Map& map, bool visible_only = false, std::size_t block = water_block);
 
 // One authored terrain track under 1/257/9 (TT-01 of
 // docs/behaviour/foc-river-group-selection.md): group 256 holds 257

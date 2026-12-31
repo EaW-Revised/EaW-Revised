@@ -23,6 +23,10 @@ namespace eawr::presentation::godot_backend::detail {
 // it, the process-wide mip drop rises one level and resident textures are rebuilt without
 // their top mip, so every texture keeps the same detail whatever order it loaded in. A card
 // with room for everything never drops a mip.
+//
+// #13663, on in the game (keep_loaded, see texture_budget()): shrinking a texture that is on the card frees nothing there,
+// because the engine keeps the emptied memory blocks. So nothing resident is rebuilt or taken off the card. The
+// detail of a battle is chosen before it loads (plan), and past that only textures made from then on are smaller.
 class TextureBudget final {
 public:
     // The most top mips ever dropped, and the smallest top edge a drop leaves: a texture
@@ -43,6 +47,8 @@ public:
     // several frames rather than in one (the engine's own mip-level change likewise resizes a
     // bounded number per frame). Rebuilds at upload time (loading) are not bounded.
     static constexpr std::size_t rebuilds_per_frame = 4;
+    // With keep_loaded: how far past the limit the pool goes before the next textures lose one more level. Our own choice.
+    static constexpr std::uint64_t late_step_bytes = std::uint64_t{64} << 20U;
 
     struct State final {
         std::uint64_t device_bytes{};   // 0: unknown, never constrained
@@ -56,7 +62,12 @@ public:
         std::uint64_t over_budget{};    // checks (uploads, frames) that found it over budget at the deepest drop
         std::uint64_t rebuild_failures{}; // rebuilds the engine refused; the texture keeps its older drop
         bool constrained{};             // a device budget applies (device_bytes known, not off)
+        bool keeps_loaded{};            // the rule of #13663 is on
+        std::uint64_t overflow_bytes{}; // with it: how much may lie in main memory
+        std::uint32_t planned_drop{};   // with it: the levels chosen before the battle loaded
     };
+
+    explicit TextureBudget(const bool keep_loaded = false) : keep_loaded_(keep_loaded) { state_.keeps_loaded = keep_loaded; }
 
     // The device's memory, once known. An override (a forced budget for tests and small-card
     // checks) wins over whatever the device reports.
@@ -86,9 +97,39 @@ public:
         state_.minimum_drop = std::min(drop, max_drop);
         state_.drop = std::max(state_.drop, state_.minimum_drop);
     }
+    // The drop of a texture made now.
     [[nodiscard]] std::uint32_t drop() const {
         std::lock_guard lock(mutex_);
-        return state_.drop;
+        return drop_now();
+    }
+    // The drop a texture that is already on the card has to reach.
+    [[nodiscard]] std::uint32_t resident_drop() const {
+        std::lock_guard lock(mutex_);
+        return state_.keeps_loaded ? state_.minimum_drop : state_.drop;
+    }
+    // The smaller copies added to a texture on the card replace the picture everyone samples. With keep_loaded their level is
+    // fixed when they are asked for: neither pressure nor the plan of the next battle may make that picture smaller. Without
+    // it (nothing chosen) it is the drop of the moment they are made.
+    [[nodiscard]] std::optional<std::uint32_t> chain_choice() const {
+        std::lock_guard lock(mutex_);
+        return state_.keeps_loaded ? std::optional{planned_drop()} : std::nullopt;
+    }
+    [[nodiscard]] std::uint32_t chain_drop(const std::optional<std::uint32_t> chosen) const { return chosen ? *chosen : drop(); }
+    void set_keep_loaded(const bool on) {
+        std::lock_guard lock(mutex_);
+        state_.keeps_loaded = on;
+        update_budget();
+    }
+    [[nodiscard]] bool keeps_loaded() const {
+        std::lock_guard lock(mutex_);
+        return state_.keeps_loaded;
+    }
+    // Chosen for the battle that loads next. It only counts with keep_loaded.
+    void plan(const std::uint64_t overflow_bytes, const std::uint32_t drop) {
+        std::lock_guard lock(mutex_);
+        state_.overflow_bytes = overflow_bytes;
+        state_.planned_drop = std::min(drop, max_drop);
+        update_budget();
     }
 
     void add(const std::uint64_t bytes) {
@@ -134,7 +175,8 @@ public:
         if (optional_.empty()) return;
         {
             std::lock_guard lock(mutex_);
-            if (!state_.device_bytes || (state_.resident_bytes <= state_.texture_budget
+            // What was made ahead stays with keep_loaded: giving it back frees nothing on the card either.
+            if (state_.keeps_loaded || !state_.device_bytes || (state_.resident_bytes <= state_.texture_budget
                 && reserved_ <= state_.texture_budget - state_.resident_bytes)) return;
         }
         while (!optional_.empty()) {
@@ -218,12 +260,14 @@ public:
         std::lock_guard lock(mutex_);
         State state = state_;
         state.constrained = state_.device_bytes != 0;
+        state.drop = drop_now();
         return state;
     }
     // Back to the start-up state (tests).
     void reset() {
         std::lock_guard lock(mutex_);
         state_ = {};
+        state_.keeps_loaded = keep_loaded_;
         override_ = false;
         pending_bytes_ = pending_frame_ = measured_frame_ = held_until_ = 0;
         measured_ = counter_live_ = false;
@@ -251,8 +295,8 @@ public:
 private:
     [[nodiscard]] bool fits(const std::uint64_t bytes, const std::uint64_t held, const std::uint64_t frame) const {
         if (state_.source == "off") return true;
-        if (!state_.device_bytes || frame < held_until_ || state_.drop > state_.minimum_drop) return false;
-        const auto limit = usable_device_budget_bytes(state_.device_bytes);
+        if (!state_.device_bytes || frame < held_until_ || drop_now() > planned_drop()) return false;
+        const auto limit = usable();
         const auto used = std::max(held, state_.resident_bytes + state_.other_bytes);
         return used <= limit && reserved_ <= limit - used && bytes <= limit - used - reserved_;
     }
@@ -265,12 +309,27 @@ private:
         pending_bytes_ += bytes;
         pending_frame_ = std::max(pending_frame_, frame);
     }
+    [[nodiscard]] std::uint64_t usable() const {
+        return usable_device_budget_bytes(state_.device_bytes)
+            + (state_.keeps_loaded && state_.device_bytes ? state_.overflow_bytes : 0);
+    }
+    [[nodiscard]] std::uint32_t planned_drop() const {
+        return state_.keeps_loaded ? std::max(state_.minimum_drop, state_.planned_drop) : state_.minimum_drop;
+    }
+    [[nodiscard]] std::uint32_t drop_now() const {
+        if (!state_.keeps_loaded) return state_.drop;
+        const auto planned = planned_drop();
+        if (!state_.device_bytes || state_.resident_bytes <= state_.texture_budget) return planned;
+        const auto steps = 1 + (state_.resident_bytes - state_.texture_budget) / late_step_bytes;
+        return steps >= max_drop - planned ? max_drop : planned + static_cast<std::uint32_t>(steps);
+    }
     void update_budget() {
-        const std::uint64_t usable = usable_device_budget_bytes(state_.device_bytes);
-        state_.texture_budget = usable > state_.other_bytes ? usable - state_.other_bytes : 0;
+        const std::uint64_t room = usable();
+        state_.texture_budget = room > state_.other_bytes ? room - state_.other_bytes : 0;
     }
 
     mutable std::mutex mutex_;
+    bool keep_loaded_{}; // what reset() goes back to
     State state_{};
     std::uint64_t reserved_{}, ready_{};
     std::set<OptionalTextures*> optional_;
@@ -292,7 +351,7 @@ public:
     // A texture made elsewhere enters the pool with `dropped` mips left out. The drop may have risen, and this renderer's
     // other textures may have reached it, while the texture was being made: the in-frame rebuild then goes on for it.
     void arrived(const TextureBudget& budget, const TextureBudget::MipEdges& edges, const std::uint32_t dropped) {
-        if (TextureBudget::usable_drop(edges, budget.drop()) > dropped) pending_ = true;
+        if (TextureBudget::usable_drop(edges, budget.resident_drop()) > dropped) pending_ = true;
     }
 
     // At upload time (loading): over budget, the drop rises a level at a time until the pool fits
@@ -301,7 +360,7 @@ public:
     template <class Apply>
     void at_upload(TextureBudget& budget, const std::uint64_t frame, Apply&& apply) {
         budget.shed_optional();
-        if (budget.held(frame) || !budget.over()) return;
+        if (budget.keeps_loaded() || budget.held(frame) || !budget.over()) return;
         while (budget.over() && budget.raise()) apply(unbounded);
         if (behind(budget.drop())) advance(budget, apply, unbounded);
     }
@@ -313,14 +372,14 @@ public:
     // between measurements need no extra budget query for demand residency.
     bool at_frame(TextureBudget& budget, const std::uint64_t frame, InUse&& in_use, Apply&& apply) {
         if (budget.held(frame)) return false;
-        if (behind(budget.drop())) {
+        if (behind(budget.resident_drop())) { // with keep_loaded: only a changed detail setting
             advance(budget, apply, TextureBudget::rebuilds_per_frame);
-            return budget.over();
+            return !budget.keeps_loaded() && budget.over();
         }
         if (!budget.due(frame)) return false;
         budget.measure(in_use(), frame);
         budget.shed_optional();
-        const bool pressure = budget.over();
+        const bool pressure = !budget.keeps_loaded() && budget.over();
         if (pressure && budget.raise()) advance(budget, apply, TextureBudget::rebuilds_per_frame);
         return pressure && budget.over();
     }
@@ -328,7 +387,7 @@ public:
 private:
     template <class Apply>
     void advance(TextureBudget& budget, Apply& apply, const std::size_t limit) {
-        const std::uint32_t target = budget.drop();
+        const std::uint32_t target = budget.resident_drop();
         pending_ = !apply(limit);
         if (!pending_) applied_ = target;
     }
@@ -345,7 +404,7 @@ template <class Make>
 }
 
 [[nodiscard]] inline TextureBudget& texture_budget() {
-    static TextureBudget budget;
+    static TextureBudget budget{true};
     return budget;
 }
 

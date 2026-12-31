@@ -2,8 +2,8 @@
 
 ## Applicability
 
-FoC space tactical combat (target selection and weapon fire), read from the FoC debug build (TargetingBehavior,
-TargetingInterface and HardPoint services; private evidence TE-01 to TE-12, WA-01 to WA-13
+FoC space tactical combat (target selection and weapon fire), read from the FoC debug build (its targeting and
+hardpoint services; private evidence TE-01 to TE-12, WA-01 to WA-13
 for weapon arcs and facing, AT-01 to AT-13 for the turn toward an ordered target, weapon arcs, collision, energy and missiles, and
 CF-01 to CF-03 for the lead, cone and scatter of a shot, capital-ship fire against fighters; the missile and torpedo arcs
 of Acclamator firing-arc verification) and checked against recordings S-01 to S-03 (original-game behaviour recordings part B), S-22 to S-27 (weapon arcs, collision, energy and missiles) and
@@ -201,11 +201,19 @@ fighter whose wings fold, where the clip moves its muzzle bones a few units.
 | WDP-04 | The weapon bones in force at a frame are those of the last table segment that starts at or before the shown clip frame. | project rule |
 | WDP-05 | A weapon attempt reads the posed bones for its muzzle and fire origin, the cone's origin, the lead and scatter distance, the rocket's launch point, and, for a hardpoint weapon, the midpoint its range is measured from (W-05). The unit's own weapon keeps its range from the unit's position (WWP-53): with its muzzles parked the shots do leave the parked point and fly on as far as their own range, so they never reach a target (the debug build has no range test of its own in the weapon step). The opportunity scan that admits a target (the weapon's aim and range test from its fire-bone midpoint) reads the same posed bones at the same frame as the attempt, so a weapon whose bone is parked out of reach acquires nothing until the clip brings the bone in. | debug build: the weapon step has no range test; WWP-53 |
 | WDP-06 | A fighter whose wings fold carries its muzzle bones on the wing bones, so its shots leave the points the `DEPLOY` clip has moved them to (a few units) while `SPOILER_LOCK` is on. | WDP-01; the shipped clips |
-| WDP-07 | A land body that stands deployed (`DEPLOY`, LC-31) fires from its bones as the last shown frame of its `DEPLOY` clip leaves them: the muzzle points, the axes a rocket leaves along (RFL-15) and the turret and barrel it turns about, with the turret's yaw and pitch on top. Mobile and changing bodies keep the bind bones. The clip is the one that times the deployment (LR13-19). | rig trace of a deployed MPTL (2026-12-23): muzzle points and launch angle fit the deployed clip pose and miss the bind pose by 5 degrees; `land_torpedo_stock_path`, `unit_tables_contracts` |
-| WDP-08 | A land gun that cannot move (no locomotor behaviour) fires from its bones as its `IDLE` clip holds them, turret and barrel included. In the stock game only the Hutt and Empire grenade mortars stand differently from their bind pose: their launchers are raised. A clip that moves the weapon bones, and bodies that can move, keep the bind bones; the original reads the running animation there too, which is not built. | captures of an Empire grenade mortar (2026-12-23): its grenade leaves 17 above the ground, as the idle pose puts it, where the bind pose gives 6; `land_grenade_stock_arc`, `unit_tables_contracts` |
+| WDP-07 | A land body that stands deployed (`DEPLOY`, LC-31) fires from its bones as the last shown frame of its `DEPLOY` clip leaves them: the muzzle points, the axes a rocket leaves along (RFL-15) and the turret and barrel it turns about, with the turret's yaw and pitch on top. Mobile bodies use the current pose (WDP-09). The clip is the one that times the deployment (LR13-19). | rig trace of a deployed MPTL (2026-12-23): muzzle points and launch angle fit the deployed clip pose and miss the bind pose by 5 degrees; `land_torpedo_stock_path`, `unit_tables_contracts` |
+| WDP-08 | A land gun that cannot move (no locomotor behaviour) fires from its bones as its `IDLE` clip holds them, turret and barrel included. In the stock game only the Hutt and Empire grenade mortars stand differently from their bind pose: their launchers are raised. Moving weapon bones follow WDP-09. | captures of an Empire grenade mortar (2026-12-23): its grenade leaves 17 above the ground, as the idle pose puts it, where the bind pose gives 6; `land_grenade_stock_arc`, `unit_tables_contracts` |
+| WDP-09 | A land shot uses the selected marker on the firing model in its current pose, before restarting the shot animation. Compose the animated ancestors, procedural turret and barrel angles, attachment frame and body transform, including flight bank. Object weapons cycle the numbered muzzle family in order (WWP-47). With several projectile types and several muzzles, the projectile slot selects the barrel while the cycle still advances. Without a muzzle use the shooter's adjusted target point. Hardpoints apply WWP-22 to the posed endpoints. | debug build launch and pose reads (2026-12-29), RaW ARC Gunship, `land_combat_contracts`, `test_model_projectile_uses_the_moving_muzzle` |
 
-Not wired and why: a hardpoint's attached turret model bones and turret poses under a clip (no authored case). The
-viewer draws the clips at the same `Deployment_Anim_Rate` (UA-06), between whole frames.
+WDP-09 keeps fixed-point clip samples and clocks in simulation. The viewer can interpolate a launch against the
+visible skeleton using the same marker and hardpoint draws. Exact agreement of idle start phases and interrupted
+blends with the original remains unverified. Both land and opportunity scans use the posed hardpoint
+midpoint before any barrel draw. A grenade without markers uses the same adjusted height to test
+and launch its arc. A garrisoned weapon still uses the host origin. Ordinary stride changes follow
+WLAN-03 and standing body weapons follow UA-04. Clocks retire with the final roster after sales.
+
+The space deployment table still omits attached turret model bones and turret poses under a clip because no
+authored case was found. The viewer draws the clips at the same `Deployment_Anim_Rate` (UA-06), between whole frames.
 
 The session cases are in `tests/replay/combat_targeting_tests.cpp`, `combat_aim_tests.cpp` and
 `combat_orders_tests.cpp`, with the runner in `combat_tests.cpp` (`tactical_combat_contracts`). The

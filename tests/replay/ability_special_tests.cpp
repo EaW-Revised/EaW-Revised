@@ -4370,7 +4370,7 @@ void test_space_spawned_object_abilities() {
     }
 }
 
-// #10843: two casts on one ally add their frames (Add_Invulnerability_Frames), so the second is not lost.
+// #10843: two casts on one ally add their frames (as in the original), so the second is not lost.
 void test_overlapping_invulnerability() {
     using K = tactical::AbilityKind;
     std::vector<std::string> reference;

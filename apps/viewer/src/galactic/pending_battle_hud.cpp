@@ -23,7 +23,7 @@ using namespace godot;
 namespace eawr::presentation::godot_backend {
 BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
     const data::ui::CommandBarCatalog& catalog, FontProvider& fonts, presentation::ui::HudFaction faction,
-    Vector2 size, bool single, bool passive, bool join, const std::function<Ref<Texture2D>(std::string_view)>& texture,
+    Vector2 size, bool single, bool passive, bool join, bool land, const std::function<Ref<Texture2D>(std::string_view)>& texture,
     const std::function<Ref<Texture2D>(std::string_view)>& shell_texture,
     const std::function<std::string(std::string_view)>& text,
     const std::function<void(const std::string&)>& sound) {
@@ -66,6 +66,13 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
     setup.view.shell_placement.manual_translation = {0.0, space.height / 2.0};
     const auto placement = presentation::ui::place_command_bar(space, 0, setup.view.shell_placement);
     const auto variants = anchors.for_variant(presentation::ui::alt_variant(faction));
+    // #14112: the one choice button of a land prompt: the single button, else the ordinary shell's Auto-Resolve.
+    const auto choice_button = [](const std::string_view name) {
+        return name == "choice_button_left" || name == "choice_button_right" || name == "attack_button_single";
+    };
+    const data::ui::ShellAnchor* land_button = nullptr;
+    if (land) for (const auto* anchor : variants)
+        if ((single && anchor->name == "attack_button_single") || (!land_button && anchor->name == "choice_button_right")) land_button = anchor;
     // The extra buttons under the shell's two, copies of an authored button moved there: the pending prompt's Retreat, or a
     // join prompt's "Stay out" and "Watch battle" (#10375).
     std::vector<std::pair<std::string, data::ui::ShellAnchor>> extras;
@@ -80,6 +87,7 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
             if (anchor->name == "choice_button_left" || (single && anchor->name == "attack_button_single")) left = anchor;
             if (anchor->name == "choice_button_right") right = anchor;
         }
+        if (land) { left = land_button; right = nullptr; }
         const auto usable = [&](const data::ui::ShellAnchor* anchor) {
             if (!anchor || anchor->rect.width <= 0 || anchor->rect.height <= 0) return false;
             const auto* entry = catalog.find(anchor->name);
@@ -186,6 +194,7 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
         if (passive) break; // #8353: a view-only prompt draws no button art
         if (anchor->name != "choice_button_left" && anchor->name != "choice_button_right"
             && anchor->name != "attack_button_single") continue;
+        if (land && anchor != land_button) continue;
         const auto blend = presentation::ui::shell_blend(anchor->shader);
         if (!anchor->visible || !blend || anchor->base_texture.empty() || anchor->triangles.empty()) continue;
         shell_look.meshes.push_back({anchor->name, *blend, anchor->base_texture, anchor->z_min, anchor->triangles, {}, presentation::ui::shell_uv_scroll(*anchor)});
@@ -226,9 +235,11 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
         const bool resolve = anchor->name == "choice_button_right";
         const bool title = anchor->name == "text_attack_choice" || anchor->name == "text_attack_single";
         if (!begin && !resolve && !title) continue;
+        if (land && !extra && choice_button(anchor->name) && anchor != land_button) continue;
         if (passive && !title) continue; // #8353: no choice buttons and no captions for them
-        const std::string id = extra ? added->first : begin ? "fight" : resolve ? "auto" : "pending_title";
-        const char* extra_key = !extra ? "" : id == "stay_out" ? "TEXT_EAWR_STAY_OUT" : "TEXT_EAWR_PENDING_RETREAT";
+        const std::string id = extra ? added->first : begin && !land ? "fight" : begin || resolve ? "auto" : "pending_title";
+        const std::string_view key = extra ? id == "stay_out" ? "TEXT_EAWR_STAY_OUT" : viewer::galactic::pending_retreat_caption_key(land)
+            : id == "fight" ? "TEXT_BUTTON_BEGIN" : "TEXT_BUTTON_RESOLVE_BATTLE";
         if (begin || resolve) {
             auto* button = memnew(EawrHudButton);
             const bool kit_face = extra && !(id == "stay_out" && stay_out_art);
@@ -236,7 +247,7 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
                 // Match the tactical Gift control: the input owner carries a
                 // stateful push-button face from the active mod's kit.
                 button->set_kit_face(memnew(EawrUiButton));
-                button->set_kit_text(String::utf8(text(extra_key).c_str()));
+                button->set_kit_text(String::utf8(text(key).c_str()));
             }
             // The accepted-choice callback owns click feedback; hover still
             // uses this component's authored event.
@@ -264,7 +275,7 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
                     }
                 }
             }
-            button->set_meta("battle_caption", String::utf8(text(extra ? extra_key : begin ? "TEXT_BUTTON_BEGIN" : "TEXT_BUTTON_RESOLVE_BATTLE").c_str()));
+            button->set_meta("battle_caption", String::utf8(text(key).c_str()));
             add(id, *anchor, button, "button");
             if (extra) button->set_name(id.c_str());
             if (kit_face) continue; // the kit face owns the Push_Button caption
@@ -290,7 +301,7 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
             look->origin.y + look->text_offset.y, placement);
         label->set_meta("battle_text_anchor", Vector2(static_cast<float>(point.x), static_cast<float>(point.y)));
         if (!title) {
-            const String caption = String::utf8(text(extra ? extra_key : begin ? "TEXT_BUTTON_BEGIN" : "TEXT_BUTTON_RESOLVE_BATTLE").c_str());
+            const String caption = String::utf8(text(key).c_str());
             label->set_text(caption); label->set_meta("battle_caption", caption);
             const float width = label->get_minimum_size().x;
             const float shift = alignment == HORIZONTAL_ALIGNMENT_LEFT ? 0.0F

@@ -102,7 +102,13 @@ class TranslatedClockAndLightScale(unittest.TestCase):
         self.assertEqual(calls.count("current(inputs, translation_->camera, view_transform_, "
                                      "prepared.merged ? Transform3D() : place * prepared.mesh, "
                                      "translation_->sun_toward, surface.program->bone_inputs);"), 1)
-        self.assertEqual(calls.count("const Transform3D place = world_transform(instance);"), 1)
+        # SAC-38: a changed transform supplies the determinant check. A cached decision
+        # still needs the same world placement when a motion-dependent input is evaluated.
+        place = "place = world_transform(instance); place_computed = true;"
+        self.assertEqual(calls.count(place), 2)
+        self.assertIn("const bool transform_changed = moved || bone_changed || !saved.transform_checked;", calls)
+        self.assertIn("} else { " + place + " const auto determinant = place.basis.determinant();", calls)
+        self.assertIn("if (!place_computed) { " + place + " } Current inputs; current(inputs, translation_->camera,", calls)
         renderer = text("src/presentation/godot/renderer.cpp")
         block = renderer[renderer.index("void GodotRenderer::Impl::set_lighting"):]
         block = block[:block.index("void GodotRenderer::Impl::set_shadows_enabled")]

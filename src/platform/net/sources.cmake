@@ -20,4 +20,8 @@ set(EAWR_PLATFORM_NET_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/online_match.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/skirmish_prepare.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/galactic_lobby_backend.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/galactic_newcomer.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/galactic_seat_door.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/lan_seat_door.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/newcomer_match.cpp"
 )

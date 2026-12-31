@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -40,6 +41,21 @@ enum class Flush : std::uint8_t { nothing, hide, upload };
     return before == now && same_rows ? Flush::nothing : Flush::upload;
 }
 
+// Godot requires a full buffer even when it draws only the first few rows. Keep room for the
+// largest visible set so far, independent of how many members are parked outside the view.
+// Growing directly to the next power of two also coalesces a whole submit's joins.
+struct BufferPlan final {
+    Flush flush;
+    std::uint32_t capacity;
+    bool count_changed;
+};
+
+[[nodiscard]] constexpr BufferPlan plan_buffer(const std::uint32_t capacity, const std::uint32_t before,
+                                              const std::uint32_t now, const bool same_rows) noexcept {
+    const auto rows = now > capacity ? std::bit_ceil(std::max<std::uint32_t>(2U, now)) : capacity;
+    return {flush_of(before, now, same_rows), rows, before != now};
+}
+
 // Everything that makes two pieces draw identically except their world transform.
 // The light and colour values are compared by bit pattern; the rest-pose test of the skin palette is approximate
 // (is_equal_approx), so a palette within float epsilon of the identity counts as rest.
@@ -47,6 +63,7 @@ struct Key final {
     std::uint64_t asset{};
     bool casts{true}, has_colour{}, has_light{};
     std::array<std::uint32_t, 3> colour{}, light{};
+    bool mirrored{};  // drawn in the water's mirror picture too: a layer of the whole group
     friend bool operator==(const Key&, const Key&) = default;
     friend auto operator<=>(const Key&, const Key&) = default;
 };

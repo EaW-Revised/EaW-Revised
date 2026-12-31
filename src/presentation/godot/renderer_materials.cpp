@@ -7,10 +7,13 @@
 #include "legacy/battle_filters.hpp"
 #include "renderer_prewarm_arrays.hpp"
 #include "eawr/presentation/shader_activation.hpp"
+#include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 
 namespace eawr::presentation::godot_backend {
 namespace {
@@ -427,10 +430,12 @@ bool holds_floating_depth(RenderingServer& rendering) {
             refusal = {diagnostic_codes::shader_compile_failed, "shader", std::move(*problem)};
             return MaterialUpload::refused;
         }
+        // SH-42 #13184: record the engine-supplied decision now, while the tokens are in hand, so the cached shader
+        // need not keep them for the later binding check.
+        annotate_engine_supplied(new_uniforms, new_tokens);
     }
     // The exact immutable source already passed compiler/portable admission
     // on a hit. Its required probe must still match this upload's route.
-    const auto& tokens = target.shared_shader ? target.shared_shader->tokens : new_tokens;
     const auto& uniforms = target.shared_shader ? target.shared_shader->uniforms : new_uniforms;
     const std::string required = utf8(String(declared));
     if (!std::any_of(uniforms.begin(), uniforms.end(), [&](const ReflectedUniform& uniform) {
@@ -441,7 +446,7 @@ bool holds_floating_depth(RenderingServer& rendering) {
     // Bindings belong to this material, so admission runs on every upload,
     // including hits; no material RID exists yet. Invalid sources/refusals
     // never enter the cache.
-    if (auto problem = binding_problem(source, uniforms, tokens)) {
+    if (auto problem = binding_problem(source, uniforms)) {
         refusal = {diagnostic_codes::invalid_material, "material", std::move(*problem)};
         return MaterialUpload::refused;
     }
@@ -449,7 +454,6 @@ bool holds_floating_depth(RenderingServer& rendering) {
         auto accepted = std::make_shared<CachedShader>();
         accepted->shader = target.shader;
         accepted->uniforms = std::move(new_uniforms);
-        accepted->tokens = std::move(new_tokens);
         if (auto admitted = shader_cache_->impl_->admit(uploaded, accepted)) {
             target.shared_shader = std::move(admitted);
             if (source.shared_program)
@@ -539,6 +543,7 @@ void GodotRenderer::Impl::configure_material(
     apply_light_lobe_params(rendering, material, source);
     apply_wind_params(rendering, material, source);
     apply_sky_cube_params(rendering, material, source);
+    apply_mirror_params(rendering, material, source);
 }
 
 void GodotRenderer::Impl::apply_light_lobe_params(
@@ -718,5 +723,169 @@ GodotRenderer::SkyCubeCapture GodotRenderer::Impl::capture_sky_cube(
     return whole ? SkyCubeCapture::captured : SkyCubeCapture::captured_partial;
 }
 
+// ---- The mirror picture of flat water (LWD-14 to LWD-18, docs/behaviour/land-water-draw.md) ----
+//
+// The camera stands at the eye mirrored at the water and looks straight up. Its near plane is the water, so nothing below the
+// water is drawn and no program has to cut anything off, and the picture is a map of the water surface: the ray from the
+// mirrored eye through a place of the surface is the ray that a flat mirror there sends on.
+
+bool GodotRenderer::Impl::set_mirror(GodotRenderer::MirrorPicture mirror) {
+    RenderingServer* rendering = RenderingServer::get_singleton();
+    if (!rendering || !attach_scene_ || !scenario_.is_valid() || !camera_.is_valid()) return false;
+    free_mirror(*rendering);
+    mirror.edge = std::clamp<std::uint32_t>(mirror.edge, 256U, 1024U); // LWD-14
+    mirror_ = std::move(mirror);
+    constexpr float none = 1.0e9F;
+    mirror_area_ = {none, none, -none, -none};
+    for (const water_view::Rectangle& piece : mirror_->pieces) {
+        mirror_area_ = {std::min(mirror_area_[0], piece[0]), std::min(mirror_area_[1], piece[1]),
+            std::max(mirror_area_[2], piece[2]), std::max(mirror_area_[3], piece[3])};
+    }
+    mirror_camera_ = rendering->camera_create();
+    rendering->camera_set_cull_mask(mirror_camera_, GodotRenderer::mirror_layer);
+    // An environment of its own instead of the scene's.
+    mirror_environment_ = rendering->environment_create();
+    rendering->environment_set_background(mirror_environment_, RenderingServer::ENV_BG_COLOR);
+    rendering->environment_set_bg_color(mirror_environment_, Color(1.0F, 1.0F, 1.0F)); // LWD-18; not used with empty places
+    // The background is no light: without this the engine takes its colour as the ambient light and as what surfaces reflect.
+    rendering->environment_set_ambient_light(mirror_environment_, Color(0.0F, 0.0F, 0.0F),
+        RenderingServer::ENV_AMBIENT_SOURCE_DISABLED, 0.0, 0.0, RenderingServer::ENV_REFLECTION_SOURCE_DISABLED);
+    rendering->environment_set_tonemap(mirror_environment_, RenderingServer::ENV_TONE_MAPPER_LINEAR, 1.0, 1.0);
+    rendering->camera_set_environment(mirror_camera_, mirror_environment_);
+    if (stored_compositor_.effect.is_valid()) {
+        // No bloom in it (LWD-16). The scene's compositor carries the bloom and every camera of the scene takes it; over the white
+        // background it would wash out all that is dark. So the mirror's has the decode alone.
+        mirror_compositor_ = rendering->compositor_create();
+        TypedArray<RID> effects;
+        effects.push_back(stored_compositor_.effect);
+        rendering->compositor_set_compositor_effects(mirror_compositor_, effects);
+        rendering->camera_set_compositor(mirror_camera_, mirror_compositor_);
+    }
+    mirror_viewport_ = rendering->viewport_create();
+    const auto edge = static_cast<std::int32_t>(mirror_->edge);
+    rendering->viewport_set_size(mirror_viewport_, edge, edge);
+    rendering->viewport_set_scenario(mirror_viewport_, scenario_);
+    rendering->viewport_set_transparent_background(mirror_viewport_, mirror_->empty_places);
+    rendering->viewport_set_msaa_3d(mirror_viewport_, RenderingServer::VIEWPORT_MSAA_DISABLED);
+    rendering->viewport_set_screen_space_aa(mirror_viewport_, RenderingServer::VIEWPORT_SCREEN_SPACE_AA_DISABLED);
+    rendering->viewport_attach_camera(mirror_viewport_, mirror_camera_);
+    // Drawn before the picture that reads it.
+    rendering->viewport_set_parent_viewport(mirror_viewport_, viewport_);
+    rendering->viewport_set_update_mode(mirror_viewport_, RenderingServer::VIEWPORT_UPDATE_DISABLED);
+    rendering->viewport_set_active(mirror_viewport_, true);
+    // Light without shadows (LWD-16) for the mirror camera alone. The scene camera does not see that layer and the mirror camera
+    // not the sun's, so the shadow map is drawn once, for the scene.
+    mirror_light_ = rendering->directional_light_create();
+    rendering->light_set_color(mirror_light_, Color(1.0F, 1.0F, 1.0F));
+    rendering->light_set_param(mirror_light_, RenderingServer::LIGHT_PARAM_ENERGY, 1.0);
+    rendering->light_set_shadow(mirror_light_, false);
+    mirror_light_instance_ = rendering->instance_create2(mirror_light_, scenario_);
+    rendering->instance_set_layer_mask(mirror_light_instance_, GodotRenderer::mirror_layer);
+    rendering->camera_set_cull_mask(camera_, 0xFFFFFU & ~GodotRenderer::mirror_layer);
+    // The next camera and light aim the mirror's, also when they did not change.
+    view_cull_.reset();
+    if (lighting_) set_lighting(GodotRenderer::LightingState(*lighting_));
+    // The engine gives out a name also when the card refuses the picture; only the texture behind the name tells.
+    if (rendering->get_rendering_device() == nullptr
+        || rendering->texture_get_rd_texture(rendering->viewport_get_texture(mirror_viewport_)).is_valid()) return true;
+    free_mirror(*rendering);
+    return false;
+}
+
+void GodotRenderer::Impl::free_mirror(RenderingServer& rendering) {
+    if (!mirror_) return;
+    for (RID* rid : {&mirror_viewport_, &mirror_light_instance_, &mirror_light_, &mirror_camera_, &mirror_environment_, &mirror_compositor_}) {
+        if (rid->is_valid()) rendering.free_rid(*rid);
+        *rid = RID();
+    }
+    if (camera_.is_valid()) rendering.camera_set_cull_mask(camera_, 0xFFFFFU);
+    mirror_.reset();
+    mirrored_entities_.clear();
+    mirror_drawn_ = false;
+}
+
+void GodotRenderer::Impl::orient_mirror_sun(const Transform3D& sun) {
+    if (!mirror_) return;
+    if (auto* rendering = RenderingServer::get_singleton()) rendering->instance_set_transform(mirror_light_instance_, sun);
+}
+
+void GodotRenderer::Impl::set_mirrored(const sim::EntityId entity_id, const bool mirrored) {
+    if (!mirror_) return;
+    const bool changed = mirrored ? mirrored_entities_.insert(entity_id).second : mirrored_entities_.erase(entity_id) != 0;
+    const auto instance = changed ? instances_.find(entity_id) : instances_.end();
+    if (instance == instances_.end()) return;
+    if (auto* rendering = RenderingServer::get_singleton()) join_mirror(*rendering, entity_id, instance->second);
+    batch_mark(entity_id);
+}
+
+void GodotRenderer::Impl::join_mirror(RenderingServer& rendering, const sim::EntityId entity_id, Instance& instance) const {
+    const bool mirrored = mirrored_entities_.contains(entity_id);
+    if (mirrored == instance.mirrored || !instance.rid.is_valid()) return;
+    instance.mirrored = mirrored;
+    rendering.instance_set_layer_mask(instance.rid, mirrored ? 1U | GodotRenderer::mirror_layer : 1U);
+}
+
+// Seen in the mirror is what the scene camera would see at the place mirrored at the water.
+bool GodotRenderer::Impl::in_mirror(const std::array<float, 4>& sphere) const {
+    return mirror_drawn_ && sphere[1] + sphere[3] > mirror_->height
+        && view_cull_->visible({sphere[0], 2.0F * mirror_->height - sphere[1], sphere[2]}, sphere[3], {});
+}
+
+void GodotRenderer::Impl::aim_mirror(const FixedCamera& camera, const float aspect) {
+    RenderingServer* rendering = RenderingServer::get_singleton();
+    if (!rendering || !mirror_) return;
+    const Vector3 eye(camera.eye[0], camera.eye[1], camera.eye[2]);
+    const float above = static_cast<float>(eye.y) - mirror_->height;
+    // Axes of the picture: right and ahead of the scene camera, level. `across` and `ahead` span the water that it sees.
+    const Basis view = view_transform_.basis;
+    Vector3 right = view.get_column(0);
+    right.y = 0.0F;
+    right = right.length_squared() > 0.0001F ? right.normalized() : Vector3(1.0F, 0.0F, 0.0F);
+    const Vector3 forward(right.z, 0.0F, -right.x);
+    constexpr float none = 1.0e9F;
+    std::array<float, 2> across{none, -none}, ahead{none, -none};
+    water_view::Area seen;
+    if (above > 1.0F) {
+        const float tan_y = std::tan(camera.vertical_fov_degrees * 0.5F * 0.017453292519943295F);
+        const auto axis = [&view](const int column, const float sign) {
+            const Vector3 value = view.get_column(column) * sign;
+            return std::array<float, 3>{static_cast<float>(value.x), static_cast<float>(value.y), static_cast<float>(value.z)};
+        };
+        seen = water_view::seen_area({.eye = {camera.eye[0], camera.eye[1], camera.eye[2]}, .right = axis(0, 1.0F), .up = axis(1, 1.0F),
+            .ahead = axis(2, -1.0F), .tan_x = tan_y * aspect, .tan_y = tan_y, .near_plane = camera.near_plane,
+            .far_plane = camera.far_plane}, mirror_->height, mirror_area_);
+        for (const water_view::Place& corner : seen.around()) {
+            const Vector3 reach(corner[0] - eye.x, 0.0F, corner[1] - eye.z);
+            const auto a = static_cast<float>(reach.dot(right)), b = static_cast<float>(reach.dot(forward));
+            across = {std::min(across[0], a), std::max(across[1], a)};
+            ahead = {std::min(ahead[0], b), std::max(ahead[1], b)};
+        }
+    }
+    mirror_drawn_ = water_view::any_seen(seen, mirror_->pieces) && across[1] > across[0] && ahead[1] > ahead[0];
+    rendering->viewport_set_update_mode(mirror_viewport_,
+        mirror_drawn_ ? RenderingServer::VIEWPORT_UPDATE_ALWAYS : RenderingServer::VIEWPORT_UPDATE_DISABLED);
+    if (!mirror_drawn_) return;
+    // Square, as the picture is; a little more than seen, for the waves.
+    const float side = 1.04F * std::max(across[1] - across[0], ahead[1] - ahead[0]);
+    const Vector2 centre((across[0] + across[1]) * 0.5F, (ahead[0] + ahead[1]) * 0.5F);
+    Transform3D place;
+    // Looks along +Y; right stays right and the top edge of the picture is the near side.
+    place.basis = Basis(right, -forward, Vector3(0.0F, -1.0F, 0.0F));
+    place.origin = Vector3(eye.x, 2.0F * mirror_->height - eye.y, eye.z);
+    rendering->camera_set_transform(mirror_camera_, place);
+    rendering->camera_set_frustum(mirror_camera_, side, Vector2(centre.x, -centre.y), above, above + camera.far_plane);
+    const auto row = [&](const Vector3& axis, const float middle) {
+        const Vector3 scaled = axis / side;
+        return Vector3(scaled.x, scaled.z, 0.5F - (static_cast<float>(axis.x * eye.x + axis.z * eye.z) + middle) / side);
+    };
+    rendering->global_shader_parameter_set(StringName("eawr_mirror_u"), row(right, static_cast<float>(centre.x)));
+    rendering->global_shader_parameter_set(StringName("eawr_mirror_v"), row(forward, static_cast<float>(centre.y)));
+}
+
+void GodotRenderer::Impl::apply_mirror_params(
+    RenderingServer& rendering, const RID& material, const MaterialDescription& source) const {
+    if (!mirror_ || source.program_text().find("uniform sampler2D eawr_mirror ") == std::string::npos) return;
+    rendering.material_set_param(material, StringName("eawr_mirror"), rendering.viewport_get_texture(mirror_viewport_));
+}
 
 } // namespace eawr::presentation::godot_backend

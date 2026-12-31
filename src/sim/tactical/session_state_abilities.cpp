@@ -101,6 +101,15 @@ void TacticalSession::Impl::append_canonical_story_state(std::vector<std::uint8_
         for (const auto player : story_world.retreat_blocked) sim::detail::append_u32(bytes, player);
         sim::detail::append_u64(bytes, story_world.teams.size());
         for (const auto& row : story_world.teams) { sim::detail::append_u32(bytes, row.player); sim::detail::append_u32(bytes, row.team); }
+        if (!combat.script_stances.empty()) {
+            sim::detail::append_u32(bytes, 134217728U); // TL-24 child-state layout bit
+            sim::detail::append_u64(bytes, combat.script_stances.size());
+            for (const auto& [pair, ally] : combat.script_stances) {
+                sim::detail::append_u32(bytes, pair.first);
+                sim::detail::append_u32(bytes, pair.second);
+                bytes.push_back(ally ? 1U : 0U);
+            }
+        }
         // OA-05: only a battle that holds its opening arrival adds the release flag.
         if (setup.opening_arrival && setup.opening_arrival->held) sim::detail::append_u32(bytes, story_world.opening_released ? 1U : 0U);
         // Only a battle whose plot holds a reinforcement block or switched the fog off adds them.
@@ -108,6 +117,18 @@ void TacticalSession::Impl::append_canonical_story_state(std::vector<std::uint8_
             sim::detail::append_u32(bytes, story_world.fog_off ? 1U : 0U);
             sim::detail::append_u64(bytes, story_world.reinforcement_blocked.size());
             for (const auto player : story_world.reinforcement_blocked) sim::detail::append_u32(bytes, player);
+        }
+        // Only a switched battle extends the canonical story bytes. Saves derive these rows from the child log.
+        if (!active_switches.empty()) {
+            sim::detail::append_u32(bytes, static_cast<std::uint32_t>(StoryCommand::switch_control));
+            sim::detail::append_u64(bytes, active_switches.size());
+            for (const auto& [player, command] : active_switches) {
+                sim::detail::append_u32(bytes, player);
+                sim::detail::append_u32(bytes, command.flag ? 1U : 0U);
+                const auto& d = command.difficulty;
+                for (const auto value : {d.hull, d.shields, d.damage, d.credits, d.build_time})
+                    sim::detail::append_i64(bytes, value.raw());
+            }
         }
 }
 

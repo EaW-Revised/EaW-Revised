@@ -370,7 +370,7 @@ static void unique_shield_leech_consumer() {
         <Abilities SubObjectList="Yes"><Leech_Shields_Ability Name="Named_Leech">
           <Activation_Style>User_Input</Activation_Style><Activation_Min_Range>1</Activation_Min_Range>
           <Activation_Max_Range>500</Activation_Max_Range><Applicable_Unit_Types>Leech_Target</Applicable_Unit_Types>
-          <Applicable_Unit_Categories>Frigate</Applicable_Unit_Categories><Duration_In_Secs>2</Duration_In_Secs>
+          <Applicable_Unit_Categories>Frigate</Applicable_Unit_Categories><Duration_In_Secs>2.1</Duration_In_Secs>
           <Shield_Damage_Per_Second>90</Shield_Damage_Per_Second><Damage_Multiplier>0.5</Damage_Multiplier>
           <Beam_Bone_Name>Root</Beam_Bone_Name><Beam_Color>10,20,30,40</Beam_Color><Beam_Frames>7</Beam_Frames>
           <Beam_Width>2</Beam_Width><Beam_Texture_Name>leech.tga</Beam_Texture_Name>
@@ -406,7 +406,7 @@ static void unique_shield_leech_consumer() {
     if (!holder || handler == holder->special.end()) return;
     expect(handler->beam_min_range == q(1) && handler->beam_max_range == q(500)
         && handler->damage_per_frame == q(3) && handler->leech_damage_bonus == Fixed::from_ratio(1, 2).value()
-        && handler->leech_duration_frames == 60 && handler->filter.applicable_categories != 0
+        && handler->leech_duration_frames == 62 && handler->filter.applicable_categories != 0
         && handler->leech_colour == std::array<std::uint8_t, 4>{10, 20, 30, 40}
         && handler->beam_owner_bone == "Root" && handler->leech_beam_frames == 7 && handler->leech_beam_width == q(2)
         && handler->leech_texture == "leech.tga" && handler->leech_lightning == "Leech_Lightning"
@@ -526,6 +526,13 @@ void content_identity() {
             changed_pad.domain = pads.domain;
             expect(eawr::units::content_identity(pads) == eawr::units::content_identity(changed_pad),
                 "a space build pad without capture does not enable PADS-v1");
+            pads.campaign_scene = true;
+            pads.units.front().capture_radius.reset();
+            pads.units.front().capture_seconds.reset();
+            const auto prior = eawr::units::content_identity(pads);
+            pads.units.front().capture_radius = Fixed::from_raw(200 * Fixed::scale);
+            pads.units.front().capture_seconds = Fixed::from_raw(2 * Fixed::scale);
+            expect(eawr::units::content_identity(pads) == prior, "LC-92: campaign pad proximity preserves the old PADS-v1 slots");
         }
     }
     // LC-68: the bombardment card's two fields belong to a land table's identity and never to a space table's.

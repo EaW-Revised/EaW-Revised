@@ -28,7 +28,7 @@ class GalacticGroundRuntime(unittest.TestCase):
         return fleets.GalacticFleetRuntime.capture(self, fixture, focused)
 
     def test_focused_planet_draws_the_base_layout_caption(self):
-        # Debug build Update_Organization_Display: the Text_Land_Fleet component's first text is TEXT_BASE_LAYOUT, the
+        # Debug build: the Text_Land_Fleet component's first text is TEXT_BASE_LAYOUT, the
         # second is empty while the ground force size is visible; retail draws no landed-force digit there.
         data, capture = self.capture("ground-contents")
         self.assertTrue(data["fleet_hud"]["cards"])
@@ -539,6 +539,17 @@ func _process(delta):
         viewport.get_texture().get_image().save_png(evidence_path.replace(".png", "-held.png"))
     if frame == 20 and world_target in ["box", "reorder-empty"]:
         viewport.get_texture().get_image().save_png(evidence_path.replace(".png", "-held.png"))
+    if frame == 20 and world_target == "reorder-empty":
+        # GHUD-S97 (#14084): the held pad art is the portrait alone. The pad's mouse-over frame is additive black art,
+        # and as a plain layer over the portrait it showed as a black square.
+        var ghost = current_scene.find_child("fleet_drag_art", true, false)
+        assert(ghost != null, "a held company draws at the pointer")
+        var portraits = 0
+        for node in ghost.find_children("*", "TextureRect", true, false):
+            if node.texture == null: continue
+            portraits += 1
+            assert(not node.is_visible_in_tree(), "state art travelled with the held company")
+        assert(portraits > 0, "the held company keeps its portrait")
     if frame == 20 and click_land: mouse(target, true)
     if frame == 20 and confirm_sale:
         var sale = current_scene.find_child("g_ground_sell", true, false)
@@ -570,6 +581,8 @@ func _process(delta):
             cwd=support.ROOT, capture_output=True, text=True, timeout=300, check=False)
         (directory / "viewer.log").write_text(result.stdout + result.stderr, encoding="utf-8")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # A failed driver assert only prints; the run still exits 0.
+        self.assertNotIn("Assertion failed", result.stdout + result.stderr)
         data = json.loads(report.read_text(encoding="utf-8"))
         self.assertEqual(data["map_input"]["selected"], initial["map_input"]["selected"], "ground input leaked into world selection")
         self.assertEqual(data["map_input"]["selection_invalidations"], initial["map_input"]["selection_invalidations"])

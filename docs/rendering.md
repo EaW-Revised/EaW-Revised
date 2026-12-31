@@ -187,6 +187,8 @@ targets (16), scratch (4), multisample colour/depth (12 per sample), native outp
 internal-resolution SMAA targets (16) when on. Live replacement counts the old target estimate plus the new estimate, since both may be
 alive during the switch. The steady goal is retained separately: when possible, a temporary bridge
 fits beside both the old and steady targets, then recovers the steady level on the following frame.
+When a larger allowance would permit a higher level but no bridge to it fits (another 3D viewport is gone), the level in
+force stays instead of dropping.
 It is an allocation estimate, not an exact engine-memory measurement. To fit its allowance,
 a target drops supersampling through 2.0, 1.5, 1.0, then MSAA through 8x, 4x, 2x, off; SMAA is disabled
 last if needed. An independent 8192-pixel dimension guard remains. If native targets alone cannot fit,
@@ -663,6 +665,18 @@ hierarchy_unsupported, with unconsumed_parameter and shader_not_qualified causes
 Both textures are under data/art/textures. Tests retain these bounded asset
 identities; they are not claims about every sky.
 
+## Open water on land maps
+
+Open water has waves, the sky, a view to the ground and a mirror picture of the scene (`docs/behaviour/land-water-draw.md`). Two things
+come on top of the ordinary frame, both only while a tile of the water is in view:
+
+- **A copy of the screen** and of its depth, made by the engine for the view through the water. 16 bytes per pixel: 33 MB at 1920x1080,
+  133 MB at 3840x2160.
+- **A second camera** for the mirror picture, 512 x 512 as the game's data says. It draws the ground and the objects whose type is
+  mirrored, with a light of its own that has no shadow, so the shadow map is drawn once. 17 MB at every screen size.
+
+If the graphics card refuses the mirror picture, the water keeps its waves without it, and load note `EAWR-LOAD-1243` says so.
+
 ## Resource identity
 
 Uploading identical RenderingServer-relevant content under an existing asset ID
@@ -781,10 +795,10 @@ budget also excluded later proxies. Space population now sizes prewarmed
 independent continuous shape systems from their maximum lifetime and birth
 rate, bounded by freeze time, plus one 30 Hz scheduling step and a time-zero
 birth per emitter. Cold effects and dependent/mesh/burst creators retain the
-fallback policy. Automatic allocation is capped at 65536 per system and
-131072 across the space attachment plan; explicit `--eawr-map-attached-capacity`
-and `--eawr-map-particle-capacity` remain hard controls. Land maps have no such
-total: each effect reserves what its own data asks for
+fallback policy. Automatic allocation is capped at 65536 per system, with no
+total across the space attachment plan; explicit `--eawr-map-attached-capacity`
+and `--eawr-map-particle-capacity` remain hard controls. On land maps each
+effect reserves what its own data asks for
 ([particle burst capacity](behaviour/particle-capacity.md#effects-attached-to-the-objects-of-a-land-map)).
 
 Placement still uses the attachment planner's seed derived from map path,

@@ -12,8 +12,8 @@ namespace eawr::presentation::live {
 
 // FC-61, UA-05: a turret object that loses base power requests POWERDOWN, and POWERUP when the power is back.
 struct BasePowerPose final {
-    bool up{};      // POWERUP, else POWERDOWN
-    double frame{}; // into that clip, held at its last playable frame
+    bool up{};      // POWERUP or the generator's shield-on clip
+    double frame{}; // position in the selected clip
 };
 
 struct BasePowerClip final {

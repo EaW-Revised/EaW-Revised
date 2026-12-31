@@ -47,3 +47,6 @@ function(eawr_target_symbols target)
         target_link_options(${target} PRIVATE /DEBUG:FULL)
     endif()
 endfunction()
+
+# Both the viewer and the root build (crash probe) configure Windows diagnostics here.
+include("${CMAKE_CURRENT_LIST_DIR}/EawrCrashWriter.cmake")

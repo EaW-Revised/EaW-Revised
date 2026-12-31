@@ -645,6 +645,39 @@ void departure(const std::filesystem::path& directory) {
         "sole survivor remained frozen only by a departed peer");
 }
 
+// Hot join (#11147): the running match gets one more peer that nobody waits for. The comparison goes on across the growth.
+void vacant_peer(const std::filesystem::path& directory) {
+    for (const bool fault : {false, true}) {
+        Bus bus(2);
+        FakeTransport a{bus, 0}, b{bus, 1};
+        net::DesyncMonitor left(a, Pair::options(directory, 1 << 20)), right(b, Pair::options(directory, 1 << 20));
+        const auto drain = [&] {
+            for (unsigned round = 0; round < 10; ++round) {
+                while (auto frame = a.poll()) good(left.receive(*frame));
+                while (auto frame = b.poll()) good(right.receive(*frame));
+            }
+        };
+        for (std::uint64_t tick = 0; tick <= 90; ++tick) {
+            if (tick == 40) { // in the middle of a window
+                require(!left.on_vacant_peer(2, 40), "a peer the transport does not have was taken");
+                bus.inbox.emplace_back();
+                require(!left.on_vacant_peer(1, 40) && !left.on_vacant_peer(3, 40), "a row out of order was taken");
+                good(left.on_vacant_peer(2, 40)); good(right.on_vacant_peer(2, 40));
+                require(!left.on_vacant_peer(2, 40), "a row was taken twice");
+                require(left.active_peers() == 2 && left.can_step(), "a vacant row takes part in nothing");
+            }
+            const std::vector<std::uint8_t> encoding{4, 5};
+            if (!left.frozen()) good(left.record(tick, digest(tick), encoding));
+            if (!right.frozen()) good(right.record(tick, digest(tick, fault && tick == 70), encoding));
+            drain();
+            require(left.frozen() || !left.waiting(), "a vacant row was waited for");
+        }
+        require(left.frozen() == fault && right.frozen() == fault, "the comparison after the growth");
+        if (fault) require(left.report()->first_divergent_tick == 70 && !left.checkpoint_recovery_source(), "two players and a vacant row name no majority");
+        require(bus.inbox[2].empty(), "a hash was sent to a vacant row");
+    }
+}
+
 void retained_departed_rows(const std::filesystem::path& directory) {
     Bus bus(3);
     std::vector<std::unique_ptr<FakeTransport>> transports;
@@ -1455,6 +1488,7 @@ int main(int argc, char** argv) {
         asynchronous_peers(directory, false);
         asynchronous_peers(directory, true);
         departure(directory);
+        vacant_peer(directory);
         retained_departed_rows(directory);
         remote_freeze_without_local_mismatch(directory);
         liveness_waits(directory);

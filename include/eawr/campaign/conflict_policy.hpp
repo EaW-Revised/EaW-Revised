@@ -1,6 +1,9 @@
 #pragma once
 
+#include "eawr/sim/galactic/auto_resolve_selection.hpp"
+
 #include "eawr/campaign/conflict.hpp"
+#include "eawr/campaign/auto_resolve_forecast.hpp"
 #include "eawr/campaign/pending_retreat.hpp"
 #include "eawr/sim/galactic/snapshot.hpp"
 #include "eawr/sim/galactic/native_invasion.hpp"
@@ -71,8 +74,8 @@ struct ConflictParties {
 using ForceQualifier = std::function<core::Result<AdmissionForce>(
     const sim::galactic::FleetMember&, sim::galactic::PlayerId, sim::EntityId)>;
 using FleetQualifier = std::function<core::Result<OuterFleetFacts>(const sim::galactic::Fleet&)>;
-// WGM-36/41/42/49: movement already gathered matching inbound fleets without a distance
-// threshold. Consume their live orbit entries and the separate surface list; qualify live
+// WGM-36/41/42/49: a route to the planet does not establish presence.
+// Consume live orbit entries and the separate surface list; qualify live
 // combat/transport state through the object-service owner, not guessed XML defaults.
 [[nodiscard]] core::Result<LayerPresence> collect_conflict_presence(
     const sim::galactic::GalacticSnapshot& snapshot, const sim::galactic::GalacticEvent& request,
@@ -100,6 +103,13 @@ struct Arbitration {
     ConflictRoute route{ConflictRoute::tactical};
     bool forced_tactical{};
     OverrunLoser overrun{OverrunLoser::none};
+    // Set on the resolver call copy only. The session owns the saved rule.
+    std::optional<sim::galactic::AutoResolveSelection> solver_rule{};
+    ForecastTicket forecast{}; // call copy only, never recorded
+    // #14112: a land conflict's answer for the modern rules, on the admission's copy only. True: a human side takes part and the
+    // conflict is not set to "Always", so it waits for the choice. False: it resolves at once. The session turns it into the
+    // recorded route when the modern rules apply and clears it; the original rules never read it.
+    std::optional<bool> land_prompt{};
     friend bool operator==(const Arbitration&, const Arbitration&) = default;
 };
 // WGM-173..177/185: qualified owner inputs, not inferred from arbitration.
@@ -135,6 +145,16 @@ struct PendingBattleAlertView {
     return view;
 }
 
+using ForecastPoll = std::function<ForecastTicket()>;
+
+// #14112: the choices of a land conflict that waits for a human side under the modern rules. `active` says that this is such a
+// prompt: it has no Begin. The other two are what the observing seat may choose now; `call_off` is only ever the invader's, and
+// its order is the pending retreat command.
+struct PendingLandChoices {
+    bool active{}, auto_resolve{}, call_off{};
+    friend bool operator==(const PendingLandChoices&, const PendingLandChoices&) = default;
+};
+
 // Presentation sees announcement and choice readiness separately (GFD-18).
 // A player-owned pause cannot make an announced conflict ready for a choice.
 struct PendingConflictView {
@@ -152,7 +172,10 @@ struct PendingConflictView {
     bool zoom_wait{};
     // DEV-43 (#9634): whether the observing seat's side may retreat from this prompt, and why not. Presentation data only.
     PendingRetreatOffer retreat{};
+    ForecastPoll forecast{};
+    PendingLandChoices land{}; // #14112
 };
+[[nodiscard]] AutoResolveForecast::Status forecast_status(const PendingConflictView&, const sim::galactic::AutoResolveSelection&);
 [[nodiscard]] core::Result<Arbitration> arbitrate_conflict(const ArbitrationInputs& inputs);
 
 struct ForceSelection {

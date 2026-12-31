@@ -119,15 +119,15 @@ The root C++ build never touches Godot. Anything that runs the game viewer does,
 patched Godot**, not on the official download: the fork [Thom-Ernst/godot](https://github.com/Thom-Ernst/godot), branch
 `eawr/4.7.2-stable` (4.7.2-stable plus our patches: Separate-render-thread fixes, a memory fix, an AMD Vulkan driver workaround and a fix for resizing the window on Vulkan; patch list and licence notes in
 [third_party/godot/README.md](../third_party/godot/README.md)). The Windows x64 exe is on the fork's releases
-(`eawr-4.7.2-b6a872469`, with `SHA256-SUMS.txt`); its SHA-256 is pinned in `tools/engine_pins.json` and
+(`eawr-4.7.2-b664db561`, with `SHA256-SUMS.txt`); its SHA-256 is pinned in `tools/engine_pins.json` and
 `tools/release/package_release.py` (`fetch_pinned_godot.ps1` pins the SHA-512 of the release zip). The builds for the other platforms are of the older commit `5b733a90f` (the AMD workaround and the resize fix were not rebuilt for them) and are on the fork release `eawr-4.7.2-5b733a90f`, together with `SHA256SUMS.txt` and `SHA512SUMS.txt` covering every asset. They are
 the editor binary (what the player folder ships on Windows), built with `production=yes` and `BUILD_NAME=eawr`.
-`--version` reports `4.7.2.stable.eawr.b6a872469` on Windows and `4.7.2.stable.eawr.5b733a90f` elsewhere. To build one yourself, use the fork branch with the same options
+`--version` reports `4.7.2.stable.eawr.b664db561` on Windows and `4.7.2.stable.eawr.5b733a90f` elsewhere. To build one yourself, use the fork branch with the same options
 (`python tools/offload/godot_linux_build.py` is our Linux builder); the checksums below are for comparing.
 
 | Platform | Built | Checked | SHA-256 |
 |---|---|---|---|
-| Windows x64 | MSVC, `lto=full` (on the fork release) | shipped | `c8957f663a24369fa9569851542bb660c7712f73e4d20cc6382c627ac3b53a9d` |
+| Windows x64 | MSVC, `lto=full` (on the fork release) | shipped | `e3a5e966bb89c1ac6d1c37193e414aa97e2049fec93340105ef4f4dbdd46403c` |
 | Linux x64 | GCC 13.3, `lto=full`, glibc 2.38 or newer | started headless, rendered a scene in software | `3faca5ebc469ee3c2bcee1da59337233660df0c2a644699f04c139da891f0c50` |
 | Linux arm64 | GCC 13.3 cross-compiled, `lto=full`, glibc 2.38 or newer | built only, not run | `bca3f78546488af3b62851772f7d12a998054e8d69da0f1413aeeb479d0b87df` |
 | macOS (universal) | Apple clang 17, `lto=thin`, unsigned | started on Apple Silicon (Metal), played a live space battle | `8bb66ecb051180aec755dcb4d80e9c82cf589d569fe43a2887924658b3f33208` |

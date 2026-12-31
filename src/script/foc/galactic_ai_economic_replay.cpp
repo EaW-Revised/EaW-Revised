@@ -22,10 +22,9 @@ Bytes payment(const gc::GalacticSession::NativeProductionNotice& notice, const g
     for (unsigned i = 0; i < 4; ++i) out.push_back(static_cast<std::uint8_t>(result.payer >> (i * 8)));
     word(out, raw(result.amount)); return out;
 }
-// The top bit of the actor count marks a creation that reports to the story (RGC-91).
-constexpr std::uint64_t magic_announces = std::uint64_t{1} << 63;
-Bytes magic(const ActionRequest& request, std::span<const sim::EntityId> actors, bool announces) {
-    auto out = words({request.player, request.target, request.type, actors.size() | (announces ? magic_announces : 0)});
+Bytes magic(const ActionRequest& request, std::span<const sim::EntityId> actors, bool announces, bool plan_creation) {
+    const auto flags = (announces ? magic_announces : 0) | (plan_creation ? magic_cancels_returns : 0);
+    auto out = words({request.player, request.target, request.type, actors.size() | flags});
     for (auto actor : actors) word(out, actor);
     return out;
 }
@@ -93,10 +92,11 @@ void NativeActions::bind_economic_replay_owners(gc::GalacticSession& world, Plac
             Reader reader(effect.payload); ActionRequest request; request.kind = ActionKind::magic;
             request.player = reader.player(); request.target = reader.word(); request.type = reader.word(); const auto tagged = reader.word();
             const bool announces = (tagged & economic_replay::magic_announces) != 0;
-            const auto count = tagged & ~economic_replay::magic_announces;
+            const bool plan_creation = (tagged & economic_replay::magic_cancels_returns) != 0;
+            const auto count = tagged & economic_replay::magic_count_mask;
             if (!placement || count > gc::galactic_max_objects || count > reader.bytes.size() / 8) return core::Result<void>::failure(error("economic magic owner/actor list missing"));
             std::vector<sim::EntityId> expected; for (std::uint64_t i = 0; i < count; ++i) expected.push_back(reader.word()); reader.end();
-            const auto made = parent.create_native_force({request.player, request.target, request.type, {}}, [&](const auto& snapshot, auto next) {
+            const auto made = parent.create_native_force({request.player, request.target, request.type, {}, plan_creation}, [&](const auto& snapshot, auto next) {
                 auto placed = placement(request, snapshot, next);
                 if (placed) placed.value().announce_construction = announces;
                 return placed;

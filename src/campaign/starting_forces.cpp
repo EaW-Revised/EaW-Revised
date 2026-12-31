@@ -3,6 +3,7 @@
 #include "eawr/core/text.hpp"
 
 #include "eawr/sim/galactic/production.hpp"
+#include "eawr/sim/galactic/movement.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -351,6 +352,14 @@ static core::Result<StartingForcePlacement> place_starting_force_once(const Star
         return refuse<StartingForcePlacement>("unbound outer fleet original type");
     if (!out.next_id || std::any_of(out.originals.begin(), out.originals.end(), [](const auto& row) { return !row.id; }))
         return refuse<StartingForcePlacement>("allocation frontier exhausted");
+    // A campaign start records these fleets directly in the setup, before live insertion.
+    if (!out.fleets.empty() && setup.movement) {
+        const auto site = std::find_if(setup.planets.begin(), setup.planets.end(),
+            [&](const auto& row) { return row.id == request.planet; });
+        if (site != setup.planets.end()) for (auto& row : out.fleets)
+            if (auto placed = gc::place_fleet_in_orbit(row.motion, site->position); !placed)
+                return core::Result<StartingForcePlacement>::failure(placed.error());
+    }
     out.created = out.next_id != first_free;
     if (out.primary) out.constructed.push_back({request.type, 0, out.fleets.size()}); // RGC-91: a null creation reports nothing
     std::sort(out.originals.begin(), out.originals.end(), [](const auto& a, const auto& b) { return a.id < b.id; });

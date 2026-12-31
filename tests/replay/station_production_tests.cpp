@@ -1,4 +1,5 @@
 #include "station_upgrade_fixtures.hpp"
+#include "eawr/presentation/ui/world_ui.hpp"
 #include "eawr/sim/tactical/session.hpp"
 #include <optional>
 #include <vector>
@@ -354,7 +355,44 @@ void test_production_work() {
         expect(next && next.value().bonus_profile_evaluations == 0, "WPR-55: repeated births never rebuild source profiles");
     }
 }
+// #13333: exercise the same live snapshot and unmodified type profile as cards and bars.
+static void test_hero_display_health() {
+    namespace ui = eawr::presentation::ui;
+    auto initial = setup();
+    initial.units.erase(initial.units.begin() + 1); // One source at battle start.
+    auto health = durability();
+    auto& ship = health.profiles.front();
+    ship.destroyed_with_hardpoints = true;
+    auto content = economy();
+    content.command_bonuses = {{40, 0, {0, {10}, {decimal("-0.1"), {}, {}, {}, {}, {}}}, 0, false, false, {}, {}}};
+    auto created = t::TacticalSession::create(initial, {}, health, {}, std::nullopt, {}, {}, {}, content);
+    expect(static_cast<bool>(created), "hero display session creates");
+    if (!created) return;
+    auto& world = created.value();
+    const auto check = [&](Fixed current, Fixed maximum, int level) {
+        const auto snapshot = world.snapshot();
+        const auto instances = snapshot->instances();
+        const auto found = std::find_if(instances.begin(), instances.end(), [](const auto& unit) { return unit.entity_id == 3; });
+        if (found == instances.end() || !found->durability || found->durability->hardpoints.size() != 1) {
+            expect(false, "hero recipient publishes hull and hardpoint");
+            return;
+        }
+        const auto& body = *found->durability;
+        const auto& point = body.hardpoints.front();
+        expect(body.hull == current && body.max_hull == maximum
+            && point.health == current && point.max_health == maximum, "hero-adjusted snapshot and tooltip inputs");
+        const float fraction = ui::display_health(body, &ship);
+        expect(ui::bar_level(fraction) == level && (level != 10 || fraction == 1.0F),
+            "hero-adjusted card and bar use the live maximum");
+    };
+    const auto reduced = m::multiply(whole(100), decimal("0.9")).value();
+    check(reduced, reduced, 10);
+    expect(static_cast<bool>(world.stage_remove(1)), "hero leaves battle");
+    check(reduced, whole(100), 9); // WHE-19: removing a malus does not heal.
+}
+
 void test_hero_command_ledger() {
+    test_hero_display_health();
     auto content = economy();
     content.command_bonuses = {
         {40, 0, {3, {10, 40}, {decimal("0.25"), {}, decimal("0.25"), decimal("0.25"), {}, {}}}, 0, false, false, {}, {}},

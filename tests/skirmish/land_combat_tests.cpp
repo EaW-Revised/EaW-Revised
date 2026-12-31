@@ -304,6 +304,65 @@ void melee_clash() {
     sim::InlineExecutor serial;
     test_support::ReverseOrderExecutor reverse(4);
     expect(run(serial, false) == run(reverse, true), "duel resumes across the hit latch");
+    // LR1-01/02, LR7-02. An order for a different type reaches the target
+    // service before a new pair can take the movement and targeting locks.
+    {
+        auto field = input;
+        auto third = field.setup.units.front();
+        third.entity_id = 3;
+        third.owner = 2;
+        third.position.y = whole(190);
+        field.setup.units.push_back(third);
+        auto session = take(TacticalSession::create(field.setup, field.content));
+        must(session.submit({{0, 1, 1}, {1}, AttackPayload{3}}));
+        const auto frame = take(session.step(serial));
+        expect(frame.diagnostics.empty() && session.unit_state(1)->order.target == 3,
+            "a different target on the admission frame prevents the clash");
+    }
+    // LR7-33/35. Make the higher body ID the first hero. An opening draw
+    // lasts exactly its clip, and a single move during it stays discarded.
+    {
+        auto field = input;
+        auto& opening = field.content.land.duels.front();
+        opening.types = {12, 22};
+        opening.weights = {Fixed::from_raw(1), Fixed{}, Fixed::from_raw(Fixed::scale - 1)};
+        opening.percentage = whole(1);
+        auto session = take(TacticalSession::create(field.setup, field.content));
+        const auto hero = session.land_movement()->members().back().object;
+        const auto foe = session.land_movement()->members().front().object;
+        for (int tick = 0; tick <= 45; ++tick) {
+            if (tick == 22) must(session.submit({{22, 2, 1}, {2}, MovePayload{{whole(260), whole(100), {}}}}));
+            take(session.step(serial));
+            if (tick == 28) {
+                const auto pose = session.land_duel_pose(hero);
+                expect(pose && pose->name == "DRAW" && pose->elapsed == 9, "the draw shows its last frame");
+                session = restore(session, field.content, serial);
+            }
+            if (tick == 29) {
+                const auto pose = session.land_duel_pose(hero);
+                expect(pose && pose->name == "WIN" && pose->elapsed == 0, "configured first hero leads the exchange");
+            }
+            if (tick == 36) expect(session.unit_state(foe).has_value(), "the hit waits for four fifths of the win");
+            if (tick >= 37) expect(!session.unit_state(foe) && session.unit_state(hero)
+                && session.land_movement()->members().front().position.x == whole(154),
+                "the isolated move does not resume after release");
+        }
+    }
+    // LDU-04. The first death ends the duel even if the other hero
+    // dies later in the same journal. Exercise both destruction orders.
+    for (const std::size_t lost : {0U, 1U}) {
+        auto session = take(TacticalSession::create(input.setup, input.content));
+        take(session.step(serial));
+        const auto bodies = session.land_movement()->members();
+        const auto first_dead = bodies[lost].object;
+        const auto second_dead = bodies[1 - lost].object;
+        must(session.submit({{1, 1, 1}, {first_dead}, DamagePayload{whole(1000)}}));
+        must(session.submit({{1, 1, 2}, {second_dead}, DamagePayload{whole(1000)}}));
+        const auto frame = take(session.step(reverse));
+        const std::vector<LandDuelWin> expected{{second_dead, first_dead, rule.types[1 - lost], rule.types[lost]}};
+        expect(!session.unit_state(first_dead) && !session.unit_state(second_dead) && frame.duel_wins == expected,
+            "the first destruction awards the duel once in journal order");
+    }
     input.content.land.duels.front().percentage = whole(1);
     auto lethal = take(TacticalSession::create(input.setup, input.content));
     const auto winner = lethal.land_movement()->members().front().object;
@@ -387,6 +446,12 @@ void captured_duel() {
             const auto members = session.land_movement()->members();
             if (members.size() != 2) break;
             if (moved < 0 && members[0].position != initial) moved = tick;
+            if ((gap == 80 || gap == 100) && tick == 2) {
+                const auto travel = take(Fixed::from_ratio(whole(gap).raw() - rule.spacing.raw(), 2 * Fixed::scale));
+                const auto first_step = initial.x.raw() - members[0].position.x.raw();
+                expect(std::abs(first_step * duel_walk_steps - travel.raw()) <= travel.raw() / 1000,
+                    "LR7-33: a clear approach starts at its full stride, without a ramp from rest");
+            }
             if (close) {
                 if (tick == 16) {
                     stopped = members[0].position;
@@ -1585,6 +1650,127 @@ void land_permanent_swap_fire() {
     }
 }
 
+// WDP-09, WLAB-71: no rig, no order and no single-body turn permission. Only one barrel can bear.
+void swapped_squad_muzzles() {
+    sim::InlineExecutor serial;
+    for (const bool active_level : {false, true}) {
+        auto field = scenario(false, 2);
+        auto& content = field.content;
+        content.durability.profiles.front().max_hull = whole(1000); // Keep the first target alive through the burst.
+        content.land.weapon_swaps.push_back({12, std::uint8_t{1}});
+        auto& profile = content.combat.profiles.front();
+        profile.projectile_selects_muzzle = true;
+        auto& gun = profile.weapons.front();
+        gun.ability_shot = gun.shot;
+        gun.muzzles = {{{}, {}, whole(active_level ? 30 : 0)}, {{}, {}, whole(active_level ? 0 : 30)}};
+        gun.cone_width = whole(180);
+        gun.cone_height = whole(5);
+        auto session = take(TacticalSession::create(field.setup, content));
+        const auto leader = session.land_movement()->members().front().object;
+        EntityId held = invalid_entity_id;
+        bool fired = false;
+        for (int tick = 0; tick < 60; ++tick) {
+            const auto frame = take(session.step(serial));
+            const auto target = session.combat_state(leader)->attack_target;
+            if (held == invalid_entity_id) held = target;
+            else expect(target == held, "the active barrel keeps the stationary target in cone");
+            for (const auto& event : frame.snapshot->combat_events()) {
+                if (event.kind != CombatEventKind::weapon_fired || event.shooter != leader) continue;
+                expect(event.presentation_muzzle == 1U && event.origin.z == session.unit_state(leader)->position.z,
+                    "the squad leader fires from the level second barrel");
+                fired = true;
+            }
+        }
+        expect((held != invalid_entity_id) == active_level && fired == active_level,
+            "only the active barrel decides both squad acquisition and fire");
+    }
+}
+
+// LC-29/32, WDP-09, WPJ-43. The squad is 90 away, the active muzzle
+// about 115. A grenade at speed 10 reaches 100 on level ground, at 12 it reaches 144.
+void swapped_squad_lobs() {
+    enum class Case { longer, short_muzzle, short_squad, turret, new_lob, direct };
+    sim::InlineExecutor serial;
+    for (const auto sample : {Case::longer, Case::short_muzzle, Case::short_squad, Case::turret, Case::new_lob, Case::direct}) {
+        const bool shorter = sample == Case::short_muzzle || sample == Case::short_squad;
+        auto field = scenario(false, 2);
+        auto& content = field.content;
+        content.durability.profiles.front().max_hull = whole(1000);
+        content.land.weapon_swaps.push_back({12, std::uint8_t{1}});
+        auto& profile = content.combat.profiles.front();
+        profile.projectile_selects_muzzle = true;
+        auto& gun = profile.weapons.front();
+        gun.muzzles = {{}, {whole(-25), {}, {}}};
+        if (sample == Case::short_squad) {
+            // Invert the two origins. The muzzle reaches but the squad cannot.
+            field.setup.units.back().position.x = whole(215);
+            gun.muzzles.back().x = whole(25);
+        }
+        gun.cone_width = whole(180);
+        gun.cone_height = whole(5);
+        gun.shot->speed = whole(shorter ? 12 : 10);
+        gun.shot->max_travel = whole(130);
+        auto& first = gun.shot->flight.emplace();
+        first.kind = FlightKind::grenade;
+        first.curve_distance = whole(1);
+        auto& second = gun.ability_shot.emplace();
+        second.speed = whole(shorter ? 10 : 12);
+        second.max_travel = whole(400);
+        second.damage = whole(7);
+        second.damage_type = 1;
+        if (sample != Case::direct) second.flight = first;
+        if (sample == Case::turret || sample == Case::new_lob || sample == Case::direct) {
+            // Distinguish gravity and both directions of a flight-kind swap.
+            first.curve_distance = whole(2);
+            if (sample == Case::new_lob) gun.shot->flight.reset();
+            gun.shot->energy_per_shot = whole(1);
+            gun.muzzles.front().z = whole(30);
+            gun.object_turret_required = true;
+            auto& turret = gun.object_turret.emplace();
+            turret.pivot = gun.muzzles.back(); // pitch changes no launch coordinates
+            turret.speed = whole(90);
+            turret.yaw_extent = whole(180);
+            turret.pitch_extent = whole(70);
+            turret.axes = {sim::math::Vec3{whole(1), {}, {}}, sim::math::Vec3{{}, whole(1), {}},
+                sim::math::Vec3{{}, {}, whole(1)}};
+        }
+        auto session = take(TacticalSession::create(field.setup, content));
+        const auto leader = session.land_movement()->members().front().object;
+        bool acquired = false, fired = false;
+        for (int tick = 0; tick < 60 && !fired; ++tick) {
+            const auto frame = take(session.step(serial));
+            const auto combat = session.combat_state(leader);
+            acquired |= combat->attack_target != invalid_entity_id;
+            for (const auto& event : frame.snapshot->combat_events()) {
+                if (event.kind != CombatEventKind::weapon_fired || event.shooter != leader) continue;
+                fired = true;
+                expect(event.presentation_muzzle == 1U && (event.outcome & fired_ability_shot)
+                    && event.origin.x < session.unit_state(leader)->position.x
+                    && event.origin.z == session.unit_state(leader)->position.z,
+                    "the squad fires the second projectile from the rear level marker");
+                const auto& turret = combat->weapons.front().turret;
+                if (sample == Case::turret || sample == Case::new_lob)
+                    expect(turret && turret->ready && turret->pitch < whole(-60) && turret->pitch > whole(-67),
+                        "the turret points up the active 115-unit lob");
+                if (sample == Case::direct)
+                    expect(turret && turret->ready && turret->pitch == Fixed{} && event.launch.z == Fixed{},
+                        "a direct second projectile drops the first slot's grenade pitch");
+                else expect(event.launch.z > Fixed::from_raw(Fixed::scale * 4 / 5),
+                    "the active grenade leaves on the steep arc");
+                const auto shots = session.projectiles();
+                expect(std::any_of(shots.begin(), shots.end(), [&](const auto& shot) {
+                    return shot.shooter == leader && shot.profile_key && shot.profile_key->kind == ProjectileProfileKind::ability
+                        && shot.damage == second.damage && shot.max_travel >= second.max_travel
+                        && shot.speed > whole(11) && shot.speed < whole(13)
+                        && (second.flight ? shot.flight && shot.flight->profile == *second.flight : !shot.flight);
+                }), "the launched projectile keeps the selected speed, travel, damage and flight");
+            }
+        }
+        expect(acquired == !shorter && fired == acquired,
+            "the active projectile must reach from both the squad and its own muzzle");
+    }
+}
+
 void land_flare_discharge() {
     sim::InlineExecutor serial;
     for (const bool within : {false, true}) {
@@ -2021,11 +2207,13 @@ void land_barrage_redirect(BarrageStart start_mode) {
             }
             if (!elapsed) {
                 duel = restore(duel, field.content, serial);
-                auto cancelled = restore(duel, field.content, serial);
-                must(cancelled.submit({{tick + 1, 1, 3}, {1}, StopPayload{}}));
-                take(cancelled.step(serial));
-                expect(!cancelled.ability_state(shooter)->slots.front().position,
-                    "Stop while walking to the mark cancels the approach");
+                auto stopped = restore(duel, field.content, serial);
+                must(stopped.submit({{tick + 1, 1, 3}, {1}, StopPayload{}}));
+                take(stopped.step(serial));
+                const auto pending = stopped.ability_state(shooter)->slots.front();
+                expect(pending.position == point && !pending.active && !pending.started_tick
+                    && stopped.land_movement()->squads().front().order != LandMoveOrder::following,
+                    "WLAB-35: Stop cancels the approach while the ability stays pending");
             }
         }
         expect(false, "the late point must fire after the approach");
@@ -2266,6 +2454,477 @@ void land_muzzle_origins() {
         }
     }
     expect(fired >= 2, "the land muzzle witness fired both barrels");
+
+    weapon.muzzles.clear();
+    input.content.combat.profiles.back().ranged_target_z_adjust = whole(9);
+    auto unmarked = take(TacticalSession::create(input.setup, input.content));
+    must(unmarked.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+    for (int tick = 0; tick < 100; ++tick) {
+        const auto frame = take(unmarked.step(executor));
+        for (const auto& event : frame.snapshot->combat_events()) {
+            if (event.kind != CombatEventKind::weapon_fired || event.shooter != shooter) continue;
+            const auto body = unmarked.unit_state(shooter);
+            expect(body && !event.presentation_muzzle && event.origin.z.raw() - body->position.z.raw() == whole(9).raw(),
+                "a missing muzzle uses the shooter's ranged target height");
+            return;
+        }
+    }
+    expect(false, "the unmarked gun fired");
+}
+
+void land_marker_frames() {
+    using Rig = LandWeaponAnimation;
+    using sim::math::Vec3;
+    const auto key = [](int x, int z = 0) {
+        return Rig::Key{{whole(x), {}, whole(z)}, {whole(1), whole(1), whole(1)}, sim::math::identity_quat()};
+    };
+    auto rig = std::make_shared<Rig>();
+    rig->root = sim::math::identity_matrix();
+    rig->scale = whole(1);
+    rig->parents = {2, 2, Rig::absent};
+    rig->muzzles = {0, 1};
+    rig->turret = 2;
+    rig->mounts.resize(2);
+    rig->mounts[0].a = 0;
+    rig->mounts[0].b = 1;
+    auto& attached = rig->mounts[1];
+    attached.socket = 2;
+    attached.bind = sim::math::identity_matrix();
+    attached.bind.rows[0][3] = whole(4);
+    auto& idle = rig->clips[Rig::idle];
+    idle.frames = 1;
+    idle.fps = whole(30);
+    idle.tracks.resize(3);
+    idle.tracks[0].keys = {key(1)};
+    idle.tracks[1].keys = {key(2)};
+    idle.tracks[2].keys = {key(2)};
+    auto& move = rig->clips[Rig::move];
+    move = idle;
+    move.tracks[2].keys = {key(10)};
+    rig->overlay = true;
+    auto& layer = rig->clips[Rig::attack];
+    layer = idle;
+    layer.frames = 8;
+    layer.tracks[0].keys = {key(1), key(1, 1), key(1, 2), key(1, 3), key(1, 4), key(1, 5), key(1, 6), key(1, 7)};
+    layer.tracks[2].base = true;
+    CombatProfile profile;
+    profile.land_rig.data = std::move(rig);
+    CombatState state;
+    detail::CombatWorld world;
+    detail::CombatUnit body;
+    body.profile = &profile;
+    body.combat = &state;
+    LandWeaponClock clock;
+    clock.clip = Rig::move;
+    clock.blend = Fixed::from_ratio(1, 4).value();
+    body.weapon_clock = &clock;
+    detail::combat_detail::UnitCombat gun(world, body);
+    WeaponProfile weapon;
+    weapon.hardpoint = 0;
+    expect(gun.land_weapon_point(weapon, 0, false, {}, {}, {}) == Vec3{{}, whole(9), {}}
+        && gun.land_weapon_point(weapon, 0, true, {}, {}, {}) == Vec3{{}, whole(10), {}},
+        "hardpoint endpoints share the locally blended chassis");
+    weapon.hardpoint = 1;
+    expect(gun.land_weapon_point(weapon, 0, false, {{}, whole(5), {}}, {}, {}) == Vec3{{}, whole(9), {}},
+        "attached gun offset follows the animated socket once");
+    weapon.hardpoint = object_weapon;
+    const auto turned = gun.land_weapon_point(weapon, 0, false, {}, whole(90), {});
+    expect(std::abs(turned.x.raw() + Fixed::scale) < 32 && std::abs(turned.y.raw() - 8 * Fixed::scale) < 32,
+        "the turret turns the selected muzzle about its animated pivot");
+    world.frame = clock.last_shot = 7;
+    expect(gun.land_weapon_point(weapon, 0, false, {}, {}, {}) == Vec3{{}, whole(9), whole(3)},
+        "the previous shot supplies layer frame three and preserves the marked parent");
+    ++world.frame;
+    expect(gun.land_weapon_point(weapon, 0, false, {}, {}, {}) == Vec3{{}, whole(9), whole(6)},
+        "a two-tick burst samples frame six before recoil restarts");
+    ++world.frame;
+    clock.roll = whole(90);
+    const auto banked = gun.land_weapon_point(weapon, 0, false, {}, {}, {});
+    expect(std::abs(banked.y.raw()) < 128 && std::abs(banked.z.raw() - 9 * Fixed::scale) < 128,
+        "flight bank rotates the live shot after the firing layer expires");
+}
+
+// Compare the land scan, opportunity scan and actual weapon service on the
+// same frozen input. No movement snapping or soft radius at these boundaries.
+void posed_land_admission() {
+    using Rig = LandWeaponAnimation;
+    using detail::combat_detail::UnitCombat;
+    auto input = scenario(true, 1);
+    auto& host = input.content.combat.profiles.back();
+    auto& weapon = host.weapons.front();
+    const std::array<SnapshotPlayer, 2> players{{{1, 1, false, false}, {2, 2, false, false}}};
+    detail::CombatWorld world;
+    world.relationships = players;
+    world.table = &input.content.combat;
+    auto& target = world.units.emplace_back();
+    target.id = 2;
+    target.owner = 2;
+    target.team = 2;
+    target.visible_to = 1;
+    target.profile = &input.content.combat.profiles.front();
+    target.transform = sim::math::identity_matrix();
+    CombatState state;
+    state.attack_target = target.id;
+    state.weapons.resize(1);
+    state.weapons.front().pulses_left = weapon.pulse_count;
+    detail::CombatUnit body;
+    body.id = 1;
+    body.owner = 1;
+    body.team = 1;
+    body.profile = &host;
+    body.combat = &state;
+    body.target_prepared = true;
+    body.transform = sim::math::identity_matrix();
+    const auto fires = [&]() {
+        target.previous_position = target.position;
+        const auto step = take(detail::step_combat(world, body, BattleDomain::land));
+        return std::any_of(step.events.begin(), step.events.end(),
+            [](const auto& event) { return event.kind == CombatEventKind::weapon_fired; });
+    };
+    weapon.shot->speed = whole(10);
+    auto& grenade = weapon.shot->flight.emplace();
+    grenade.kind = FlightKind::grenade;
+    grenade.curve_distance = whole(1);
+
+    // LC-32, WPJ-43. The squad is 90 away. The active barrel is 115 away at
+    // zero yaw and 65 away when turned. Only the inactive shot can span 115.
+    const auto plain = weapon;
+    world.squad_reach = true;
+    host.projectile_selects_muzzle = true;
+    body.alternate_projectile = true;
+    weapon.muzzles = {{}, {whole(25), {}, {}}};
+    weapon.ability_shot = weapon.shot;
+    weapon.shot->speed = whole(12);
+    weapon.object_turret_required = true;
+    auto& turret = weapon.object_turret.emplace();
+    turret.axes = {sim::math::Vec3{whole(1), {}, {}}, sim::math::Vec3{{}, whole(1), {}},
+        sim::math::Vec3{{}, {}, whole(1)}};
+    turret.xy_only = true;
+    turret.speed = whole(90);
+    turret.yaw_extent = whole(180);
+    CombatState empty;
+    auto stateless = body;
+    stateless.combat = &empty;
+    target.position.x = whole(90);
+    expect(UnitCombat(world, stateless).land_can_engage(target),
+        "a scan without weapon state starts with the barrel facing forward");
+    target.position.x = whole(-90);
+    expect(!UnitCombat(world, stateless).land_can_engage(target),
+        "a scan without weapon state cannot start the rear lob");
+    auto& live = state.weapons.front().turret.emplace();
+    expect(!UnitCombat(world, body).land_can_engage(target) && !fires(),
+        "a forward barrel cannot start the lob behind it");
+    live.yaw = whole(-180);
+    expect(fires(), "the turned barrel can fire at the prepared target");
+    expect(UnitCombat(world, body).land_can_engage(target), "the turned barrel can retain the same target");
+
+    // Both targets are within 94 of the sideways barrel. Aligning it with
+    // either one would put the other out of reach.
+    live.yaw = whole(-90);
+    UnitCombat preview(world, body);
+    expect(preview.land_can_engage(target), "the sideways barrel can turn toward the rear");
+    target.position.x = whole(90);
+    expect(preview.land_can_engage(target), "the first preview leaves the barrel sideways for the next candidate");
+
+    target.position.x = whole(-90);
+    live.yaw = whole(-180);
+    turret.xy_only = false;
+    turret.pitch_extent = whole(90);
+    expect(UnitCombat(world, body).land_can_engage(target), "the level barrel can elevate for the rear lob");
+    live.pitch = whole(90);
+    expect(!UnitCombat(world, body).land_can_engage(target) && !fires(),
+        "a barrel pointing down cannot clear the 25-unit rise over 90 units");
+    state.weapons.front().turret.reset();
+    weapon = plain;
+    body.alternate_projectile = false;
+    host.projectile_selects_muzzle = false;
+    world.squad_reach = false;
+
+    host.ranged_target_z_adjust = whole(-10);
+    target.position.x = whole(95);
+    expect(!UnitCombat(world, body).land_can_engage(target) && !fires(),
+        "a markerless grenade cannot clear the rise from the adjusted shooter height");
+    body.fires_from_garrison = true;
+    expect(UnitCombat(world, body).land_can_engage(target) && fires(),
+        "the host supplies the garrison launch height");
+    body.fires_from_garrison = false;
+    target.position.x = whole(89);
+    expect(UnitCombat(world, body).land_can_engage(target) && fires(),
+        "inside the adjusted arc the markerless grenade both acquires and fires");
+
+    weapon.shot->flight.reset();
+    target.position.x = whole(50);
+    weapon.cone_width = whole(90);
+    weapon.cone_height = whole(5);
+    host.ranged_target_z_adjust = whole(10);
+    auto& victim = input.content.combat.profiles.front();
+    victim.ranged_target_z_adjust = whole(10);
+    expect(UnitCombat(world, body).land_can_engage(target) && fires(),
+        "a markerless gun opens its cone at the adjusted launch height for both acquisition and fire");
+    victim.ranged_target_z_adjust = {};
+    expect(!UnitCombat(world, body).land_can_engage(target) && !fires(),
+        "a target level with the hull is below the markerless gun's cone");
+    body.fires_from_garrison = true;
+    expect(UnitCombat(world, body).land_can_engage(target) && fires(),
+        "a garrison opens the cone at its host without the occupant's adjustment");
+    body.fires_from_garrison = false;
+
+    host.ranged_target_z_adjust = {};
+    weapon.hardpoint = 0;
+    weapon.has_fire_b = true;
+    weapon.range = whole(100);
+    weapon.cone_width = whole(360);
+    weapon.cone_height = whole(180);
+    LandWeaponClock clock;
+    body.weapon_clock = &clock;
+    auto rig = std::make_shared<Rig>();
+    rig->root = sim::math::identity_matrix();
+    rig->scale = whole(1);
+    rig->parents = {Rig::absent, Rig::absent};
+    rig->mounts.resize(1);
+    rig->mounts.front().a = 0;
+    rig->mounts.front().b = 1;
+    host.land_rig.data = rig;
+    auto& idle = rig->clips[Rig::idle];
+    idle.frames = 2;
+    idle.fps = whole(30);
+    const auto key = [](int x) {
+        return Rig::Key{{{}, whole(-x), {}}, {whole(1), whole(1), whole(1)}, sim::math::identity_quat()};
+    };
+    idle.tracks.resize(2);
+    idle.tracks[0].keys = {key(1), key(-1)};
+    idle.tracks[1].keys = {key(19), key(-19)};
+    for (const bool forward : {true, false}) {
+        clock.cursor = forward ? Fixed{} : whole(1);
+        target.position.x = whole(forward ? 105 : 95);
+        UnitCombat scan(world, body);
+        CombatRandom random(1, 0, body.id, 0);
+        UnitCombat::Opportunity opportunity(scan, 0, random);
+        OpportunityCandidate candidate;
+        candidate.id = target.id;
+        expect(scan.land_can_engage(target) == forward && opportunity.aim_acceptable(candidate) == forward
+            && random.draws() == 0 && fires() == forward,
+            "both scans and the shot measure range from the animated midpoint without a barrel draw");
+    }
+}
+
+void negative_weapon_blends() {
+    using Rig = LandWeaponAnimation;
+    auto input = scenario(true, 1);
+    input.setup.units.back().position.x = whole(600);
+    auto& profile = input.content.combat.profiles.back();
+    profile.land_walk_cutoff = take(Fixed::from_ratio(1, 2));
+    profile.land_blend_ticks = whole(-15);
+    profile.land_move_blend_ticks = whole(-15);
+    auto rig = std::make_shared<Rig>();
+    for (const auto kind : {Rig::idle, Rig::walk, Rig::move}) {
+        rig->clips[kind].frames = 8;
+        rig->clips[kind].fps = whole(30);
+    }
+    profile.land_rig.data = std::move(rig);
+    auto session = take(TacticalSession::create(input.setup, input.content));
+    const auto shooter = session.land_movement()->members().front().object;
+    sim::InlineExecutor executor;
+    take(session.step(executor));
+    must(session.submit({{1, 1, 1}, {1}, MovePayload{{whole(300), whole(100), {}}}}));
+    // Acceleration carries the member through WALKMOVE to MOVE on the same order.
+    const auto checkpoint_transition = [&](Rig::Clip from, Rig::Clip to) {
+        for (int tick = 0; tick < 60; ++tick) {
+            take(session.step(executor));
+            const auto& land = *checkpoint_detail::Access::state_for_testing(session).land;
+            const auto& clock = land.combat_state.weapon_clocks.at(shooter);
+            if (clock.clip != to) continue;
+            expect(clock.outgoing == from && clock.blend_ticks == Fixed{} && clock.blend == Fixed{},
+                "negative blend times switch immediately and save zero duration");
+            session = restore(session, input.content, executor);
+            return true;
+        }
+        return false;
+    };
+    expect(checkpoint_transition(Rig::idle, Rig::walk), "checkpoint the negative IdleWalkBlendTime transition");
+    expect(checkpoint_transition(Rig::walk, Rig::move), "checkpoint the negative MoveBlendTime transition");
+}
+
+void standing_weapon_stance() {
+    using Rig = LandWeaponAnimation;
+    auto input = scenario(true, 1);
+    input.content.combat.profiles.front().weapons.clear();
+    auto& profile = input.content.combat.profiles.back();
+    profile.weapons.front().muzzles.push_back({{}, {}, whole(1)});
+    auto rig = std::make_shared<Rig>();
+    rig->root = sim::math::identity_matrix();
+    rig->scale = whole(1);
+    rig->parents = {Rig::absent};
+    rig->muzzles = {0};
+    for (const auto kind : {Rig::idle, Rig::attack_idle}) {
+        auto& clip = rig->clips[kind];
+        clip.frames = 4;
+        clip.fps = whole(30);
+        clip.tracks.resize(1);
+        clip.tracks.front().keys.push_back({{{}, {}, whole(kind == Rig::idle ? 1 : 9)},
+            {whole(1), whole(1), whole(1)}, sim::math::identity_quat()});
+    }
+    profile.land_rig.data = rig;
+    auto session = take(TacticalSession::create(input.setup, input.content));
+    const auto shooter = session.land_movement()->members().front().object;
+    must(session.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+    sim::InlineExecutor executor;
+    bool fired = false;
+    for (int tick = 0; tick < 100 && !fired; ++tick) {
+        const auto frame = take(session.step(executor));
+        for (const auto& event : frame.snapshot->combat_events()) {
+            if (event.kind != CombatEventKind::weapon_fired || event.shooter != shooter) continue;
+            const auto body = session.unit_state(shooter);
+            expect(body && tick >= 6 && event.origin.z.raw() - body->position.z.raw() == whole(9).raw(),
+                "first fire waits for the targeted stance even with no previous shot");
+            fired = true;
+        }
+        if (tick == 4) session = restore(session, input.content, executor);
+    }
+    expect(fired, "a ready gun fires after the stance blend");
+    LandWeaponClock clock;
+    const auto advance = [&](std::uint64_t tick, bool tracking) {
+        clock = session_detail::advance_weapon_clock(profile, nullptr, &clock, tick, 49, shooter, tracking);
+    };
+    for (std::uint64_t tick = 0; tick < 160; ++tick) advance(tick, true);
+    const auto hold = clock.relax_frames;
+    expect(clock.clip == Rig::attack_idle && hold >= 90 && hold <= 120 && !clock.last_shot,
+        "target tracking keeps stance during a long initial cooldown");
+    for (std::uint32_t i = 1; i < hold; ++i) advance(159 + i, false);
+    expect(clock.clip == Rig::attack_idle && clock.relax_frames == 1, "target loss runs out the last drawn hold");
+    for (std::uint32_t i = 0; i < 4; ++i) advance(159 + hold + i, false);
+    expect(clock.clip == Rig::idle && clock.relax_frames == 0 && clock.blend_ticks == whole(12),
+        "release at the end of the stance clip blends back to idle");
+}
+
+void land_attached_turret_frame() {
+    using Rig = LandWeaponAnimation;
+    using sim::math::Vec3;
+    auto rig = std::make_shared<Rig>();
+    rig->root = sim::math::identity_matrix();
+    rig->scale = whole(2);
+    rig->parents = {1, Rig::absent, Rig::absent};
+    rig->turret = 1;
+    rig->local_bind.assign(3, sim::math::identity_matrix());
+    rig->local_bind[0].rows[1][3] = whole(-2);
+    rig->local_bind[2] = rig->local_bind[0];
+    rig->mounts.resize(2);
+    rig->mounts[0].socket = 0;
+    rig->mounts[1].socket = 2;
+    for (auto& mount : rig->mounts) mount.bind = rig->local_bind[0];
+    // The parent translates five asset units. Its independent quarter turn
+    // also swings the child's two-unit offset from local +X to +Y.
+    auto& clip = rig->clips[Rig::move];
+    clip.frames = 1;
+    clip.tracks.resize(3);
+    const Vec3 scale{whole(1), whole(1), whole(1)};
+    clip.tracks[0].keys = {Rig::Key{{{}, whole(-2), {}}, scale, sim::math::identity_quat()}};
+    clip.tracks[1].keys = {Rig::Key{{whole(5), {}, {}}, scale, sim::math::identity_quat()}};
+    clip.tracks[2] = clip.tracks[0];
+    CombatProfile profile;
+    profile.land_rig.data = std::move(rig);
+    profile.weapons.resize(1);
+    profile.weapons.front().object_turret.emplace();
+    CombatState state;
+    state.weapons.resize(1);
+    state.weapons.front().turret.emplace().yaw = whole(90);
+    detail::CombatWorld world;
+    detail::CombatUnit body;
+    body.transform = sim::math::identity_matrix();
+    body.profile = &profile;
+    body.combat = &state;
+    LandWeaponClock clock;
+    clock.clip = Rig::move;
+    body.weapon_clock = &clock;
+    detail::combat_detail::UnitCombat gun(world, body);
+    WeaponProfile child;
+    child.hardpoint = 0;
+    child.cone_width = whole(5);
+    child.manual_turret_required = true;
+    auto& mount = child.manual_turret.emplace();
+    mount.pivot = mount.coordinate_pivot = {whole(4), {}, {}};
+    mount.axes = {Vec3{whole(1), {}, {}}, Vec3{{}, whole(1), {}}, Vec3{{}, {}, whole(1)}};
+    mount.coordinate_axes = {mount.axes[1], Vec3{whole(-1), {}, {}}, mount.axes[2]};
+    mount.yaw_extent = whole(10);
+    detail::CombatUnit target;
+    target.position = {{}, whole(114), {}};
+    const auto desired = gun.manual_angles(child, target.position);
+    expect(std::abs(desired.z.raw()) < Fixed::scale / 100 && gun.pointable(child, {}, target.position)
+        && gun.hardpoint_turret_fire(child, {}, target), "a gun on an aligned parent needs no second turn");
+    target.position = {whole(100), whole(14), {}};
+    expect(!gun.pointable(child, {}, target.position) && !gun.hardpoint_turret_fire(child, {}, target),
+        "the old bind direction is outside the moving gun's arc and firing cone");
+    child.fire_a = {whole(6), {}, {}};
+    child.fire_b = {whole(8), {}, {}};
+    child.has_fire_b = true;
+    ManualWeaponState pose;
+    const auto points = gun.fire_points(child, nullptr, &pose);
+    expect(std::abs(points.a.x.raw()) < 128 && std::abs(points.a.y.raw() - whole(16).raw()) < 128
+        && std::abs(points.b.y.raw() - whole(18).raw()) < 128 && std::abs(points.middle.y.raw() - whole(17).raw()) < 128,
+        "both muzzle endpoints and their midpoint share the turned socket exactly once");
+    child.hardpoint = 1;
+    expect(gun.land_attachment_point(child, mount.pivot) == mount.pivot,
+        "a sibling socket outside the turning chain stays on the body");
+    clock.clip = Rig::idle;
+    detail::combat_detail::UnitCombat resting(world, body);
+    child.hardpoint = 0;
+    const auto idle = resting.land_attachment_point(child, mount.pivot);
+    expect(std::abs(idle.x.raw()) < 128 && std::abs(idle.y.raw() - whole(4).raw()) < 128,
+        "the parent still turns its mount without an idle clip");
+    state.weapons.front().turret->pitch = whole(90);
+    const auto axis = detail::combat_detail::UnitCombat(world, body).land_attachment_point(child, mount.axes[1], true);
+    expect(std::abs(axis.z.raw() + Fixed::scale) < 128, "the owner pitches its local X axis before yaw");
+    profile.weapons.front().object_turret->xy_only = true;
+    const auto flat = detail::combat_detail::UnitCombat(world, body).land_attachment_point(child, mount.axes[1], true);
+    expect(std::abs(flat.x.raw() + Fixed::scale) < 128 && flat.z == Fixed{}, "an XY-only parent applies yaw alone");
+}
+
+void animated_land_muzzles() {
+    using Rig = LandWeaponAnimation;
+    for (const bool indexed : {false, true}) {
+        auto input = scenario(true, 1);
+        auto& profile = input.content.combat.profiles.back();
+        profile.projectile_selects_muzzle = indexed;
+        profile.weapons.front().muzzles = {{{}, {}, whole(100)}, {{}, {}, whole(200)}};
+        auto rig = std::make_shared<Rig>();
+        rig->root = sim::math::identity_matrix();
+        rig->scale = whole(2);
+        rig->parents = {2, 2, Rig::absent};
+        rig->muzzles = {0, 1};
+        auto& idle = rig->clips[Rig::idle];
+        idle.frames = 3;
+        idle.fps = whole(30);
+        idle.tracks.resize(3);
+        const auto key = [](int z) {
+            return Rig::Key{{{}, {}, whole(z)}, {whole(1), whole(1), whole(1)}, sim::math::identity_quat()};
+        };
+        idle.tracks[0].keys = {key(1)};
+        idle.tracks[1].keys = {key(2)};
+        idle.tracks[2].keys = {key(3), key(4), key(5)};
+        profile.land_rig.data = std::move(rig);
+        auto session = take(TacticalSession::create(input.setup, input.content));
+        const auto shooter = session.land_movement()->members().front().object;
+        must(session.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+        sim::InlineExecutor executor;
+        int fired = 0;
+        for (int tick = 0; tick < 100 && fired < 2; ++tick) {
+            const auto frame = take(session.step(executor));
+            const auto before = fired;
+            for (const auto& event : frame.snapshot->combat_events()) {
+                if (event.kind != CombatEventKind::weapon_fired || event.shooter != shooter) continue;
+                const auto barrel = indexed ? 0 : fired % 2;
+                expect(event.presentation_muzzle == static_cast<std::uint32_t>(barrel),
+                    "an active projectile slot overrides cyclic barrel selection");
+                const auto body = session.unit_state(shooter);
+                const auto height = whole(2 * (1 + barrel + 3 + tick % 3));
+                expect(body && event.origin.z.raw() - body->position.z.raw() == height.raw(),
+                    "a shot samples its animated parent on the launch tick and applies model scale once");
+                ++fired;
+            }
+            if (!before && fired) session = restore(session, input.content, executor);
+        }
+        expect(fired >= 2, "the running weapon pose survives a checkpoint between shots");
+    }
 }
 
 // A stationary shooter facing +X. Use the same small field, command roots and target
@@ -2925,6 +3584,7 @@ void vehicle_turns_after_move();
 void attack_order_outlives_target();
 void walker_returns_after_barrage();
 void walker_turn_orders();
+void barrage_stop_during_pivot();
 void walled_walk_out();
 void large_target();
 void energy_refill();
@@ -2973,6 +3633,7 @@ void range_policy() {
     attack_order_outlives_target();
     walker_returns_after_barrage();
     walker_turn_orders();
+    barrage_stop_during_pivot();
     walled_walk_out();
     large_target();
     energy_refill();
@@ -3314,6 +3975,9 @@ void fixed_gun_hull() {
     auto& gun = input.content.combat.profiles.back().weapons.front();
     gun.cone_width = gun.cone_height = whole(30);
     gun.muzzle_delays.clear();
+    // FC-11: a new gun first counts down a random part of its recharge. Without a recharge only the turn delays the first shot.
+    const auto recharge = gun.max_recharge_hundredths;
+    gun.min_recharge_hundredths = gun.max_recharge_hundredths = 0;
     auto& motion = input.content.land.companies.back().members.front().locomotion;
     motion.turn_rate = Fixed::from_ratio(3, 2).value();
     motion.secondary_angle = Fixed::from_ratio(1, 4).value();
@@ -3335,6 +3999,14 @@ void fixed_gun_hull() {
     expect(first >= 7 && first <= 12, "a gun on a body with a second heading fires after a half turn at the full rate");
     expect(apart(shot.facing, behind) <= 9.01, "the body itself faces the target at the shot");
     expect(apart(shot.hull_facing(), behind) > 60, "the gun does not wait for the visible hull");
+    // With its recharge the same gun waits for the later of the two: here the countdown it was created with.
+    auto loading = input;
+    auto& slow = loading.content.combat.profiles.back();
+    slow.weapons.front().min_recharge_hundredths = slow.weapons.front().max_recharge_hundredths = recharge;
+    const auto countdown = initial_combat(slow, loading.setup.seed, 0, shot.object).weapons.front().countdown;
+    testing::require(countdown > 12, "the drawn countdown outlasts the turn");
+    expect(arc_run(loading, executor, true, static_cast<int>(countdown) + 1).first == static_cast<int>(countdown) - 1,
+        "FC-11: a gun that faces its target still waits for its first countdown");
     const auto whole_run = arc_run(input, executor, true, 60);
     expect(apart(whole_run.body.facing, behind) < 0.01 && whole_run.body.hull_facing() == whole_run.body.facing,
         "the visible hull ends on the target as well");
@@ -3653,6 +4325,131 @@ void walker_turn_orders() {
                 : start == Start::cancelled ? "Barrage cancelled during pivot" : "forward Barrage";
             expect(pivot == !stop && shot == !stop, (std::string(name) + (stop ? " then Stop holds the bearing"
                 : " allows turning and firing at the new enemy")).c_str());
+        }
+    }
+}
+
+// WLAB-35: before the first leg step Stop releases the gun. During the step the volley still fires.
+void barrage_stop_during_pivot() {
+    constexpr std::uint64_t marked = 5;
+    const sim::math::Vec3 mark{whole(210), whole(100), {}};
+    auto field = passing_walker();
+    field.setup.units[0].position.x = whole(300);
+    field.setup.units[1].position.x = whole(560);
+    struct Run { std::uint64_t first{}, last{}; unsigned shots{}; bool turned_back{}; Bytes saved; };
+    const auto run = [&](const std::uint64_t delay, const sim::PartitionExecutor& executor, const bool resume) {
+        const bool late = delay == 22;
+        auto setup = field.setup;
+        if (!late) setup.units[1].position.x = whole(40);
+        auto session = take(TacticalSession::create(setup, field.content));
+        const auto body = [&] { return session.land_movement()->members().front(); };
+        const auto shooter = member_of(session, 1);
+        const auto slot = [&] { return session.ability_state(shooter)->slots.front(); };
+        must(session.submit({{marked, 1, 1}, {1}, AreaAbilityPayload{AbilityKind::barrage, mark}}));
+        must(session.submit({{marked + delay, 1, 2}, {1}, StopPayload{}}));
+        Run result;
+        for (std::uint64_t tick = 0; tick < 200; ++tick) {
+            const auto step = take(session.step(executor));
+            for (const auto& event : step.snapshot->combat_events()) {
+                if (event.kind != CombatEventKind::weapon_fired || event.shooter != shooter) continue;
+                expect((event.outcome & fired_barrage_shot) && event.target == invalid_entity_id, "only the mark is fired at");
+                if (!result.shots++) result.first = tick;
+                result.last = tick;
+            }
+            if (tick < marked + delay) continue;
+            if (tick == marked + delay) {
+                expect(step.diagnostics.empty() && slot().position == mark && !slot().active && !slot().started_tick,
+                    "Stop before the first shot leaves the ability pending and starts no countdown");
+                if (late) expect(body().walker.pivot.rate > Fixed{}, "the committed step is still turning at Stop");
+                if (resume) session = restore(session, field.content, executor);
+            }
+            if (late) continue;
+            expect(body().facing == Fixed{}, "a Stop before the first pivot step holds the bearing");
+            const auto clip = body().walker.pivot.clip;
+            const auto sample = tick + 1 - marked;
+            if (delay == 5 && sample < 8)
+                expect(clip == 1 || clip == 6, "Stop lets the opening finish");
+            else if (delay == 5 && sample < 13)
+                expect(clip == 5 || clip == 10, "the opening hands straight to the exit");
+            else expect(!clip, "the walker rests before admission or after the exit");
+            bool on = false;
+            for (const auto& unit : step.snapshot->instances()) if (unit.entity_id == shooter)
+                for (const auto& status : unit.abilities) on |= status.kind == AbilityKind::barrage && status.active;
+            expect(on, "the stopped Barrage is still reported as on");
+        }
+        expect(body().position.x == whole(300) && !body().walker.pivot.clip, "the walker stands where it was");
+        if (!late) {
+            auto cancelled = restore(session, field.content, executor);
+            must(cancelled.submit({{200, 1, 3}, {1}, AbilityPayload{AbilityKind::barrage, AbilityAction::deactivate}}));
+            take(cancelled.step(executor));
+            expect(!cancelled.ability_state(shooter)->slots.front().position, "a stopped Barrage can still be cancelled");
+            auto moved = restore(session, field.content, executor);
+            must(moved.submit({{200, 1, 3}, {1}, MovePayload{{whole(350), whole(100), {}}}}));
+            take(moved.step(executor));
+            expect(!moved.ability_state(shooter)->slots.front().position, "a move ends a stopped Barrage");
+            // A rear contact can be picked on successive scans without being held between them.
+            const auto enemy = member_of(session, 2);
+            must(session.submit({{200, 2, 1}, {2}, MovePayload{{whole(210), whole(105), {}}}}));
+            unsigned contacts = 0;
+            bool held = false;
+            for (unsigned tick = 200; tick < 570; ++tick) {
+                const auto step = take(session.step(executor));
+                const bool picked = session.combat_state(shooter)->attack_target == enemy;
+                if (picked && !held) ++contacts;
+                held = picked;
+                expect(body().facing == Fixed{} && slot().position == mark && !slot().started_tick,
+                    "a rear contact cannot restart the pivot or volley or cancel the pending ability");
+                for (const auto& event : step.snapshot->combat_events())
+                    expect(event.kind != CombatEventKind::weapon_fired || event.shooter != shooter,
+                        "the rear contact stays outside the arc");
+            }
+            expect(contacts > 1, "the stopped walker scans and releases a tank behind it");
+            // Exercise the gun independently of the scan. Only observe the turn, before alignment.
+            must(session.submit({{570, 2, 2}, {2}, MovePayload{{whole(365), whole(185), {}}}}));
+            bool tracked = false;
+            for (unsigned tick = 570; tick < 820 && !tracked; ++tick) {
+                take(session.step(executor));
+                const auto turret = session.combat_state(shooter)->weapons.front().turret;
+                tracked = turret && turret->target == enemy && turret->yaw != Fixed{};
+            }
+            expect(tracked && slot().position == mark && !slot().started_tick,
+                "the gun is free to track an enemy while Barrage remains pending");
+        } else {
+            const auto planted = body().facing;
+            expect(std::llabs(planted.raw()) > Fixed::from_ratio(3, 8).value().raw()
+                    && std::llabs(planted.raw()) < Fixed::from_ratio(5, 12).value().raw(),
+                "the walker plants at the end of the step that was under way");
+            expect(slot().started_tick == result.first && !slot().active && !slot().position && slot().ready_tick,
+                "the Barrage ran for its duration from the first shot");
+            must(session.submit({{210, 2, 1}, {2}, MovePayload{{whole(390), whole(100), {}}}}));
+            for (std::uint64_t tick = 200; tick < 570; ++tick) {
+                const auto step = take(session.step(executor));
+                result.turned_back |= body().facing != planted;
+                for (const auto& event : step.snapshot->combat_events())
+                    result.turned_back |= event.kind == CombatEventKind::weapon_fired && event.shooter == shooter;
+            }
+        }
+        result.saved = save(session);
+        return result;
+    };
+    sim::InlineExecutor serial;
+    for (const std::uint64_t delay : {1U, 5U, 22U}) {
+        const auto out = run(delay, serial, false);
+        std::cout << "Barrage stopped after " << delay << ": " << out.shots << " shots, first " << out.first << ", last " << out.last << '\n';
+        if (delay < 22) expect(!out.shots, "a gun that cannot bear on the mark stays silent");
+        else {
+            // The original's first projectile appeared 31 and 32 frames after the mark.
+            const auto first = out.first + 1 - marked;
+            expect(first >= 30 && first <= 32, "the turret opens fire once it bears from the planted hull");
+            const auto duration = field.content.abilities.profiles.back().abilities.front().expiration_frames;
+            expect(out.shots >= 4 && out.last <= out.first + duration && out.last + 30 >= out.first + duration,
+                "the stopped walker fires for the whole duration");
+            expect(!out.turned_back, "the Stop still withholds the turn to a new enemy after expiry");
+        }
+        expect(run(delay, serial, true).saved == out.saved, "a save taken at the Stop continues it");
+        for (const unsigned count : {2U, 4U, 8U}) {
+            platform::ThreadWorkerAdapter pool(count);
+            expect(run(delay, pool, false).saved == out.saved, "the Stop is the same on 2, 4 and 8 workers");
         }
     }
 }
@@ -4170,6 +4967,56 @@ void ground_blast_once() {
     expect(session.durability_state(victim)->hull == whole(88), "a spent ground shot has no second lifetime blast");
 }
 
+// LR2-14: a DEFAULT shot passes the hill between it and its target. Every other shot, and one whose target is gone, meets it.
+void default_shots_pass_ground() {
+    auto input = scenario(true, 1);
+    input.setup.units[1].position.y = whole(110); // no axis of the way is exactly zero
+    auto& victim_profile = input.content.combat.profiles[0];
+    victim_profile.weapons.clear(); victim_profile.ranged_target_z_adjust = whole(2);
+    input.content.durability.profiles[0].max_hull = whole(100);
+    auto& weapon = input.content.combat.profiles[1].weapons[0];
+    weapon.pulse_count = 1; weapon.min_recharge_hundredths = weapon.max_recharge_hundredths = 1000;
+    LandTerrainInput terrain;
+    terrain.width = 32; terrain.height = 16; terrain.spacing = whole(20);
+    terrain.heights.resize(32 * 16); terrain.surfaces.resize(32 * 16); terrain.passability.assign(32 * 16, clear);
+    terrain.movement_masks = {{"walker", walker}};
+    for (std::size_t row = 0; row < 16; ++row) terrain.heights[row * 32 + 7] = whole(30);
+    input.content.land_terrain = std::make_shared<const LandTerrain>(take(LandTerrain::build(std::move(terrain))));
+    struct Result { bool hit{}, ground{}; Bytes saved; };
+    const auto run = [&](const bool default_category, const bool lose_target, const sim::PartitionExecutor& executor) {
+        auto content = input.content;
+        content.combat.profiles[1].weapons[0].shot->default_category = default_category;
+        auto session = take(TacticalSession::create(input.setup, content));
+        const auto victim = session.land_movement()->members()[1].object;
+        must(session.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+        Result result;
+        bool removed = false;
+        for (std::uint64_t tick = 0; tick < 200 && !result.hit && !result.ground; ++tick) {
+            const auto output = take(session.step(executor));
+            for (const auto& event : output.snapshot->combat_events()) {
+                result.hit |= event.kind == CombatEventKind::projectile_hit && event.target == victim;
+                result.ground |= event.kind == CombatEventKind::projectile_expired
+                    && event.outcome == static_cast<std::uint32_t>(ProjectileExpiryReason::ground_contact);
+            }
+            if (lose_target && !removed && !output.snapshot->projectiles().empty()) {
+                must(session.submit({{tick + 1, 1, 2}, {victim}, DamagePayload{whole(1000)}}));
+                removed = true;
+            }
+        }
+        result.saved = save(session);
+        return result;
+    };
+    const sim::InlineExecutor serial;
+    const auto passed = run(true, false, serial);
+    expect(passed.hit && !passed.ground, "LR2-14: a DEFAULT shot on its way to its target passes the ridge and hits");
+    const auto stopped = run(false, false, serial);
+    expect(stopped.ground && !stopped.hit, "LR2-14: any other shot ends in the ridge, and the unit fires all the same (LR2-17)");
+    const auto lost = run(true, true, serial);
+    expect(lost.ground && !lost.hit, "LR2-14: without its target a DEFAULT shot meets the ground");
+    const test_support::ReverseOrderExecutor reverse(4);
+    expect(run(true, false, reverse).saved == passed.saved, "LR2-14: the ground test does not depend on the partitions");
+}
+
 void retained_contact_death() {
     const auto input = scenario(false, 2);
     auto session = take(TacticalSession::create(input.setup, input.content));
@@ -4212,7 +5059,7 @@ void retained_contact_death() {
     expect(LandMovement::from_checkpoint(movement->checkpoint()).has_value(), "the casualty-compacted movement state remains restorable");
 }
 
-// LC-28/LC-29 (#5895): which squad member an idle attacker holds, for priority sets and each Is_Better_Target
+// LC-28/LC-29 (#5895): which squad member an idle attacker holds, for priority sets and each target comparison
 // branch. Entity 1 is the attacker (infantry, player 1). Entity 2 is an enemy infantry squad, entity 3 an enemy
 // tank squad that may walk in; both can shoot back, so their hulls are large unless the case needs a death.
 // The scan judges candidates in ascending ID and the comparator is not transitive (a worse-ranked but nearer
@@ -6058,6 +6905,35 @@ void installed_walking_barrage(TacticalSetup setup, TacticalContent content, con
         const auto full = 10 * (volleys.size() - 2);
         expect(launched * 100 >= full * (ahead == 150 ? 100U : 90U), "the scout keeps nearly every launch at a mark this far ahead");
     }
+    // WLAB-35: the original stopped on the way to a mark about 420 units away.
+    // Use the clear forward lane so the scout is travelling when Stop arrives.
+    {
+        auto stopped = take(TacticalSession::create(setup, content));
+        const auto shooter = member_of(stopped, scout.entity_id);
+        const auto position = [&] {
+            const auto members = stopped.land_movement()->members();
+            const auto scout_body = std::ranges::find(members, shooter, &LandMovingMember::object);
+            testing::require(scout_body != members.end(), "the stopped scout is live");
+            return scout_body->position;
+        };
+        must(stopped.submit({{0, scout.owner, 1}, {scout.entity_id}, AreaAbilityPayload{AbilityKind::barrage, point(2080)}}));
+        must(stopped.submit({{15, scout.owner, 2}, {scout.entity_id}, StopPayload{}}));
+        for (int tick = 0; tick < 15; ++tick) take(stopped.step(serial));
+        const auto at_stop = position();
+        expect(at_stop.x > whole(1660), "the scout has started its approach");
+        for (int tick = 15; tick <= 315; ++tick) {
+            const auto frame = take(stopped.step(serial));
+            expect(position() == at_stop, "Stop ends the approach without a later restart");
+            bool on = false;
+            for (const auto& unit : frame.snapshot->instances()) if (unit.entity_id == shooter)
+                for (const auto& status : unit.abilities)
+                    on |= status.kind == AbilityKind::barrage && status.active && !status.total_frames;
+            expect(on, "the stopped approach still reports Barrage on without a countdown");
+            for (const auto& event : frame.snapshot->combat_events())
+                expect(event.kind != CombatEventKind::weapon_fired || event.shooter != shooter,
+                    "the scout never fires at the distant point");
+        }
+    }
     // WLAB-35, LC-29. A visible Naboo click 274 units ahead left 239.69
     // units to the original mark at the first launch. Sample the body,
     // independent of the path anchor and the scatter of individual shots.
@@ -7031,6 +7907,8 @@ int main(int argc, char** argv) {
         reflect_building();
         land_projectile_defences();
         land_permanent_swap_fire();
+        swapped_squad_muzzles();
+        swapped_squad_lobs();
         land_targeted_fire(false);
         land_targeted_fire(false, true);
         land_targeted_fire(true);
@@ -7052,6 +7930,10 @@ int main(int argc, char** argv) {
         land_flare_depletion();
         land_flare_empty_shield();
         grenade_squad_walks_into_its_arc();
-        terrain_contacts(); range_policy(); ground_blast_once(); retained_contact_death(); direct_body_wrapper(); land_muzzle_origins(); commands_and_armor(); heal_restores_hardpoints(); target_priorities_and_replacement(); replacement_deterministic(); fog_targeting(); fog_two_enemies(); deterministic(); return checks.finish();
+        posed_land_admission();
+        negative_weapon_blends();
+        standing_weapon_stance();
+        land_attached_turret_frame();
+        terrain_contacts(); range_policy(); ground_blast_once(); default_shots_pass_ground(); retained_contact_death(); direct_body_wrapper(); land_muzzle_origins(); land_marker_frames(); animated_land_muzzles(); commands_and_armor(); heal_restores_hardpoints(); target_priorities_and_replacement(); replacement_deterministic(); fog_targeting(); fog_two_enemies(); deterministic(); return checks.finish();
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
 }

@@ -83,6 +83,7 @@ public:
     core::Result<CompletedTick> step() override;
     bool is_departure(const SeatInput& input) const override;
     bool is_rejoin(const SeatInput& input) const override;
+    bool is_admission(const SeatInput& input) const override;
     bool checkpoint_requested() const override;
     [[nodiscard]] std::vector<std::uint8_t> checkpoint_network_state() const { return clock_state(); }
     [[nodiscard]] core::Result<void> restore_network_state(std::span<const std::uint8_t>);
@@ -119,7 +120,9 @@ private:
     GalacticClockLimiter clock_limiter_;
     std::optional<sim::SeatId> pause_actor_;
     std::vector<sim::SeatId> pause_refusals_, speed_refusals_;
-    std::vector<sim::galactic::Seat> roster_; // the agreed seat table when the adapter is made (humans admitted into a loaded save included), ascending seat identity
+    // The agreed seat table when the adapter is made (humans admitted into a loaded save included), ascending seat identity. An agreed
+    // admission (WGS-P12) appends its seat, so the newcomer's input for later ticks is accepted before the admission's own tick runs.
+    std::vector<sim::galactic::Seat> roster_;
     bool debug_commands_{};
     EngineSource engine_source_;
     std::optional<campaign::GameTick> last_tick_;
@@ -128,6 +131,7 @@ private:
     // Every command this adapter submitted for the tick in flight (installed human input, then engine input).
     std::vector<sim::galactic::GameCommand> tick_commands_;
     std::set<sim::SeatCommandKey> recovery_rejoins_;
+    std::optional<sim::galactic::GameCommand> recovery_admission_; // the one agreed SeatAdmit waiting to be installed
     std::vector<std::uint8_t> last_input_; // canonical encoding of the tick completed last
 };
 

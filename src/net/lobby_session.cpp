@@ -6,6 +6,8 @@
 #include "eawr/net/reconnect.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <limits>
 #include <map>
 #include <set>
@@ -544,13 +546,29 @@ core::Result<LobbyFrame> decode_lobby_frame(std::span<const std::uint8_t> bytes)
 
 struct LobbyRuntime;
 namespace {
+// The room peer of each roster index. The match's thread may append one while another thread reads the table (a view asking for self()).
+class RosterPeers {
+public:
+    void push_back(const PeerIndex peer) {
+        const auto at = count_.load(std::memory_order_relaxed);
+        if (at == rows_.size()) return;
+        rows_[at] = peer; count_.store(at + 1, std::memory_order_release);
+    }
+    [[nodiscard]] std::size_t size() const { return count_.load(std::memory_order_acquire); }
+    [[nodiscard]] const PeerIndex* begin() const { return rows_.data(); }
+    [[nodiscard]] const PeerIndex* end() const { return rows_.data() + size(); }
+    [[nodiscard]] PeerIndex operator[](const std::size_t at) const { return rows_[at]; }
+private:
+    std::array<PeerIndex, max_match_seats> rows_{};
+    std::atomic<std::size_t> count_{};
+};
 class SetupStream final : public MessageTransport {
 public:
     MessageTransport* outer{};
     std::string room;
     std::uint64_t revision{};
     LobbyDigest attempt{};
-    std::vector<PeerIndex> peers;
+    RosterPeers peers;
     std::deque<Received> inbox;
     std::size_t bytes{};
     bool transferred{};
@@ -601,6 +619,22 @@ public:
         if (peer < peers.size()) outer->fail_repair(peers[peer], code);
     }
 };
+}
+std::unique_ptr<MessageTransport> open_match_stream(MessageTransport& outer, std::string room, const std::uint64_t revision,
+    const LobbyDigest attempt, std::vector<PeerIndex> slots) {
+    auto stream = std::make_unique<SetupStream>();
+    stream->outer = &outer; stream->room = std::move(room); stream->revision = revision; stream->attempt = attempt;
+    for (const auto slot : slots) stream->peers.push_back(slot);
+    stream->transferred = true;
+    return stream;
+}
+core::Result<PeerIndex> add_match_stream_peer(MessageTransport& transport, const PeerIndex slot) {
+    auto* stream = dynamic_cast<SetupStream*>(&transport);
+    if (!stream || stream->peers.size() >= max_match_seats || slot >= stream->outer->peer_count()
+        || std::find(stream->peers.begin(), stream->peers.end(), slot) != stream->peers.end())
+        return failure<PeerIndex>(LobbyReason::invalid_choice, "the running match cannot take this room peer");
+    stream->peers.push_back(slot);
+    return core::Result<PeerIndex>::success(static_cast<PeerIndex>(stream->peers.size() - 1));
 }
 struct LobbyRuntime {
     MessageTransport* transport{};
@@ -1075,8 +1109,12 @@ struct LobbyRuntime {
                 if (auto accepted = hooks.accept_preparation_names(state, manifest->names); !accepted) return refuse_preparation(accepted.error().message);
             const auto local = hooks.preparation_inputs(state, preparation_seats);
             if (!local) return refuse_preparation(local.error().message);
-            if (const auto mismatch = sim::describe_mismatch(domain_identity(manifest->inputs), domain_identity(local.value())))
+            if (const auto mismatch = sim::describe_mismatch(domain_identity(manifest->inputs), domain_identity(local.value()))) {
+                // #14110: the players need the file's name, in the words the offer check uses for the same difference.
+                if (mismatch->message.ends_with(std::string(": ").append(preparation_auto_resolve_domain)))
+                    return refuse_preparation(std::string(setup_offer_differs_message) + ": " + std::string(setup_difference_auto_resolve_fingerprint));
                 return refuse_preparation(mismatch->message);
+            }
             return core::Result<void>::success();
         }
         if (const auto* claim = std::get_if<LobbyPrepared>(&frame)) {
@@ -1762,5 +1800,8 @@ std::uint64_t LobbySession::dropped_frames() const { return runtime_->dropped; }
 std::uint64_t LobbySession::mounted_mods_refreshes() const { return runtime_->mods_refreshes; }
 const LobbySnapshot& LobbyResult::snapshot() const { return lifetime_->state; }
 MessageTransport& LobbyResult::transport() { return *lifetime_->stream; }
+core::Result<PeerIndex> LobbyResult::add_peer(const PeerIndex room_peer) {
+    return add_match_stream_peer(*lifetime_->stream, room_peer);
+}
 
 } // namespace eawr::net

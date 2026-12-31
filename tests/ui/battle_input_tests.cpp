@@ -865,7 +865,7 @@ void overview() {
     expect(map && close_to(map.value().eye[0], tactical.target[0], 0.5F), "at yaw 0");
 }
 
-// #350: FoC's Enter_Tactical_Overview_Map_Mode sets the camera's own yaw to 0; the overview entered
+// #350: entering FoC's overview map sets the camera's own yaw to 0; the overview entered
 // from the map keeps it; leaving the overview restores the saved tactical yaw.
 void overview_yaw() {
     const camera::OverviewConstants c{2200.0F, 2900.0F, 62.0F, 80.0F, 60.0F, 70.0F, 10U, 1.8F};
@@ -1166,9 +1166,10 @@ void right_clicks() {
     const sim::math::Vec3 toward{fixed(9000), fixed(50), {}};
     const ui::WorldPick empty_ground{release_point, sim::invalid_entity_id, false, false, false};
     const ui::WorldPick hostile_pick{release_point, 30, true, false, false};
+    OrderMode point_order{};
     const auto issue_drag = [&](const ui::WorldPick& pick, const ui::OrderModifiers modifiers, const ui::RightDrag& drag,
                                 std::optional<tactical::CommandPayload>& payload) {
-        auto issued = input.world_command(pick, ui::CommandOrigin::world_click, modifiers, &drag);
+        auto issued = input.world_command(pick, ui::CommandOrigin::world_click, modifiers, &drag, &point_order);
         expect(static_cast<bool>(issued), "a right drag command is not refused");
         auto taken = scheduler.take(scheduler.open_tick());
         if (issued && issued.value()) expect(taken.size() == 1, "one gesture issues exactly one group command");
@@ -1196,6 +1197,7 @@ void right_clicks() {
         "cancel sends no heading or move");
     expect(!issue_drag(empty_ground, {}, ui::RightDrag{{}, true, std::nullopt}, payload) && !payload,
            "a drag of 100 px or more cancels the move and sends nothing");
+    expect(point_order == OrderMode::none, "a cancelled move clears destination feedback");
     expect(!issue_drag(empty_ground, ui::OrderModifiers{true, false, false}, ui::RightDrag{{}, true, std::nullopt}, payload) && !payload,
            "and cancels an attack-move too");
     input.arm(OrderMode::move);
@@ -1228,6 +1230,23 @@ void right_clicks() {
         expect(guard_point != nullptr && guard_point->destination == release_point,
                "the guard keeps the release point");
     }
+    // OF-06: the guard payload keeps the release even when both visual effects use the press.
+    const ui::Vec3f ridge{40, 50, 130}, valley{500, 600, 20};
+    for (const bool waypoint : {false, true}) {
+        const auto gesture = ui::right_release(std::array{640.F, 360.F}, {waypoint ? 540.F : 600.F, 360.F}, 100, 4);
+        const bool cancelled = gesture == ui::RightRelease::cancel;
+        expect(cancelled == waypoint, "exercise both the compass and the move cancellation boundary");
+        if (waypoint) input.arm(OrderMode::waypoint);
+        const ui::RightDrag drag{cancelled ? sim::math::Vec3{} : press_point, cancelled, std::nullopt};
+        expect(issue_drag(empty_ground, {true, true}, drag, payload), "a point guard survives both drag distances");
+        const auto* guard = payload ? std::get_if<tactical::GuardPayload>(&*payload) : nullptr;
+        expect(guard && guard->destination == release_point && point_order == OrderMode::guard,
+               "the submitted point guard retains the release destination");
+        expect(ui::land_order_feedback_hit(point_order, gesture, ridge, valley) == ridge,
+               "a land guard drag acknowledges the press including terrain height");
+        expect(!ui::land_order_feedback_hit(point_order, gesture, std::nullopt, valley),
+               "a missed press has no substitute destination");
+    }
 }
 
 // #452 (docs/behaviour/space-orders.md OR-01): Ctrl+right click attack-moves, Ctrl+Alt+right click
@@ -1249,8 +1268,9 @@ void modifier_orders() {
     const ui::WorldPick enemy{ground, 30, true, false, false};
     const ui::OrderModifiers ctrl{true, false};
     const ui::OrderModifiers ctrl_alt{true, true};
+    OrderMode point_order{};
     const auto issue = [&](const ui::WorldPick& pick, const ui::OrderModifiers modifiers) {
-        auto issued = input.world_command(pick, ui::CommandOrigin::world_click, modifiers);
+        auto issued = input.world_command(pick, ui::CommandOrigin::world_click, modifiers, nullptr, &point_order);
         expect(issued && issued.value(), "the modified click issues an order");
         auto taken = scheduler.take(scheduler.open_tick());
         return taken.empty() ? tactical::CommandPayload{} : taken.back().payload;
@@ -1264,10 +1284,20 @@ void modifier_orders() {
     const auto* guard = std::get_if<tactical::GuardPayload>(&guarded);
     expect(guard != nullptr && guard->target == 2 && guard->destination == sim::math::Vec3{},
            "Ctrl+Alt on an own unit outside the selection: guard it, with no point");
+    const ui::Vec3f terrain{50, 60, 12};
+    const auto feedback = [&] { return ui::land_order_feedback_hit(point_order, ui::RightRelease::click, std::nullopt, terrain); };
+    expect(!feedback(), "OF-06: escorting an unselected unit gives no land destination feedback");
     const auto held = issue(selected, ctrl_alt);
     const auto* point = std::get_if<tactical::GuardPayload>(&held);
     expect(point != nullptr && point->target == 0 && point->destination == ground,
            "Ctrl+Alt on a selected unit: guard the point");
+    expect(point_order == OrderMode::guard && feedback() == terrain, "a selected unit still permits a point guard");
+    input.arm(OrderMode::waypoint);
+    expect(std::holds_alternative<tactical::GuardPayload>(issue(empty, ctrl_alt))
+               && point_order == OrderMode::guard && feedback() == terrain, "a waypoint guard click marks the ground");
+    expect(std::holds_alternative<tactical::AttackPayload>(issue(enemy, ctrl_alt)) && !feedback(),
+           "a waypoint guard resolved to an attack gives no land destination feedback");
+    input.cancel_mode();
     expect(std::holds_alternative<tactical::AttackPayload>(issue(enemy, ctrl_alt)), "Ctrl+Alt on an enemy: an attack");
     // #531 (OR-20): a pick that names a hardpoint of the enemy attacks that hardpoint, in every mode
     // that attacks; a pick with none attacks the unit.
@@ -1427,6 +1457,25 @@ void pick_volumes() {
     expect(ui::pick_contact(down_at(0.0F, 10.0F), ship) == ui::Vec3f{0.0F, 10.0F, 30.0F},
            "a ship is hit on its collision mesh (WSU-11)");
     expect(!ui::pick_contact(down_at(0.0F, 50.0F), ship), "a ray inside the ship's box but off its mesh misses");
+    // P-1: the full drawn bounds contain the effect and cover the unit behind it.
+    ui::BattleUnit effect = ship;
+    effect.entity = 9;
+    ui::PickMesh collider;
+    effect.mesh = &collider;
+    const auto beam = down_at(0.0F, 10.0F);
+    expect(ui::ray_box_contact(beam, effect.box) && !ui::pick_contact(beam, effect),
+           "an explicitly empty collider cannot take a click through the effect");
+    expect(ui::pick_unit(beam, std::array{effect, ship}) == ship.entity, "the unit behind the effect is picked");
+    effect.sphere_radius = 50.0F;
+    expect(ui::pick_unit(beam, std::array{ship, effect}) == effect.entity, "an empty mesh still allows the override sphere");
+    collider.authored_box = true;
+    collider.low = {-5.0F, -15.0F, 0.0F};
+    collider.high = {5.0F, 15.0F, 4.0F};
+    expect(ui::pick_contact(beam, effect) == ui::Vec3f{0.0F, 10.0F, 4.0F},
+           "the authored box takes precedence over the override sphere");
+    expect(ui::pick_unit(beam, std::array{effect, ship}) == ship.entity, "the box contact is below the unit");
+    effect.sphere_radius = 0.0F;
+    expect(!ui::pick_contact(down_at(8.0F, 10.0F), effect), "the authored box does not grow to the visual bounds");
     ui::BattleUnit scaled = ship;
     scaled.box = box_at({0.0F, 0.0F, 0.0F}, 150.0F, 0.0F, 2.0F);
     expect(ui::pick_contact(down_at(0.0F, 30.0F), scaled) == ui::Vec3f{0.0F, 30.0F, 60.0F},

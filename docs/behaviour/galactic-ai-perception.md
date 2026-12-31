@@ -283,7 +283,11 @@ observed planets in the AI section; an older save of such a campaign answers
 from the first galactic step after its load. Without a number the answer names the reason
 (no parent, unknown equation, no type, no manager, failed evaluation). It evaluates immediately through
 the parent's equation table and store without pumping parent services or
-blanket-refreshing perception (WGA-80/81). The owner updates synchronization
+blanket-refreshing perception (WGA-80/81). The original's parent galaxy stands still
+during a battle. Ours can change: players who stay out of it give orders (legacy EAWR-9283). The
+battle asks about the galaxy bound when it was entered; an accepted save inside the
+battle binds the galaxy of that tick on every machine, because a machine that loads the
+save has only that one (legacy EAWR-13520). Between those ticks such orders do not change an answer. The owner updates synchronization
 time independently while the parent mode clock remains frozen. Lua dispatch
 of this seam belongs to the shared binding owner.
 

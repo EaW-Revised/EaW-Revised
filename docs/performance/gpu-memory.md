@@ -85,6 +85,11 @@ render targets, shadow maps, particles and UI.
   instance (the colour the colorize shaders already take per instance, stored 0..1
   and linearised by the shader exactly where the material colour was), so capture
   tints and fog copies still override it per instance.
+  The texture read-ahead plan uses the same model path, mesh and submesh key.
+  Only the first placement eligible for an upload offers its bindings. Each new
+  surface still records its own planned uses, so eviction can trigger a later read.
+  The synthetic `compose_texture_cache_contracts` check covers repeated
+  placements, skipped shells, missing effects and distinct surface keys.
 - **GM-04: adaptive texture budget.**
   - **The device's memory.** On first use the renderer reads the device-local memory
     of the GPU it renders on: on Vulkan the `VK_EXT_memory_budget` budget of the
@@ -127,6 +132,39 @@ render targets, shadow maps, particles and UI.
     `rebuild_failures`.
   - **Scope.** Texture arrays, shared named textures and meshes are outside the pool;
     they count as other memory.
+- **What a battle needs, before it loads (legacy EAWR-13663).** When every ship of a battle is known and before the first texture
+  of a ship is made, the viewer adds up:
+  - what the engine holds already (`in_use`): the interface, the sky, the background, the ground of a land map. The picture
+    targets, light lists and shadow map that the battle before has left are taken off (`reused`), because this one draws into them again.
+    The interface is loaded before the count in space and on land: how much it takes differs a lot between mods;
+  - the picture targets, from resolution and anti-aliasing (`battle_target_bytes`);
+  - what else the engine makes (`engine`, `battle_engine_bytes`): the lists of lights and the copy of the picture that heat effects
+    and water read, both from the resolution; the shadow map from its size; the mirror picture of water from its size;
+    16 MiB for the upload memory that a land battle holds longer; and what still grows while a battle loads and runs, 16 MiB and
+    a sixteenth of the files, at most 128 MiB (`battle_growth_bytes`).
+    That part also stands for the textures of effects and of what is mounted on ships, and for the shells of shields and charging weapons;
+  - the ships and stations, each file once: the textures their materials sample, as large as the card holds them, models that are read with
+    their vertices and indices as uploaded, and models that are only mounted on a ship with a quarter of their file.
+
+  It writes one line, `EAWR battle memory, expected (MiB)`, and one with the real figures at the first picture (`tick=first`) and at
+  ticks 300 and 1800; the report has
+  the parts as `gpu_memory.expected`. The real total is the engine's own counter. It includes up to 130 MiB of upload memory that lies in main memory.
+- **The rule for cards with little memory (legacy EAWR-13663), on by default.** `--eawr-battle-memory off` goes back to the mip drop
+  in play (GM-04) and to demand residency (GM-05), for comparisons. Shrinking a texture that is on the card frees nothing there, because the engine keeps the emptied memory blocks. With the rule:
+  1. What fits on the card stays as it is without the rule.
+  2. What does not fit loses detail before it loads: the textures of the battle are made one or two levels smaller from the
+     start. Nine tenths of what the driver offers may be filled.
+  3. Main memory holds nothing by default. On a card with 2 GB about 65 MiB too much made every frame take three times as
+     long. The player's option **Use system memory for textures** (Options > Performance, off by default) allows up to 512 MiB,
+     at most a quarter of the free main memory above 2 GiB; only what is beyond that loses detail.
+     `--eawr-battle-memory-overflow <MiB>` sets the size for one run and wins over the option.
+  4. Nothing on the card is made smaller or taken off it while the battle runs. When the battle outgrows all of this, the
+     textures made from then on lose one level, and one more for every further 64 MiB.
+  5. The choice ends with the battle, however it ends, and the next one chooses anew. Anti-aliasing has no part in it.
+
+  A line `EAWR battle memory, chosen (MiB)` says what was chosen and why; the report has it as `gpu_memory.chosen`.
+  `--eawr-battle-memory-estimate <percent>` scales the counted files, to see what a wrong estimate does. The textures of the
+  ground of a land map are made before the choice, so their detail does not follow it yet.
 - **GM-02: measurement switch.** `--eawr-texture-share off` gives every texture
   request its own GPU copy again (the footprint before GM-01), so one build reports
   both. It is for measurement only.

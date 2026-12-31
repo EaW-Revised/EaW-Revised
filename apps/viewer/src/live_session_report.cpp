@@ -263,6 +263,8 @@ void LiveSessionView::record_draw_digest(const std::vector<BattleScene::LivePose
         drawn_hash.add(static_cast<std::uint64_t>(pose.defend_active) | static_cast<std::uint64_t>(pose.stealth_active) << 1U
                        | static_cast<std::uint64_t>(pose.blast_charging) << 2U | static_cast<std::uint64_t>(pose.blast_charged) << 3U
                        | static_cast<std::uint64_t>(pose.turret.has_value()) << 4U);
+        // Appended only for a raised dome, so that every other scene keeps its digest.
+        if (pose.dome_upgraded) drawn_hash.add(static_cast<std::uint64_t>(*pose.dome_upgraded) | 2U);
         if (pose.turret) {
             drawn_hash.add(pose.turret->yaw.raw());
             drawn_hash.add(pose.turret->pitch.raw());
@@ -1005,11 +1007,29 @@ void LiveSessionView::write_report_hostile_units(std::ostream& output) const {
 }
 
 void LiveSessionView::write_report_orders(std::ostream& output) const {
+    if (last_strike_)
+        output << ", \"last_strike\": {\"tick\": " << last_strike_->tick << ", \"reason\": "
+               << json(tactical::to_string(last_strike_->reason)) << "}";
+    if (options_.land && battle_frame_.latest) {
+        output << ", \"raised_shields\": [";
+        bool first = true;
+        for (const auto& shield : battle_frame_.latest->land_base_shields()) {
+            if (shield.owner != player_ || !shield.up || shield.radius.raw() <= 0) continue;
+            const auto scale = static_cast<double>(sim::math::Fixed::scale);
+            output << (first ? "" : ", ") << "{\"entity\": " << shield.object << ", \"point\": ["
+                   << static_cast<double>(shield.position.x.raw()) / scale << ", " << static_cast<double>(shield.position.y.raw()) / scale << ", "
+                   << static_cast<double>(shield.position.z.raw()) / scale << "]}";
+            first = false;
+        }
+        output << "]";
+    }
     output << ", \"orders\": [";
     for (std::size_t index = 0; index < options_.orders.size(); ++index) {
         const ScheduledOrder& order = options_.orders[index];
         output << (index ? ", " : "") << "{\"tick\": " << order.tick << ", \"kind\": " << json(tactical::to_string(order.kind))
                << ", \"unit\": " << order.unit;
+        if (order.kind == tactical::OrderKind::land_strike)
+            output << ", \"strike\": " << json(order.strike == tactical::LandStrikeKind::bombardment ? "bombardment" : "bombing_run");
         if (order.purchase != ScheduledOrder::Purchase::none)
             output << ", \"purchase\": " << json(order.purchase == ScheduledOrder::Purchase::buy ? "buy" : "reinforce")
                    << ", \"type\": " << json(order.type_name);

@@ -131,6 +131,13 @@ struct Owner {
         actions->bind_handlers(); host->galactic_execution = std::shared_ptr<ga::Actions>(actions.get(), [](auto*) {});
         engine->set_galactic_build_observer([this](auto player, auto build) { return actions->build_status(player, build); });
     }
+    // The plan's script hears of failed productions and lost units. Before any plan starts.
+    void listen() {
+        auth::ModuleManifest modules;
+        must(modules.add("fixture.lua", "function Base_Definitions() end\nfunction Main_Thread() end\nfunction Main_Production_Failed(tf, type) end\n"
+            "function Main_Unit_Destroyed(tf) end\nfunction Main_No_Units_Remaining(tf) end\nfunction Main_Fleet_Destroyed(tf) end\n"));
+        scripts = must(auth::ScriptScheduler::create({}, std::move(modules)));
+    }
 };
 } // namespace selector_test
 using namespace selector_test;
@@ -142,6 +149,7 @@ struct EngineContractAccess {
     }
     static const void* build_cache(const Engine& e) { return e.galactic_build_cache_.get(); }
     static PlayerAi& player(Engine& e) { return e.players_.front(); }
+    static const std::vector<auth::ScriptEvent>& events(const Engine& e) { return e.events_; }
     static gc::funding::GoalRequest funding_request(Engine& e, bool running = false) {
         auto& p = player(e);
         return e.galactic_funding_request(p, running ? p.active.front() : p.proposed.front());
@@ -182,6 +190,35 @@ struct EngineContractAccess {
         p.tasks = {task};
         e.rebuild_runtime_index();
     }
+    // WGA-527: two units of one goal.
+    static void two_unit_roster(Engine& e) {
+        auto& force = e.plans_.front().taskforces.front();
+        force.teams.front().min_count = force.teams.front().max_count = 2; force.minimum_size = 2;
+    }
+    static void add_production_tasks(Engine& e, std::size_t count) {
+        add_tasks(e);
+        auto& p = player(e); const auto task = p.tasks.front();
+        p.tasks.assign(count, task);
+        e.rebuild_runtime_index();
+    }
+    // 0 removable, 1 removable, 2 protected, 3 removable with a tolerance far above any wait, 4 exited; proposed 1000 s ago.
+    static std::vector<Goal> production_time_maintenance(Engine& e, unsigned scenario) {
+        const auto write = e.native_record_scope();
+        auto& p = player(e);
+        e.native_records_changed(p.player, {2, 3, 22}); e.mark_native_state_changed();
+        auto& running = p.running.at(p.active.front().plan);
+        running.removable = scenario != 2 && scenario != 4;
+        running.exited = scenario == 4;
+        e.frame_ = std::max<std::int64_t>(e.frame_, 30 * 1000);
+        p.active.front().proposal_frame = static_cast<std::uint64_t>(e.frame_ - 30 * 1000);
+        if (scenario == 3) e.data_.goals.at("GOAL").build_time_delay_tolerance = real(10000);
+        p.proposed.clear();
+        e.begin_galactic_maintenance(p);
+        std::vector<Goal> kept; e.maintain_category(p, "OFFENSIVE", kept);
+        p.active = kept;
+        return kept;
+    }
+    static Real goal_production_seconds(Engine& e) { auto& p = player(e); return e.goal_production_seconds(p, p.active.front()); }
     static void release_twice(Engine& e) { auto& p = player(e); e.release(p, p.active.front()); e.release(p, p.active.front()); }
     static void structure_fixture(Engine& e) { e.plans_.front().taskforces.front().teams.front().max_count = 2; }
     static void base_fixture(Engine& e, bool two_teams) {
@@ -312,6 +349,16 @@ struct EngineContractAccess {
         e.plans_.front().taskforces.front().teams.front().types = {200, 100};
     }
     static void staging_fixture(Engine& e) { e.plans_.front().allow_free_store = true; }
+    // What the TaskForces heard and the script did not take yet, in order. A type stands behind its notice.
+    static std::string heard(const Engine& e) {
+        std::string out;
+        for (const auto& row : e.events_) if (!row.arguments.empty()) { // the start of a plan passes none
+            out += row.name;
+            if (row.arguments.size() > 1) out += "=" + std::to_string(std::get<auth::Handle>(row.arguments[1].data).id);
+            out += ";";
+        }
+        return out;
+    }
     static void assembly_fixture(Engine& e) {
         staging_fixture(e);
         auto& force = e.plans_.front().taskforces.front();
@@ -376,6 +423,33 @@ struct EngineContractAccess {
         e.begin_galactic_maintenance(p);
         std::vector<Goal> kept; e.maintain_category(p, "OFFENSIVE", kept);
         p.active = std::move(kept); p.proposed.clear();
+    }
+    // WGA-526: the goals a maintenance pass kept, the producer of each one's first unit, and the activation failures it recorded.
+    struct HeldProductionOutcome { std::vector<std::uint64_t> active; std::vector<sim::EntityId> producers; std::int64_t failures{}; };
+    static HeldProductionOutcome held_production_outcome(Engine& e) {
+        auto& p = player(e);
+        HeldProductionOutcome out;
+        for (const auto& goal : p.active) {
+            out.active.push_back(goal.id);
+            out.producers.push_back(goal.potential && !goal.potential->producers.empty() ? goal.potential->producers.front() : 0);
+        }
+        for (const auto& [goal, history] : p.activations) out.failures += e.recent_failures(&history);
+        return out;
+    }
+    // Every proposal's selection, time and funding checks, as its proposal makes them.
+    static bool select_proposals(Engine& e) {
+        auto& p = player(e);
+        for (auto& g : p.proposed)
+            if (!g.potential || !e.select_units(p, g, *g.potential, true) || !e.production_time_allowed(p, g)
+                || !e.galactic_fundable(p, g, false)) return false;
+        return true;
+    }
+    // The production estimate of the newest proposal after a fresh selection, or -1 when it selects nothing.
+    static Real newest_proposal_estimate(Engine& e) {
+        auto& p = player(e); auto& g = p.proposed.back();
+        if (!g.potential || !e.select_units(p, g, *g.potential, true)) return real(-1);
+        const auto estimate = e.galactic_estimate(p, g, *g.potential, false);
+        return estimate.feasible ? estimate.seconds : real(-1);
     }
     struct WaitingOutcome { std::size_t kept{}; std::int64_t failures{}; bool waiting_kept{}; };
     // GS-31 / WGA-21: one waiting goal for planet 20, proposed at `quote`, beside the running goal, whose plan is protected so
@@ -450,8 +524,21 @@ struct EngineContractAccess {
         return id;
     }
     static void service_blocks(Engine& e) { e.service_blocks(); }
+    // The calls of one handler that wait for the plan script `instance`.
+    static std::ptrdiff_t waiting_calls(const Engine& e, std::uint64_t instance, std::string_view name) {
+        return std::count_if(e.events_.begin(), e.events_.end(), [&](const auto& event) { return event.target == instance && event.name == name; });
+    }
     static void finish_running_plan(Engine& e, std::uint64_t plan, authoritative::ScriptScheduler& scripts) {
         e.finish_plan(player(e), plan, scripts, true);
+    }
+    // The end of a plan as the engine's own turn leaves it: its goal is finished too.
+    static void end_plan(Engine& e, std::uint64_t plan, authoritative::ScriptScheduler& scripts) {
+        const auto write = e.native_record_scope();
+        auto& p = player(e); const auto goal = p.running.at(plan).goal;
+        finish_running_plan(e, plan, scripts);
+        for (auto& row : p.active) if (row.id == goal) {
+            e.native_record_changed(p.player, 3, goal); e.mark_native_state_changed(); row.finished = true;
+        }
     }
     // Fixture writes use the same semantic record boundaries as native writers.
     static void drop_goal(Engine& e) {

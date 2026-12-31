@@ -501,6 +501,10 @@ void EffectRegistry::write_admission_report(std::ostream& output) const {
     output << ",\"refusal_reasons\":{\"budget_pressure\":" << admission_.refusals[1]
         << ",\"allocation_failed\":" << admission_.refusals[2] << ",\"definition_failure\":" << admission_.refusals[3]
         << ",\"arithmetic_failure\":" << admission_.refusals[4]
+        << "},\"definition_preflight\":{\"missing_mesh\":" << admission_.missing_mesh
+        << ",\"invalid_capacity\":" << admission_.invalid_capacity
+        << ",\"no_drawable_plan\":" << admission_.no_drawable_plan
+        << ",\"cached_refusals\":" << admission_.cached_refusals
         << "},\"allocation_failure_stages\":{\"cpu\":" << admission_.allocation_failure_stages[1]
         << ",\"backend\":" << admission_.allocation_failure_stages[2]
         << ",\"publication\":" << admission_.allocation_failure_stages[3] << "},\"emitters\":[";
@@ -600,12 +604,29 @@ EffectRegistry::Admission EffectRegistry::spawn_authored(
     };
     try {
         if (!system) return refuse(Refusal::definition_failure, "effect definition is absent");
+        const auto reject_definition = [&](const DefinitionFailure reason, const char* message) {
+            if (reason == DefinitionFailure::missing_mesh) ++admission_.missing_mesh;
+            else if (reason == DefinitionFailure::invalid_capacity) ++admission_.invalid_capacity;
+            else ++admission_.no_drawable_plan;
+            if (!message) ++admission_.cached_refusals;
+            else if (!mesh) rejected_[next_rejected_++ % rejected_.size()] = {system, reason};
+            // The original refusal already recorded the sampled diagnostic.
+            return refuse(Refusal::definition_failure, message ? message : "effect definition previously refused");
+        };
+        if (next_handle_ == std::numeric_limits<EffectHandle>::max())
+            return refuse(Refusal::arithmetic_failure, "effect handle generations exhausted");
+        if (!mesh) {
+            // Compare owners first to avoid acquiring every other definition.
+            for (const auto& rejected : std::span(rejected_).first(std::min(next_rejected_, rejected_.size()))) {
+                if (!rejected.definition.owner_before(system) && !system.owner_before(rejected.definition)
+                    && rejected.definition.lock() == system)
+                    return reject_definition(rejected.reason, nullptr);
+            }
+        }
         // A binding is inert without a mesh emitter; do not retain it in an
         // otherwise reusable CPU layout or let it prevent compatible reuse.
         if (std::none_of(system->emitters.begin(), system->emitters.end(),
             [](const auto& emitter) { return emitter.creator_id == 35; })) mesh.reset();
-        if (next_handle_ == std::numeric_limits<EffectHandle>::max())
-            return refuse(Refusal::arithmetic_failure, "effect handle generations exhausted");
         // Publication cannot allocate once backend ownership has been acquired.
         if (instances_.size() == instances_.capacity())
             instances_.reserve(instances_.size() < instances_.max_size() / 2 ? (instances_.size() + 1) * 2 : instances_.max_size());
@@ -647,15 +668,19 @@ EffectRegistry::Admission EffectRegistry::spawn_authored(
                 }
             }
             for (const auto& emitter : system->emitters) if (emitter.creator_id == 35 && !mesh)
-                return refuse(Refusal::definition_failure, "effect mesh emitter requires a binding");
+                return reject_definition(DefinitionFailure::missing_mesh, "effect mesh emitter requires a binding");
             const auto capacity = authored_capacity(*system, vertices);
-            if (!capacity) return refuse(capacity.error().message.find("overflow") != std::string::npos
-                ? Refusal::arithmetic_failure : Refusal::definition_failure, capacity.error().message.c_str());
+            if (!capacity) {
+                const auto& message = capacity.error().message;
+                if (message.find("overflow") != std::string::npos)
+                    return refuse(Refusal::arithmetic_failure, message.c_str());
+                return reject_definition(DefinitionFailure::invalid_capacity, message.c_str());
+            }
             auto plans = plan_system(*system);
             // Render support is per emitter, independent of CPU validity. Keep
             // unsupported parents alive so their drawable children still emit.
             if (std::none_of(plans.begin(), plans.end(), [](const auto& plan) { return plan.drawable; }))
-                return refuse(Refusal::definition_failure, "effect has no supported render plan");
+                return reject_definition(DefinitionFailure::no_drawable_plan, "effect has no supported render plan");
             const auto payload = CpuSystem::planned_memory_bytes(*system, capacity.value().emitters);
             if (!payload) return refuse(Refusal::arithmetic_failure, "effect CPU payload size overflows");
             std::size_t wanted = payload.value();

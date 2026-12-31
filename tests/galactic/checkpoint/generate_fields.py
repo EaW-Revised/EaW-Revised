@@ -15,6 +15,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "presentation/rende
 from viewer_mode_sources import SOURCE_BUNDLES, source_text  # noqa: E402
 
 EXCLUDED = {
+    "eawr::campaign::AutoResolveCombatant": {
+        "transport_object": (
+            "Derived from the saved AutoResolveRoster.objects kind by id, this flag is set for the gathered and retained "
+            "queues by the restore step in src/campaign/auto_resolve_live.cpp."
+        ),
+    },
+    "eawr::campaign::Arbitration": {
+        "forecast": "the local click ticket on the resolver call copy, never the saved admission (#3148)",
+        "solver_rule": "only on the resolver call copy, never the saved admission (#3148)",
+        "land_prompt": "only on the admission's call copy; the session turns it into the saved route and clears it (#14112)",
+    },
+    "eawr::sim::tactical::detail::CollectionTree::Node": {
+        "link_boxes": "a copy of the bounds of its links, rebuilt from the saved links by the tree's load step in checkpoint_access_internal.hpp",
+    },
+    "eawr::sim::tactical::detail::CollectionTree::Link": {
+        "slot": "its place in the links of its node, rebuilt from the saved links by the tree's load step in checkpoint_access_internal.hpp",
+    },
     "eawr::sim::tactical::AbilitySlot": {
         "ended": "AB-51 diagnostic: why the ability last went off; nothing in the simulation reads it, and a restored battle starts without one",
     },
@@ -139,15 +156,22 @@ OWNER_EXCLUSIONS = {
         "set only around one world launch or fleet admission inside the ordered script commit; false at every save barrier (WST-98)": "hold_script_delivery",
         "system pause hold derived from conflict, summary and child ownership and rebound on load": "system_hold",
         "applied native journal history is carried by the recording section; the owner keeps only its length (#4058)": "native_effects",
+        "who wrote the applied journal entries, carried by the recording section as its replay tag 19 (#13296)": "native_authors",
+        "who wrote the entries of a staged replay that are not applied yet: a save made during a replay leaves it out, and the replay goes on from it like one of an older recording (#13296)": "native_replay_authors",
+        "the author of what is appended now, set by a scope inside a step, and the count of the script services of one step; none and zero at every save barrier, as each step counts anew (#13296)": "native_author script_service script_service_frontier",
         "prebattle autosave admission window derived by the conflict owner each step, never saved (#2524)": "prebattle_autosave_window",
         "host-set command-journal capacity, applied after construction or load by the host and never saved or hashed (#6703)": "journal_bound",
         "the limit of live objects that a creation meets, a constant of the build that only a test lowers, after construction or load; never saved or hashed (#13341)": "live_object_bound",
         "journal room kept for a script's landing between its batch and the ordered commit that writes it; zero at every save barrier (WST-57)": "journal_reserved",
     },
     "eawr::campaign::GameSession::Impl": {
+        "session-local forecast tickets consumed by the click step, absent from replay and save commands (#3148)": "forecast_orders",
+        "which load notes of the auto-resolver this session has handed out after a switch: presentation only, never saved (#14030)": "resolver_notes_wanted resolver_notes_reported",
+        "local forecast of a networked battle prompt, presentation only, never saved, hashed or sent (#14121)": "room_prompt room_solve",
+        "optional solver tail in GameSession::save_checkpoint_state, absent for unmodified original games": "solver_override pinned_rules outcome_history outcome_record_index",
         "serialized separately by world, script, child and return owner codecs": "galaxy scripts child staged return_state live_hero_returns native_ai story_engine story_goals",
-        "runtime callbacks rebound by the caller": "auto_progress auto_resolve_reset auto_resolver auto_state_reader auto_state_writer auto_withdraw child_globals child_tech conflict_gate conflict_viability control_observer corruption_mission_readiness corruption_mission_service hasher hash_policy hero_placement hero_resolver hero_structures layers outcome_services pending_alert story_battle_service story_handler story_rewards story_spawner debug_verbs ai_control_switch technology_handler vote_progress",
-        "immutable content lookup tables rebound on load": "story_config story_destroy_noticed story_factions story_heroes story_market_items story_missions story_planets story_scripts story_types",
+        "runtime callbacks rebound by the caller": "auto_progress auto_resolve_reset auto_resolver forecast_service room_forecast_service auto_state_reader auto_state_writer auto_withdraw child_globals child_tech conflict_gate conflict_viability control_observer corruption_mission_readiness corruption_mission_service hasher hash_policy hero_placement hero_resolver hero_structures layers outcome_services pending_alert story_battle_service story_handler story_rewards story_spawner debug_verbs ai_control_switch technology_handler vote_progress",
+        "immutable content lookup tables rebound on load": "resolver_inputs story_config story_destroy_noticed story_factions story_heroes story_market_items story_missions story_planets story_scripts story_types",
         "WAR-74 / WAR-08 content constants (AutoResolveVoteDefaultToTactical, AlwaysBypassAutoResolve) reapplied from the mounted data by install_live_conflict_adapters on every start and restore, never saved (#9083)": "vote_default_tactical bypass_auto_resolve",
         "transient story-script failure set: filled by a tick's story service with the plots whose script had a thread fail, consumed and cleared by that tick's control-lock release, never saved": "failed_story_plots",
         "a replayed reward's notices, waiting for the story to reach that reward in the same step; empty at every save barrier (WST-20)": "reward_notices",
@@ -155,7 +179,7 @@ OWNER_EXCLUSIONS = {
         "the levels a replay's first story service starts from, read and cleared in that step; empty at every save barrier (WST-20)": "starting_tech",
         "the campaign start's orbit links and constructions, derived from the setup when the plots install and told before the first story service; a started story never reads them (WST-31/33)": "story_start_notices",
         "the triggers of a movie's end, set by its report and cleared when the rewards are applied: they only tell the presentation whether a movie holds the galaxy, never saved (WST-73)": "movie_end_triggers",
-        "transient outcome and publication history": "latest_auto_outcome latest_context latest_result outcome_history outcome_record_index entry_notes return_notes load_diagnostics entry_infos hero_notes entry_fallback story_notes story_notices story_reported story_locks story_triggers story_presentation particle_attaches gui_click_tick gui_clicks_this_tick",
+        "transient outcome and publication history": "latest_auto_outcome latest_context latest_result entry_notes return_notes load_diagnostics entry_infos hero_notes entry_fallback story_notes story_notices story_reported story_locks story_triggers story_presentation particle_attaches gui_click_tick gui_clicks_this_tick",
         "liveness token whose weak_ptr appliers hold so they fail cleanly once the session is gone; process-local, never saved": "story_plot_alive",
         "host-side diagnostic oracle trace session id": "native_oracle_session",
         "LOAD_CAMPAIGN request and its refusal warnings (WST-95): host state for the next frame, never saved or hashed; a save refuses while the request is pending": "campaign_switch campaign_switch_fresh script_warnings",

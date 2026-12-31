@@ -70,6 +70,13 @@ inline constexpr std::size_t die = 7;
 inline constexpr std::size_t deploy = 25;
 inline constexpr std::size_t undeploy = 26;
 inline constexpr std::size_t force_lightning_attack = 40;
+inline constexpr std::size_t shield_on = 56;
+inline constexpr std::size_t shield_off = 57;
+static_assert(clip_type_names[shield_on] == "SHIELD_ON" && clip_type_names[shield_off] == "SHIELD_OFF");
+inline constexpr std::size_t sword_throw = 108;
+inline constexpr std::size_t sword_control = 109;
+inline constexpr std::size_t sword_catch = 110;
+inline constexpr std::size_t sword_spin = 111;
 inline constexpr std::size_t hacking = 90;
 inline constexpr std::size_t repairing = 91;
 inline constexpr std::size_t troopdrop = 94;
@@ -92,6 +99,8 @@ static_assert(clip_type_names[clip_types::turn_left] == "TURNL" && clip_type_nam
     && clip_type_names[clip_types::turn_right_quarter] == "TURNR_QUARTER" && clip_type_names[clip_types::walk_move] == "WALKMOVE"
     && clip_type_names[clip_types::crouch_move] == "CROUCHMOVE" && clip_type_names[clip_types::crouch_idle] == "CROUCHIDLE",
     "the land clip type constants name the table's types");
+static_assert(clip_type_names[clip_types::sword_throw] == "SWORD_THROW" && clip_type_names[clip_types::sword_control] == "SWORD_CONTROL"
+    && clip_type_names[clip_types::sword_catch] == "SWORD_CATCH" && clip_type_names[clip_types::sword_spin] == "SWORDSPIN");
 static_assert(clip_type_names[clip_types::force_lightning_attack] == "FL_ATTACK"
     && clip_type_names[clip_types::hacking] == "HACKING" && clip_type_names[clip_types::repairing] == "REPAIRING");
 static_assert(clip_type_names[clip_types::transition] == "TRANS" && clip_type_names[clip_types::power_down] == "POWERDOWN"
@@ -134,6 +143,11 @@ struct ClipName final {
 [[nodiscard]] std::vector<std::string> death_clone_types(std::span<const std::string> entries,
                                                          std::string_view damage = {});
 
+// UA-17: lowercase lookup key shared by the explosion and sound. An empty effect on a
+// selected clone is deliberate. Only a missing clone entry selects the original type.
+[[nodiscard]] std::string wreck_effect_key(std::span<const std::string> entries, std::string_view own_type,
+                                           std::string_view damage, std::uint64_t draw);
+
 // The object type a destroyed unit leaves behind (UA-07, UA-13): its
 // death_clone_type entry, else its own type. Land infantry always leave their
 // own type. Any other unit does only when the copy can be seen and can stay: it
@@ -152,7 +166,7 @@ struct ClipName final {
 [[nodiscard]] std::optional<std::size_t> clip_type_index(std::string_view name);
 
 // Which of the clone model's `variants` clips of its death type starts
-// (DeathBehavior; Set_Target_Animation_Type): the declared
+// (death handling): the declared
 // Specific_Death_Anim_Index, or when none is declared the variant retail draws
 // from the synchronized generator, here `draw` modulo the count (UA-P2).
 // Nullopt when the clip cannot start: the model has no clip of the type or the
@@ -162,18 +176,16 @@ struct ClipName final {
 
 // What a death clone does when it appears: plays its clip, or, when the clip
 // did not start, is removed at once if its type has Remove_Upon_Death and
-// otherwise stays in the pose it has (DeathBehavior::Init).
+// otherwise stays in the pose it has (retail's death handling).
 enum class DeathStart : std::uint8_t { clip, pose, removed };
 [[nodiscard]] DeathStart death_start(bool clip_started, bool remove_upon_death) noexcept;
 
-// Hardpoint art (a Model_To_Attach) hung on a bone of a death clone is drawn only while that bone
-// is visible in the clone's pose: the death clip hides the clone's pieces by bone visibility keys
-// (UA-11), and art attached to a hidden bone goes with it (UA-12). Anything that is not a clone's
-// attached art, a bone the pose does not hold, or a pose not yet sampled, shows.
-[[nodiscard]] bool clone_attached_art_shown(bool death_clone, std::optional<std::uint32_t> attach_bone,
-                                            std::span<const BonePose> pose) noexcept;
+// HPT-07 / UA-12. The owner socket controls visibility on live units and
+// death clones. With no sampled bone, use the hardpoint art gates alone.
+[[nodiscard]] bool attached_art_shown(std::optional<std::uint32_t> attach_bone,
+                                      std::span<const BonePose> pose) noexcept;
 
-// How a death clone plays its death clip (DeathBehavior; Death_* tags):
+// How a death clone plays its death clip (death handling; Death_* tags):
 // Specific_Death_Anim_Type (DIE) once, blended in from the pose it had over
 // `blend_ticks`, then held on its last frame. With a Death_Persistence_Duration
 // of zero or more the clone fades out over Death_Fade_Time once the clip has

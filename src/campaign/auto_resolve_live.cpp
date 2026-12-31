@@ -1,6 +1,16 @@
 #include "eawr/campaign/auto_resolve_live.hpp"
+#include "eawr/campaign/forecast_observation.hpp"
+#include "eawr/campaign/auto_resolve_exchange.hpp"
+#include "eawr/campaign/auto_resolve_profile_content.hpp"
+#include "eawr/campaign/auto_resolve_settings.hpp"
+#include "eawr/data/ui/auto_resolve_text.hpp" // include-guard: keep
+#include "eawr/campaign/mp_lobby_catalog.hpp"
+#include "eawr/skirmish/ai.hpp"
+#include "eawr/campaign/auto_resolve_solver.hpp"
+#include "eawr/campaign/tactical_return_live.hpp"
 #include "eawr/campaign/ai_selection_content.hpp"
 #include "eawr/core/ascii.hpp"
+#include "eawr/core/beside.hpp"
 #include "eawr/core/gc_load_trace.hpp"
 #include "eawr/core/load_profile.hpp"
 #include "eawr/diagnostics/gc_memory.hpp"
@@ -24,11 +34,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <functional>
+#include <future>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <unordered_map>
 
 namespace eawr::campaign {
@@ -72,9 +87,182 @@ const gc::ControlPlanet* control_planet(const gc::GalacticSnapshot& snapshot, gc
     const auto at = std::find_if(rows.begin(), rows.end(), [&](const auto& row) { return row.planet == id; });
     return at == rows.end() ? nullptr : &*at;
 }
+#include "auto_resolve_ground.inl"
+// Session-local only. The ticket is an identity for this exact input snapshot, never a
+// campaign id or a serialized hash. Prepared profiles are immutable for this adapter's
+// lifetime. Copy caller-supplied tables too, so replacement in place invalidates a click.
+struct ForecastResult {
+    ForecastTicket view;
+    AutoResolveBattleContext battle;
+    AutoResolveTuning tuning;
+    std::string settings_fingerprint;
+    std::optional<AutoResolveProfiles> external;
+    AutoResolveSolverResult solved;
+    std::vector<ConflictForce> forces;
+    std::map<sim::EntityId, gc::TypeId> land_types; // the campaign's own type number of each land unit's card cell
+
+    bool matches(const AutoResolveBattleContext& current, const AutoResolveSettings& settings) const {
+        return settings_fingerprint == settings.fingerprint && solved.record && !current.unavailable && battle.land == current.land
+            && battle.conflict == current.conflict && battle.campaign_seed == current.campaign_seed
+            && battle.defender == current.defender && battle.sides == current.sides
+            && battle.category_bits == current.category_bits && battle.difficulty_enabled == current.difficulty_enabled
+            && tuning == (current.tables.tuning ? *current.tables.tuning : AutoResolveTuning{})
+            && battle.tables.profiles == current.tables.profiles
+            && (!external || *external == *current.tables.profiles);
+    }
+};
+using ForecastFuture = std::shared_future<ForecastResult>;
+bool forecast_finished(const ForecastFuture& job) {
+    return job.valid() && job.wait_for(std::chrono::seconds::zero()) == std::future_status::ready;
+}
+struct ForecastCache {
+    sim::EntityId conflict{};
+    gc::AutoResolveSelection rule;
+    gc::PlayerId player{};
+    ForecastFuture job;
+};
+
+AutoResolveForecast describe_forecast(const ForecastResult& result, gc::PlayerId player,
+    const ConflictRecord& conflict, const AutoResolveSettings& settings,
+    const std::shared_ptr<const gc::GalacticSnapshot>& snapshot, const std::shared_ptr<const gc::GalacticSnapshot>& map_view) {
+    AutoResolveForecast view;
+    view.status = AutoResolveForecast::Status::fallback;
+    if (!result.solved.record) return view;
+    const auto& record = *result.solved.record;
+    const auto& sides = result.battle.sides;
+    const std::size_t human = sides[0].owner == player ? 0 : 1;
+    if (sides[human].owner != player) return view;
+    view.status = AutoResolveForecast::Status::ready;
+    // The exact verdict, in solo, co-op and versus alike (#14121). This is its only source: a room rule that hides it in
+    // versus games belongs here.
+    view.victory = result.solved.step.state.outcome->winner == player;
+    view.verdict = view.victory ? forecast_wins[record.verdict] : forecast_defeats[record.verdict];
+    const auto share = record.share[human];
+    view.even = result.tuning.even_share(share);
+    if (!view.even && view.victory && share < result.tuning.even_low)
+        view.comment = result.battle.land ? forecast_land_upset : forecast_upset;
+    if (!view.even && !view.victory && share > result.tuning.even_high)
+        view.comment = forecast_reversal;
+    const auto station_type = [&](const auto& unit) -> gc::TypeId {
+        if (snapshot->production()) for (const auto& row : snapshot->production()->planets)
+            if (row.planet == conflict.planet && row.starbase_type) return row.starbase_type;
+        return conflict.station_type ? conflict.station_type : assets::object_type_crc(unit.type);
+    };
+    for (std::size_t i = 0; i < sides.size(); ++i) {
+        auto& side = i == human ? view.player : view.enemy;
+        side.owner = sides[i].owner;
+        side.strength_share = record.share[i];
+        side.losses = forecast_losses[record.losses[i]];
+        if (result.battle.land) {
+            std::vector<sim::EntityId> buildings;
+            if (snapshot->production()) for (const auto& row : snapshot->production()->planets) if (row.planet == conflict.planet)
+                for (const auto& object : row.objects)
+                    if (object.domain == gc::ProductionDomain::ground && object.kind == gc::ProductionKind::structure)
+                        buildings.push_back(object.id);
+            if (i != human) {
+                // Turrets on pads and native units show on no map of the galaxy.
+                ForecastGroundForces ground;
+                ground.unseen = !sides[i].local.empty();
+                for (const auto& entry : sides[i].roster) if (!entry.unit.planet)
+                    (std::find(buildings.begin(), buildings.end(), entry.unit.id) == buildings.end() ? ground.companies : ground.buildings)
+                        .push_back(entry.unit.id);
+                view.observation = std::make_shared<const ForecastObservation>(map_view, conflict.planet, player, side.owner, std::move(ground));
+                continue;
+            }
+            const auto add = [&](gc::TypeId type, bool hero, bool building) {
+                const auto at = std::find_if(side.units.begin(), side.units.end(),
+                    [&](const auto& row) { return row.type == type && row.hero == hero && row.station == building; });
+                if (at != side.units.end()) ++at->count;
+                else side.units.push_back({type, 1, hero, building});
+            };
+            for (const auto& entry : sides[i].roster) {
+                if (entry.unit.type.empty()) continue; // WAR-22: the planet itself
+                const auto force = std::find_if(result.forces.begin(), result.forces.end(), [&](const auto& row) { return row.id == entry.unit.id; });
+                const auto shown = result.land_types.find(entry.unit.id);
+                const auto type = shown != result.land_types.end() ? shown->second : force != result.forces.end() ? force->type : gc::TypeId{};
+                add(type, entry.unit.named_hero || (force != result.forces.end() && force->hero),
+                    std::find(buildings.begin(), buildings.end(), entry.unit.id) != buildings.end());
+            }
+            if (const auto* control = control_planet(*snapshot, conflict.planet))
+                for (const auto& built : control->built_structures) if (built.owner == player) add(built.type, false, true);
+            continue;
+        }
+        if (i != human) {
+            std::vector<sim::EntityId> combatants;
+            combatants.reserve(sides[i].roster.size());
+            gc::TypeId station{};
+            for (const auto& entry : sides[i].roster) {
+                if (entry.unit.planet) station = station_type(entry.unit);
+                else combatants.push_back(entry.unit.id);
+            }
+            view.observation = std::make_shared<const ForecastObservation>(
+                map_view, conflict.planet, player, side.owner, std::move(combatants), station);
+            for (const auto& force : conflict.forces) if (force.owner == side.owner) {
+                if (side.units.empty()) side.units.push_back({});
+                ++side.units.front().count;
+            }
+            continue;
+        }
+        for (const auto& entry : sides[i].roster) {
+            const auto& unit = entry.unit;
+            const auto force = std::find_if(result.forces.begin(), result.forces.end(),
+                [&](const auto& row) { return row.id == unit.id; });
+            if (unit.planet) {
+                side.units.insert(side.units.begin(), ForecastUnit{station_type(unit), 1, false, true});
+                continue;
+            }
+            const auto type = force == result.forces.end() ? assets::object_type_crc(unit.type) : force->type;
+            const bool hero = unit.named_hero || (force != result.forces.end() && force->hero);
+            auto at = std::find_if(side.units.begin(), side.units.end(),
+                [&](const auto& row) { return !row.station && row.type == type && row.hero == hero; });
+            if (at == side.units.end()) side.units.push_back({type, 1, hero});
+            else ++at->count;
+        }
+    }
+    const auto redirect = [&](ForecastText& text) {
+        for (const data::ui::AutoResolveText& item : data::ui::auto_resolve_texts) {
+            if (item.key != text.key) continue;
+            const auto found = settings.text_keys.find(std::string(item.slot));
+            if (found != settings.text_keys.end()) text.key = found->second;
+            break;
+        }
+    };
+    redirect(view.verdict);
+    redirect(view.comment);
+    redirect(view.player.losses);
+    redirect(view.enemy.losses);
+    return view;
+}
+
+// #14121: one solve of a networked battle for the cards of both sides. A solve that failed leaves no record, and its cards
+// are the hidden fallback.
+class StockRoomForecast final : public GameSession::RoomForecast {
+public:
+    StockRoomForecast(ForecastFuture job, ConflictRecord conflict, std::shared_ptr<const gc::GalacticSnapshot> snapshot,
+        std::shared_ptr<const AutoResolveSettings> settings)
+        : job_(std::move(job)), conflict_(std::move(conflict)), snapshot_(std::move(snapshot)), settings_(std::move(settings)) {}
+    bool finished() const override { return forecast_finished(job_); }
+    ForecastTicket card(gc::PlayerId player, std::shared_ptr<const gc::GalacticSnapshot> view) const override {
+        return std::make_shared<const AutoResolveForecast>(
+            describe_forecast(job_.get(), player, conflict_, *settings_, snapshot_, view));
+    }
+    bool agrees(const AutoResolveOutcomeApplication& outcome) const override {
+        const auto& solved = job_.get().solved;
+        return !solved.record || (outcome.solver_record == solved.record
+            && outcome.result.winner == solved.step.state.outcome->winner);
+    }
+private:
+    ForecastFuture job_;
+    ConflictRecord conflict_;
+    std::shared_ptr<const gc::GalacticSnapshot> snapshot_;
+    std::shared_ptr<const AutoResolveSettings> settings_;
+};
+
 struct ResolveState {
     sim::EntityId conflict{};
     AutoResolveRoundState round;
+    std::optional<AutoResolveSolverRecord> record;
+    std::optional<AutoResolveBattleContext> battle;
     std::optional<AutoResolveStrength> strength;
     AutoResolveRoster roster;
     std::optional<script::authoritative::RandomStream> random;
@@ -83,6 +271,27 @@ struct ResolveState {
     // the stock delay (0.01 s truncates to zero frames) never sets it and never reaches the saved owner.
     std::optional<std::pair<sim::EntityId, std::uint64_t>> delay;
 };
+// Only the derived facts are saved. The retained strength owns the roster order and the
+// campaign supplies the immutable profile tables again on restore.
+template<class Archive>
+void battle_fields(Archive& io, AutoResolveBattleContext& battle, const AutoResolveStrength& strength) {
+    io(battle.campaign_seed, battle.conflict, battle.defender, battle.land, battle.difficulty_enabled,
+        battle.category_bits, battle.notes, battle.unavailable);
+    for (std::size_t i = 0; i < battle.sides.size(); ++i) {
+        auto& side = battle.sides[i];
+        const auto& source = strength.gathered.sides[i];
+        side.owner = source.owner;
+        if (!source.combatants.empty()) side.first_combatant = source.combatants.front().id;
+        io(side.capacity, side.tech, side.countdown, side.can_retreat, side.computer,
+            side.difficulty.health, side.difficulty.shield, side.difficulty.damage);
+        side.roster.resize(source.combatants.size());
+        for (std::size_t j = 0; j < side.roster.size(); ++j) {
+            auto& entry = side.roster[j];
+            entry.unit = source.combatants[j];
+            io(entry.profile, entry.population, entry.learning_type, entry.waiting, entry.can_leave, entry.station_levels);
+        }
+    }
+}
 // GFC-24: seconds x FPS truncated to whole galactic frames; zero or a negative delay is due at once.
 core::Result<std::uint64_t> delay_frames(const Fixed seconds) {
     if (seconds <= Fixed{}) return core::Result<std::uint64_t>::success(0);
@@ -97,6 +306,15 @@ struct TypeFact {
     Fixed ai_power{};
     CombatantKind kind{CombatantKind::ordinary};
 };
+core::LoadNote missing_profiles_note(std::string object, std::string message) {
+    core::LoadNote note;
+    note.code = "EAWR-LOAD-1260";
+    note.object = std::move(object);
+    note.action = core::LoadAction::runtime_degraded;
+    note.message = std::move(message);
+    note.effective_value = "original resolver";
+    return note;
+}
 struct Prepared {
     CampaignSetupPlan plan;
     units::GalacticTypeTable types;
@@ -107,8 +325,38 @@ struct Prepared {
     std::vector<std::string> script_notes; // a contrast library that did not load (owner rule 2026-12-08); never saved or hashed
     script::foc::detail::Host host;
     AutoResolveRoundRules rules;
+    sim::tactical::CompanyReturnRules companies;
     std::map<std::string, std::map<std::string, Fixed>> terrain;
     std::map<std::string, std::string> movement_class;
+    // #3148: the modern solver's per-type combat data, built on first use, so a campaign on the original solver builds
+    // none. The only state of the inputs that changes after they are returned, and each part changes once.
+    // #14030: with an owner of the files (`deferred`) the inputs hold no unit tables: a build during the load finds the
+    // shared ones, and a later one, after a switch during play, loads them again the way the start did.
+    struct Profiles {
+        std::shared_ptr<const units::UnitTables> tables; // kept only where no later load can give them; released by the build
+        bool deferred{};
+        std::shared_ptr<const vfs::Vfs> files; // set when deferred
+        bool from_shared{};                    // the start read the shared unit tables, not an own load
+        std::weak_ptr<const SharedUnitTables> shared;
+        // Each side has its own one build, so space never waits for land. `ready` publishes `built`, `land_ready` publishes
+        // `land` and `notes`. Whoever needs both takes `mutex` first.
+        std::mutex mutex, land_mutex;
+        std::atomic<bool> ready{}, land_ready{};
+        AutoResolveProfiles built, land;
+        std::optional<AutoResolveProfiles> raw; // the uncorrected space side, kept for the correction notes only
+        std::vector<core::LoadNote> space_notes; // from the space build to the land build
+        // #14111: the land side read at the start, set only without an owner; released by the build.
+        std::optional<core::Result<std::shared_ptr<AutoResolveProfileSource>>> land_source;
+        std::vector<core::LoadNote> notes;
+        bool difficulty_read{}; // at the start; otherwise on first use
+        std::once_flag difficulty_once;
+        std::shared_ptr<const script::foc::AiDifficultyTable> difficulty; // WTA-46; null when the data carries none
+        // #14131: the facts of every land map, read by the land build and published with it. A caller without an owner of the
+        // files reads them at the start.
+        std::map<std::string, GroundFacts> ground;
+    };
+    AutoResolveSettings settings;
+    std::shared_ptr<Profiles> profiles{std::make_shared<Profiles>()};
     std::map<gc::PlanetId, std::string> planet_types, planet_terrain;
     std::set<std::string> immune, unqualified;
     std::map<std::string, Fixed> bounty; // WAR-U05: bounty value per bound type, keyed like `key`
@@ -118,6 +366,15 @@ struct Prepared {
     Fixed overrun_multiple{}, space_delay{}, land_delay{};
     Prepared(const CampaignSetupPlan& p) : plan(p) {}
 };
+// The reference stays good for the life of the inputs. Never opens a file: the land build has read every map, and a battle
+// waits for that build as it does for the profiles.
+const GroundFacts& ground_facts(const Prepared& p, const std::string& map_name) {
+    static const GroundFacts unread = [] { GroundFacts out; out.note = "the land map was not read with the profiles"; return out; }();
+    const auto& state = *p.profiles;
+    if (!state.land_ready.load(std::memory_order_acquire)) return unread;
+    const auto at = state.ground.find(key(map_name));
+    return at == state.ground.end() ? unread : at->second;
+}
 void derive_type_facts(Prepared& p) {
     for (const auto& binding : p.plan.type_bindings()) {
         if (p.type_facts.contains(binding.id)) continue; // bound() takes the first row with the id, even when it is unbound
@@ -176,6 +433,32 @@ core::Result<LayerPresence> live_presence(const Prepared& p, const gc::GalacticS
     }, explicit_invasion);
 }
 } // namespace
+
+std::set<sim::EntityId> auto_resolve_named_hero_objects(const AutoResolveRoster& roster, const units::GalacticTypeTable& types) {
+    std::set<sim::EntityId> heroes;
+    const auto add = [&](sim::EntityId id, const std::string& current) {
+        const auto* type = types.find(current);
+        if (type && type->named_hero.value_or(false)) heroes.insert(id);
+    };
+    for (const auto& object : roster.objects) add(object.id, object.current_type);
+    // WAR-15 represents a squadron by its fleet ID before combat type substitution.
+    for (const auto& fleet : roster.fleets)
+        if (!fleet.squadron_type.empty()) add(fleet.fleet.id, fleet.squadron_type);
+    return heroes;
+}
+
+void restore_auto_resolve_transport_flags(AutoResolveStrength& strength, AutoResolveRoundState& round, const AutoResolveRoster& roster) {
+    std::set<sim::EntityId> transports;
+    for (const auto& object : roster.objects)
+        if (object.kind == AutoResolveObjectKind::transport) transports.insert(object.id);
+    const auto restore = [&](auto& queue) {
+        for (auto& combatant : queue)
+            combatant.transport_object = !combatant.planet && transports.contains(combatant.id);
+    };
+    for (auto& side : strength.gathered.sides) restore(side.combatants);
+    if (round.outcome)
+        for (auto& queue : round.outcome->retained_queues) restore(queue);
+}
 
 std::array<AutoResolveProgress::SideRoster, 2> live_auto_resolve_progress_roster(
     const AutoResolveStrength& strength, const AutoResolveRoster& roster, const AutoResolveRoundState& round) {
@@ -373,6 +656,7 @@ AutoResolveAttackServices attacks(const std::shared_ptr<const Prepared>& p, cons
         }
         return core::Result<bool>::success(false);
     };
+    out.named_hero_objects = auto_resolve_named_hero_objects(roster, p->types);
     out.contains_named_hero = [hero](const auto& combatant) { return hero(combatant, false); };
     out.post_transport_death_contains_hero = [hero](const auto& combatant) { return hero(combatant, true); };
     out.is_superweapon = [p](const auto& combatant) {
@@ -391,17 +675,17 @@ std::function<core::Result<Fixed>(std::string_view)> bounty_value_reader(const s
         return core::Result<Fixed>::success(row->second);
     };
 }
-AutoResolveOutcomeInputs outcome_inputs(const std::shared_ptr<const Prepared>& p, AutoResolveRoster roster, gc::PlanetId planet) {
+AutoResolveOutcomeInputs outcome_inputs(const std::shared_ptr<const Prepared>& p, AutoResolveRoster roster, gc::PlanetId planet, bool solver_casualties) {
     AutoResolveOutcomeInputs inputs; inputs.planet_type = p->planet_types.at(planet);
     inputs.raid_destination_entries = roster.raid_entries;
-    inputs.lethal_closure = [p, roster](const AutoResolveAllocation& allocation) -> core::Result<std::vector<sim::EntityId>> {
+    inputs.lethal_closure = [p, roster, solver_casualties](const AutoResolveAllocation& allocation) -> core::Result<std::vector<sim::EntityId>> {
         std::vector<sim::EntityId> pending{allocation.id}, dead; std::set<sim::EntityId> seen;
         while (!pending.empty()) {
             const auto id = pending.back(); pending.pop_back(); if (!seen.insert(id).second) return fail<std::vector<sim::EntityId>>("cyclic lethal delivery");
             const auto object = std::find_if(roster.objects.begin(), roster.objects.end(), [&](const auto& row) { return row.id == id; });
             if (object == roster.objects.end()) return fail<std::vector<sim::EntityId>>("missing ordinary lethal recipient");
             const auto name = key(object->current_type);
-            if (p->unqualified.contains(name)) return fail<std::vector<sim::EntityId>>("unqualified ordinary damage ability/restoration (WAR-U04): " + name);
+            if (!solver_casualties && p->unqualified.contains(name)) return fail<std::vector<sim::EntityId>>("unqualified ordinary damage ability/restoration (WAR-U04): " + name);
             if (p->immune.contains(name)) continue;
             dead.push_back(id);
             pending.insert(pending.end(), object->contents.rbegin(), object->contents.rend());
@@ -447,11 +731,40 @@ void mark_profile(const core::load_profile::Recording& recording, const std::str
         if (recording.counters[i] != 0)
             core::gc_load::trace.mark(prefix + ".counter." + std::string(core::load_profile::counter_names[i]) + "=" + std::to_string(recording.counters[i]));
 }
-core::Result<void> load_inputs(Prepared& p, const vfs::Vfs& filesystem, const SharedUnitTables* shared) {
+units::LoadInput unit_table_request(const Prepared& p, const vfs::Vfs& filesystem) {
     units::LoadInput input; input.catalog = &p.catalog; input.filesystem = &filesystem;
     input.script_named_types = false; // SSU-09 applies to scripted tactical sessions; auto-resolve runs no battle scripts
-    if (p.plan.type_bindings().empty()) return fail<void>("missing bound types");
     for (const auto& type : p.types.types) input.types.push_back(type.name);
+    return input;
+}
+// The unit tables the profiles are built from: the ones the start kept, else the same load again.
+core::Result<std::shared_ptr<const units::UnitTables>> profile_tables(const Prepared& p, const std::atomic<bool>& stop) {
+    using Result = core::Result<std::shared_ptr<const units::UnitTables>>;
+    const auto& state = *p.profiles;
+    if (state.tables) return Result::success(state.tables);
+    const auto shared_rows = [](std::shared_ptr<const SharedUnitTables> shared) {
+        const auto* tables = &shared->tables();
+        return Result::success(std::shared_ptr<const units::UnitTables>(std::move(shared), tables));
+    };
+    if (state.from_shared)
+        if (auto shared = state.shared.lock()) return shared_rows(std::move(shared)); // still the load's own: nothing is read
+    const core::gc_load::Scope scope("prep.resolver_inputs.profiles.unit_tables");
+    if (state.from_shared) {
+        auto made = prepare_shared_unit_tables(*state.files, p.catalog, p.plan);
+        if (!made) return Result::failure(made.error());
+        return shared_rows(std::move(made).value());
+    }
+    auto request = unit_table_request(p, *state.files);
+    request.cancel = &stop;
+    auto loaded = units::load_unit_tables(request);
+    if (!loaded) return Result::failure(loaded.error());
+    return Result::success(std::make_shared<const units::UnitTables>(std::move(loaded).value()));
+}
+// `owner` holds `filesystem`; without it nothing can be read later, so everything is prepared here.
+core::Result<void> load_inputs(Prepared& p, const vfs::Vfs& filesystem, const std::shared_ptr<const SharedUnitTables>& shared,
+    const std::shared_ptr<const vfs::Vfs>& owner, const bool saved) {
+    if (p.plan.type_bindings().empty()) return fail<void>("missing bound types");
+    const auto input = unit_table_request(p, filesystem);
     std::optional<core::gc_load::Scope> step(std::in_place, "prep.resolver_inputs.load_unit_tables"); // ends at once when the shared load answers
     // The shared load answers for this step when every type the type loop below reads was part of its request: the flags
     // the loop reads (targeting, unit_ai, selectable) and the category enum come out the same as in an own load of these
@@ -471,6 +784,9 @@ core::Result<void> load_inputs(Prepared& p, const vfs::Vfs& filesystem, const Sh
     // WAR-U05: Default_Bounty_By_Category_SP rows, matched by category name.
     if (!bounty_loaded) {
         auto constants = data::load_document(filesystem, "Data/XML/GameConstants.xml"); if (!constants) return core::Result<bool>::failure(constants.error());
+        auto companies = company_return_rules(constants.value().root, p.catalog, p.plan);
+        if (!companies) return core::Result<bool>::failure(companies.error());
+        p.companies = std::move(companies).value();
         for (const auto& child : constants.value().root.children) {
             if (key(child.name) != "DEFAULT_BOUNTY_BY_CATEGORY_SP") continue;
             data::tag_trace::used(child);
@@ -528,7 +844,7 @@ core::Result<void> load_inputs(Prepared& p, const vfs::Vfs& filesystem, const Sh
     };
     bool derived = false;
     if (shared_hit) {
-        auto pass = derive(shared->tables(), shared);
+        auto pass = derive(shared->tables(), shared.get());
         if (!pass) return core::Result<void>::failure(pass.error());
         derived = pass.value();
         if (!derived) { // abandon the partial pass: the own load answers for every type
@@ -559,6 +875,35 @@ core::Result<void> load_inputs(Prepared& p, const vfs::Vfs& filesystem, const Sh
     }
     if (core::gc_load::trace.active()) core::gc_load::trace.mark(std::string(resolver_scope) + ".unit_tables.shared=" + (shared_hit ? "hit" : "own"));
     for (const auto& type : p.host.setup.content.types) { p.host.types.emplace(type.type_id, &type); p.host.types_by_name.emplace(type.name, &type); }
+    // Only solo games can switch solvers during play. One that starts with the original rules reads the settings file
+    // (its identity and its own notes) and prepares nothing else (#14030).
+    const bool modern = p.plan.galaxy().auto_resolve_selection.solver == sim::galactic::AutoResolveSolverId::modern;
+    if (modern || p.plan.mode() != CampaignSetupMode::multiplayer) {
+        step.emplace("prep.resolver_inputs.settings");
+        p.settings = read_auto_resolve_settings(filesystem);
+        if (p.plan.mode() == CampaignSetupMode::multiplayer &&
+            p.plan.galaxy().auto_resolve_selection.fingerprint != auto_resolve_file_fingerprint(p.settings))
+            return fail<void>("auto_resolve_fingerprint_mismatch: RevisedAutoResolve.xml changed during preparation");
+        auto& state = *p.profiles;
+        state.deferred = owner && owner.get() == &filesystem;
+        if (state.deferred) {
+            state.files = owner;
+            state.from_shared = shared_hit;
+            if (shared_hit) state.shared = shared;
+        } else if (shared_hit) state.tables = std::shared_ptr<const units::UnitTables>(shared, &shared->tables());
+        if (!shared_hit && (modern || saved || !state.deferred))
+            state.tables = std::make_shared<const units::UnitTables>(std::move(*own_tables));
+        if (modern || !state.deferred) {
+            step.emplace("prep.resolver_inputs.difficulty");
+            state.difficulty = skirmish::load_difficulty_table(filesystem);
+            state.difficulty_read = true;
+        }
+        if (!state.deferred) {
+            state.land_source.emplace(load_auto_resolve_land_source(filesystem, p.catalog, p.types,
+                auto_resolve_land_types(p.catalog, p.types), p.immune, p.settings.land_rules));
+            if (modern) state.ground = read_ground_maps(filesystem, p.catalog, p.data, p.plan, sim::InlineExecutor{}, nullptr);
+        }
+    }
     step.emplace("prep.resolver_inputs.lua_modules");
     // ML-31/ML-38/L-03a: the contrast scripts `require` over the whole mounted library, and a mod's own copies of the
     // base scripts name library modules of their own, so the manifest holds every module of the directories the
@@ -595,6 +940,27 @@ core::Result<void> load_inputs(Prepared& p, const vfs::Vfs& filesystem, const Sh
 }
 } // namespace
 
+namespace {
+// Runs the phases of `inner` until `stop` is set, then fails them: a profile build ends at its next partition.
+class StoppableExecutor final : public sim::PartitionExecutor {
+public:
+    StoppableExecutor(const sim::PartitionExecutor& inner, const std::atomic<bool>& stop) : inner_(inner), stop_(stop) {}
+    std::size_t worker_count() const noexcept override { return inner_.worker_count(); }
+    core::Result<void> execute(const std::size_t count, const std::function<void(std::size_t)>& partition) const override {
+        return execute_phase({}, count, partition);
+    }
+    core::Result<void> execute_phase(const std::string_view phase, const std::size_t count,
+        const std::function<void(std::size_t)>& partition) const override {
+        auto done = inner_.execute_phase(phase, count, [&](const std::size_t part) { if (!stop_.load()) partition(part); });
+        if (done && stop_.load()) return fail<void>("stopped");
+        return done;
+    }
+private:
+    const sim::PartitionExecutor& inner_;
+    const std::atomic<bool>& stop_;
+};
+} // namespace
+
 // The session-independent half of the auto-resolver (everything but the census originals, the time provider and the
 // checkpoint closures): built once, immutable afterwards, shared by every adapter set of one prepared campaign.
 class AutoResolverInputs final {
@@ -622,8 +988,217 @@ public:
     explicit AutoResolverInputs(const CampaignSetupPlan& plan) : prepared(plan) {}
     Prepared prepared;
     Origin origin;
+    ~AutoResolverInputs() { stop.store(true); }
+    mutable std::atomic<bool> stop{}; // set only on the way out, when nobody else can ask for the profiles
+    // The work reads `prepared`, so it is declared last: the future is destroyed first and waits for it.
+    mutable std::mutex background_mutex;
+    mutable std::future<void> background;
 };
 const std::vector<std::string>& auto_resolver_script_notes(const AutoResolverInputs& inputs) noexcept { return inputs.prepared.script_notes; }
+namespace {
+using LandSource = core::Result<std::shared_ptr<AutoResolveProfileSource>>;
+void bind_player_factions(const Prepared& prepared, AutoResolveProfiles& set) {
+    for (const auto& binding : prepared.plan.player_bindings())
+        set.player_factions.emplace_back(binding.player.player_id, assets::object_type_crc(binding.faction));
+}
+// The land types are picked on the workers. Their load is one thread's work.
+LandSource load_land_source(const AutoResolverInputs& inputs, std::vector<std::string> types) {
+    const auto& prepared = inputs.prepared;
+    try {
+        return load_auto_resolve_land_source(*prepared.profiles->files, prepared.catalog, prepared.types, std::move(types),
+            prepared.immune, prepared.settings.land_rules, &inputs.stop);
+    } catch (const std::exception& error) {
+        return fail<std::shared_ptr<AutoResolveProfileSource>>(error.what());
+    }
+}
+std::vector<std::string> pick_land_types(const AutoResolverInputs& inputs, const sim::PartitionExecutor& pool) {
+    const StoppableExecutor stoppable(pool, inputs.stop);
+    return auto_resolve_land_types(inputs.prepared.catalog, inputs.prepared.types, &stoppable, &inputs.stop);
+}
+// The space side alone. A space battle never waits for the land load.
+void build_space_profiles(const AutoResolverInputs& inputs, const sim::PartitionExecutor* executor) {
+    const auto& prepared = inputs.prepared;
+    auto& profiles = *prepared.profiles;
+    if (profiles.ready.load(std::memory_order_acquire)) return;
+    const std::lock_guard lock(profiles.mutex);
+    if (profiles.ready.load(std::memory_order_relaxed) || (!profiles.tables && !profiles.deferred)) return;
+    const auto stopped = [&] { return inputs.stop.load(); };
+    const sim::InlineExecutor inline_executor;
+    std::vector<core::LoadNote> notes;
+    std::shared_ptr<AutoResolveProfileSource> source;
+    const auto attempt = [&](const sim::PartitionExecutor& pool) {
+        const StoppableExecutor stoppable(pool, inputs.stop);
+        try {
+            if (!source) {
+                auto tables = profile_tables(prepared, inputs.stop);
+                if (!tables) return core::Result<AutoResolveProfiles>::failure(tables.error());
+                if (stopped()) return fail<AutoResolveProfiles>("stopped");
+                const core::gc_load::Scope scope("prep.resolver_inputs.profiles");
+                auto taken = prepare_auto_resolve_profiles(*tables.value(), prepared.types, prepared.immune,
+                    prepared.settings.profile_rules, &stoppable);
+                if (stopped()) return fail<AutoResolveProfiles>("stopped");
+                read_auto_resolve_sizes(*taken, prepared.catalog);
+                source = std::move(taken);
+            }
+            const core::gc_load::Scope scope("prep.resolver_inputs.profiles.build");
+            return build_auto_resolve_profiles(*source, stoppable, &notes);
+        } catch (const std::exception& error) {
+            return fail<AutoResolveProfiles>(error.what());
+        }
+    };
+    auto built = attempt(executor ? *executor : inline_executor);
+    // Only the executor can fail: the calling thread then builds them.
+    if (!built && !stopped()) {
+        notes.clear();
+        built = attempt(inline_executor);
+    }
+    if (stopped()) return; // the inputs are going away: nothing is kept
+    if (!built) notes.push_back(missing_profiles_note("auto-resolve profiles", built.error().message));
+    if (built) {
+        const auto categories = built.value().categories;
+        // The notes about corrections name a type neither side has, so they wait for the land side.
+        if (prepared.settings.corrections) profiles.raw = built.value();
+        profiles.built = apply_auto_resolve_settings(prepared.settings, std::move(built).value(), categories).profiles;
+        bind_player_factions(prepared, profiles.built);
+    }
+    profiles.space_notes = std::move(notes);
+    profiles.tables.reset();
+    profiles.ready.store(true, std::memory_order_release);
+}
+// The land side, after the space side: the two take their locks in this order only. `beside` loads the source on a thread.
+void build_land_profiles(const AutoResolverInputs& inputs, const sim::PartitionExecutor* executor, std::future<LandSource> beside) {
+    build_space_profiles(inputs, executor);
+    const auto& prepared = inputs.prepared;
+    auto& profiles = *prepared.profiles;
+    if (profiles.land_ready.load(std::memory_order_acquire)) return;
+    const std::lock_guard lock(profiles.land_mutex);
+    if (profiles.land_ready.load(std::memory_order_relaxed) || !profiles.ready.load(std::memory_order_acquire)) return;
+    const auto stopped = [&] { return inputs.stop.load(); };
+    const sim::InlineExecutor inline_executor;
+    std::optional<LandSource> land_source = profiles.land_source;
+    if (beside.valid()) land_source.emplace(beside.get());
+    else if (!land_source) land_source.emplace(load_land_source(inputs, pick_land_types(inputs, executor ? *executor : inline_executor)));
+    if (stopped()) return;
+    std::vector<core::LoadNote> land_notes;
+    const auto attempt = [&](const sim::PartitionExecutor& pool) {
+        if (!*land_source) return core::Result<AutoResolveProfiles>::failure(land_source->error());
+        const StoppableExecutor stoppable(pool, inputs.stop);
+        const core::gc_load::Scope scope("prep.resolver_inputs.land_profiles.build");
+        try {
+            return build_auto_resolve_profiles(*land_source->value(), stoppable, &land_notes);
+        } catch (const std::exception& error) {
+            return fail<AutoResolveProfiles>(error.what());
+        }
+    };
+    auto land = attempt(executor ? *executor : inline_executor);
+    if (!land && *land_source && !stopped()) {
+        land_notes.clear();
+        land = attempt(inline_executor);
+    }
+    if (stopped()) return;
+    if (profiles.files) {
+        auto ground = read_ground_maps(*profiles.files, prepared.catalog, prepared.data, prepared.plan,
+            executor ? *executor : inline_executor, &inputs.stop);
+        if (stopped()) return;
+        profiles.ground = std::move(ground);
+    }
+    if (!land) land_notes.push_back(missing_profiles_note("auto-resolve land profiles", land.error().message));
+    auto notes = std::move(profiles.space_notes);
+    notes.insert(notes.end(), std::make_move_iterator(land_notes.begin()), std::make_move_iterator(land_notes.end()));
+    auto settings_notes = prepared.settings.notes;
+    if (prepared.settings.corrections && profiles.raw) {
+        const auto categories = profiles.raw->categories;
+        settings_notes = apply_auto_resolve_settings(prepared.settings, std::move(*profiles.raw), categories,
+            land ? land.value() : AutoResolveProfiles{}).notes;
+        profiles.raw.reset();
+    }
+    if (land) {
+        const auto categories = land.value().categories;
+        profiles.land = apply_auto_resolve_settings(prepared.settings, {}, categories, std::move(land).value()).land_profiles;
+        bind_player_factions(prepared, profiles.land);
+    }
+    notes.insert(notes.end(), settings_notes.begin(), settings_notes.end());
+    profiles.notes = std::move(notes);
+    profiles.land_source.reset();
+    profiles.land_ready.store(true, std::memory_order_release);
+}
+} // namespace
+const AutoResolveProfiles& auto_resolver_profiles(const AutoResolverInputs& inputs, const sim::PartitionExecutor* executor) {
+    build_space_profiles(inputs, executor);
+    return inputs.prepared.profiles->built;
+}
+const AutoResolveProfiles& auto_resolver_land_profiles(const AutoResolverInputs& inputs, const sim::PartitionExecutor* executor) {
+    auto& profiles = *inputs.prepared.profiles;
+    if (profiles.land_ready.load(std::memory_order_acquire)) return profiles.land;
+    std::future<LandSource> beside; // waits for its thread when it goes out of scope; the stop flag ends the load
+    // With workers the land load runs beside the space build, else after it. A build that is already running keeps its own.
+    if (executor && executor->worker_count() > 1 && !data::tag_trace::enabled() && profiles.deferred
+        && !profiles.ready.load(std::memory_order_acquire)) {
+        auto types = pick_land_types(inputs, *executor);
+        if (inputs.stop.load()) return profiles.land;
+        beside = core::run_beside([&inputs, types = std::move(types)]() mutable { return load_land_source(inputs, std::move(types)); });
+    }
+    build_land_profiles(inputs, executor, std::move(beside));
+    return profiles.land;
+}
+const std::map<std::string, AutoResolveGround>& auto_resolver_ground(const AutoResolverInputs& inputs, const sim::PartitionExecutor* executor) {
+    static_cast<void>(auto_resolver_land_profiles(inputs, executor));
+    return inputs.prepared.profiles->ground;
+}
+bool auto_resolver_profiles_ready(const AutoResolverInputs& inputs) noexcept {
+    return inputs.prepared.profiles->land_ready.load(std::memory_order_acquire);
+}
+void release_auto_resolver_tables(const AutoResolverInputs& inputs) {
+    auto& profiles = *inputs.prepared.profiles;
+    if (!profiles.deferred || profiles.ready.load(std::memory_order_acquire)) return;
+    const std::lock_guard lock(profiles.mutex);
+    profiles.tables.reset();
+}
+void begin_auto_resolver_profiles(const AutoResolverInputs& inputs) {
+    // A tag recording is process-wide: the first battle then builds the profiles on its own thread.
+    if (data::tag_trace::enabled()) return;
+    const std::lock_guard lock(inputs.background_mutex);
+    if (inputs.background.valid()) return;
+    // One thread: the campaign keeps its workers. A battle that comes first waits in auto_resolver_profiles.
+    inputs.background = core::run_beside([&inputs] {
+        try { static_cast<void>(auto_resolver_land_profiles(inputs)); } // space first, and published before land starts
+        catch (...) {} // the battle that needs them builds them again and meets the error itself
+    });
+}
+std::uint64_t auto_resolver_file_fingerprint(const AutoResolverInputs& inputs) {
+    return auto_resolve_file_fingerprint(inputs.prepared.settings);
+}
+const std::vector<core::LoadNote>& auto_resolver_settings_notes(const AutoResolverInputs& inputs) {
+    return inputs.prepared.settings.notes;
+}
+const std::vector<core::LoadNote>& auto_resolver_load_notes(const AutoResolverInputs& inputs) {
+    static_cast<void>(auto_resolver_land_profiles(inputs));
+    return inputs.prepared.profiles->notes;
+}
+AutoResolveDifficulty auto_resolver_difficulty(const AutoResolverInputs& inputs,
+    const std::array<AutoResolveDifficultySeat, 2>& seats, const sim::tactical::AiLevel level, const bool enabled) {
+    const Prepared& p = inputs.prepared;
+    AutoResolveDifficulty out;
+    out.enabled = enabled;
+    const auto* campaign = p.data.campaign(p.plan.campaign_name());
+    auto& state = *p.profiles;
+    std::call_once(state.difficulty_once, [&] {
+        if (state.difficulty_read || !state.deferred) return;
+        const core::gc_load::Scope scope("prep.resolver_inputs.difficulty");
+        state.difficulty = skirmish::load_difficulty_table(*state.files);
+    });
+    if (!state.difficulty || !campaign) return out;
+    for (std::size_t side = 0; side < seats.size(); ++side) {
+        const auto binding = std::find_if(p.plan.player_bindings().begin(), p.plan.player_bindings().end(),
+            [&](const auto& row) { return row.player.player_id == seats[side].player; });
+        if (binding == p.plan.player_bindings().end()) continue;
+        const auto choice = ai_controller_choice(p.data, *campaign, p.plan.rules_flavour(), binding->faction);
+        if (!choice.missing.empty()) continue;
+        out.sides[side] = auto_resolve_side_difficulty(*state.difficulty, choice.type, level, seats[side].human,
+            p.plan.rules_flavour() == CampaignRulesFlavour::multiplayer);
+    }
+    return out;
+}
 // Compares what load_inputs writes (and the derived type facts), field by field: keep it in step with the writes of the
 // `derive` pass there. The pointer maps host.types / host.types_by_name and host.contrast_order follow from the compared
 // rows and are not compared themselves; an AiType field that derive starts to write must be added below.
@@ -641,7 +1216,12 @@ bool auto_resolver_inputs_equivalent(const AutoResolverInputs& left, const AutoR
             || rows_a[i].unit_ai != rows_b[i].unit_ai || rows_a[i].selectable != rows_b[i].selectable) return false;
     if (a.host.setup.content.categories != b.host.setup.content.categories || a.bits != b.bits || a.contrast != b.contrast
         || a.script_notes != b.script_notes) return false;
+    if (a.companies != b.companies) return false;
     if (a.movement_class != b.movement_class || a.immune != b.immune || a.unqualified != b.unqualified) return false;
+    if (a.settings.fingerprint != b.settings.fingerprint || a.settings.text_keys != b.settings.text_keys
+        || auto_resolver_profiles(left) != auto_resolver_profiles(right)
+        || auto_resolver_land_profiles(left) != auto_resolver_land_profiles(right)
+        || a.profiles->ground != b.profiles->ground || a.profiles->notes != b.profiles->notes) return false;
     if (a.planet_types != b.planet_types || a.planet_terrain != b.planet_terrain || !fixed_maps_equal(a.bounty, b.bounty)) return false;
     if (a.terrain.size() != b.terrain.size()) return false;
     for (auto x = a.terrain.begin(), y = b.terrain.begin(); x != a.terrain.end(); ++x, ++y)
@@ -658,7 +1238,8 @@ bool auto_resolver_inputs_equivalent(const AutoResolverInputs& left, const AutoR
 namespace {
 core::Result<std::shared_ptr<const AutoResolverInputs>> build_auto_resolver_inputs(const vfs::Vfs& filesystem,
     const data::Catalog& catalog, const data::galactic::GalacticData& data,
-    const units::GalacticTypeTable& types, const CampaignSetupPlan& plan, const SharedUnitTables* shared = nullptr) {
+    const units::GalacticTypeTable& types, const CampaignSetupPlan& plan, const std::shared_ptr<const SharedUnitTables>& shared = {},
+    const std::shared_ptr<const vfs::Vfs>& owner = {}, const bool saved = false) {
     using Result = core::Result<std::shared_ptr<const AutoResolverInputs>>;
     std::optional<core::gc_load::Scope> phase(std::in_place, "prep.resolver_inputs.copy_inputs");
     auto inputs = std::make_shared<AutoResolverInputs>(plan);
@@ -684,7 +1265,7 @@ core::Result<std::shared_ptr<const AutoResolverInputs>> build_auto_resolver_inpu
     if (!relations) return Result::failure(relations.error());
     p->relations = std::move(relations).value().placement;
     phase.reset();
-    if (auto loaded = load_inputs(*p, filesystem, shared); !loaded) return Result::failure(loaded.error());
+    if (auto loaded = load_inputs(*p, filesystem, shared, owner, saved); !loaded) return Result::failure(loaded.error());
     phase.emplace("prep.resolver_inputs.derive_type_facts");
     derive_type_facts(*p);
     phase.reset();
@@ -701,8 +1282,9 @@ core::Result<std::shared_ptr<const AutoResolverInputs>> build_auto_resolver_inpu
 
 core::Result<std::shared_ptr<const AutoResolverInputs>> prepare_auto_resolver_inputs(const vfs::Vfs& filesystem,
     const data::Catalog& catalog, const data::galactic::GalacticData& data,
-    const units::GalacticTypeTable& types, const CampaignSetupPlan& plan, std::shared_ptr<const SharedUnitTables> shared) {
-    return build_auto_resolver_inputs(filesystem, catalog, data, types, plan, shared.get());
+    const units::GalacticTypeTable& types, const CampaignSetupPlan& plan, std::shared_ptr<const SharedUnitTables> shared,
+    std::shared_ptr<const vfs::Vfs> owner, const bool saved) {
+    return build_auto_resolver_inputs(filesystem, catalog, data, types, plan, shared, owner, saved);
 }
 
 namespace {
@@ -807,11 +1389,115 @@ core::Result<OverrunFacts> overrun_facts(const Prepared& p, const ConflictRecord
 }
 } // namespace
 
+namespace {
+// Whether the authored relations of the two factions make them enemies, from either side. The neutral faction is nobody's.
+bool hostile_factions(const Prepared& p, const std::string& a, const std::string& b) {
+    const auto* first = p.data.faction(a);
+    const auto* second = p.data.faction(b);
+    if (!first || !second || first->is_neutral.value_or(false) || second->is_neutral.value_or(false)) return false;
+    const auto names = [](const auto& list, const std::string& wanted) {
+        return std::any_of(list.begin(), list.end(), [&](const auto& name) { return key(name) == key(wanted); });
+    };
+    return names(first->enemies, b) || names(second->enemies, a);
+}
+
+// WAR-20 names a combatant by its strongest type, which can be a member, a team or the transport. On land the company is what
+// fights: the object's own original type, or the company that a transport carries. Nothing for a unit without a company.
+std::optional<std::uint32_t> company_profile(const Prepared& p, const AutoResolveRoster& roster, sim::EntityId id,
+    const std::function<std::optional<std::uint32_t>(std::string_view)>& profile) {
+    const auto object = [&](sim::EntityId wanted) {
+        const auto at = std::find_if(roster.objects.begin(), roster.objects.end(), [&](const auto& row) { return row.id == wanted; });
+        return at == roster.objects.end() ? nullptr : &*at;
+    };
+    const auto of = [&](const AutoResolveObject* row) -> std::optional<std::uint32_t> {
+        const auto* type = row ? p.types.find(row->original_type) : nullptr;
+        return type && !type->company_units.empty() ? profile(type->name) : std::nullopt;
+    };
+    const auto* own = object(id);
+    if (const auto found = of(own)) return found;
+    if (own) for (const auto child : own->contents) if (const auto found = of(object(child))) return found;
+    return {};
+}
+
+// #14131: a ground battle's own facts. The two rosters are already there, as gathered.
+void add_land_context(const Prepared& p, const StockSpaceEntry* space, const ConflictRecord& conflict,
+    const gc::GalacticSnapshot& snapshot, const AutoResolveSides& gathered, const AutoResolveRoster& roster,
+    const GameSession::BattleAiTypes& switched, const std::function<std::optional<std::uint32_t>(std::string_view)>& profile,
+    AutoResolveBattleContext& battle) {
+    const auto& ground = ground_facts(p, conflict.map_identity);
+    if (!ground.note.empty()) battle.notes.push_back("Land map not used for this battle (" + ground.note + ")");
+    // LC-47: both sides fight with at most this many companies at a time, the invader also with what its landing points hold.
+    const auto limit = snapshot.control() ? snapshot.control()->max_ground_forces : 0U;
+    for (auto& side : battle.sides) {
+        side.capacity = limit ? std::optional<Fixed>(Fixed::from_integer(limit).value()) : std::nullopt;
+        side.can_retreat = false; // nobody leaves a planet while its ground is fought for
+        for (const auto& entry : side.roster) if (!entry.unit.type.empty()) {
+            side.first_combatant = entry.unit.id;
+            break;
+        }
+        if (!side.roster.empty()) side.tech = side.roster.front().unit.tech;
+        if (side.owner == conflict.invader) side.landing = ground.landing;
+        for (auto& entry : side.roster) {
+            const bool building = entry.unit.planet
+                || std::find(roster.planet.ground_specials.begin(), roster.planet.ground_specials.end(), entry.unit.id)
+                    != roster.planet.ground_specials.end();
+            const auto* type = p.types.find(entry.unit.type);
+            entry.waiting = !building;
+            entry.population = building ? Fixed{} : std::max(Fixed{}, type ? type->population_value.value_or(one) : one);
+            entry.can_leave = false;
+        }
+        if (gathered.bombing_side == side.owner && !gathered.bomber_type.empty()) {
+            side.bomber = profile(gathered.bomber_type);
+            if (!side.bomber) battle.notes.push_back("No land profile for the bombing run of " + gathered.bomber_type);
+        }
+    }
+    const auto faction = [&](gc::PlayerId player) {
+        const auto at = std::find_if(p.plan.player_bindings().begin(), p.plan.player_bindings().end(),
+            [&](const auto& row) { return row.player.player_id == player; });
+        return at == p.plan.player_bindings().end() ? std::string{} : at->faction;
+    };
+    const auto invader = faction(conflict.invader), defender = faction(conflict.defender);
+    // WGM-202 on the ground: whoever stands on the planet and is the invader's enemy fights beside the defender. Who is the
+    // defender's enemy only helps the invader, and the rest keeps out of it.
+    const auto side_of = [&](const std::string& name) -> AutoResolveBattleSide* {
+        const auto of = [&](gc::PlayerId owner) {
+            const auto at = std::find_if(battle.sides.begin(), battle.sides.end(), [&](const auto& side) { return side.owner == owner; });
+            return at == battle.sides.end() ? nullptr : &*at;
+        };
+        if (key(name) == key(defender)) return of(conflict.defender);
+        if (key(name) == key(invader)) return of(conflict.invader);
+        if (hostile_factions(p, name, invader)) return of(conflict.defender);
+        return hostile_factions(p, name, defender) ? of(conflict.invader) : nullptr;
+    };
+    // These have no object of the campaign. The high bit keeps their numbers apart from every real one.
+    auto next = std::uint64_t{1} << 63U;
+    const auto stand = [&](AutoResolveBattleSide* side, const std::string& type, std::uint32_t count) {
+        const auto at = profile(type);
+        if (!side || !at || !count) return;
+        auto& entry = side->local.emplace_back();
+        entry.unit.id = next++;
+        entry.unit.type = type;
+        entry.unit.tech = side->tech;
+        entry.profile = at;
+        entry.can_leave = false;
+        entry.count = count;
+    };
+    if (const auto* control = control_planet(snapshot, conflict.planet))
+        for (const auto& built : control->built_structures)
+            if (const auto* type = bound(p.plan, p.types, built.type)) stand(side_of(faction(built.owner)), type->name, 1);
+    for (const auto& row : ground.natives) stand(side_of(row.faction), row.type, row.count);
+    if (space) space->auto_resolve_land_difficulty(conflict, battle, switched);
+}
+} // namespace
+
 core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& filesystem,
     const data::Catalog& catalog, const data::galactic::GalacticData& data,
     const units::GalacticTypeTable& types, const CampaignSetupPlan& plan, std::span<const gc::CensusObject> originals, AutoResolveTimeProvider time,
     std::pair<GameSession::AutoResolveStateWriter, GameSession::AutoResolveStateReader>* checkpoint,
-    std::shared_ptr<const AutoResolverInputs> prepared) {
+    std::shared_ptr<const AutoResolverInputs> prepared, std::shared_ptr<const StockSpaceEntry> space,
+    AutoResolveBattleTables tables, std::shared_ptr<const AutoResolveSolver> supplied_solver,
+    std::function<GameSession::BattleAiTypes()> controllers,
+    std::shared_ptr<const sim::PartitionExecutor> forecast_workers) {
     if (!prepared) {
         auto built = build_auto_resolver_inputs(filesystem, catalog, data, types, plan);
         if (!built) return core::Result<LiveConflictAdapters>::failure(built.error());
@@ -821,6 +1507,8 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
     }
     // Aliases the immutable inputs: every closure below reads them, none writes them.
     const std::shared_ptr<const Prepared> p(prepared, &prepared->prepared);
+    if (!tables.tuning) tables.tuning = &p->settings.rules;
+    if (!tables.land_rules) tables.land_rules = &p->settings.land_battle;
     const auto originals_owned = std::make_shared<const std::vector<gc::CensusObject>>(originals.begin(), originals.end());
     if (!time) time = [](const gc::GalacticSnapshot& snapshot) {
         return Fixed::from_ratio(static_cast<std::int64_t>(snapshot.completed_tick()), gc::galactic_frames_per_second);
@@ -835,11 +1523,17 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
                 if (runtime->random) random.emplace(*random_tick, runtime->random->draws());
                 out(runtime->conflict, runtime->round, runtime->strength, runtime->roster, runtime->progress, random);
                 // Appended only while a positive dialog delay is pending (never for stock data), so other saves keep their bytes.
+                const bool extension = runtime->record || runtime->battle;
                 if (runtime->delay) out(runtime->delay->first, runtime->delay->second);
+                else if (extension) out(sim::EntityId{}, std::uint64_t{});
+                if (extension) {
+                    out(std::uint8_t{2}, runtime->record, runtime->battle.has_value());
+                    if (runtime->battle) battle_fields(out, *runtime->battle, *runtime->strength);
+                }
                 return core::Result<std::vector<std::uint8_t>>::success(std::move(out.bytes));
             } catch (const gc::checkpoint_detail::Invalid& error) { return fail<std::vector<std::uint8_t>>(error.what()); }
         };
-        checkpoint->second = [p, runtime, random_tick](std::span<const std::uint8_t> bytes, const ConflictRecord& conflict,
+        checkpoint->second = [p, runtime, random_tick, tables](std::span<const std::uint8_t> bytes, const ConflictRecord& conflict,
             const gc::GalacticSnapshot& snapshot) -> core::Result<void> {
             try {
                 ResolveState restored;
@@ -847,6 +1541,25 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
                 gc::checkpoint_detail::Reader in(bytes);
                 in(restored.conflict, restored.round, restored.strength, restored.roster, restored.progress, random);
                 if (in.remaining()) { std::pair<sim::EntityId, std::uint64_t> delay; in(delay.first, delay.second); restored.delay = delay; }
+                if (in.remaining()) {
+                    if (*restored.delay == std::pair<sim::EntityId, std::uint64_t>{}) restored.delay.reset();
+                    std::uint8_t format{};
+                    in(format);
+                    if (format != 2) return fail<void>("unsupported saved auto-resolve battle version");
+                    bool has_context{};
+                    in(restored.record, has_context);
+                    if (restored.record && (!restored.round.outcome || !valid_solver_record(*restored.record)))
+                        return fail<void>("invalid saved solver record");
+                    if (has_context) {
+                        if (!restored.strength) return fail<void>("saved battle context without roster");
+                        auto& battle = restored.battle.emplace();
+                        battle_fields(in, battle, *restored.strength);
+                        if (battle.conflict != restored.conflict || battle.defender >= battle.sides.size()
+                            || battle.campaign_seed != p->plan.galaxy().seed)
+                            return fail<void>("inconsistent saved battle context");
+                        battle.tables = tables;
+                    }
+                }
                 // The owner may still hold the previous, finished conflict: a new one is admitted before its first resolver call,
                 // which starts afresh on a different id. The state is kept as saved, so the loaded game does the same.
                 if (in.remaining() || (restored.delay && (restored.delay->first != conflict.id
@@ -858,6 +1571,7 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
                     || (restored.progress && restored.progress->conflict != restored.conflict))
                     return fail<void>("inconsistent saved resolver owner");
                 if (random) {
+                    restore_auto_resolve_transport_flags(*restored.strength, restored.round, restored.roster);
                     *random_tick = random->first;
                     restored.random.emplace(p->plan.galaxy().seed, random->first, 0, random->second);
                 }
@@ -867,10 +1581,11 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
         };
     }
     LiveConflictAdapters result;
+    result.inputs = prepared;
     result.progress = [runtime]() { return runtime->progress; };
     result.bounty_value = bounty_value_reader(p);
     result.withdraw = [runtime](sim::EntityId conflict, gc::PlayerId player) {
-        if (runtime->conflict != conflict || !runtime->progress || !runtime->progress->initiated
+        if (runtime->record || runtime->conflict != conflict || !runtime->progress || !runtime->progress->initiated
             || !runtime->strength || !request_auto_resolve_retreat(runtime->round, *runtime->strength, player)) return false;
         runtime->progress->retreating_player = runtime->round.retreating_player;
         runtime->progress->withdraw_admitted = false;
@@ -881,7 +1596,23 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
     // The same call lists the live manifest (the forces a battle entered now is staged with), from the same live set the gather reads:
     // the invader's first orbit fleet at the planet stands in for the arrival, as when the conflict is arbitrated again. A raid keeps
     // its listed invaders (the resolver gathers only those), so only the surface side is refreshed there.
-    result.viability = [p, originals_owned](const ConflictRecord& conflict, const gc::GalacticSnapshot& snapshot,
+    const auto manifest = [p](const ConflictRecord& conflict, const gc::GalacticSnapshot& snapshot) {
+        const gc::Fleet* arrival = nullptr;
+        for (const auto& fleet : snapshot.fleets()) {
+            if (fleet.orbit != conflict.planet || fleet.owner != conflict.invader) continue;
+            if (!arrival || std::pair(fleet.motion.orbit_entry, fleet.id) < std::pair(arrival->motion.orbit_entry, arrival->id)) arrival = &fleet;
+        }
+        if (!arrival) return std::vector<ConflictForce>{};
+        const bool land = conflict.layer == BattleLayer::land;
+        const gc::GalacticEvent event{snapshot.completed_tick(), land ? gc::GalacticEventKind::land_conflict_requested
+            : gc::GalacticEventKind::movement_conflict, {}, arrival->id, 0, conflict.planet};
+        auto presence = live_presence(*p, snapshot, event, nullptr);
+        if (!presence) return std::vector<ConflictForce>{};
+        auto forces = live_conflict_force_manifest(conflict, presence.value());
+        if (conflict.raid) std::erase_if(forces, [&](const auto& force) { return force.owner == conflict.invader; });
+        return forces;
+    };
+    result.viability = [p, originals_owned, manifest](const ConflictRecord& conflict, const gc::GalacticSnapshot& snapshot,
         const sim::PartitionExecutor&) -> core::Result<GameSession::ConflictLiveCheck> {
         GameSession::ConflictLiveCheck check;
         auto roster = collect_live_auto_resolve_roster(conflict, snapshot, p->plan, p->types, *originals_owned);
@@ -890,22 +1621,234 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
         if (!gathered) return core::Result<GameSession::ConflictLiveCheck>::success(std::move(check));
         check.contested = auto_resolve_sides_contested(gathered.value());
         if (!check.contested) return core::Result<GameSession::ConflictLiveCheck>::success(std::move(check));
-        const gc::Fleet* arrival = nullptr;
-        for (const auto& fleet : snapshot.fleets()) {
-            if (fleet.orbit != conflict.planet || fleet.owner != conflict.invader) continue;
-            if (!arrival || std::pair(fleet.motion.orbit_entry, fleet.id) < std::pair(arrival->motion.orbit_entry, arrival->id)) arrival = &fleet;
-        }
-        if (!arrival) return core::Result<GameSession::ConflictLiveCheck>::success(std::move(check));
-        const bool land = conflict.layer == BattleLayer::land;
-        const gc::GalacticEvent event{snapshot.completed_tick(), land ? gc::GalacticEventKind::land_conflict_requested
-            : gc::GalacticEventKind::movement_conflict, {}, arrival->id, 0, conflict.planet};
-        auto presence = live_presence(*p, snapshot, event, nullptr);
-        if (!presence) return core::Result<GameSession::ConflictLiveCheck>::success(std::move(check));
-        check.forces = live_conflict_force_manifest(conflict, presence.value());
-        if (conflict.raid) std::erase_if(check.forces, [&](const auto& force) { return force.owner == conflict.invader; });
+        check.forces = manifest(conflict, snapshot);
         return core::Result<GameSession::ConflictLiveCheck>::success(std::move(check));
     };
-    result.resolve = [p, originals_owned, runtime, time, random_tick](const ConflictRecord& conflict, const gc::GalacticSnapshot& snapshot,
+    // The catalog is immutable. Build the name index of each side once on its first modern battle.
+    struct ProfileNames {
+        std::once_flag once;
+        std::map<std::string, std::uint32_t> at;
+    };
+    const auto indices = std::make_shared<std::array<ProfileNames, 2>>(); // space, land
+    const auto restrict_story = [](const ConflictRecord& conflict, const gc::AutoResolveSelection& selection,
+        AutoResolveSides& gathered) {
+        // WST-50: Begin never adopts orbit arrivals into a scripted battle.
+        if (selection.solver == gc::AutoResolveSolverId::modern && !conflict.story_plot.empty()
+            && conflict.layer == BattleLayer::space) {
+            for (auto& side : gathered.sides) std::erase_if(side.combatants, [&](const auto& unit) {
+                if (unit.planet) return !conflict.station;
+                return std::none_of(conflict.forces.begin(), conflict.forces.end(),
+                    [&](const auto& force) { return force.id == unit.id; });
+            });
+        }
+    };
+    const auto traits = [p](const ConflictRecord& conflict, const gc::GalacticSnapshot& snapshot,
+        const AutoResolveSides& gathered) -> core::Result<AutoResolveRoundContext> {
+        AutoResolveRoundContext context; context.terrain_known = p->planet_terrain.contains(conflict.planet);
+        for (std::size_t i = 0; i < 2; ++i) {
+            const auto owner = gathered.sides[i].owner;
+            const auto player = std::find_if(p->plan.player_bindings().begin(), p->plan.player_bindings().end(), [&](const auto& row) { return row.player.player_id == owner; });
+            if (player == p->plan.player_bindings().end()) return fail<AutoResolveRoundContext>("missing player traits");
+            const auto* faction = p->data.faction(player->faction); if (!faction) return fail<AutoResolveRoundContext>("missing faction traits");
+            context.players[i] = {player->active, std::any_of(snapshot.seats().begin(), snapshot.seats().end(), [&](const auto& seat) { return seat.active && seat.player == owner && seat.kind == gc::SeatKind::human; }), faction->is_playable.value_or(false)};
+        }
+        return core::Result<AutoResolveRoundContext>::success(context);
+    };
+    const auto build_context = [p, prepared, space, tables, supplied_solver, indices, manifest](
+        const ConflictRecord& conflict, const gc::GalacticSnapshot& snapshot, const AutoResolveSides& gathered,
+        const AutoResolveRoster& roster, const AutoResolveAttackServices& services,
+        const AutoResolveRoundContext& context, const gc::AutoResolveSelection& selection,
+        const GameSession::BattleAiTypes& switched, const sim::PartitionExecutor* executor,
+        std::vector<ConflictForce>* forces = nullptr, const sim::PartitionExecutor* workers = nullptr) {
+        AutoResolveBattleContext battle;
+        battle.campaign_seed = p->plan.galaxy().seed;
+        battle.conflict = conflict.id;
+        battle.land = conflict.layer != BattleLayer::space;
+        battle.difficulty_enabled = selection.difficulty_modifiers;
+        battle.tables = tables;
+        // Profiles handed in serve the kind of battle they are made for.
+        const bool given = tables.profiles && tables.profiles->land == battle.land;
+        if (!given) {
+            battle.tables.profiles = nullptr;
+            battle.tables.profile_index = {};
+            if (!supplied_solver) battle.tables.profiles = battle.land
+                ? &auto_resolver_land_profiles(*prepared, executor) : &auto_resolver_profiles(*prepared, executor);
+        }
+        auto& names = (*indices)[battle.land];
+        if (!battle.tables.profile_index && battle.tables.profiles) std::call_once(names.once, [&] {
+            const auto& profiles = battle.tables.profiles->types;
+            for (std::size_t n = 0; n < profiles.size(); ++n)
+                names.at.emplace(key(profiles[n].type), static_cast<std::uint32_t>(n));
+        });
+        const std::function<std::optional<std::uint32_t>(std::string_view)> profile_of = [&](std::string_view type)
+            -> std::optional<std::uint32_t> {
+            if (battle.tables.profile_index) return battle.tables.profile_index(type);
+            const auto at = names.at.find(key(type));
+            return at == names.at.end() ? std::nullopt : std::optional{at->second};
+        };
+        for (const auto& bit : p->bits) battle.category_bits.push_back(bit.value);
+        battle.defender = gathered.sides[1].owner == conflict.defender ? 1 : 0;
+        const auto prepare_side = [&](std::size_t i) {
+            auto& side = battle.sides[i];
+            const auto& source = gathered.sides[i];
+            side.owner = source.owner;
+            side.computer = context.players[i].present && !context.players[i].human;
+            if (!source.combatants.empty()) side.first_combatant = source.combatants.front().id;
+            for (const auto& unit : source.combatants) {
+                auto& entry = side.roster.emplace_back();
+                entry.unit = unit;
+                // WAR-38/45/48: a company or unique hero can supply the strength type.
+                // Pursuit, armament and learning follow the actual transport in orbit.
+                std::string_view profile_type = unit.type;
+                if (!battle.land && unit.transport_object) {
+                    const auto object = std::find_if(roster.objects.begin(), roster.objects.end(),
+                        [&](const auto& row) { return row.id == unit.id; });
+                    if (object != roster.objects.end()) profile_type = object->current_type;
+                }
+                if (battle.land && !unit.type.empty()) entry.profile = company_profile(*p, roster, unit.id, profile_of);
+                if (!unit.type.empty() && !entry.profile) entry.profile = profile_of(profile_type);
+                if (const auto* type = p->types.find(unit.type)) {
+                    if (side.computer) entry.learning_type = auto_resolve_learning_type(p->types, *type);
+                }
+            }
+        };
+        if (workers) {
+            if (!workers->execute_phase("battle-forecast", battle.sides.size(), prepare_side)) {
+                battle.unavailable = true;
+                return battle;
+            }
+        } else {
+            for (std::size_t i = 0; i < battle.sides.size(); ++i) prepare_side(i);
+        }
+        const auto passengers = [&] {
+            // Fingerprint the actual hero and transport passengers, leaving the gathered fallback roster untouched.
+            for (auto& side : battle.sides) for (auto& entry : side.roster) {
+                if (!resolve_exchange_hero(entry.unit, services)) {
+                    battle.unavailable = true;
+                    battle.notes.insert(battle.land ? battle.notes.begin() : battle.notes.end(), "missing transport payload");
+                }
+            }
+        };
+        if (battle.land) {
+            add_land_context(*p, space.get(), conflict, snapshot, gathered, roster, switched, profile_of, battle);
+            passengers();
+            if (forces) *forces = conflict.forces;
+        }
+        else if (space) {
+            auto live = conflict;
+            if (conflict.story_plot.empty()) refresh_battle_forces(live, snapshot, manifest(conflict, snapshot));
+            space->auto_resolve_context(live, snapshot, battle, switched);
+            passengers();
+            if (forces) *forces = std::move(live.forces);
+        }
+        else {
+            battle.unavailable = true;
+            battle.notes.emplace_back("space entry rules unavailable");
+        }
+        return battle;
+    };
+    const auto cache = std::make_shared<ForecastCache>();
+    const auto preview = [p, originals_owned, traits, restrict_story, build_context](
+        ConflictRecord conflict, const gc::GalacticSnapshot& snapshot,
+        const gc::AutoResolveSelection& rule, const GameSession::BattleAiTypes& switched,
+        std::vector<ConflictForce>* forces = nullptr, const sim::PartitionExecutor* workers = nullptr) {
+        prune_departed_forces(conflict, snapshot);
+        auto roster = collect_live_auto_resolve_roster(conflict, snapshot, p->plan, p->types, *originals_owned);
+        if (!roster) return AutoResolveBattleContext{};
+        auto gathered = gather_auto_resolve_sides(conflict, roster.value(), p->types);
+        if (!gathered) return AutoResolveBattleContext{};
+        restrict_story(conflict, rule, gathered.value());
+        if (!auto_resolve_sides_contested(gathered.value())) return AutoResolveBattleContext{};
+        auto context = traits(conflict, snapshot, gathered.value());
+        if (!context) return AutoResolveBattleContext{};
+        return build_context(conflict, snapshot, gathered.value(), roster.value(), attacks(p, roster.value(), conflict.planet),
+            context.value(), rule, switched, nullptr, forces, workers);
+    };
+    const auto exchange = [preview, tables, forecast_workers, p](const ConflictRecord& conflict, const gc::GalacticSnapshot& snapshot,
+        const gc::AutoResolveSelection& rule, const GameSession::BattleAiTypes& switched) {
+        ForecastResult forecast;
+        forecast.battle = preview(conflict, snapshot, rule, switched, &forecast.forces, forecast_workers.get());
+        forecast.settings_fingerprint = p->settings.fingerprint;
+        if (tables.tuning) forecast.tuning = *tables.tuning;
+        if (tables.profiles && tables.profiles == forecast.battle.tables.profiles) forecast.external = *tables.profiles;
+        if (forecast.battle.land) for (const auto& side : forecast.battle.sides) for (const auto& entry : side.roster) {
+            if (entry.unit.type.empty()) continue;
+            // A company shows as itself, not as the member that lent it its strength.
+            const auto* profiles = forecast.battle.tables.profiles;
+            const auto& shown = profiles && entry.profile && *entry.profile < profiles->types.size()
+                && !profiles->types[*entry.profile].type.empty() ? profiles->types[*entry.profile].type : entry.unit.type;
+            const auto bindings = p->plan.type_bindings();
+            const auto at = std::find_if(bindings.begin(), bindings.end(), [&](const auto& row) { return key(row.original_type) == key(shown); });
+            if (at != bindings.end()) forecast.land_types.emplace(entry.unit.id, at->id);
+        }
+        forecast.solved = modern_exchange(forecast.battle);
+        return forecast;
+    };
+    if (!supplied_solver) result.room_forecast = [exchange, controllers, p](const ConflictRecord& conflict,
+        std::shared_ptr<const gc::GalacticSnapshot> snapshot, const gc::AutoResolveSelection& rule) -> std::shared_ptr<const GameSession::RoomForecast> {
+        const auto switched = controllers ? controllers() : GameSession::BattleAiTypes{};
+        ForecastFuture job;
+        try {
+            job = std::async(std::launch::async, [exchange, conflict, snapshot, rule, switched] {
+                try { return exchange(conflict, *snapshot, rule, switched); }
+                catch (...) { return ForecastResult{}; }
+            }).share();
+        } catch (...) {
+            std::promise<ForecastResult> failed;
+            failed.set_value({});
+            job = failed.get_future().share();
+        }
+        return std::make_shared<const StockRoomForecast>(std::move(job), conflict, std::move(snapshot),
+            std::shared_ptr<const AutoResolveSettings>(p, &p->settings));
+    };
+    if (!supplied_solver) result.forecast = [cache, preview, exchange, controllers, p](const ConflictRecord& conflict,
+        std::shared_ptr<const gc::GalacticSnapshot> snapshot, const gc::AutoResolveSelection& rule,
+        gc::PlayerId player, const ForecastTicket& clicked) -> ForecastPoll {
+        const bool same = cache->conflict == conflict.id && cache->rule == rule && cache->player == player;
+        if (clicked || !same || !cache->job.valid()) {
+            const auto switched = controllers ? controllers() : GameSession::BattleAiTypes{};
+            if (clicked && cache->conflict == conflict.id && cache->player == player && forecast_finished(cache->job)) {
+                const auto& shown = cache->job.get();
+                if (shown.view != clicked) return {};
+                try {
+                    // Difficulty is checked by the gathered context, even for an otherwise identical selection.
+                    auto identity = rule;
+                    identity.difficulty_modifiers = cache->rule.difficulty_modifiers;
+                    if (identity == cache->rule && shown.matches(preview(conflict, *snapshot, rule, switched), p->settings))
+                        return [clicked] { return clicked; };
+                } catch (...) {
+                    // Rebuild below. The worker publishes fallback if preparation still fails.
+                }
+            }
+            cache->conflict = conflict.id;
+            cache->rule = rule;
+            cache->player = player;
+            auto hidden = std::make_shared<AutoResolveForecast>();
+            hidden->status = AutoResolveForecast::Status::fallback;
+            try {
+                cache->job = std::async(std::launch::async,
+                    [exchange, conflict, snapshot, rule, player, switched, hidden, p] {
+                        ForecastResult forecast;
+                        try {
+                            forecast = exchange(conflict, *snapshot, rule, switched);
+                            forecast.view = std::make_shared<const AutoResolveForecast>(describe_forecast(forecast, player, conflict, p->settings, snapshot, snapshot));
+                        } catch (...) {
+                            forecast.view = hidden;
+                        }
+                        return forecast;
+                    }).share();
+            } catch (...) {
+                std::promise<ForecastResult> failed;
+                ForecastResult fallback;
+                fallback.view = hidden;
+                failed.set_value(std::move(fallback));
+                cache->job = failed.get_future().share();
+            }
+            if (clicked) return {};
+        }
+        return [job = cache->job] { return forecast_finished(job) ? job.get().view : ForecastTicket{}; };
+    };
+    result.resolve = [p, originals_owned, runtime, time, random_tick, supplied_solver, controllers, traits, restrict_story, build_context, cache](const ConflictRecord& conflict, const gc::GalacticSnapshot& snapshot,
         const sim::PartitionExecutor& executor, const Arbitration& arbitration) -> core::Result<std::optional<AutoResolveOutcomeApplication>> {
         auto now = time(snapshot); if (!now) return core::Result<std::optional<AutoResolveOutcomeApplication>>::failure(now.error());
         // WAR-06 / GFC-24: a dialog auto-resolve (not instant) waits for the layer's delay, armed at the dialog start in whole
@@ -925,12 +1868,24 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
         // WAR-04/50: the overrun loser asks to retreat on every round call.
         const gc::PlayerId overrun_loser = arbitration.overrun == OverrunLoser::defender ? conflict.defender
             : arbitration.overrun == OverrunLoser::invader ? conflict.invader : 0;
+        const auto selection = arbitration.solver_rule.value_or(p->plan.galaxy().auto_resolve_selection);
         const bool fresh = runtime->conflict != conflict.id;
+        const auto refuse = [&] {
+            *runtime = {};
+            cache->job = {};
+            core::Diagnostic changed;
+            changed.code = forecast_changed.key;
+            changed.message = forecast_changed.english;
+            return core::Result<std::optional<AutoResolveOutcomeApplication>>::failure(std::move(changed));
+        };
         if (fresh) {
             auto roster = collect_live_auto_resolve_roster(conflict, snapshot, p->plan, p->types, *originals_owned); if (!roster) return core::Result<std::optional<AutoResolveOutcomeApplication>>::failure(roster.error());
             auto gathered = gather_auto_resolve_sides(conflict, roster.value(), p->types); if (!gathered) return core::Result<std::optional<AutoResolveOutcomeApplication>>::failure(gathered.error());
-            if (!auto_resolve_sides_contested(gathered.value()))
+            restrict_story(conflict, selection, gathered.value());
+            if (!auto_resolve_sides_contested(gathered.value())) {
+                if (arbitration.forecast) return refuse();
                 return core::Result<std::optional<AutoResolveOutcomeApplication>>::failure(initiation_refused());
+            }
             auto strength = auto_resolve_strength(gathered.value(), p->types, p->contrast, p->bits, executor); if (!strength) return core::Result<std::optional<AutoResolveOutcomeApplication>>::failure(strength.error());
             *runtime = {}; runtime->conflict = conflict.id; runtime->roster = std::move(roster).value(); runtime->strength = std::move(strength).value();
             runtime->random.emplace(p->plan.galaxy().seed, snapshot.completed_tick(), 0);
@@ -943,29 +1898,57 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
         }
         const auto& gathered = runtime->strength->gathered;
         const auto& roster = runtime->roster;
-        AutoResolveRoundContext context; context.terrain_known = p->planet_terrain.contains(conflict.planet);
-        for (std::size_t i = 0; i < 2; ++i) {
-            const auto owner = gathered.sides[i].owner;
-            const auto player = std::find_if(p->plan.player_bindings().begin(), p->plan.player_bindings().end(), [&](const auto& row) { return row.player.player_id == owner; });
-            if (player == p->plan.player_bindings().end()) return fail<std::optional<AutoResolveOutcomeApplication>>("missing player traits");
-            const auto* faction = p->data.faction(player->faction); if (!faction) return fail<std::optional<AutoResolveOutcomeApplication>>("missing faction traits");
-            context.players[i] = {player->active, std::any_of(snapshot.seats().begin(), snapshot.seats().end(), [&](const auto& seat) { return seat.active && seat.player == owner && seat.kind == gc::SeatKind::human; }), faction->is_playable.value_or(false)};
-        }
+        auto player_traits = traits(conflict, snapshot, gathered);
+        if (!player_traits) return core::Result<std::optional<AutoResolveOutcomeApplication>>::failure(player_traits.error());
+        const auto& context = player_traits.value();
         const auto services = attacks(p, roster, conflict.planet);
         const auto frame = Fixed::from_ratio(1, gc::galactic_frames_per_second).value();
         if (snapshot.clock().pause_depth && p->rules.display_seconds > frame)
             return fail<std::optional<AutoResolveOutcomeApplication>>("unqualified positive modded resolver countdown under pause (GFS-U07)");
-        auto step = fresh ? initiate_auto_resolve_round(now.value(), *runtime->strength, p->types, p->bits, p->rules, context, services, *runtime->random, overrun_loser)
-            : step_auto_resolve_round_transaction(runtime->round, now.value(), false, *runtime->strength, p->types, p->bits, p->rules, context, services, *runtime->random, overrun_loser);
-        if (!step) return core::Result<std::optional<AutoResolveOutcomeApplication>>::failure(step.error());
-        runtime->round = step.value().state;
+        // #3148: the campaign's chosen rules make the round; gathering above and the outcome's application below are shared.
+        const auto* solver = supplied_solver ? supplied_solver.get() : find_auto_resolve_solver(selection.solver);
+        // The original never requests exchange data. Avoid the tactical roster walk on that path.
+        if (fresh && (supplied_solver || selection.solver != gc::AutoResolveSolverId::original)) {
+            runtime->battle = build_context(conflict, snapshot, gathered, roster, services, context, selection,
+                controllers ? controllers() : GameSession::BattleAiTypes{}, &executor);
+        }
+        if (!solver) return fail<std::optional<AutoResolveOutcomeApplication>>("the chosen auto-resolve is not available in this build");
+        const AutoResolveSolverResult* shown = nullptr;
+        if (fresh && arbitration.forecast) {
+            if (!runtime->battle || overrun_loser || !forecast_finished(cache->job)) return refuse();
+            const auto& cached = cache->job.get();
+            if (cached.view != arbitration.forecast || !cached.matches(*runtime->battle, p->settings)
+                || cache->rule != selection) return refuse();
+            shown = &cached.solved;
+        }
+        auto solved = solver->solve({fresh, runtime->round, now.value(), *runtime->strength, p->types, p->bits, p->rules, context, services,
+            *runtime->random, overrun_loser, selection, runtime->battle ? &*runtime->battle : nullptr, shown});
+        if (!solved) return core::Result<std::optional<AutoResolveOutcomeApplication>>::failure(solved.error());
+        const auto& step = solved.value().step;
+        runtime->round = step.state;
+        if (solver->id() == gc::AutoResolveSolverId::modern && solved.value().record)
+            runtime->record = std::move(solved.value().record);
+        if (fresh && selection.solver == gc::AutoResolveSolverId::modern && runtime->battle) {
+            auto& notes = runtime->battle->notes;
+            if (!runtime->record) {
+                const auto& reason = solved.value().fallback_reason;
+                notes.assign(1, "Using original auto-resolve for this battle (" + reason + ")");
+            }
+            const auto unsupported = [&](const auto& side) {
+                return std::any_of(side.combatants.begin(), side.combatants.end(), [&](const auto& unit) {
+                    return p->unqualified.contains(key(unit.type));
+                });
+            };
+            if (std::any_of(gathered.sides.begin(), gathered.sides.end(), unsupported))
+                notes.emplace_back("Damage-triggered ability unsupported, using the solver casualty result (WAR-U04)");
+        }
         runtime->progress->roster = live_auto_resolve_progress_roster(*runtime->strength, runtime->roster, runtime->round);
         runtime->progress->initiated = true;
         runtime->progress->retreating_player = runtime->round.retreating_player;
-        runtime->progress->withdraw_admitted = !runtime->round.retreating_player;
+        runtime->progress->withdraw_admitted = !runtime->record && !runtime->round.retreating_player;
         auto elapsed = sim::math::subtract(now.value(), runtime->round.start_seconds); if (!elapsed) return core::Result<std::optional<AutoResolveOutcomeApplication>>::failure(elapsed.error());
         runtime->progress->elapsed_mode_seconds = elapsed.value();
-        if (step.value().progress == AutoResolveRoundProgress::not_done) {
+        if (step.progress == AutoResolveRoundProgress::not_done) {
             // WAR-51: an unfinished dialog round re-arms with the land delay (both layers), a third of it during a retreat.
             if (dialog) {
                 auto seconds = auto_resolve_service_delay(std::max(p->land_delay, Fixed{}), runtime->round.retreating_player != 0);
@@ -977,7 +1960,8 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
             return core::Result<std::optional<AutoResolveOutcomeApplication>>::success({});
         }
         if (!p->planet_types.contains(conflict.planet)) return fail<std::optional<AutoResolveOutcomeApplication>>("missing original planet type");
-        auto application = plan_auto_resolve_outcome(conflict, roster, *step.value().state.outcome, outcome_inputs(p, roster, conflict.planet));
+        auto application = plan_auto_resolve_outcome(conflict, roster, *step.state.outcome, outcome_inputs(p, roster, conflict.planet,
+            selection.solver == gc::AutoResolveSolverId::modern));
         if (!application) return core::Result<std::optional<AutoResolveOutcomeApplication>>::failure(application.error());
         // WAR-43a: the space specials that the loser's destroyed base takes with it are results-screen losses. Nothing is
         // read from the planet's structures unless the base is destroyed, so a no-clear outcome can never fail here.
@@ -986,6 +1970,8 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
             planet_objects = production.objects;
             break;
         }
+        application.value().solver_record = runtime->record;
+        if (runtime->battle) application.value().solver_notes = runtime->battle->notes;
         auto structure_losses = auto_resolve_structure_losses(application.value(), control_planet(snapshot, conflict.planet), planet_objects,
             [p](gc::TypeId id) -> std::optional<std::string> { const auto* type = bound(p->plan, p->types, id); return type ? std::optional<std::string>(type->name) : std::nullopt; });
         if (!structure_losses) return core::Result<std::optional<AutoResolveOutcomeApplication>>::failure(structure_losses.error());
@@ -1052,6 +2038,7 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
         }
         return core::Result<void>::success();
     };
+    result.outcomes.companies = p->companies;
     result.outcomes.control = apply_auto_resolve_control_return;
     result.outcomes.retreat = [](gc::GalacticSession& galaxy, const AutoResolveOutcomeApplication& a) {
         if (!a.result.retreat_player) return core::Result<void>::success();
@@ -1060,7 +2047,10 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
             return fleet.raid_destination == a.planet && std::find(a.retreat_fleets.begin(), a.retreat_fleets.end(), fleet.id) != a.retreat_fleets.end();
         });
         const bool surface = a.land && !orbital_raid;
-        auto destination = retreat_destination(*snapshot, a.planet, *a.result.retreat_player, surface);
+        // WGM-186: this comes before the losses are committed and before the winner's landing. WAR-57: a losing raid that
+        // leaves the orbit too takes what it lifts along, so this planet is no choice for it.
+        auto destination = surface && a.retreat_fleets.empty() ? surface_retreat_destination(*snapshot, a.planet, *a.result.retreat_player, a.destroyed)
+            : retreat_destination(*snapshot, a.planet, *a.result.retreat_player, false);
         if (!destination) return core::Result<void>::failure(destination.error());
         return galaxy.apply_retreat_return(*a.result.retreat_player, a.planet, destination.value(), surface, a.retreat_fleets, a.destroyed);
     };
@@ -1272,7 +2262,8 @@ std::vector<BattleSeat> story_battle_seats(const std::span<const gc::Seat> seats
 core::Result<void> install_live_conflict_adapters(GameSession& game, const vfs::Vfs& filesystem,
     const data::Catalog& catalog, const data::galactic::GalacticData& data,
     const units::GalacticTypeTable& types, const CampaignSetupPlan& plan, GameSession::ContentResolver content,
-    AutoResolveTimeProvider time, std::shared_ptr<const StockSpaceEntry> space, std::shared_ptr<const AutoResolverInputs> prepared) {
+    AutoResolveTimeProvider time, std::shared_ptr<const StockSpaceEntry> space, std::shared_ptr<const AutoResolverInputs> prepared,
+    AutoResolveBattleTables tables) {
     const auto constant_on = [&](const char* tag) {
         const auto* value = data.constant(tag);
         return value && data::retail::boolean(value->text).value_or(false);
@@ -1362,20 +2353,21 @@ core::Result<void> install_live_conflict_adapters(GameSession& game, const vfs::
     detail.emplace("prep.ai_usability.conflict_setup.auto_resolver");
     const auto& census = game.galaxy().setup().census;
     std::pair<GameSession::AutoResolveStateWriter, GameSession::AutoResolveStateReader> checkpoint;
-    auto adapters = make_stock_auto_resolver(filesystem, catalog, data, types, plan, census ? std::span<const gc::CensusObject>(census->objects) : std::span<const gc::CensusObject>{}, std::move(time), &checkpoint, std::move(prepared));
+    if (!space && !content) {
+        auto stock = prepare_stock_space_entry(filesystem, catalog, data, types, plan);
+        if (!stock) return core::Result<void>::failure(stock.error());
+        space = std::move(stock).value();
+    }
+    auto adapters = make_stock_auto_resolver(filesystem, catalog, data, types, plan, census ? std::span<const gc::CensusObject>(census->objects) : std::span<const gc::CensusObject>{}, std::move(time), &checkpoint, std::move(prepared), space, std::move(tables), {}, game.battle_ai_type_provider());
     if (!adapters) return core::Result<void>::failure(adapters.error());
     detail.emplace("prep.ai_usability.conflict_setup.space_services");
     GameSession::ConflictLayerServices layer;
     if (content && !space) layer.script_requirement = ScriptRequirement::none;
     if (!content || space) {
-        if (!space) {
-            auto prepared = prepare_stock_space_entry(filesystem, catalog, data, types, plan);
-            if (!prepared) return core::Result<void>::failure(prepared.error());
-            space = std::move(prepared).value();
-        }
         if (!content) content = [space](const ConflictRecord& record) { return space->content(record); };
-        layer.entry = [space](const ConflictRecord& record, const gc::GalacticSnapshot& snapshot, sim::EntityId first_free) {
-            return space->resolve(record, snapshot, first_free);
+        layer.entry = [space, types = game.battle_ai_type_provider()](const ConflictRecord& record,
+            const gc::GalacticSnapshot& snapshot, sim::EntityId first_free) {
+            return space->resolve(record, snapshot, first_free, types());
         };
         layer.decorate = [space](const ConflictRecord& record, const sim::tactical::TacticalSession& battle, BattleResult& result) {
             return space->decorate_result(record, battle, result);
@@ -1412,6 +2404,9 @@ core::Result<void> install_live_conflict_adapters(GameSession& game, const vfs::
     game.set_movement_access_provider(std::move(adapters.value().access));
     game.set_auto_resolve_progress_reader(std::move(adapters.value().progress));
     game.set_auto_resolve_withdrawal(std::move(adapters.value().withdraw));
+    game.set_forecast_service(std::move(adapters.value().forecast));
+    game.set_room_forecast_service(std::move(adapters.value().room_forecast));
+    game.set_auto_resolver_inputs(std::move(adapters.value().inputs));
     game.set_auto_resolver(std::move(adapters.value().resolve));
     game.set_conflict_viability(std::move(adapters.value().viability));
     // #8171: a multiplayer game falls back to this resolver on every peer when a battle cannot be entered; it is a required
@@ -1428,6 +2423,7 @@ core::Result<void> install_live_conflict_adapters(GameSession& game, const vfs::
     land.native_admission = std::move(layer.native_admission);
     land.pending_retreat = layer.pending_retreat; // DEV-43: the same data-driven gates; land has no tactical provider yet (#1460)
     land.tactical_refusal = "land tactical provider is unavailable";
+    land.auto_resolve_always = plan.auto_resolve() == CampaignCustomOptions::auto_resolve_always;
     if (auto installed = game.install_conflict_layer(BattleLayer::space, std::move(layer)); !installed) return installed;
     return game.install_conflict_layer(BattleLayer::land, std::move(land));
 }

@@ -2,10 +2,12 @@
 #include "land_battle_camera.hpp"
 #include "land_battle_scene.hpp"
 #include "land_damage_assets.hpp"
+#include "land_minimap.hpp"
 #include "clone_emitter_pose.hpp"
 #include "emitter_asset_inputs.hpp"
 #include "battle_effects.hpp"
 #include "frame_timer.hpp"
+#include "gpu_memory_trace.hpp"
 #include "particle_ground.hpp"
 #include "eawr/presentation/particles/map_attachment_owner.hpp"
 #include "eawr/presentation/live/land_attack_clips.hpp"
@@ -152,10 +154,10 @@ bool MapMode::State::ready_land_live(Node3D& host, const assets::Map& map,
             return fail_ready(core::format_diagnostic(detail.error()));
     }
     battle_effects->set_land_muzzle_lookup([this](sim::EntityId shooter, std::uint32_t bone,
-        const sim::tactical::TacticalSnapshot* birth) -> std::optional<particles::Vec3> {
-        const auto root = birth ? live_session->land_birth_pose(shooter, *birth) : std::nullopt;
-        if (birth && !root) return std::nullopt;
-        const auto posed = land_population->live_bone_frame(shooter, bone, {}, root ? &*root : nullptr);
+        const sim::tactical::TacticalSnapshot& prefire) -> std::optional<particles::Vec3> {
+        const auto root = live_session->land_birth_pose(shooter, prefire);
+        if (!root) return std::nullopt;
+        const auto posed = land_population->live_bone_frame(shooter, bone, {}, &*root);
         // The muzzle marker can hide its attached geometry while its transform still places the shot.
         if (!posed) return std::nullopt;
         return particles::source_emitter_frame(posed->transform).origin;
@@ -182,6 +184,48 @@ bool MapMode::State::ready_land_live(Node3D& host, const assets::Map& map,
     // the way a space session does: without this call no land shot ever gets a visibility entry, so every flying shot
     // is counted hidden and only its ground impact is drawn (#5835 PR2, 11-15 capture: 4560 hidden, 0 drawn).
     live_session->attach_projectile_models(*battle_effects);
+    land_overlay = std::make_unique<LandOverlayView>(host);
+    land_deploy_zones = std::make_unique<LandDeployZoneView>(host);
+    land_deploy_zones->prepare(*filesystem, *catalog, live_session->land_deploy_types());
+    install_land_move_trace_log();
+    battle = std::make_unique<BattleInput>(host);
+    battle->prepare(*filesystem, *catalog, *live_session, options.shaders);
+    battle->set_move_feedback([this](const sim::math::Vec3& point, const ui::OrderMode mode,
+                                     const bool double_click, const std::uint64_t tick) {
+        // OF-06/07: use the submitted local squads. A selection of buildings alone cannot move.
+        const auto* input = live_session->order_input();
+        const auto terrain = live_session->land_terrain();
+        if (!input || !terrain || !std::any_of(input->selection().begin(), input->selection().end(), [this](const auto id) {
+            const auto* unit = live_session->snapshot_index().instance(id);
+            return unit && unit->owner == live_session->local_player() && live_session->squadron_members().contains(id);
+        })) return;
+        if (!battle_effects->move_feedback(point, mode, double_click, tick)) return;
+        if (hud && hud->minimap()) {
+            constexpr double unit = static_cast<double>(sim::math::Fixed::scale);
+            const auto centre = ui::minimap_point(land_minimap_extents(*terrain, minimap_land_playable),
+                static_cast<double>(point.x.raw()) / unit, static_cast<double>(point.y.raw()) / unit);
+            hud->minimap()->move_feedback(centre, mode, double_click);
+        }
+    });
+    // Before the scene, as in space: what the interface takes on the card is then part of the count of the battle's memory
+    // (#13761), and it differs a lot between mods.
+    // Retail land and space share one tactical shell. Land fills its selection cards from the squad roster and, since
+    // #7190, its reinforcement pane from the pool. The shared radar is updated after the land camera and poses.
+    load_report(presentation::ui::load_stage_interface, 0, 1);
+    if (!build_hud(host, map.context_name, enqueue, false)) return fail_ready(failure);
+    if (enqueue) {
+        (*enqueue)([this, &host, &map, &instances, &next_asset, &next_entity, enqueue] {
+            return compose_land_live(host, map, instances, next_asset, next_entity, enqueue);
+        });
+        return true;
+    }
+    return compose_land_live(host, map, instances, next_asset, next_entity, nullptr);
+}
+
+bool MapMode::State::compose_land_live(Node3D& host, const assets::Map& map,
+    std::vector<sim::RenderInstance>& instances, sim::AssetId& next_asset, sim::EntityId& next_entity,
+    const EnqueueLoadStep* enqueue) {
+    load_report(presentation::ui::load_stage_interface, 1, 1);
     SpacePopulation::Options population;
     population.map_sha256 = map_hash; population.catalog = &*catalog;
     population.mesh_detail = mesh_detail;
@@ -197,6 +241,7 @@ bool MapMode::State::ready_land_live(Node3D& host, const assets::Map& map,
     land_population->trace_frames(perf_trace.has_value());
     assets::Map members;
     members.source = map.source; members.kind = assets::MapKind::land;
+    land_population->on_files_counted([this](const BattleFiles& files) { expect_battle_memory(files); });
     if (!land_population->compose(*renderer, members, *filesystem, camera, {}, next_asset, next_entity))
         return fail_ready(land_population->failure());
     bool preparing_damage = false;
@@ -237,12 +282,6 @@ bool MapMode::State::ready_land_live(Node3D& host, const assets::Map& map,
     land_static_instances = instances;
     // The composed roster has both armies. Wait for the first filtered frame before submitting it.
     if (!land_fog) instances.insert(instances.end(), land_population->instances().begin(), land_population->instances().end());
-    land_overlay = std::make_unique<LandOverlayView>(host);
-    land_deploy_zones = std::make_unique<LandDeployZoneView>(host);
-    land_deploy_zones->prepare(*filesystem, *catalog, live_session->land_deploy_types());
-    install_land_move_trace_log();
-    battle = std::make_unique<BattleInput>(host);
-    battle->prepare(*filesystem, *catalog, *live_session, options.shaders);
     if (preparing_damage) {
         try {
             unit_emitters->take_prepare();
@@ -260,19 +299,16 @@ bool MapMode::State::ready_land_live(Node3D& host, const assets::Map& map,
         battle->set_abilities(&live_session->abilities(), &live_session->abilities());
     }
     host.set_process_input(true); host.set_process_unhandled_input(true);
-    // Retail land and space share one tactical shell. Land fills its selection cards from the squad roster and, since
-    // #7190, its reinforcement pane from the pool. The shared radar is updated after the land camera and poses.
-    load_report(presentation::ui::load_stage_interface, 0, 1);
-    if (!build_hud(host, map.context_name, enqueue)) return fail_ready(failure);
-    if (enqueue) {
-        (*enqueue)([this] { return finish_ready_land_live(false); });
-        return true;
-    }
-    return finish_ready_land_live();
+    // The interface was built before the scene; its buttons and cards are tied to the battle here.
+    const auto finish = [this, &host](const bool complete_loading) {
+        return (!hud || finish_build_hud(host)) && finish_ready_land_live(complete_loading);
+    };
+    if (!enqueue) return finish(true);
+    (*enqueue)([finish] { return finish(false); });
+    return true;
 }
 
 bool MapMode::State::finish_ready_land_live(const bool complete_loading) {
-    load_report(presentation::ui::load_stage_interface, 1, 1);
     if (complete_loading) complete_land_loading();
     return true;
 }
@@ -389,6 +425,9 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
         auto instances = land_static_instances;
         instances.insert(instances.end(), state.instances->begin(), state.instances->end());
         const auto& battle_data = live_session->battle_frame();
+        if (battle_effects && battle_data.previous && battle_data.latest)
+            battle_effects->place_land_launches(*land_population, *battle_data.previous, *battle_data.latest,
+                battle_data.alpha, std::span(instances).subspan(land_static_instances.size()));
         if (land_fog && (!battle_data.latest || !land_fog->update(battle_data.fog,
                 live_session->local_player(), battle_data.latest->completed_tick(), live_session->local_reveal()))) {
             failure = "missing or mismatched local land fog for the presented snapshot";
@@ -654,6 +693,11 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
             if (const auto shot = body_shots.find(unit.entity); shot != body_shots.end()) {
                 row << ",\"body_shot\":{\"tick\":" << shot->second->tick
                     << ",\"target\":" << visible_target(shot->second->target);
+                if (shot->second->presentation_muzzle) {
+                    const auto& origin = shot->second->origin;
+                    row << ",\"barrel\":" << *shot->second->presentation_muzzle
+                        << ",\"launch_z\":" << static_cast<double>(origin.z.raw()) / sim::math::Fixed::scale;
+                }
                 // Compare actual land point launches, independent of flight time and impact effects.
                 if ((shot->second->outcome & sim::tactical::fired_barrage_shot) != 0U) {
                     const auto write_point = [&](const sim::math::Vec3& v) {
@@ -713,6 +757,8 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
     sync_debug_draw();
     LandBattleCamera view(camera, map_camera.get());
     battle->frame(*live_session, *land_population, view, story_controls_locked);
+    if (gpu_memory_trace.wants_picture()) note_battle_picture();
+    gpu_memory_trace.at_tick(live_session->presented_tick());
     if (!story_controls_locked) static_cast<void>(battle->update_tether(*live_session, view)); // TT-7 (#9832)
     // #7190: the drag of a pool entry asks the simulation about the point under the cursor (the cursor shows its verdict).
     // Read-only; the drop itself is a Reinforce command.

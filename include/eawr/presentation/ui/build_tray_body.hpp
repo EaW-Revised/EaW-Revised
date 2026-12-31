@@ -108,7 +108,7 @@ inline constexpr float least_queue_pitch = 24.0F;
 // picture), so do the ends of the plate it stands on, found as plan_riding finds them.
 [[nodiscard]] std::optional<RowBetweenQueues> row_between_queues(std::span<const Box> candidates, const Box& tray,
     std::span<const Box> space, std::span<const Box> ground, float margin, float least_pitch,
-    const BarPicture* art = nullptr);
+    const BarPicture* art = nullptr, bool stacked = true);
 
 // GBT-29: the row of controls that stands on the bar's own plate between the slot grid and the queue slots above it: every
 // control above the tray with its centre inside the tray's width. None when there is none, or when one of them reaches

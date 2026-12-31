@@ -97,7 +97,7 @@ struct Arithmetic {
     return Fixed::from_raw(quotient * alive + (remainder * alive + (remainder < 0 ? -total / 2 : total / 2)) / total);
 }
 
-// Set_Shields (DG-08): clamped to [0, max]; reaching zero starts the depletion effect unless it
+// Setting the shield value (DG-08): clamped to [0, max]; reaching zero starts the depletion effect unless it
 // already runs, and a positive value outside the effect clears it.
 void set_shields(const DurabilityProfile& profile, const DamageRules& rules, DurabilityState& state, const Fixed value,
     const std::uint64_t frame) noexcept {
@@ -117,7 +117,7 @@ void set_shields(const DurabilityProfile& profile, const DamageRules& rules, Dur
         [role](const HardpointProfile& hardpoint) { return hardpoint.role == role; });
 }
 
-// CubicInterpolator::Process: the natural spline's second derivatives (zero at both ends).
+// The natural spline's second derivatives (zero at both ends).
 [[nodiscard]] std::vector<Fixed> spline_seconds(const std::vector<CurvePoint>& points, Arithmetic& q) {
     const auto n = points.size();
     std::vector<Fixed> second(n);
@@ -434,7 +434,7 @@ core::Result<Fixed> diminishing_factor(const DamageRules& rules, const std::uint
     const auto capped = std::min<std::uint64_t>(frames, never_hit_frames);
     const auto x = q.div(whole(static_cast<std::int64_t>(capped)), whole(logical_frames_per_second));
     if (q.error) return core::Result<Fixed>::failure(*q.error);
-    // CubicInterpolator::Interpolate: the first point above x; the end values outside the range.
+    // The natural spline's value: the first point above x; the end values outside the range.
     const auto above = std::upper_bound(points.begin(), points.end(), x,
         [](const Fixed value, const CurvePoint& point) { return value < point.x; });
     if (above == points.end()) return core::Result<Fixed>::success(points.back().y);
@@ -755,6 +755,9 @@ core::Result<std::optional<Fixed>> segment_enters_box(
         if (second < first) std::swap(first, second);
         enter = std::max(enter, first);
         leave = std::min(leave, second);
+        if (!q.error && (enter > leave || leave.raw() < 0 || enter.raw() > one_raw)) {
+            return core::Result<std::optional<Fixed>>::success(std::nullopt);
+        }
     }
     if (q.error) return core::Result<std::optional<Fixed>>::failure(*q.error);
     if (enter > leave || leave.raw() < 0 || enter.raw() > one_raw) {

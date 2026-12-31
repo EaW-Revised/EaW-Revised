@@ -1,6 +1,8 @@
 #include "galactic_lobby_backend.hpp"
 #include "eawr/vfs/vfs.hpp"
+#include "eawr/campaign/auto_resolve_settings.hpp"
 #include "eawr/net/lan_directory.hpp"
+#include "eawr/net/online_lobby.hpp"
 
 #include "eawr/platform/agreed_campaign.hpp"
 #include "eawr/platform/campaign_service_configuration.hpp"
@@ -107,6 +109,7 @@ core::Result<GalacticLobbyContent> load_galactic_lobby_content(const vfs::Vfs& f
     if (const auto table = skirmish::load_difficulty_table(filesystem))
         content.local.ai_levels = [table](std::string_view type) { return table->level_entries(type); };
     content.local.script_manifest_digest = identity.value().script_manifest_digest;
+    content.local.auto_resolve_fingerprint = [&filesystem, keepalive = content.keepalive] { return campaign::auto_resolve_file_fingerprint(filesystem); };
     content.local.xml_digest = identity.value().ai_data_digest;
     // The conventional closure deliberately excludes presentation overrides. Cover authored catalog includes
     // outside that closure without reintroducing presentation-only registry bytes into simulation identity.
@@ -412,6 +415,10 @@ core::Result<std::vector<sim::IdentityDomain>> GalacticLobbyBackend::preparation
         sim::identity_domain("prepare-mount-order", local_.mounted_chain_digest),
         sim::identity_domain("prepare-xml", local_.xml_digest),
     };
+    // #14110: the xml digest leaves RevisedAutoResolve.xml out, because only the modern rules read it. They compare it here, by name.
+    if (roster.auto_resolve_selection.solver == sim::galactic::AutoResolveSolverId::modern)
+        identity.domains.push_back(sim::identity_domain(std::string(net::preparation_auto_resolve_domain),
+            std::to_string(roster.auto_resolve_selection.fingerprint)));
     return Result::success(sim::compute_match_identity(std::move(identity)).domains);
 }
 
@@ -420,6 +427,8 @@ core::Result<sim::galactic::MpRoster> GalacticLobbyBackend::agreed_roster(const 
     auto draft = net::galactic_roster_draft(snapshot, campaigns_);
     if (!draft) return draft;
     auto roster = std::move(draft).value();
+    if (roster.auto_resolve_selection.solver == sim::galactic::AutoResolveSolverId::modern && local_.auto_resolve_fingerprint)
+        roster.auto_resolve_selection.fingerprint = local_.auto_resolve_fingerprint();
     std::optional<std::vector<net::LobbyPreparedName>> supplied;
     {
         const std::lock_guard lock(names_mutex_);
@@ -908,6 +917,11 @@ core::Result<void> bound_seats_open(const campaign::MpAgreement& agreement, std:
             return resume_refusal<void>("seat_view_unavailable: " + problem);
     return core::Result<void>::success();
 }
+std::string digest_hex(const ResumeDigest& digest) {
+    std::string text;
+    for (const auto byte : digest) { text += "0123456789abcdef"[byte >> 4U]; text += "0123456789abcdef"[byte & 15U]; }
+    return text;
+}
 void bind_resume_identity(campaign::MpAgreement& agreement, const net::GalacticSetupPayload& payload) {
     for (const auto& [name, digest] : std::vector<std::pair<std::string, ResumeDigest>>{
         {"gc-checkpoint-file", payload.checkpoint_digest}, {"gc-checkpoint-frontier", payload.frontier_digest},
@@ -951,6 +965,8 @@ core::Result<GalacticLobbyBackend::CheckpointCandidate> GalacticLobbyBackend::in
     roster.pending_retreat = setup.value().pending_retreat_allowed; // DEV-43: the save's own retreat rule (a save made before it: off)
     roster.untagged_story_events = setup.value().untagged_story_events; // WST-D1: and its story-event rule
     roster.space_fleet_grouping = setup.value().space_fleet_grouping;
+    roster.auto_resolve_always = setup.value().auto_resolve_always; // WAR-01: and its auto-resolve choice (a save made before it: ask)
+    roster.auto_resolve_selection = setup.value().auto_resolve_selection; // #3148: and its auto-resolve rules
     // #8956: the save's own rule for orders while paused (a versus game made before the rule keeps the retail refusal).
     roster.pause_orders = setup.value().fleet_control && setup.value().fleet_control->pause == sim::galactic::PausePolicy::admit_all();
     if (source.value()->custom) {
@@ -1020,6 +1036,99 @@ net::GalacticRecoveryWorker::Restore GalacticLobbyBackend::recovery_factory(cons
         if (!adapter) return core::Result<std::unique_ptr<net::SessionAdapter>>::failure(adapter.error());
         return core::Result<std::unique_ptr<net::SessionAdapter>>::success(std::move(adapter).value());
     };
+}
+std::string GalacticLobbyBackend::content_id() const {
+    return ready_.load(std::memory_order_acquire) && !load_error() ? campaign::mp_content_id(local_.xml_digest) : std::string{};
+}
+core::Result<GalacticLobbyBackend::EntryCampaign> GalacticLobbyBackend::prepare_entry(const net::SetupOffer& offer,
+    const std::span<const std::uint8_t> base, const sim::SeatId own, const std::atomic<bool>* cancel, const std::span<const campaign::MpExtraSeat> added) {
+    using Result = core::Result<EntryCampaign>;
+    const core::gc_load::Scope scope("entry.prepare");
+    if (!ensure()) return unavailable<EntryCampaign>(load_error());
+    if (offer.domain != net::galactic_setup_domain) return resume_refusal<EntryCampaign>("not_a_campaign_match");
+    if (auto valid = net::validate_galactic_offer(offer); !valid) return Result::failure(valid.error());
+    if (auto other = net::validate_online_build(offer.identity.build, std::string(core::build_identity())); !other) return Result::failure(other.error());
+    auto decoded = net::decode_galactic_setup(offer.setup);
+    if (!decoded) return Result::failure(decoded.error());
+    const auto& payload = decoded.value();
+    auto parsed = checkpoint::parse_checkpoint(base);
+    if (!parsed) return Result::failure(parsed.error());
+    auto inspected = checkpoint::inspect_game_resume(parsed.value());
+    if (!inspected) return Result::failure(inspected.error());
+    const auto& saved = inspected.value();
+    if (saved.completed_tick < payload.initial_tick) return resume_refusal<EntryCampaign>("base_older_than_the_match");
+    const auto stopped = [cancel] { return cancel && cancel->load(std::memory_order_acquire); };
+
+    auto start = saved; start.state_digest = payload.roster.tick_zero;
+    auto planned = campaign::plan_mp_restore_identity(local_, payload.roster, terms_for(offer.seed, payload.command_quota, payload.byte_quota),
+        base, start, cancel);
+    if (!planned) return Result::failure(planned.error());
+    auto agreement = std::make_shared<campaign::MpAgreement>(std::move(planned).value());
+    if (payload.start == net::GalacticStart::checkpoint) bind_resume_identity(*agreement, payload);
+    if (auto different = sim::describe_mismatch(offer.identity, {std::string(core::build_identity()), agreement->content}))
+        return Result::failure(std::move(*different));
+    if (stopped()) return resume_refusal<EntryCampaign>("restore_cancelled");
+
+    if (!local_.restore_session) return resume_refusal<EntryCampaign>("fresh_restore_services_unavailable");
+    auto restored = local_.restore_session(*agreement->plan, payload.roster.difficulty, base);
+    if (!restored) return Result::failure(restored.error());
+    agreement->session = std::move(restored.value().session);
+    agreement->runtime_services = std::move(restored.value().runtime_services);
+    agreement->load_notes = std::move(restored.value().load_notes);
+    if (!agreement->session || agreement->session->completed_tick() != saved.completed_tick
+        || agreement->session->state_sha256() != digest_hex(saved.state_digest))
+        return resume_refusal<EntryCampaign>("restored_state_hash_mismatch");
+    agreement->session->set_manual_ability_players(sim::galactic::manual_ability_players(payload.roster)); // AB-45: as on the peers that play
+    if (stopped()) return resume_refusal<EntryCampaign>("restore_cancelled");
+
+    // A match that began from a save: its first base is the saved file itself, which does not hold the players who joined it yet.
+    const bool first_base = payload.start == net::GalacticStart::checkpoint && saved.completed_tick == payload.initial_tick;
+    agreement->resume.reset();
+    if (first_base) {
+        agreement->resume = saved;
+        if (auto admitted = campaign::admit_mp_extra_seats(*agreement->session, extra_seat_plan(saved, payload.extra_seats, offer.seats)); !admitted)
+            return Result::failure(admitted.error());
+    }
+    // By seat id: a row before it may be empty, or belong to somebody who is still on the way in.
+    std::vector<sim::galactic::PlayerId> missing;
+    std::vector<sim::SeatId> missing_seats;
+    for (const auto& extra : added) {
+        const auto there = agreement->session->galaxy().seats();
+        if (std::any_of(there.begin(), there.end(), [&](const auto& row) { return row.seat_id == extra.seat; })) continue;
+        missing.push_back(extra.player); missing_seats.push_back(extra.seat);
+    }
+    if (auto admitted = agreement->session->admit_human_seats(missing, missing_seats); !admitted) return Result::failure(admitted.error());
+    const auto held = agreement->session->galaxy().seats();
+    const auto seat = std::find_if(held.begin(), held.end(), [&](const auto& row) { return row.seat_id == own; });
+    if (seat == held.end() || seat->kind != sim::SeatKind::human) return resume_refusal<EntryCampaign>("unknown_saved_human_seat");
+    const campaign::MpExtraSeat back{seat->player, own, true, false};
+    if (auto admitted = campaign::admit_mp_extra_seats(*agreement->session, std::span(&back, 1)); !admitted) return Result::failure(admitted.error());
+    if (auto problem = campaign::mp_seat_view_problem(*agreement->plan, *agreement->session, own); !problem.empty())
+        return resume_refusal<EntryCampaign>("seat_view_unavailable: " + problem);
+
+    EntryCampaign entry;
+    entry.base_tick = saved.completed_tick; entry.seat_names = saved.seat_names;
+    auto& options = entry.options;
+    const auto& roster = payload.roster;
+    const auto seats = agreement->session->galaxy().seats();
+    options.campaign = roster.campaign; options.difficulty = roster.difficulty; options.input_delay = offer.input_delay; options.seed = offer.seed;
+    options.custom = roster.custom; options.credits = roster.credits; options.starting_tech = roster.starting_tech;
+    options.maximum_tech = roster.maximum_tech; options.allow_heroes = roster.allow_heroes; options.vote_timeout = roster.vote_timeout_seconds;
+    options.cheats_permitted = roster.cheats_permitted; options.pending_retreat = roster.pending_retreat;
+    options.untagged_story_events = roster.untagged_story_events;
+    options.space_fleet_grouping = roster.space_fleet_grouping;
+    for (const auto& player : roster.players)
+        options.rows.push_back({player.player, player.faction_id, player.flags, player.faction,
+            std::any_of(seats.begin(), seats.end(), [&](const auto& row) { return row.player == player.player && row.kind == sim::SeatKind::human; }),
+            player.dropout});
+    entry.agreement = agreement;
+    { const std::lock_guard lock(mutex_); agreement_ = std::move(agreement); nonce_bound_agreement_ = false; }
+    return Result::success(std::move(entry));
+}
+std::string GalacticLobbyBackend::difficulty_level(const net::GalacticLobbyOptions& options) const {
+    const auto* found = campaign::find_mp_lobby_campaign(campaigns(), options.campaign);
+    const auto level = found ? sim::galactic::lobby_difficulty_level(*found, options.difficulty) : std::nullopt;
+    return !level ? std::string{} : *level == 0 ? "easy" : *level == 2 ? "hard" : "normal";
 }
 std::uint64_t GalacticLobbyBackend::initial_tick() const noexcept {
     return resume_ && resume_->agreement->resume ? resume_->agreement->resume->completed_tick : 0;

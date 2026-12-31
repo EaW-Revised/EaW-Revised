@@ -27,6 +27,21 @@ def catalog(*definitions):
 
 
 class UnitCensusTests(unittest.TestCase):
+    def test_garrison_upgrade_reaches_squadrons_and_their_craft(self):
+        c = catalog('<SpaceUnit Name="Upgrade"><Abilities><Garrison_Upgrade_Ability>'
+                    '<Activation_Style>Space_Automatic</Activation_Style>'
+                    '<Additional_Garrison_Units>alpha, Beta ALPHA</Additional_Garrison_Units>'
+                    '</Garrison_Upgrade_Ability></Abilities></SpaceUnit>',
+                    '<Squadron Name="Alpha"><Squadron_Units>Scout</Squadron_Units></Squadron>',
+                    '<Squadron Name="Beta"/>', '<SpaceUnit Name="Scout"/>')
+        upgrade = c.resolve("Upgrade")
+        edges = census.dependencies(c, upgrade, *census.abilities(upgrade))
+        self.assertEqual([(edge["object"], edge["relation"], edge["tag"]) for edge in edges],
+                         [(name, "ability_spawn", "Additional_Garrison_Units")
+                          for name in ("Alpha", "Alpha", "Beta")])
+        squadron = c.resolve(edges[0]["object"])
+        self.assertEqual(census.dependencies(c, squadron, *census.abilities(squadron))[0]["object"], "Scout")
+
     def test_variant_closest_layer_preserves_repeated_lists(self):
         c = catalog('<SpaceUnit Name="base"><HardPoints>old</HardPoints><Max_Speed>1</Max_Speed></SpaceUnit>',
                     '<SpaceUnit Name="child"><Variant_Of_Existing_Type>base</Variant_Of_Existing_Type>'

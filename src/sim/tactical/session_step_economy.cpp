@@ -88,7 +88,8 @@ core::Result<void> session_detail::Tick::pad_lifecycle() {
         state.constructed = invalid_entity_id;
         if (profile->destroy_when_child_dies) {
             killed.push_back(parent->state);
-            events.push_back(destruction_event(tick, EventKind::unit_destroyed, parent->state));
+            // PU-06: the pad is only deleted after its child, so its end beats nobody.
+            events.push_back(destruction_event(tick, EventKind::unit_destroyed, parent->state, 0, 0, false));
             replaced_children.push_back(parent_id);
         } else {
             // WBP-28: only a capture point goes neutral. Any other pad stays with its owner, who can build there again.
@@ -136,7 +137,10 @@ core::Result<void> session_detail::Tick::pad_lifecycle() {
             impl_->construction_stage.touch(id);
             if (pad != pads.end()) impl_->pad_stage.touch(state.parent);
             if (pad != pads.end()) pad->second.under_construction = invalid_entity_id;
-            if (child != nullptr) replaced_children.push_back(id);
+            if (child != nullptr) {
+                if (!despawned_.contains(state.parent)) note_lost_structure(child->state); // PU-06: killing a pad kills its child
+                replaced_children.push_back(id);
+            }
             iterator = construction.erase(iterator);
             continue;
         }
@@ -205,7 +209,11 @@ core::Result<void> session_detail::Tick::pad_lifecycle() {
         if (pad_survivor(iterator->first) == nullptr
             || previously_removed(iterator->first)) {
             impl_->pad_stage.touch(iterator->first);
-            if (iterator->second.constructed != invalid_entity_id) replaced_children.push_back(iterator->second.constructed);
+            if (iterator->second.constructed != invalid_entity_id) {
+                const auto* child = pad_survivor(iterator->second.constructed);
+                if (child != nullptr && !despawned_.contains(iterator->first)) note_lost_structure(child->state); // PU-06
+                replaced_children.push_back(iterator->second.constructed);
+            }
             iterator = pads.erase(iterator);
         } else {
             if (iterator->second.constructed != invalid_entity_id && pad_survivor(iterator->second.constructed) == nullptr) {
@@ -648,13 +656,57 @@ core::Result<void> session_detail::Tick::economy() {
     for (const auto& error : income_errors) if (error) return core::Result<void>::failure(*error);
     // Ordered ledger commit over the few players and admitted sources, not world entities.
     for (std::size_t index = 0; index < earners.size(); ++index) earners[index].second = payments[index].owner;
+    // What one payment gives one account, or nothing when it is not a recipient.
+    const auto received = [&](const IncomePayment& payment, const PlayerId account) -> std::optional<math::Fixed> {
+        if (payment.owner != account && (!payment.split || !impl_->allied(payment.owner, account))) return std::nullopt;
+        return math::Fixed::from_raw(payment.owner == account ? payment.owner_amount : payment.amount);
+    };
+    // PU-06, WBF-23: the losing-team bonus follows from this frame's stream payments, the standing star bases and who is beaten.
+    auto& team_income = impl_->team_income;
+    team_income.clear();
+    if (impl_->economy.losing_team_bonus.raw() > 0) {
+        const bool needs_starbase = impl_->setup.domain == BattleDomain::space;
+        std::vector<PlayerId> base_owners;
+        if (needs_starbase) for (const auto& unit : survivors) {
+            const auto* profile = impl_->combat.find(unit.state.type_id);
+            if (profile != nullptr && profile->star_base
+                && std::find(base_owners.begin(), base_owners.end(), unit.state.owner) == base_owners.end())
+                base_owners.push_back(unit.state.owner);
+        }
+        for (const auto& ledger : ledgers) {
+            math::Fixed income{};
+            for (const auto& payment : payments) {
+                const auto amount = received(payment, ledger.player);
+                if (!amount) continue;
+                const auto sum = math::add(income, *amount);
+                if (!sum) return core::Result<void>::failure(sum.error());
+                income = sum.value();
+            }
+            // The present alliances, which are those of the streams.
+            const auto side = std::find_if(impl_->snapshot_players.begin(), impl_->snapshot_players.end(),
+                [&](const SnapshotPlayer& player) { return player.player_id == ledger.player; });
+            if (side == impl_->snapshot_players.end()) continue;
+            const bool beaten = impl_->beaten_players.contains(ledger.player); // land only; leaving the battle does not beat anybody
+            const bool starbase = std::any_of(base_owners.begin(), base_owners.end(),
+                [&](const PlayerId owner) { return impl_->allied(owner, ledger.player); });
+            team_income.push_back({ledger.player, side->team_id, income, beaten, starbase, {}});
+        }
+        if (const auto shared = share_losing_team_bonus(team_income, impl_->economy.losing_team_bonus, needs_starbase); !shared)
+            return core::Result<void>::failure(shared.error());
+    }
     for (auto& ledger : ledgers) {
         const auto player = impl_->economy.player_at(ledger.player, tick);
         for (const auto& payment : payments) {
-            if (payment.owner != ledger.player && (!payment.split || !impl_->allied(payment.owner, ledger.player))) continue;
-            const auto balance = change_credits(ledger, *player,
-                math::Fixed::from_raw(payment.owner == ledger.player ? payment.owner_amount : payment.amount));
+            const auto amount = received(payment, ledger.player);
+            if (!amount) continue;
+            const auto balance = change_credits(ledger, *player, *amount);
             if (!balance) return core::Result<void>::failure(balance.error());
+        }
+        // The bonus comes after the streams and before production, which may spend it (PU-15).
+        for (const auto& row : team_income) {
+            if (row.player != ledger.player || row.bonus.raw() <= 0) continue;
+            if (const auto balance = change_credits(ledger, *player, row.bonus); !balance)
+                return core::Result<void>::failure(balance.error());
         }
         // PU-18: an entry whose station is gone or no longer offers its type is dropped.
         const auto produced = service_production(ledger, *player, tick,

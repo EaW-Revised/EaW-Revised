@@ -63,6 +63,7 @@ void test_upgrade_income_locks();
 void test_upgrade_replacement();
 void test_credit_adjustments();
 void test_team_production();
+void test_losing_team_bonus();
 void test_free_forces_population();
 void test_credit_grant();
 void test_buy();

@@ -38,7 +38,7 @@ struct GroundStructure {
 };
 struct GroundRoster {
     bool accessible{}, contents_known{}, count_known{}, allied{};
-    // The focused organize shell's "Base Layout" text (debug build, Update_Organization_Display): a destroyed planet
+    // The focused organize shell's "Base Layout" text (debug build): a destroyed planet
     // hides it; otherwise a second line reads UNKNOWN while the local player cannot see the ground force size.
     bool destroyed{}, size_known{};
     std::optional<std::size_t> count;

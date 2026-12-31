@@ -146,6 +146,76 @@ void Engine::release_goals(PlayerAi& player, authoritative::ScriptScheduler& scr
     player.proposal_counts.clear(); player.exclusion_counts.clear();
 }
 
+PlayerAi Engine::tactical_player(const AiPlayer& setup) const {
+    const auto type = data_.players.find(upper_case(setup.player_type));
+    PlayerAi player;
+    player.player = setup.player;
+    // GFS-A24: reuse the galactic stream mix; tactical identities stay in the ordered drain.
+    player.sync.set_seed(galactic_stream_seed(game_seed_, setup.player));
+    const auto admission = host_->setup.player_ai_start_ticks.find(setup.player);
+    player.admission_pending = (admission != host_->setup.player_ai_start_ticks.end() && admission->second != 0)
+        || host_->switch_pending.contains(setup.player); // WGS-136: its goals start at the switch
+    player.type = &type->second;
+    if (const auto& templates = ai::mode_templates(type->second, host_->setup.domain); !templates.empty()) {
+        const auto found = data_.templates.find(templates.front());
+        if (found != data_.templates.end()) player.mode_template = &found->second;
+    }
+    // WTA-46, WTA-47: the lobby slot's level picks the player type's adjustment entry; Normal is the default.
+    player.difficulty = ai::resolve_difficulty(data_, &type->second, sim::tactical::to_string(setup.difficulty));
+    // GS-02: the space goal functions of the player type's function sets, in order.
+    for (const std::string& set : type->second.function_sets) {
+        const auto functions = data_.function_sets.find(set);
+        if (functions == data_.function_sets.end()) continue;
+        for (const GoalFunction& function : functions->second) {
+            const auto goal = data_.goals.find(function.goal);
+            if (goal == data_.goals.end() || goal->second.mode != host_->ai_world->goal_mode()) continue;
+            GoalFunctionEntry entry;
+            entry.goal = &goal->second;
+            entry.goal_name = function.goal;
+            entry.equation = data_.equations.find(function.function);
+            entry.equation_name = function.function;
+            player.functions.push_back(std::move(entry));
+        }
+    }
+    return player;
+}
+
+// WGS-136: called between a completed AI turn and publication of its orders. Discard unpublished gameplay
+// orders, but keep the reservation ledger balanced (release_goals issues the matching refunds).
+void Engine::replace_tactical_player(const AiPlayer& setup, authoritative::ScriptScheduler& scripts,
+    std::set<std::uint64_t>& retired) {
+    native_configuration_.clear();
+    if (!initialized_) return;
+    const auto native_record_write = native_record_scope();
+    mark_native_state_changed();
+    const auto id = setup.player;
+    seat_enemies_.erase(id);
+    if (auto* old = player_ai(id)) {
+        for (const auto& [instance, plan] : old->plan_of_instance) retired.insert(instance);
+        std::erase_if(orders_, [&](const auto& order) {
+            if (retired.contains(order.issuer)) return true;
+            if (order.verb == verb_credit_grant || order.verb == verb_reservation_debit || order.arguments.empty()) return false;
+            const auto* owner = std::get_if<numeric::LuaNumber>(&order.arguments.front().data);
+            return owner && *owner == real(id);
+        });
+        std::erase_if(events_, [&](const auto& event) { return retired.contains(event.target); });
+        std::erase_if(pending_attach_, [&](const auto& pending) { return pending.player == id; });
+        pad_open_requested_.erase(id);
+        pad_open_pending_.erase(id);
+        release_goals(*old, scripts);
+        // All remaining tasks, positioning, order locks, learning and service deadlines belong to this instance.
+        std::erase_if(players_, [&](const auto& row) { return row.player == id; });
+        rebuild_runtime_index();
+    }
+    if (!setup.ai) return;
+    auto fresh = tactical_player(setup);
+    fresh.admission_pending = true;
+    const auto at = std::lower_bound(players_.begin(), players_.end(), id,
+        [](const PlayerAi& row, tactical::PlayerId key) { return row.player < key; });
+    auto added = players_.insert(at, std::move(fresh));
+    build_targets(*added);
+}
+
 void Engine::release_taken_controller(PlayerAi& player, authoritative::ScriptScheduler& scripts) {
     if (!host_->ai_controller_taken(player.player) || (player.running.empty() && player.active.empty() && player.proposed.empty())) return;
     const auto native_record_write = native_record_scope();
@@ -381,41 +451,13 @@ core::Result<void> Engine::before_service(const World& world,
             } else {
                 grid_.partition(bounds, cells(bounds.right - bounds.left), cells(bounds.top - bounds.bottom), data_.constants);
             }
+            grid_.map_zones(land_zones(*host_));
         }
         for (const AiPlayer& setup : host_->setup.players) {
             if (!setup.ai || setup.player_type.empty()) continue;
             const auto type = data_.players.find(upper_case(setup.player_type));
             if (type == data_.players.end()) continue;
-            PlayerAi player;
-            player.player = setup.player;
-            // GFS-A24: reuse the galactic stream mix; tactical identities stay in the ordered drain.
-            player.sync.set_seed(galactic_stream_seed(game_seed_, setup.player));
-            const auto admission = host_->setup.player_ai_start_ticks.find(setup.player);
-            player.admission_pending = (admission != host_->setup.player_ai_start_ticks.end() && admission->second != 0)
-                || host_->switch_pending.contains(setup.player); // WGS-136: its goals start at the switch
-            player.type = &type->second;
-            if (const auto& templates = ai::mode_templates(type->second, host_->setup.domain); !templates.empty()) {
-                const auto found = data_.templates.find(templates.front());
-                if (found != data_.templates.end()) player.mode_template = &found->second;
-            }
-            // WTA-46, WTA-47: the lobby slot's level picks the player type's adjustment entry; Normal is the default.
-            player.difficulty = ai::resolve_difficulty(data_, &type->second, sim::tactical::to_string(setup.difficulty));
-            // GS-02: the space goal functions of the player type's function sets, in order.
-            for (const std::string& set : type->second.function_sets) {
-                const auto functions = data_.function_sets.find(set);
-                if (functions == data_.function_sets.end()) continue;
-                for (const GoalFunction& function : functions->second) {
-                    const auto goal = data_.goals.find(function.goal);
-                    if (goal == data_.goals.end() || goal->second.mode != world.goal_mode()) continue;
-                    GoalFunctionEntry entry;
-                    entry.goal = &goal->second;
-                    entry.goal_name = function.goal;
-                    entry.equation = data_.equations.find(function.function);
-                    entry.equation_name = function.function;
-                    player.functions.push_back(std::move(entry));
-                }
-            }
-            players_.push_back(std::move(player));
+            players_.push_back(tactical_player(setup));
         }
         std::sort(players_.begin(), players_.end(), [](const PlayerAi& a, const PlayerAi& b) { return a.player < b.player; });
         for (PlayerAi& player : players_) {
@@ -434,7 +476,11 @@ core::Result<void> Engine::before_service(const World& world,
     // SCH-02 / FD-73: anchor phases at the first enabled turn, and pause their
     // remaining offsets during later holds. Faithful deadlines stay unphased.
     if (staggered()) staggered_clock_.visit(static_cast<std::uint64_t>(frame_), host_->ai_suspended);
-    if (host_->ai_suspended) { sequence = sequence_; return core::Result<void>::success(); }
+    if (host_->ai_suspended) {
+        service_target_owners(); // the battle names a change in its own tick only; the script hears of it after the hold
+        sequence = sequence_;
+        return core::Result<void>::success();
+    }
     const auto service_frame = staggered()
         ? static_cast<std::int64_t>(staggered_clock_.enabled_frame(static_cast<std::uint64_t>(frame_))) : frame_;
     if (staggered() && !staggered_seeded_) {
@@ -769,6 +815,22 @@ core::Result<void> Engine::after_service(authoritative::ServiceReport& report) {
             if (const auto unit = handle_id(arguments[1], handle_game_object)) new_orders(*unit);
             continue;
         }
+        if (operation == "galactic_assembled" && arguments.size() == 3) {
+            // WST-98: Assemble_Fleet merged these fleets into another one. It needs no plan: any script of the AI calls it.
+            const auto fleet = handle_id(arguments[1], handle_game_object);
+            const auto* merged = std::get_if<std::vector<Value>>(&arguments[2].data);
+            if (!fleet || !merged) continue;
+            for (const auto& [id, force] : ordered_runtime(&PlayerAi::taskforces)) {
+                if (!force->galactic_fleet || std::none_of(merged->begin(), merged->end(), [&](const Value& gone) {
+                        return handle_id(gone, handle_game_object) == force->galactic_fleet; })) continue;
+                force->galactic_fleet = *fleet;
+                if (const auto* running = this->plan(force->plan); running && !running->exited && !force->units.empty())
+                    emit_call(*running, *force, "Fleet_Destroyed", {});
+                native_record_changed(native_all_players, 21, id);
+                mark_native_state_changed();
+            }
+            continue;
+        }
         Plan* plan = mutable_plan_of_instance(command.issuer);
         if (plan == nullptr) continue;
         PlayerAi* player = player_ai(plan->player);
@@ -947,32 +1009,48 @@ core::Result<void> Engine::after_service(authoritative::ServiceReport& report) {
             const auto* synchronized = arguments.size() > 4 ? std::get_if<bool>(&arguments[4].data) : nullptr;
             if (!requested_stage) if (auto* goal = find_goal(*player, plan->goal); goal && goal->potential)
                 goal->potential->target_contrast_disabled = true; // WGA-341, including direct creation
-            std::size_t selected_index{};
-            for (const auto& value : *actors) if (const auto object = handle_id(value, handle_game_object)) {
+            const auto add_task = [&](std::uint64_t type, sim::EntityId object) {
+                BuildTask task; task.taskforce = tf->second.id; task.block = id;
+                task.type = static_cast<tactical::TypeId>(type); task.object = object;
+                task.finished = task.allocated = task.joined = object != 0;
+                task.state_entered = static_cast<std::uint64_t>(frame_);
+                if (object) { task.staging = requested_stage; task.synchronized_staging = synchronized && *synchronized; }
+                player->tasks.push_back(task);
+            };
+            const auto add_actor = [&](const Value& value, std::uint64_t type) {
+                const auto object = handle_id(value, handle_game_object);
+                if (!object) return;
                 if (std::find(tf->second.units.begin(), tf->second.units.end(), *object) == tf->second.units.end())
                     tf->second.units.push_back(*object);
                 player->assigned[*object] = tf->second.id;
-                BuildTask task; task.taskforce = tf->second.id; task.block = id;
-                task.type = selected_index < tf->second.types.size() ? tf->second.types[selected_index] : 0;
-                ++selected_index;
-                task.object = *object; task.finished = task.allocated = task.joined = true;
-                task.state_entered = static_cast<std::uint64_t>(frame_); task.staging = requested_stage;
-                task.synchronized_staging = synchronized && *synchronized;
-                player->tasks.push_back(task);
-            }
-            if (actors->empty()) {
-                BuildTask task; task.taskforce = tf->second.id; task.block = id;
-                task.finished = task.failed = true; player->tasks.push_back(task);
+                add_task(type, *object);
+            };
+            const auto first_task = player->tasks.size();
+            const auto* creations = arguments.size() > 5 ? std::get_if<std::vector<Value>>(&arguments[5].data) : nullptr;
+            if (creations) for (const auto& creation : *creations) {
+                const auto* row = std::get_if<std::vector<Value>>(&creation.data);
+                const auto type = row && !row->empty() ? handle_id((*row)[0], handle_type) : std::nullopt;
+                if (!type) continue;
+                if (row->size() == 1) add_task(*type, 0); // nothing was made, or a base, which hands back no object
+                else for (std::size_t index = 1; index < row->size(); ++index) add_actor((*row)[index], *type);
+            } else for (std::size_t index = 0; index < actors->size(); ++index) // a command saved without the rows
+                add_actor((*actors)[index], index < tf->second.types.size() ? tf->second.types[index] : 0);
+            // Repeated creation in the same script turn returns the same objects.
+            // Only the first command consumes orders and reports failed types.
+            const bool tell = !tf->second.sources.empty();
+            for (auto index = first_task; index < player->tasks.size(); ++index) if (!player->tasks[index].finished) {
+                player->tasks[index].finished = player->tasks[index].failed = true;
+                if (tell && player->tasks[index].type) signal_production_failed(*player, player->tasks[index]);
             }
             mark_galactic_tasks_changed();
             tf->second.had_units |= !tf->second.units.empty();
-            tf->second.types.clear(); tf->second.sources.clear(); tf->second.producers.clear(); tf->second.pool_tokens.clear();
-            // GFS-A13 / GFD-A08: creation was visible inside Lua; these finished
-            // tasks are consumed by the later execution/block completion phase.
+            tf->second.sources.clear(); tf->second.producers.clear(); tf->second.pool_tokens.clear();
+            // Immediate creation has no outstanding tasks, including an empty request.
+            block.finished = block.result = true;
             if (player->blocks.emplace(id, std::move(block)).second)
                 index_runtime(runtime_index_.blocks, id, player->player);
             record(plan, plan->player, "native_magic", tf->second.name);
-        } else if (operation == "produce" && tf != taskforces_.end()) {
+        } else if ((operation == "produce" || operation == "build_all") && tf != taskforces_.end()) {
             if (player->galactic && (arguments.size() <= 2 || !handle_id(arguments[2], handle_game_object).value_or(0))) {
                 if (auto* goal = find_goal(*player, plan->goal); goal && goal->potential)
                     goal->potential->target_contrast_disabled = true; // WGA-341
@@ -988,6 +1066,8 @@ core::Result<void> Engine::after_service(authoritative::ServiceReport& report) {
             std::vector<PadPair> own;
             const bool pads = !player->galactic && host_->ai_world && host_->ai_world->available();
             if (pads) for (const auto& pair : pad_pairs(*plan)) if (pair.of(tf->second)) own.push_back(pair);
+            // WBP-48: only the pad orders build on a pad. Produce_Force fails for such a type and uses nothing up.
+            const bool builds_pads = operation == "build_all";
             bool ordered = false, pad_ordered = false;
             const auto order_pad = [&](std::vector<PadPair>::iterator pair) {
                 BuildTask task;
@@ -1000,8 +1080,25 @@ core::Result<void> Engine::after_service(authoritative::ServiceReport& report) {
                 player->tasks.push_back(task);
                 ordered = pad_ordered = true;
             };
-            for (std::size_t index = 0; index < tf->second.types.size(); ++index) {
+            const auto orders = tf->second.pending_orders();
+            for (std::size_t index = 0; index < orders; ++index) {
                 if (tf->second.types[index] == 0) continue;
+                if (pads && !builds_pads && index < tf->second.sources.size() && tf->second.sources[index] == 2
+                    && host_->ai_world->economy().pads.child(tf->second.types[index]) != nullptr) {
+                    // An entry that a pad order has used up already asks for nothing.
+                    const auto pair = std::find_if(own.begin(), own.end(), [&](const PadPair& row) { return row.type == tf->second.types[index]; });
+                    if (pair == own.end() && index < tf->second.producers.size() && host_->ai_world->pads().contains(tf->second.producers[index]))
+                        continue;
+                    BuildTask task;
+                    task.taskforce = tf->second.id; task.block = id;
+                    task.type = tf->second.types[index]; task.source = 2;
+                    task.finished = task.failed = true;
+                    if (pair != own.end()) { task.producer = pair->pad; own.erase(pair); pad_ordered = true; }
+                    player->tasks.push_back(task);
+                    ordered = true;
+                    emit_call(*plan, tf->second, "Production_Failed", {Value{authoritative::Handle{handle_type, task.type}}});
+                    continue;
+                }
                 if (pads && index < tf->second.producers.size() && index < tf->second.sources.size() && tf->second.sources[index] == 2
                     && host_->ai_world->pads().contains(tf->second.producers[index])) {
                     auto pair = std::find_if(own.begin(), own.end(), [&](const PadPair& row) {
@@ -1023,20 +1120,7 @@ core::Result<void> Engine::after_service(authoritative::ServiceReport& report) {
                     task.state_entered = static_cast<std::uint64_t>(frame_);
                     if (arguments.size() > 2) task.staging = handle_id(arguments[2], handle_game_object).value_or(0);
                     if (arguments.size() > 3) if (const auto* sync = std::get_if<bool>(&arguments[3].data)) task.synchronized_staging = *sync;
-                    // WGA-341: a request registers with every ship of its type that the plan holds and that is still there. One that
-                    // finds them lost already is a purchase from the start. The saved source and token hold what it counted.
-                    if (task.source == 0) {
-                        const auto ships = galactic_plan_ships(*player, *plan, task.type);
-                        if (!ships.present && ships.gone) { task.source = 2; task.pool_token = SharedShip::lost; }
-                        else if (ships.present || ships.given) task.pool_token = SharedShip::chances(ships.present);
-                    }
-                    // WGA-345: the proposal holds the price of one ship. The first request for a shared one uses it; each later one
-                    // still has to get its own (give_extra_price), and so does one whose ship was lost.
-                    task.allocated = !SharedShip::to_buy(task.pool_token)
-                        || (task.pool_token != SharedShip::lost && std::none_of(player->tasks.begin(), player->tasks.end(), [&](const BuildTask& earlier) {
-                            const auto* force = taskforce(earlier.taskforce);
-                            return earlier.pool_token == task.pool_token && force && force->plan == tf->second.plan;
-                        }));
+                    register_galactic_request(*player, *plan, task);
                     // WGA-521: a request takes its place on the waiting list when it is made, also while it still looks for a ship. The
                     // planet queues pass it over until it buys.
                     if (!plans_[plan->definition].magic) {
@@ -1044,13 +1128,16 @@ core::Result<void> Engine::after_service(authoritative::ServiceReport& report) {
                         ++task.request_order;
                     }
                     mark_galactic_tasks_changed();
+                } else if (task.source == 2) {
+                    // Non-pad purchases have no joining object. Keep their types after the member slots.
+                    tf->second.types.push_back(task.type);
                 }
                 player->tasks.push_back(task);
             }
-            while (!own.empty()) order_pad(own.begin());
-            if (!ordered) block.finished = true;
-            tf->second.types.clear();
-            tf->second.sources.clear();
+            if (builds_pads) while (!own.empty()) order_pad(own.begin());
+            if (!ordered) block.finished = block.result = true;
+            if (!player->galactic) tf->second.types.erase(tf->second.types.begin(), tf->second.types.begin() + orders);
+            if (!tf->second.mixed_roster()) tf->second.sources.clear();
             tf->second.producers.clear();
             tf->second.pool_tokens.clear();
             if (player->blocks.emplace(id, std::move(block)).second)
@@ -1135,31 +1222,62 @@ core::Result<void> Engine::after_service(authoritative::ServiceReport& report) {
             // PL-46: the potential plan keeps whether its contrast is tested; no goal or no potential plan leaves nothing to set.
             if (const auto* flag = std::get_if<bool>(&arguments[1].data))
                 if (auto* goal = find_goal(*player, plan->goal); goal && goal->potential) goal->potential->target_contrast_disabled = !*flag;
+        } else if (operation == "add_force" && tf != taskforces_.end() && (arguments.size() == 5 || arguments.size() == 6)) {
+            // #11911: only the list grows. The object's reservation, its free store place and its other TaskForce stay as they are.
+            const auto object = handle_id(arguments[2], handle_game_object), fleet = handle_id(arguments[3], handle_game_object);
+            const auto* is_fleet = std::get_if<bool>(&arguments[4].data);
+            if (object && is_fleet) {
+                AddedObjectMark mark{*is_fleet, std::nullopt};
+                if (const auto* seen = host_->view->find(*object)) mark.owner = seen->owner;
+                else if (arguments.size() == 6) mark.owner = handle_id(arguments[5], handle_player);
+                add_to_force(tf->second, *object, fleet.value_or(0), mark);
+            }
         } else if (operation == "release" && tf != taskforces_.end() && arguments.size() >= 3) {
             if (const auto handle = handle_id(arguments[2], handle_game_object)) {
                 // EX-62: a unit the script knows by its creation reference is released as the unit itself.
                 const ViewUnit* named = host_->view != nullptr ? host_->view->find(*handle) : nullptr;
                 const sim::EntityId unit = named != nullptr ? named->id : *handle;
                 const bool member = std::find(tf->second.units.begin(), tf->second.units.end(), unit) != tf->second.units.end();
+                const bool assembling = member && player->assembling(tf->second.id);
                 remove_member(tf->second, unit);
                 player->assigned.erase(unit);
                 if (member) {
                     release_claim(*player, plan->goal, unit);
-                    if (nothing_left(tf->second)) signal_no_units(tf->second);
+                    const bool notify = nothing_left(tf->second);
+                    if (assembling && tf->second.units.empty()) end_galactic_assembly(*player, tf->second, 0);
+                    if (notify) signal_no_units(tf->second);
                 }
             }
         } else if (operation == "release_all" && tf != taskforces_.end()) {
             // EX-14: releasing the whole of a TaskForce that has units signals it, units still being produced or not.
             const bool had_members = !tf->second.units.empty();
+            if (had_members && player->assembling(tf->second.id)) {
+                end_galactic_assembly(*player, tf->second, 0);
+                signal_no_units(tf->second);
+                continue;
+            }
+            if (player->galactic) {
+                std::set<sim::EntityId> removed;
+                for (const auto unit : tf->second.units)
+                    if (removed.insert(unit).second) tf->second.remove_galactic_type(player->tasks, unit);
+            }
             fail_galactic_assembly_members(tf->second, std::nullopt);
             for (const sim::EntityId unit : tf->second.units) {
                 return_galactic_actor(tf->second, unit);
                 player->assigned.erase(unit);
                 release_claim(*player, plan->goal, unit);
             }
+            if (!player->galactic) {
+                auto& force = tf->second;
+                while (!force.units.empty()) {
+                    force.erase_tactical_member(force.units.size() - 1);
+                    force.units.pop_back();
+                }
+            }
             tf->second.units.clear();
+            if (player->galactic) tf->second.last_target.clear(); // the marks of Add_Force go with the list
             if (had_members) signal_no_units(tf->second);
-        } else if (operation == "collect" && tf != taskforces_.end()) {
+        } else if (operation == "collect" && !player->galactic && tf != taskforces_.end()) {
             if (arguments.size() != 3) continue;
             const auto category = text_of(arguments[2]);
             std::uint64_t mask{};
@@ -1171,7 +1289,7 @@ core::Result<void> Engine::after_service(authoritative::ServiceReport& report) {
                 if (player->reserved.contains(unit.id) && player->reserved.at(unit.id) != plan->goal) continue;
                 const auto* type = host_->type(unit.type);
                 if (type == nullptr || (type->category_bits & mask) == 0) continue;
-                tf->second.units.push_back(unit.id);
+                tf->second.join_tactical(unit.id, unit.type);
                 tf->second.had_units = true;
                 player->assigned[unit.id] = tf->second.id;
             }

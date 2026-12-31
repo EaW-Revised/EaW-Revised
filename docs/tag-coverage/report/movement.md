@@ -4,7 +4,7 @@
 
 | Status | Pairs |
 |---|---:|
-| applied | 142 |
+| applied | 146 |
 | partial | 225 |
 | todo | 1302 |
 | &nbsp;&nbsp;todo: checked and missing | 112 |
@@ -15,7 +15,7 @@
 | by-design | 2 |
 | land-or-galactic | 31 |
 | multiplayer | 0 |
-| **Total** | **1752** |
+| **Total** | **1756** |
 
 Tables group the exact object class families listed together in the registry. Object kinds
 are station, ship, squadron or craft when specified; an empty kind list means the whole
@@ -1613,6 +1613,15 @@ and are plain numbers. Code locations are repository paths without identifier an
 |---|---|---|---|---|---|---|
 | Retreat_Loss_Mitigation | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 
+## Revised_Fixes
+
+| Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
+|---|---|---|---|---|---|---|
+| Space_Route_Box/@Mode | applied | whole class (src/units/revised_fixes.cpp) | AV-05, V-21 | — | src/units/revised_fixes.cpp | Space route box settings in docs/mod-revised-fixes.md.; basis: reviewed |
+| Space_Route_Box/Object | applied | whole class (src/units/revised_fixes.cpp) | AV-05, V-21 | — | src/units/revised_fixes.cpp | Space route box settings in docs/mod-revised-fixes.md.; basis: reviewed |
+| Space_Route_Box/Object/@Mode | applied | whole class (src/units/revised_fixes.cpp) | AV-05, V-21 | — | src/units/revised_fixes.cpp | Space route box settings in docs/mod-revised-fixes.md.; basis: reviewed |
+| Space_Route_Box/Object/@Name | applied | whole class (src/units/revised_fixes.cpp) | AV-05, V-21 | — | src/units/revised_fixes.cpp | Space route box settings in docs/mod-revised-fixes.md.; basis: reviewed |
+
 ## SecondaryStructure, SpaceBuildable, SpaceProp, SpaceStructure, SpecialStructure, StarBase
 
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
@@ -1945,7 +1954,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | OverrideDeceleration | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Retreat_Self_Destruct_Explosion | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SecondaryOccupationPassability | partial | ordinary static LAND_OBSTACLE instances at initialization (include/eawr/skirmish/land_content.hpp); ordinary static land obstacles with explicit content gates (src/skirmish/land_start.cpp); ordinary static land obstacles with explicit content gates (src/units/unit_tables_land.cpp); missing: non-obstacle roles, combined-object geometry and live invalidation | WLPA-61, WLPA-62, WLPA-63, WLPA-64, WLPA-65, WLPA-66; WLPA-07, WLPA-09; WLPA-03, WLPA-07, WLPA-08 | 1450 | include/eawr/skirmish/land_content.hpp; src/skirmish/land_start.cpp; src/units/unit_tables_land.cpp | Ordinary land static initialization uses model/proxy collision geometry, true refinement default and behavior passability; raw enum-bit qualification remains explicit. |
-| Space_Layer | applied | whole class (src/units/unit_motion.cpp) | AV-01, S-12 | — | src/units/unit_motion.cpp | WSW-01/14/21: planetary SPECIAL_WEAPON sources do not use ordinary space-body inputs.; basis: auto |
+| Space_Layer | applied | ordinary land aircraft approaching tracked buildings (src/sim/tactical/session_land.cpp); whole class (src/units/unit_motion.cpp); static land objects with SPACE_OBSTACLE (src/units/unit_tables_land.cpp) | LR6-16; AV-01, S-12; LR6-16 | — | src/sim/tactical/session_land.cpp; src/units/unit_motion.cpp; src/units/unit_tables_land.cpp | Planetary special weapons skip ordinary space-body inputs (WSW-01/14/21). On land the Corvette bit admits a building to the flight height sweep.; basis: reviewed |
 | Stopped_Rate_Of_Turn | land-or-galactic | application not recorded | — | 6215 | — | Walking and walking/jetpack turn animation only (WMV-46); no ordinary space-flight consumer. Land implementation coverage remains separate.; WMV-46; basis: reviewed |
 | UnitCollisionClass | partial | land battle objects (include/eawr/units/land_companies.hpp); missing: land battle consumers (see note) | WLPA-73 | 3776 | include/eawr/units/land_companies.hpp | class read and ordered like Mobile_Defense_Unit; bunker-specific use not pinned; basis: reviewed |
 

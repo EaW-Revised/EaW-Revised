@@ -73,13 +73,15 @@ std::string members_of(const std::vector<sim::EntityId>& units) {
 }
 } // namespace engine_internal
 
-Engine::Engine(std::shared_ptr<Host> host, AiData data, std::vector<PlanDef> plans)
+Engine::Engine(std::shared_ptr<Host> host, AiData data, std::vector<PlanDef> plans,
+    const std::vector<std::string>& registered_names)
     : host_(std::move(host)), data_(std::move(data)), plans_(std::move(plans)) {
     // PL-01: the plan draw's walk over the definitions, fixed by their names.
     std::vector<std::string> names;
     names.reserve(plans_.size());
     for (const auto& plan : plans_) names.push_back(upper_case(plan.name));
-    plan_walk_ = plan_walk_order(names);
+    // Standalone hosts can supply their entire registry directly as plans.
+    plan_walk_ = registered_names.empty() ? plan_walk_order(names) : loaded_plan_walk(registered_names, names);
 }
 
 // ---- Reads ------------------------------------------------------------------------------------
@@ -831,6 +833,12 @@ void Engine::apply_operation(const CrossOwnerOp& op) {
         return found == index.end() ? nullptr : player_ai(found->second);
     };
     switch (op.kind) {
+    case CrossOwnerOp::Kind::taskforce_failed_type:
+        if (auto* owner = row_owner(runtime_index_.taskforces)) {
+            const auto found = owner->taskforces.find(op.id);
+            if (found != owner->taskforces.end()) found->second.fail_type(op.first);
+        }
+        return;
     case CrossOwnerOp::Kind::taskforce_join:
     case CrossOwnerOp::Kind::taskforce_pool: {
         auto* owner = row_owner(runtime_index_.taskforces);
@@ -839,7 +847,7 @@ void Engine::apply_operation(const CrossOwnerOp& op) {
         if (found == owner->taskforces.end()) return;
         TaskForce& force = found->second;
         if (op.kind == CrossOwnerOp::Kind::taskforce_join) {
-            force.units.push_back(op.first);
+            force.join_tactical(op.first, op.second);
             if (op.flag) force.had_units = true;
         } else {
             force.pooled.push_back({op.first, op.second});

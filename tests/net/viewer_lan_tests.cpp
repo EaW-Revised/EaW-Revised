@@ -11,6 +11,7 @@
 #include "eawr/platform/live_session.hpp"
 #include "eawr/sim/tactical/session.hpp"
 #include "fake_transport.hpp"
+#include "setup_test_support.hpp"
 #include "eawr/net/lobby_session.hpp"
 #include "eawr/net/reconnect.hpp"
 #include "eawr/net/match_options.hpp"
@@ -142,10 +143,104 @@ void paused_order_budget_is_per_seat() {
     expect(hashes[0] == hashes[1], "both peers agree on the queue and the clock");
 }
 
+// A small agreed transfer limit exercises the real catch-up path without a large network fixture.
+void history_order_budget_is_per_seat() {
+    stage = "reconnect and recording after an order flood";
+    using Adapter = viewer::lan_detail::LiveAdapter;
+    const auto initial = human_setup(2);
+    const std::vector<net::SetupSeat> roster{{0, {1}, 1}, {1, {2}, 2}};
+    eawr::testing::FakeNetwork network(2);
+    std::array<eawr::testing::FakeTransport, 2> links{{{network, 0}, {network, 1}}};
+    std::array<std::unique_ptr<Adapter>, 2> adapters;
+    std::array<std::unique_ptr<net::LockstepSession>, 2> sessions;
+    std::array<eawr::platform::LiveStepContext, 2> contexts;
+    std::array<std::uint64_t, 2> world{};
+    const auto start = [&](net::PeerIndex peer, bool returning) {
+        sessions[peer].reset();
+        world[peer] = 0;
+        auto& context = contexts[peer];
+        context.advance_allowed = true;
+        context.completed_tick = [&, peer] { return world[peer]; };
+        context.state_hash = [&, peer] { return std::to_string(world[peer]); };
+        context.install = [](std::span<const tactical::PlayerCommand>) { return eawr::core::Result<void>::success(); };
+        context.step = [&, peer] { ++world[peer]; return eawr::core::Result<void>::success(); };
+        adapters[peer] = std::make_unique<Adapter>(initial, roster, nullptr);
+        adapters[peer]->context = &context;
+        adapters[peer]->recording.setup = require(net::encode_skirmish_setup(initial));
+        net::SessionOptions options;
+        options.final_tick_count = 60;
+        auto& retention = options.reconnect.emplace();
+        retention.setup = {1};
+        retention.max_log_bytes = 4096;
+        retention.match_identity.fill(42);
+        retention.seat_tokens = setup_test::pair_keys(peer, 2);
+        if (returning) { retention.rejoin_source = 0; retention.rejoin_epoch = 1; }
+        sessions[peer] = std::make_unique<net::LockstepSession>(require(net::LockstepSession::create(
+            *adapters[peer], links[peer], {{{1}, true}, {{2}, true}}, options)));
+        sessions[peer]->enable_departures([](sim::SeatCommandKey key) {
+            return net::encode_tactical_input(key, {key.seat, key.seat.value, true, false}, {{}, tactical::QuitPayload{}});
+        });
+    };
+    start(0, false); start(1, false);
+    const auto advance = [&](std::uint64_t tick) {
+        for (unsigned round = 0; round < 2000; ++round) {
+            ++network.round;
+            for (net::PeerIndex peer = 0; peer < 2; ++peer) require(sessions[peer]->pump(network.round));
+            if (world[0] >= tick && world[1] >= tick) return;
+        }
+        throw std::runtime_error("history fixture stalled");
+    };
+    const auto move = [](sim::SeatCommandKey key) {
+        return net::encode_tactical_input(key, {key.seat, key.seat.value, true, false}, {{key.seat.value}, tactical::MovePayload{}});
+    };
+    for (unsigned i = 0; i < 100; ++i) require(sessions[0]->submit(move));
+    advance(10);
+    expect(sessions[0]->reconnect_available(), "one seat cannot exhaust the reconnect log");
+    network.open[1] = false;
+    for (unsigned round = 0; round < 100; ++round) {
+        require(sessions[0]->pump(++network.round));
+        const auto status = sessions[0]->reconnect_status();
+        if (status.phase == net::ReconnectPhase::held && world[0] == status.barrier_tick) break;
+    }
+    expect(sessions[0]->reconnect_status().phase == net::ReconnectPhase::held, "honest seat held for return");
+    network.inbox[1].clear(); network.open[1] = true;
+    start(1, true);
+    advance(30);
+    require(sessions[0]->submit(move)); // the prefix must still count on the rebuilt peer
+    const auto honest = require(sessions[1]->submit(move));
+    advance(60);
+    const auto bytes = require(adapters[0]->record_controls());
+    expect(bytes == require(adapters[1]->record_controls()), "returner reconstructs the journal and the same remaining shares");
+    const auto journal = require(net::parse_match_pause_replay(bytes));
+    const auto& orders = journal.rows.at(honest.tick).inputs;
+    expect(orders.size() == 1 && orders.front().key == honest, "recording keeps the returning player's order");
+
+    // Exercise the journal independently of reconnect. Reuse an encoded large move to fill one share.
+    Adapter recorder(initial, roster, nullptr);
+    world[0] = 0; recorder.context = &contexts[0]; recorder.recording.setup = journal.setup;
+    net::LocalIntent intent; intent.payload = tactical::MovePayload{};
+    for (std::uint32_t unit = 1; unit <= 1000; ++unit) intent.units.push_back(unit);
+    std::size_t sent{};
+    while (sent <= net::match_pause_replay_limit) {
+        const sim::SeatCommandKey key{recorder.completed_tick(), {1}, recorder.completed_tick()};
+        auto payload = require(net::encode_tactical_input(key, {{1}, 1, true, false}, intent));
+        sent += 16 + payload.size();
+        require(recorder.install(std::array{net::SeatInput{key, std::move(payload)}}));
+        require(recorder.step());
+    }
+    const sim::SeatCommandKey last{recorder.completed_tick(), {2}, 0};
+    require(recorder.install(std::array{net::SeatInput{last, require(move(last))}}));
+    require(recorder.step());
+    const auto saved = require(net::parse_match_pause_replay(require(recorder.record_controls())));
+    expect(saved.rows.size() == recorder.completed_tick() && saved.rows.back().inputs.at(0).key == last,
+        "journal without recovery keeps every boundary and the other seat's order");
+}
+
 void multiplayer_pause_contracts() {
     stage = "multiplayer pause, journal and liveness";
     pause_departure_contracts();
     paused_order_budget_is_per_seat();
+    history_order_budget_is_per_seat();
     using Adapter = viewer::lan_detail::LiveAdapter;
     using Change = net::MatchPauseClock::Change;
     net::MatchPauseClock limiter;

@@ -167,6 +167,10 @@ core::Result<std::optional<math::Vec3>> open_approach_slot(const math::Vec3& slo
             if (candidate.x.raw() < -bound || candidate.x.raw() > bound
                 || candidate.y.raw() < -bound || candidate.y.raw() > bound) continue;
             query.start = query.end = {candidate.x, candidate.y};
+            if (query.parking) {
+                query.parking_side = footprint.parking_side;
+                query.parking_facing = pathfind_detail::parking_heading(calc, {position.x, position.y}, query.start, {});
+            }
             if (candidates != nullptr) ++*candidates;
             const auto collision = pathfind_detail::find_dual_collision(
                 boxes, world, footprint.layer, query, rules.static_obstacle_bonus);
@@ -181,6 +185,10 @@ core::Result<std::optional<math::Vec3>> open_approach_slot(const math::Vec3& slo
         const auto next = calc.sub(ring, occupation);
         return calc.abs(next) < occupation ? calc.neg(occupation) : next;
     };
+    const auto degrees_step = [&](std::int64_t degrees) {
+        return std::max<std::int64_t>(2, pathfind_detail::parking_step(calc, whole(degrees),
+            footprint.parking_room, footprint.parking_side).trunc_to_integer());
+    };
     auto ring = first_ring;
     Fixed widest{};
     while (calc.ok()) {
@@ -188,9 +196,14 @@ core::Result<std::optional<math::Vec3>> open_approach_slot(const math::Vec3& slo
         if (occupation <= calc.mul(std::min(reach, calc.abs(ring)), half_turn)) {
             const auto tried = std::min(inward(ring), reach);
             if (tried >= calc.neg(reach)) {
-                auto found = arc(tried, calc.mul(occupation, slot_spacing), 4, whole(90));
-                if (!found && !failed)
-                    found = arc(tried, occupation, 5, std::min(calc.atan2_deg(occupation, calc.abs(tried)), whole(90)));
+                const auto wide = calc.mul(occupation, slot_spacing);
+                const auto limit = std::min(calc.atan2_deg(occupation, calc.abs(tried)), whole(90));
+                const auto outer_step = degrees_step(4), inner_step = degrees_step(5);
+                auto found = arc(tried, wide, outer_step, whole(90));
+                if (!found && !failed) found = arc(tried, occupation, inner_step, limit);
+                // The finer grid need not include an old angle. Finish this radius first.
+                if (!found && !failed && outer_step != 4) found = arc(tried, wide, 4, whole(90));
+                if (!found && !failed && inner_step != 5) found = arc(tried, occupation, 5, limit);
                 if (failed) return Result::failure(*failed);
                 if (!calc.ok()) break;
                 if (found) return Result::success(found);

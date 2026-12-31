@@ -4,7 +4,10 @@
 #include "eawr/sim/tactical/types.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
+
+namespace eawr::sim::tactical { class TacticalSnapshot; }
 
 namespace eawr::presentation::godot_backend {
 
@@ -26,6 +29,7 @@ struct EconomyRequests final {
 struct PendingEconomy final {
     std::optional<sim::tactical::EconomyView> view;
     std::optional<std::uint64_t> tick{};
+    std::weak_ptr<const sim::tactical::TacticalSnapshot> snapshot;
     std::uint64_t revision{};
 };
 

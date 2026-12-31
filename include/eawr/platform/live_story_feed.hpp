@@ -30,6 +30,7 @@ namespace eawr::platform {
 struct LiveStoryPresentation {
     std::uint64_t cursor{};
     sim::galactic::story::PresentationEvent event;
+    bool in_battle{}; // WST-124: its player was in a running battle after the tick that asked for it
 };
 
 // WST-48: an authored time or flag is read as the number the text starts with, and as zero when it starts with none
@@ -53,7 +54,7 @@ inline constexpr double story_text_default_seconds = 5.0;
 // never costs a line that stays its place. Beyond that the oldest line that stays goes, or the timed one with the least time left.
 inline constexpr std::size_t story_text_line_limit = 1024;
 
-// WST-124: at most this many tutorial arrows show.
+// WST-124: the places for tutorial arrows. An arrow that is not drawn holds its place too.
 inline constexpr std::size_t story_arrow_limit = 10;
 // The feed's own row, for one player: that player was in a running battle when it was published, so the galaxy's tutorial arrows
 // asked for before it are gone, except the ones marked keep. Its place among the other rows tells which ones those are.
@@ -178,7 +179,8 @@ public:
             if ((std::holds_alternative<sim::galactic::story::ObjectiveChanged>(event.payload)
                 || std::holds_alternative<sim::galactic::story::GoalChanged>(event.payload))
                 && std::find(changed.begin(), changed.end(), event.owner) == changed.end()) changed.push_back(event.owner);
-            rows_.push_back({++cursor_, std::move(event)});
+            const bool in_its_battle = in_battle.contains(event.owner);
+            rows_.push_back({++cursor_, std::move(event), in_its_battle});
             // A quiet update cannot replace a pending open from the same plot.
             if (const auto* summary = std::get_if<sim::galactic::story::SummaryRequest>(&rows_.back().event.payload))
                 summaries_[{rows_.back().event.owner, summary->action}] = rows_.back();
@@ -378,11 +380,12 @@ private:
     [[nodiscard]] static bool leaves_with_battle(const sim::galactic::story::ConsumerRequest& request) {
         return shows_arrow(request) && (request.reward_name != "FLASH_PLANET_GUI" || request.parameters.size() < 5 || request.parameters[4].empty());
     }
-    // A hide takes the first arrow with its label, so the order and the number of the requests count, and a reader can have read
-    // any part of them. Only what changes nothing for every reader is left out:
-    // - what a battle drops at once: the flashes without keep right before it, and an earlier battle with nothing in between;
+    // A new arrow takes the first free place and a hide the first place with its label, so the order and the number of the requests
+    // count, and a reader can have read any part of them. Only what changes no place for any reader is left out:
+    // - what a battle drops at once: the flashes without keep right before it (the places they took are free again before any other
+    //   request could need one), and an earlier battle with nothing in between;
     // - the same request once more after story_arrow_limit of it, with only flashes, or only hides, since: either it never gives an
-    //   arrow, or the display is full, or no arrow with that label is left.
+    //   arrow, or every place is taken (whatever mode the arrows are from), or no arrow with that label is left.
     void keep_arrows(const LiveStoryPresentation& row, const sim::galactic::story::ConsumerRequest& request) {
         const auto of = [](const LiveStoryPresentation& kept) -> const auto& {
             return std::get<sim::galactic::story::ConsumerRequest>(kept.event.payload); };
@@ -414,6 +417,8 @@ private:
             // WST-75, WST-142, WST-147
             if (!request.parameters.empty() && (name == "LOCK_CONTROLS" || name == "SCROLL_LOCK" || name == "ENABLE_FLEET_COMBINE"
                 || name == "LOCK_PLANET_SELECTION")) return name;
+            // WGUI-104: each mode's advisor hints have a switch of their own.
+            if (name == sim::galactic::story::advisor_hints_request && request.parameters.size() == 2) return name + '/' + request.parameters.front();
         }
         if (request.consumer == Consumer::camera && !request.parameters.empty()
             && (name == "LETTER_BOX_IN" || name == "LETTER_BOX_OUT")) return "LETTER_BOX";

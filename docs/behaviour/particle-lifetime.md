@@ -55,7 +55,9 @@ from the original-game allocation rule.
 The electrical stun stream remains 3500 births per second with a 0.5-second age
 and no prewarm, retaining roughly 1750 live particles and its existing cold pool.
 
-Burst, parent and every-vertex families retain the caller's fallback policy. In a
+Burst, parent and every-vertex families retain the caller's fallback policy, except
+that an every-vertex effect attached to an object of a space map or to a unit gets at
+least one reserve per vertex of its mesh, as on land (legacy EAWR-13548). In a
 mixed system, one fallback reserve remains for those families alongside the derived
 independent bounds; their multiplicities are not inferred. Unsupported or invalid
 definitions retain the same reserve. Explicit attachment-capacity overrides and

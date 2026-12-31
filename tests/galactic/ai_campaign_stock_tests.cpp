@@ -1684,7 +1684,8 @@ int tick_profile(std::filesystem::path directory, std::uint64_t ticks, std::stri
                 if (waiting->kind == eawr::platform::LiveAwaitedInput::Kind::conflict_choice && waiting->conflict != answered_conflict && frame.latest) {
                     bool answered = false;
                     for (const auto& seat : frame.latest->seats()) {
-                        if (const auto order = eawr::platform::battle_choice_order(frame, seat.seat_id, waiting->conflict, false)) {
+                        if (const auto order = eawr::platform::battle_choice_order(frame, seat.seat_id, waiting->conflict, false,
+                            eawr::platform::wait_for_battle_forecast(frame))) {
                             live->submit(*order);
                             answered_conflict = waiting->conflict;
                             answered = true;

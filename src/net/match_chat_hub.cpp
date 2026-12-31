@@ -83,6 +83,11 @@ public:
         next->lost_lines = service.lost_lines();
         next->refused_frames = service.refused_requests() + extra_refused;
         next->attached = attached;
+        const auto former_of = [&](const ChatMessage& message) -> std::optional<ChatSeatLabel> {
+            for (const auto& row : former) // oldest first: the first one that still had the seat after this line said it
+                if (row.seat == message.sender && message.sequence <= row.through) return row.label;
+            return std::nullopt;
+        };
         next->local_only = local_only;
         auto role_of = [&](PeerIndex peer) { return peer < roles.size() ? roles[peer] : ChatRole::bystander; };
         auto system_it = system.begin();
@@ -93,10 +98,10 @@ public:
                 const bool depart_due = system_it != system.end() && system_it->after < sequence;
                 const bool cheat_due = cheat_it != cheats.end() && cheat_it->after < sequence;
                 if (depart_due && (!cheat_due || system_it->after <= cheat_it->after)) {
-                    next->lines.push_back({0, system_it->seat, ChatChannel::all, role_of(system_it->seat), true, {}});
+                    next->lines.push_back({0, system_it->seat, ChatChannel::all, role_of(system_it->seat), true, {}, false, system_it->id, system_it->former});
                     ++system_it;
                 } else if (cheat_due) {
-                    next->lines.push_back({0, cheat_it->seat, ChatChannel::all, role_of(cheat_it->seat), true, cheat_it->verb, true, cheat_it->id});
+                    next->lines.push_back({0, cheat_it->seat, ChatChannel::all, role_of(cheat_it->seat), true, cheat_it->verb, true, cheat_it->id, cheat_it->former});
                     ++cheat_it;
                 } else break;
             }
@@ -104,7 +109,7 @@ public:
         for (const auto& message : service.log()) {
             emit_system_before(message.sequence);
             if (!service.visible_locally(message)) continue;
-            next->lines.push_back({message.sequence, message.sender, message.channel, role_of(message.sender), false, message.text});
+            next->lines.push_back({message.sequence, message.sender, message.channel, role_of(message.sender), false, message.text, false, 0, former_of(message)});
         }
         emit_system_before(std::numeric_limits<std::uint64_t>::max());
         next->revision = revision.load(std::memory_order_relaxed) + 1;
@@ -121,10 +126,13 @@ public:
     MatchPingService ping;
     std::shared_ptr<const ChatAllianceTable> alliance; // owned here: the service only borrows the raw pointer
     std::vector<bool> departed;
-    struct SystemLine { std::uint64_t after{}; PeerIndex seat{}; };
+    struct SystemLine { std::uint64_t after{}; PeerIndex seat{}; std::uint64_t id{}; std::optional<ChatSeatLabel> former{}; };
     std::deque<SystemLine> system;
-    struct CheatLine { std::uint64_t after{}; PeerIndex seat{}; std::uint64_t id{}; std::string verb; };
+    struct CheatLine { std::uint64_t after{}; PeerIndex seat{}; std::uint64_t id{}; std::string verb; std::optional<ChatSeatLabel> former{}; };
     std::deque<CheatLine> cheats;
+    struct FormerPlayer { PeerIndex seat{}; std::uint64_t through{}; ChatSeatLabel label; }; // `through`: the last line the seat could have said as them
+    std::deque<FormerPlayer> former;
+    std::uint64_t departures{};
     std::deque<std::pair<std::string, ChatChannel>> outbox;
     std::deque<MatchPingPayload> ping_outbox;
     std::vector<ChatPostResult> notices;
@@ -264,6 +272,25 @@ void MatchChatHub::set_seat_labels(std::vector<ChatSeatLabel> seats) {
     impl_->publish_locked();
 }
 
+void MatchChatHub::come_back(const PeerIndex seat) {
+    const std::lock_guard lock(impl_->mutex);
+    if (seat < impl_->departed.size()) impl_->departed[seat] = false;
+}
+
+void MatchChatHub::replace_player(const PeerIndex seat, ChatSeatLabel label) {
+    const std::lock_guard lock(impl_->mutex);
+    if (impl_->seats.size() <= seat) impl_->seats.resize(static_cast<std::size_t>(seat) + 1);
+    auto& now = impl_->seats[seat];
+    const auto seen = impl_->service.next_expected_sequence();
+    for (auto& line : impl_->system) if (line.seat == seat && !line.former) line.former = now;
+    for (auto& line : impl_->cheats) if (line.seat == seat && !line.former) line.former = now;
+    impl_->former.push_back({seat, seen > 0 ? seen - 1 : 0, std::move(now)});
+    while (impl_->former.size() > system_line_limit) impl_->former.pop_front();
+    now = std::move(label);
+    impl_->dirty = true;
+    impl_->publish_locked();
+}
+
 void MatchChatHub::set_ping_roster(std::vector<MatchPingService::Seat> seats) {
     const std::lock_guard lock(impl_->mutex);
     for (std::size_t i = 0; i < seats.size() && i < impl_->departed.size(); ++i)
@@ -279,7 +306,7 @@ void MatchChatHub::depart(const PeerIndex seat) {
     impl_->departed[seat] = true;
     impl_->ping.depart(seat);
     const auto seen = impl_->service.next_expected_sequence();
-    impl_->system.push_back({seen > 0 ? seen - 1 : 0, seat});
+    impl_->system.push_back({seen > 0 ? seen - 1 : 0, seat, ++impl_->departures, std::nullopt});
     while (impl_->system.size() > system_line_limit) impl_->system.pop_front();
     impl_->dirty = true;
     impl_->publish_locked();
@@ -289,7 +316,7 @@ void MatchChatHub::announce_cheat(const PeerIndex seat, const std::uint64_t id, 
     const std::lock_guard lock(impl_->mutex);
     for (const auto& line : impl_->cheats) if (line.id == id) return; // already announced: keep one line
     const auto seen = impl_->service.next_expected_sequence();
-    impl_->cheats.push_back({seen > 0 ? seen - 1 : 0, seat, id, std::move(verb)});
+    impl_->cheats.push_back({seen > 0 ? seen - 1 : 0, seat, id, std::move(verb), std::nullopt});
     while (impl_->cheats.size() > cheat_line_limit) impl_->cheats.pop_front();
     impl_->dirty = true;
     impl_->publish_locked();

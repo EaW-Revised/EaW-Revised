@@ -4,6 +4,7 @@
 #include "eawr/presentation/godot/missing_texture.hpp"
 #include "eawr/diagnostics/owner_census.hpp"
 #include "renderer_upload_internal.hpp"
+#include "mesh_upload_checks.hpp"
 #include "legacy/battle_filters.hpp"
 #include "shader_parameter_list.hpp"
 #include "vram_probe.hpp"
@@ -369,7 +370,8 @@ std::function<assets::RetainedPayload()> GodotRenderer::recipe_memory_probe() co
         RenderingServer::RENDERING_INFO_VIDEO_MEM_USED)));
     const auto usable = state.device_bytes / detail::TextureBudget::usable_denominator
         * detail::TextureBudget::usable_numerator;
-    const bool resident = residency_.eager(held, incoming, usable);
+    // With the rule of #13663 nothing is held back or taken off the card: what does not fit lies in main memory.
+    const bool resident = residency_.eager(held, incoming, state.keeps_loaded ? 0 : usable);
     detail::UnitTextures images;
     images.add(texture_gpu_item->bytes, texture.source.authored_levels != 0);
     for (std::size_t index = 0; index < binding_textures.size(); ++index) {
@@ -378,6 +380,7 @@ std::function<assets::RetainedPayload()> GodotRenderer::recipe_memory_probe() co
     const bool streamed = images.stream(stream_uploads_ && streamable && !detail::turns_with_camera(model), resident, texture_stream_enabled(), detail::texture_sharing());
     const bool textures_now = resident && !streamed;
     static_cast<void>(identity_pool());
+    std::shared_ptr<detail::MeshUploadChecks> checks;
     // `model` is the view of the very snapshot the recipe keeps (the ModelUpload overload); any other view (a derived copy)
     // keeps the serialised path below.
     if (authoritative && &model.original == resource.recipe->model.snapshot().get()) {
@@ -407,7 +410,15 @@ std::function<assets::RetainedPayload()> GodotRenderer::recipe_memory_probe() co
             inputs = std::move(built);
         }
         core::load_profile::DetailScope submit(core::load_profile::Phase::upload_identity_submit);
-        resource.identity = upload_identity_pool_->submit(std::move(inputs), !play_uploads_);
+        // Only overlap checks in play. During loading extra worker time
+        // can delay the next composition step through admission pressure.
+        if (detail::MeshUploadChecks::eligible(*inputs, resident, play_uploads_)) {
+            checks = std::make_shared<detail::MeshUploadChecks>(legacy::authored_binormals(description),
+                static_cast<std::uint8_t>(legacy::authored_normal(description)), legacy::clump_centres(description));
+            resource.identity = detail::MeshUploadChecks::submit(*upload_identity_pool_, std::move(inputs), checks);
+        } else {
+            resource.identity = upload_identity_pool_->submit(std::move(inputs), !play_uploads_);
+        }
     } else {
         std::vector<std::uint8_t> identity_bytes;
         {
@@ -443,7 +454,7 @@ std::function<assets::RetainedPayload()> GodotRenderer::recipe_memory_probe() co
     if (texture_uploaded && material_uploaded == MaterialUpload::success) {
         core::load_profile::DetailScope mesh_scope(core::load_profile::Phase::upload_mesh);
         mesh_uploaded = upload_mesh(*rendering, model, resource, legacy::authored_binormals(description), resident,
-            legacy::authored_normal(description), legacy::clump_centres(description), streamed ? &places : nullptr);
+            legacy::authored_normal(description), legacy::clump_centres(description), streamed ? &places : nullptr, checks.get());
     }
     if (!texture_uploaded || material_uploaded != MaterialUpload::success || !mesh_uploaded) {
         free_resource(*rendering, resource);
@@ -756,9 +767,10 @@ void GodotRenderer::Impl::reconcile_residency(RenderingServer& rendering,
 
 
 GodotRenderer::Impl::Stream::Job GodotRenderer::Impl::stream_job(RenderingServer& rendering,
-    const detail::TextureRecipe& recipe) {
+    const detail::TextureRecipe& recipe, const bool arrival) {
     // The file is read first: the drop counts from when the texture is made.
-    return [server = &rendering, read = recipe.reader(), item = recipe.item()]() -> std::optional<PooledTexture> {
+    return [server = &rendering, read = arrival ? recipe.arrival_reader() : recipe.reader(), item = recipe.item()]()
+            -> std::optional<PooledTexture> {
         const auto texture = read ? read() : nullptr;
         if (!texture) return std::nullopt;
         return detail::at_current_drop(detail::texture_budget(), [&](const std::uint32_t drop) {
@@ -801,14 +813,13 @@ void GodotRenderer::Impl::chain_start(RenderingServer& rendering, const detail::
     if (pooled == texture_pool_.end() || pooled->second.chained || !chains_.start(key)) return;
     if (!stream_) stream_ = std::make_unique<Stream>();
     stream_->request(detail::WantedChains::job(key), [server = &rendering, read = recipe.reader(), item = recipe.item(),
-                         kind = recipe.source().generated_chain]() -> std::optional<PooledTexture> {
+                         kind = recipe.source().generated_chain,
+                         chosen = detail::texture_budget().chain_choice()]() -> std::optional<PooledTexture> {
         const auto authored = read ? read() : nullptr;
         if (!authored) return std::nullopt;
         auto whole = *authored;
         if (!assets::extend_mip_chain(whole, kind)) return std::nullopt;
-        return detail::at_current_drop(detail::texture_budget(), [&](const std::uint32_t drop) {
-            return make_pooled(*server, whole, item, drop);
-        })();
+        return make_pooled(*server, whole, item, detail::texture_budget().chain_drop(chosen));
     }, false);
 }
 
@@ -841,15 +852,17 @@ void GodotRenderer::Impl::chain_install(RenderingServer& rendering) {
     }
 }
 
-void GodotRenderer::Impl::stream_request(RenderingServer& rendering, const Resource& resource, const bool urgent) {
+void GodotRenderer::Impl::stream_request(RenderingServer& rendering, const Resource& resource, const bool urgent,
+    const bool arrival) {
     const auto one = [&](const detail::TextureRecipe& recipe) {
         const Stream::Key key{recipe.item().key, recipe.item().check};
         if (texture_pool_.contains(key)) return;
         if (!stream_) stream_ = std::make_unique<Stream>();
         const auto found = stream_->find(key);
         if (found == Stream::Found::absent) {
+            if (arrival && !arrival_textures_.admit(recipe.item().bytes)) return;
             ++stream_requested_;
-            stream_->request(key, stream_job(rendering, recipe), urgent);
+            stream_->request(key, stream_job(rendering, recipe, arrival), urgent);
         } else if (found == Stream::Found::queued && urgent) {
             stream_->request(key, {}, true);
         }

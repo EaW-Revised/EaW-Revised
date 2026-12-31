@@ -1,6 +1,7 @@
 #include "eawr/presentation/shader_material.hpp"
 #include "eawr/presentation/shader_object_space.hpp"
 #include "eawr/presentation/translated_camera.hpp"
+#include "eawr/presentation/water_view.hpp"
 #include "eawr/core/text.hpp"
 #include "shader_diagnostic.hpp"
 #include "godot/land_fog_shader.hpp"
@@ -167,10 +168,12 @@ std::string depth_expression(bool compatibility) {
 // (Godot renders the sun's shadow map through the material's own vertex stage with the light's matrices) would write the scene
 // camera's position into the shadow map and the surface would cast no shadow. The sun's shadow projection is orthographic
 // (its w row is zero) while the translated scene camera is perspective, and that pass takes the engine's own transform of the
-// undeformed vertex: the shadow is the mesh's rest silhouette.
+// undeformed vertex: the shadow is the mesh's rest silhouette. The mirror picture of flat water has a camera of its own as well
+// (LWD-15) and takes the same way: a plant that the wind moves stands still in it.
 inline constexpr std::string_view shadow_position_guard =
-    "    if (abs(PROJECTION_MATRIX[2][3]) < 0.5) {\n"
+    "    if (abs(PROJECTION_MATRIX[2][3]) < 0.5 || CAMERA_VISIBLE_LAYERS == 262144u) {\n"
     "        POSITION = PROJECTION_MATRIX * MODELVIEW_MATRIX * vec4(VERTEX, 1.0);\n";
+static_assert(water_view::mirror_layer == 262144U);
 std::string varying(const runtime::StageArtifact& artifact, const lower::Port& port) {
     require(port.interpolation != lower::Interpolation::no_perspective && !port.centroid,
         "unsupported varying layout or interpolation");

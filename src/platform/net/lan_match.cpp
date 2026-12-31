@@ -61,6 +61,10 @@ std::string_view setup_difference_sentence(std::string_view message) {
         rest = rest.substr(0, rest.find(';')); // Field/value diagnostics follow the named player-facing part.
         if (rest == std::string(": ").append(net::setup_difference_ai_configuration)) return ai;
         if (rest == std::string(": ").append(net::setup_difference_start_state)) return data;
+        if (rest == std::string(": ").append(net::setup_difference_auto_resolve_solver)
+            || rest == std::string(": ").append(net::setup_difference_auto_resolve_version)
+            || rest == std::string(": ").append(net::setup_difference_auto_resolve_difficulty)) return "The auto-resolve rules differ";
+        if (rest == std::string(": ").append(net::setup_difference_auto_resolve_fingerprint)) return "The auto-resolve settings in RevisedAutoResolve.xml differ";
     }
     return {};
 }

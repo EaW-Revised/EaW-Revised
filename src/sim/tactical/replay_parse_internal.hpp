@@ -129,7 +129,7 @@ core::Result<void> parse_extension_garrison_marked(
     std::vector<EntityId>& disabled_garrisons,
     std::vector<EntityId>& marked_garrisons,
     std::vector<UnitState>& carriers,
-    std::uint32_t& object_turn_count);
+    std::uint32_t& object_turn_count, bool& parking_tag);
 
 [[nodiscard]] core::Result<void> validate_header_counts(
     const std::string_view logical_path,

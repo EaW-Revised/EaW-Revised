@@ -43,23 +43,34 @@ struct PlanCatalog {
     // weighted list entry without a usable weight) and the empty-catalog notice: one line each, reported at load (RGC-162,
     // RGC-164, GOL-18).
     std::vector<std::string> item_diagnostics;
-    // Plans from the other four directories that no admitted goal type can use (see PlanAdmission); not registered.
+    // Plans from the other four directories that no admitted goal type can use (see PlanAdmission).
     std::size_t unused_plans{};
+    std::vector<std::string> registered_names; // PL-01: before galactic admission and materialization
     bool operator==(const PlanCatalog&) const = default;
 };
 
 // RGC-163: the index of the debug build's plan directory (of five, in its order) holding this `*.lua` path, if any.
 [[nodiscard]] std::optional<std::size_t> plan_directory_index(std::string_view path);
 
+// RGC-163: both modes enumerate the same five directories. Tactical also accepts bytecode-only modules.
+[[nodiscard]] std::vector<std::string> plan_paths(const ScriptModules& modules, bool allow_bytecode);
+[[nodiscard]] core::Result<PlanDefinitionData> parse_plan_definition(std::string module,
+    const authoritative::ValueList& values, std::vector<std::string>& notes);
+[[nodiscard]] bool has_known_goal(const PlanDefinitionData&, const AiData&);
+inline constexpr char no_known_goal_note[] = "no known goal in its Category";
+
 // Production definition-load path: stock Lua executes in fresh authoritative
 // instances through the existing FoC bindings. No main/taskforce thread runs.
 // `admits` (galactic runtime): the first directory is the base registry and keeps every plan that loads; a plan from one of the
-// other four directories is registered only when `admits` accepts it. The debug build's single registry serves every mode and
+// other four directories is materialized only when `admits` accepts it. The debug build's single registry serves every mode and
 // the plan's goal types decide who can use it, so a plan no galactic goal names cannot reach the galactic AI either way; leaving
-// it out avoids registering unrelated-mode plans. The caller retains the frozen module inventory for require() helpers.
+// it out avoids materializing unrelated-mode plans. The caller retains the frozen module inventory for require() helpers.
 using PlanAdmission = std::function<bool(const PlanDefinitionData&)>;
 [[nodiscard]] core::Result<PlanCatalog> load_plan_catalog(const AiSetup&,
     const ScriptModules& modules, const PlanAdmission& admits = {});
+// Campaigns validate against all modes before admission. Standalone script inspection can omit the goal catalog.
+[[nodiscard]] core::Result<PlanCatalog> load_campaign_plan_catalog(const AiSetup&,
+    const ScriptModules&, const AiData&);
 
 // Allocation-only registration view of the loaded stock definitions. Raw team
 // declarations still need the composed selector; no selected forces or valid

@@ -24,6 +24,9 @@ calls to it, and one site doing many calls per frame (a mesh upload asks once pe
 | Mesh upload, after each added surface and once per mesh | surface count | The adapter creates every surface: `Resource::surface_count` counts them |
 | Fog material swap on a mesh | surface count | Reads `Resource::surface_count` |
 | Render-category instance bookkeeping (diagnostic mode) | surface count | Reads `Resource::surface_count` |
+| Skinned proxy reservation | bone count | Checks the signed 3D palette size before allocation and rolls back on an invalid skeleton RID. Godot records the requested count before allocating the buffer, so the count cannot confirm GPU allocation. |
+| Leaving a shared idle skeleton | bone count and per-bone transforms | The last owner takes the existing skeleton. Other owners copy the group's valid matrices and start unused bones at rest. |
+| Hardware cursor changes | texture pixels per pointer shape | The OS receives the scaled image. Only a diagnostic overlay needs a texture, created when shown and invalidated on rescale. |
 | Compile check, uniform reflection, fog stage contract, particle program probe | reflected uniform list of a shader | Read once per shader RID (`shader_parameter_list.hpp`); an empty list (compile refused) is not kept |
 | Fog stage contract, once for each declared fog consumer | text of a shader | Read once per shader RID that passes (same file); a refusal is not kept |
 | Registration of a fog material whose shader someone else owns | both of the above | Read at each registration, and nothing is kept afterwards (`ForeignShaderRead`): the owner frees the shader without telling the renderer |
@@ -36,9 +39,8 @@ The engine's global shader parameter list is an editor-only query: in a game it 
 skip a second registration, so every renderer after the first also logged a refused registration per global. It now
 remembers the one registration of the process and asks nothing.
 
-Other getters still reach the render thread now and then: the report's first eight uploaded light-scale
-samples of a battle (`uploaded_instance_parameters`) and the bone count read when a reserved skinned proxy is allocated
-or a shared idle skeleton is detached. A run traced with `--eawr-perf-render-timing-sync` lists them among the warnings.
+Other getters still reach the render thread occasionally, including the report's first eight uploaded light-scale
+samples of a battle (`uploaded_instance_parameters`). A run traced with `--eawr-perf-render-timing-sync` can list them among the warnings.
 
 ## Measuring it
 

@@ -88,7 +88,8 @@ Text from the network is untrusted (legacy EAWR-3014). The decoder reads each fi
 The default port is 47625. A viewer listens on its own port and sends to the ports in its list, so two lobbies on
 one machine use different ports and name each other's (the retail `BroadcastPort2..4` idea). A broadcast does
 not cross a router and may meet a host firewall's prompt; the loopback path and the unit tests do not need the
-network. A cross-host check is the owner's.
+network. With `EAWR_NET_LOOPBACK=1` (every rig run) the lobby, hosted games and joiners bind 127.0.0.1 only and no prompt
+can appear. A cross-host check is the owner's.
 
 ## Authoritative LAN staging
 
@@ -140,6 +141,11 @@ or service configuration". The standalone mode feeds a fixed source from `--eawr
   in the retail yellow with a small padlock before its name. Ten rooms make a page; `<` and `>` step
   pages, `Refresh` asks the source for a fresh list now, and the line under the list says why it is
   empty or unavailable.
+- **Running games** (hot join, our addition). A started campaign whose host takes new players stands in the list too: `In progress, 2 free
+  seats` and then the campaign in the map column. The source asks the relay every five seconds while the player looks at the list, on a
+  connection of its own, and never again after a relay that does not know the question. Join asks the host for a seat; a private game
+  asks for its password first. The row names no player. The standalone mode takes `--eawr-online-running <free seats>|<room>`.
+  A LAN campaign shows the same way; there the host's own broadcast says so.
 - **Join.** Join or a double click checks the room like LAN does (other build, full, taken name), then
   a password room opens a modal prompt (secret edit, OK, Cancel, Enter submits). A wrong password
   shows `The password was not accepted.` and a cooldown shows `Too many password attempts. Wait a

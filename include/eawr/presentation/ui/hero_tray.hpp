@@ -74,7 +74,7 @@ struct HeroRoster {
 
 struct HeroCollectInput {
     std::span<const sim::tactical::TacticalInstance> instances;
-    std::span<const sim::tactical::SnapshotPlayer> players;
+    sim::tactical::SnapshotRelations players;
     sim::tactical::PlayerId local{};
     // The objects the local player sees, ascending (SnapshotIndex::visible()).
     std::span<const sim::EntityId> visible;

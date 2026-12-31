@@ -3,6 +3,7 @@
 #include "fake_transport.hpp"
 #include "eawr/net/lockstep_session.hpp"
 #include "eawr/net/desync_monitor.hpp"
+#include "eawr/net/galactic_join.hpp"
 #include "eawr/net/galactic_recovery.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/net/session_monitor.hpp"
@@ -124,8 +125,8 @@ void damaged_message_in_pair() {
     }
 }
 
-// A seat whose stream was closed for a damaged message can come back in a campaign: the messages of its return reach the recovery
-// over the new stream. Nothing else of that stream does, and nothing of the old one.
+// A seat whose stream was closed for a damaged message can come back in a campaign: the messages of its return, or of a new person on
+// the seat, reach the recovery over the new stream. Nothing else of that stream does, and nothing of the old one.
 void rejected_seat_returns_by_recovery() {
     FakeNetwork network(3);
     FakeTransport transport(network, 0);
@@ -143,10 +144,10 @@ void rejected_seat_returns_by_recovery() {
     require(session.pump(0));
     expect(transport.link(1) == net::LinkState::closed && recovered.empty(), "what is left of the closed stream stays unread");
     transport.reopen(1);
-    say({net::gc_recovery_request_kind, 2}); say({net::session_abort_kind});
+    say({net::gc_recovery_request_kind, 2}); say({net::gc_seat_answer_kind, 3}); say({net::session_abort_kind});
     require(session.pump(1));
-    expect(recovered.size() == 1 && recovered[0].frame.back() == 2 && !session.failure(),
-        "the new stream brings the recovery's message and nothing for the session");
+    expect(recovered.size() == 2 && recovered[0].frame.back() == 2 && recovered[1].frame.back() == 3 && !session.failure(),
+        "the new stream brings the recovery's messages and nothing for the session");
 }
 
 void checkpoint_barrier_contracts() {
@@ -730,6 +731,55 @@ void chained_departures() {
     expect(adapters[2].executed == adapters[3].executed && adapters[2].executed.size() == 2
         && adapters[2].executed[0].key.seat == sim::SeatId{1} && adapters[2].executed[1].key.seat == sim::SeatId{2},
         "both synthetic departures execute once in canonical order");
+}
+
+// Hot join (#11147): the seat table grows by a vacant row at any moment of a departure agreement, also at different moments on two
+// peers. The match plays exactly as without it, and the frontiers of the survivors stay equal.
+void vacant_seat_during_departures() {
+    const auto play = [](const std::optional<unsigned> grow_at, const unsigned lag) {
+        FakeNetwork network(4);
+        std::array<OpaqueAdapter, 4> adapters;
+        std::vector<std::unique_ptr<FakeTransport>> transports;
+        std::vector<net::LockstepSession> sessions;
+        for (unsigned peer = 0; peer < 4; ++peer) {
+            adapters[peer].recognize_departures = true;
+            net::SessionOptions options; options.final_tick_count = 60; options.completeness_timeout_ms = 100;
+            transports.push_back(std::make_unique<FakeTransport>(network, peer));
+            sessions.push_back(require(net::LockstepSession::create(adapters[peer], *transports.back(), {{{1}, true}, {{2}, true}, {{3}, true}, {{4}, true}}, options)));
+            sessions.back().enable_departures([](auto) { return eawr::core::Result<std::vector<std::uint8_t>>::success({0}); });
+        }
+        const std::uint64_t since = 7;
+        for (unsigned round = 0; round < 200; ++round) {
+            network.round = round;
+            if (round == 10) network.open[0] = false;
+            if (round == 14) network.open[1] = false;
+            if (grow_at && round == *grow_at) {
+                expect(!sessions[2].add_vacant_seat({{9}, true}, since), "a seat without a transport peer is refused");
+                network.inbox.emplace_back(); network.open.push_back(false);
+                for (auto& row : network.frontier) row.push_back(0);
+                network.frontier.emplace_back(5);
+            }
+            for (unsigned peer = 0; peer < 4; ++peer) {
+                if (grow_at && round == *grow_at + (peer == 3 ? lag : 0U)) {
+                    expect(!sessions[peer].add_vacant_seat({{2}, true}, since), "a seat that is in the table is refused");
+                    expect(static_cast<bool>(sessions[peer].add_vacant_seat({{9}, true}, since)), "the running match takes a vacant seat");
+                    expect(sessions[peer].seat_count() == 5, "one row more");
+                }
+                if (network.open[peer]) require(sessions[peer].pump(round));
+            }
+        }
+        expect(adapters[2].tick == 60 && adapters[3].tick == 60 && adapters[2].executed == adapters[3].executed, "both survivors finish the same match");
+        const auto left = require(sessions[2].recovery_frontier()), right = require(sessions[3].recovery_frontier());
+        expect(left.peers.size() == (grow_at ? 5U : 4U) && left.peers.size() == right.peers.size(), "both tables have the row");
+        for (std::size_t peer = 0; peer < std::min(left.peers.size(), right.peers.size()); ++peer)
+            expect(left.peers[peer].next_seal == right.peers[peer].next_seal && left.peers[peer].departed == right.peers[peer].departed
+                && left.peers[peer].producer_sequence == right.peers[peer].producer_sequence, "the survivors name one frontier");
+        if (grow_at) expect(left.peers[4].departed && left.peers[4].next_seal == since && !left.peers[4].producer_sequence, "the row is a departed one");
+        return adapters[2].state_hash();
+    };
+    const auto plain = play({}, 0);
+    for (unsigned at = 5; at < 30; ++at) for (const unsigned lag : {0U, 1U, 5U})
+        expect(play(at, lag) == plain, "a vacant seat changes nothing in the match (round " + std::to_string(at) + ", lag " + std::to_string(lag) + ")");
 }
 
 void target_timing_controls() {
@@ -1823,6 +1873,7 @@ int main() {
         checkpoint_slow_thirds();
         checkpoint_capture_sends_busy_notices();
         chained_departures();
+        vacant_seat_during_departures();
         target_timing_controls();
         final_tick_departure_ack();
         deferred_departure_refusals();

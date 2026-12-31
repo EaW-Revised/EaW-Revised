@@ -22,6 +22,7 @@ public:
     struct Request : sim::galactic::story::ConsumerRequest {
         enum class Kind { live, lost_arrow, arrows_restart };
         Kind kind{Kind::live};
+        bool in_battle{}; // this seat was in a battle when the story asked
     };
 
     // fetch(cursor) reads the feed. started(published) lets the summary rebuild its goals before the first row. quiet(row)
@@ -34,14 +35,14 @@ public:
         started(std::as_const(published));
         if (published.arrows_cut) requests_.push_back({{}, Request::Kind::arrows_restart});
         for (auto& row : published.lost_arrows)
-            requests_.push_back({std::move(std::get<sim::galactic::story::ConsumerRequest>(row.event.payload)), Request::Kind::lost_arrow});
+            requests_.push_back({std::move(std::get<sim::galactic::story::ConsumerRequest>(row.event.payload)), Request::Kind::lost_arrow, row.in_battle});
         for (auto& row : published.events) {
             if (quiet(std::as_const(row))) hud.flash_until_pressed(story_button);
             auto* request = std::get_if<sim::galactic::story::ConsumerRequest>(&row.event.payload);
             if (!request) continue;
             hud.apply(*request);
             for (const auto& name : buttons(std::as_const(*request))) hud.flash(name);
-            requests_.push_back({std::move(*request), Request::Kind::live});
+            requests_.push_back({std::move(*request), Request::Kind::live, row.in_battle});
         }
         cursor_ = published.through; // it includes filtered notifications for the other owners
     }

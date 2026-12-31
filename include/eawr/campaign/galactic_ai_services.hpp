@@ -65,6 +65,9 @@ struct GalacticAiServices {
     std::shared_ptr<script::foc::galactic_ai::StateContributor> state;
     std::function<core::Result<void>(const GalacticAiBattleNotice&)> battle;
     bool controllers_installed{true}; // Runtime-only status; the state owner can instead serve story scripts alone.
+    // WGA-80, #13520: binds the galaxy as it stands for the questions of the battle in progress. The session calls it at the ticks every
+    // machine agrees on: when the battle is entered, at an accepted save inside it, and when such a save is loaded.
+    std::function<core::Result<void>()> bind_battle_galaxy{};
 };
 // Fresh native owners are constructed after world/child/Lua reconstruction.
 // Restore publishes perception before goals, goals before funding, funding
@@ -163,7 +166,7 @@ using GalacticAiStateAdapter = std::function<core::Result<std::shared_ptr<script
 [[nodiscard]] core::Result<std::shared_ptr<ComposedGalacticAiState>> install_composed_galactic_ai(
     GameSession&, GalacticAiContributorsFactory,
     std::function<core::Result<void>(const GalacticAiBattleNotice&)> battle = {}, GalacticAiStateAdapter = {},
-    bool controllers_installed = true);
+    bool controllers_installed = true, std::function<core::Result<void>()> bind_battle_galaxy = {});
 struct GalacticAiSave {
     std::uint64_t completed_tick{}, galactic_frame{};
     std::optional<script::foc::galactic_ai::NativeState> state;

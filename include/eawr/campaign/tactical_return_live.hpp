@@ -8,6 +8,8 @@ namespace eawr::sim::galactic { class GalacticSnapshot; }
 namespace eawr::units { struct UnitTables; }
 namespace eawr::campaign {
 struct StartingForceInputs;
+[[nodiscard]] core::Result<sim::tactical::CompanyReturnRules> company_return_rules(
+    const data::XmlNode& constants, const data::Catalog&, const CampaignSetupPlan&, core::LoadNoteBuffer* notes = nullptr);
 // WGS-80: the original-type inputs of nested creation, rebuilt from the live production authoring of a fresh or
 // restored owner. Shared by the due heroes and the plot rewards that create units (#683).
 [[nodiscard]] core::Result<std::shared_ptr<StartingForceInputs>> rebuild_starting_force_inputs(

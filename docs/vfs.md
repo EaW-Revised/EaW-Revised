@@ -171,6 +171,7 @@ Stable codes:
 | `EAWR-VFS-0011` | invalid mount contract |
 | `EAWR-VFS-0012` | informational: mod layer has no manifest of its own |
 | `EAWR-VFS-0015` | MEG archive in format 2 or 3; only format 1 is supported |
+| `EAWR-VFS-0016` | An append already exists in the mod with identical code (information) |
 
 ## Scanner
 

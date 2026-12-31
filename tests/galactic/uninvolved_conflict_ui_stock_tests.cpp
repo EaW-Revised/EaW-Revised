@@ -131,7 +131,8 @@ int run(std::uint64_t frames) {
         // A conflict the local seat is part of waits for its decision: take auto-resolve when offered, else stop.
         if (admission && dialog.phase == view::BattleDialogPhase::choice && dialog.choice_ready) {
             ++party_choices;
-            const auto order = eawr::platform::battle_choice_order(frame, human, admission->id, false);
+            const auto order = eawr::platform::battle_choice_order(frame, human, admission->id, false,
+                eawr::platform::wait_for_battle_forecast(frame));
             if (!order) { std::cout << "local seat conflict " << admission->id << " offers no auto-resolve; stopping at tick " << tick << '\n'; break; }
             live->submit(*order);
         }

@@ -187,6 +187,8 @@ struct LandAttackProfile {
     math::Fixed arc_step{}; // WLAB-48: turns the sweep advances per service; `travel` counts the slices
     math::Fixed catch_distance{}, periodic_damage{};
     std::string projectile_damage;
+    std::string saber_name{}; // WLAB-56: the projectile object to draw, independent of the caster's weapon
+    static constexpr std::uint32_t sword_throw_rate = 3U; // shared by the halfway event and the pose
     std::uint32_t damage_type{no_type_index};
     bool shield_damage{true}, hitpoint_damage{true};
     bool reverse_sweep{};

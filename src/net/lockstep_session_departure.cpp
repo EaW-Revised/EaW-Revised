@@ -90,6 +90,32 @@ core::Result<void> LockstepSession::send_departure_vote(PeerIndex target, Depart
     return send(ready);
 }
 
+bool LockstepSession::may_add_vacant_seat(const PeerSeat seat) const {
+    return encode_departure_ && !options_.reconnect && !options_.resync && seats_.size() < max_match_seats && seat.seat.value != 0
+        && std::none_of(seats_.begin(), seats_.end(), [&](const auto& other) { return other.seat == seat.seat; });
+}
+core::Result<void> LockstepSession::add_vacant_seat(const PeerSeat seat, const std::uint64_t since) {
+    const auto row = static_cast<PeerIndex>(seats_.size());
+    if (!may_add_vacant_seat(seat) || transport_->peer_count() != row + 1)
+        return refused<void>(session_errors::options, "the seat table of this match cannot take this seat");
+    if (monitor_) if (auto grown = monitor_->on_vacant_peer(row, since); !grown) return grown;
+    seats_.push_back(seat);
+    received_through_.push_back(since);
+    command_cursors_.emplace_back(); accepted_.emplace_back().restart(since, since); recovery_.emplace_back();
+    departed_.push_back(true); quit_in_batch_.push_back(false); quit_seen_.push_back(false);
+    last_sent_batch_.emplace_back(); busy_heard_.push_back(0); heard_ms_.push_back(0); input_receipts_.emplace_back();
+    // The rows a departed seat has in whatever is being agreed now: no word from it, and nobody asks for one.
+    const auto grow_votes = [](auto& votes) { votes.frontiers.emplace_back(); votes.reasons.push_back(DepartureReason::timeout); };
+    if (agreement_) { grow_votes(*agreement_); agreement_->ready.push_back(false); agreement_->acknowledgements.emplace_back(); }
+    for (auto& [target, votes] : mesh_settled_votes_) { static_cast<void>(target); grow_votes(votes); }
+    if (timing_) timing_->ready.push_back(false);
+    if (checkpoint_) {
+        checkpoint_->drains.emplace_back(); checkpoint_->voters.push_back(false); checkpoint_->drain_at.emplace_back();
+        checkpoint_->proof_at.emplace_back(); checkpoint_->frames_in.push_back(0);
+    }
+    return core::Result<void>::success();
+}
+
 LockstepSession::Pair LockstepSession::pair() const noexcept {
     if (options_.unconfirmed_departure != UnconfirmedDeparture::host_continues) return {};
     std::array<PeerIndex, 2> stay{};
@@ -526,8 +552,11 @@ core::Result<void> LockstepSession::advance_departure() {
         if (!changed) return changed;
     }
     quit_in_batch_[state.target] = sealed_quit.has_value();
-    agreed_departures_[state.target] = {sealed_quit.value_or(sim::SeatCommandKey{
-        cutoff, seats_[state.target].seat, cursor ? *cursor + 1 : 0}), reason};
+    // A new person who is lost before it sent anything departs in the tick of its admission, which has the seat's first key and leaves no
+    // cursor. Everybody who agreed on this cutoff still holds that admission, because the tick needs this departure or the person's input.
+    const bool admitted_then = recovery_rejoin_ && recovery_rejoin_->key.seat == seats_[state.target].seat && recovery_rejoin_->key.tick == cutoff;
+    agreed_departures_[state.target] = {sealed_quit.value_or(sim::SeatCommandKey{cutoff, seats_[state.target].seat,
+        cursor ? *cursor + 1 : admitted_then ? recovery_rejoin_->key.sequence + 1 : 0}), reason};
     completed_reconnect_epoch_ = std::max(completed_reconnect_epoch_, state.reconnect_epoch);
     pending_rejoin_.reset(); pending_rejoin_proofs_.clear(); pending_expiry_proofs_.clear();
     agreement_.reset();

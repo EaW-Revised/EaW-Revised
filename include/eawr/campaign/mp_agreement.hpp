@@ -53,6 +53,7 @@ struct MpLocalContent {
     std::string mounted_chain_digest; // Ordered checksums of the verified consumed simulation closure.
     std::vector<core::ContentLayerIdentity> mounted_layers; // Labels never enter agreement.
     std::function<core::Result<void>()> verify_preparation_content;
+    std::function<std::uint64_t()> auto_resolve_fingerprint{};
     // The difficulty entries each AI player type maps its levels to; the lobby's campaign list reads it. Absent: no campaign
     // states a difficulty list.
     std::function<std::array<std::string, 3>(std::string_view player_type)> ai_levels;
@@ -113,6 +114,8 @@ struct MpAgreement {
 // New-campaign preparation only. Supplements existing tick-zero domains with complete owner archives and the
 // immutable provider closure; checkpoint Start does not call this or change its saved identity domains.
 [[nodiscard]] core::Result<std::vector<sim::IdentityDomain>> prepared_mp_domains(const MpAgreement&);
+// Hot join C3: the content of a claim (net::galactic_content_id), from MpLocalContent::xml_digest alone: no campaign is needed for it.
+[[nodiscard]] std::string mp_content_id(std::string_view xml_digest);
 
 // Fills the host's claims from local content: the AI controller configuration of every non-human faction and
 // the tick-zero digest. Everything else in the draft is the lobby's choice and is validated, not changed.

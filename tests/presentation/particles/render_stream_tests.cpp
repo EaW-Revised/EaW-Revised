@@ -788,7 +788,7 @@ void test_parent_link_rejection(){
     first.spawn_during_life=1;second.spawn_on_death=1;
     const auto duplicate=particles::load_alo(legacy_system({first,second}),"duplicate.alo");
     expect(!duplicate&&duplicate.error().code==particles::diagnostic_codes::structure,
-        "V1 child cannot have two parent links");
+        "V1 self-cycle is rejected even when another parent names that child");
     first.mesh_mode=3;second.mesh_mode=3;second.spawn_on_death=0;
     const auto mesh_cycle=particles::load_alo(legacy_system({first,second}),"mesh-cycle.alo");
     expect(!mesh_cycle&&mesh_cycle.error().code==particles::diagnostic_codes::structure,
@@ -805,6 +805,24 @@ void test_unresolved_child_link(){
         return std::any_of(cpu.particles().begin(),cpu.particles().end(),
             [&](const particles::Particle& particle){return particle.emitter_index==emitter;});
     };
+    LegacyEmitter a,b,c,d;
+    a.spawn_on_death=2;b.spawn_during_life=2;c.spawn_on_death=3;
+    const auto shared=particles::load_alo(legacy_system({a,b,c,d}),"shared.alo");
+    expect(shared&&shared.value().emitters.size()==6,"both parents keep the child and its descendant");
+    if(shared&&shared.value().emitters.size()==6){
+        const auto& defs=shared.value().emitters;
+        expect(defs[2].parent_emitter==0&&defs[2].creator_id==40&&defs[2].bursting&&
+            defs[4].parent_emitter==1&&defs[4].creator_id==39&&!defs[4].bursting,
+            "death conversion does not change the other parent's trail");
+        expect(defs[3].parent_emitter==2&&defs[5].parent_emitter==4,"each child keeps its own death link");
+    }
+    a.spawn_during_life=2;
+    const auto both=particles::load_alo(legacy_system({a,b,c}),"both.alo");
+    expect(both&&both.value().emitters.size()==5&&both.value().emitters[2].creator_id==39&&
+        both.value().emitters[3].creator_id==40&&both.value().emitters[3].parent_emitter==0,
+        "one parent can use the same child for trail and death");
+    c.spawn_on_death=1;
+    expect(!particles::load_alo(legacy_system({a,b,c}),"loop.alo"),"a second link cannot hide a cycle");
     // One past the end is what an emitter deleted from the middle of a file leaves behind.
     for(const std::uint32_t missing:{2U,0x7fffffffU,0xfffffffeU})for(const bool death:{false,true}){
         LegacyEmitter first;first.name="first";(death?first.spawn_on_death:first.spawn_during_life)=missing;

@@ -17,6 +17,8 @@
 #include "eawr/campaign/setup.hpp"
 #include "eawr/campaign/load_notes.hpp"
 #include "eawr/campaign/load_setup.hpp"
+#include "eawr/campaign/galactic_story_scripts.hpp"
+#include "eawr/campaign/galactic_world_immediate_host.hpp"
 #include "eawr/campaign/story_rewards_live.hpp"
 #include "eawr/campaign/control.hpp"
 #include "eawr/campaign/story_plots.hpp"
@@ -33,6 +35,7 @@
 #include <filesystem>
 #include <fstream>
 #include "../support/temp_dir.hpp"
+#include "../../src/script/foc/galactic_ai_actions.hpp"
 #include "../../src/sim/galactic/observer_internal.hpp"
 #include <map>
 #include <tuple>
@@ -1442,7 +1445,8 @@ void story_tech_limit() {
     }
 }
 // #13477: whether a script's technology call has a journal entry is the answer of the check that its live write makes: none for a type that
-// the provider or the production registry does not know, a faction without an active player or an account, and a level past the supported ones.
+// the provider or the production registry does not know, and a faction without an active player or an account. A level past the supported ones
+// has one: a script's level is held at the player's maximum (#13530).
 void script_technology_without_an_entry() {
     using Call = gc::GalacticSession::ScriptTechnologyCall;
     auto config = story_reward_config();
@@ -1460,7 +1464,7 @@ void script_technology_without_an_entry() {
     expect(bool(world->script_technology_rule()), "the provider binds the rule of a script's technology calls"); if (!world->script_technology_rule()) return;
     struct Row { Call call; std::optional<gc::PlayerId> writes; const char* what; };
     for (const auto& row : {
-             Row{{"SET_TECH_LEVEL", 1, "Rebel", "3"}, 1, "a supported level"}, Row{{"SET_TECH_LEVEL", 1, "Rebel", "6"}, {}, "a level past the supported ones"},
+             Row{{"SET_TECH_LEVEL", 1, "Rebel", "3"}, 1, "a supported level"}, Row{{"SET_TECH_LEVEL", 1, "Rebel", "6"}, 1, "a level past the supported ones"},
              Row{{"SET_TECH_LEVEL", 2, "Empire", "3"}, 2, "another player's level"}, Row{{"SET_TECH_LEVEL", 3, "Underworld", "3"}, {}, "an inactive player"},
              Row{{"SET_TECH_LEVEL", 4, "Neutral", "3"}, {}, "a player without an account"}, Row{{"SET_TECH_LEVEL", 1, "Absent", "3"}, {}, "an unknown faction"},
              Row{{"LOCK_TECH", 1, "Ship", ""}, 1, "a registered type"}, Row{{"UNLOCK_TECH", 2, "Ship", ""}, 2, "a registered type, unlocked"},
@@ -1469,6 +1473,112 @@ void script_technology_without_an_entry() {
         const auto before = world->canonical_state_bytes();
         expect(world->script_technology_rule()(*world, row.call) == row.writes, std::string("#13477: who is written by ") + row.what);
         expect(world->canonical_state_bytes() == before && world->native_effects().empty(), std::string("#13477: asking writes nothing: ") + row.what);
+    }
+    // #13530: the level that such a call leaves, for the reads after it.
+    const auto snapshot = world->snapshot();
+    const auto left = [&](const char* faction, const char* level) {
+        return cp::script_technology_level(*world, *snapshot, {"SET_TECH_LEVEL", 1, faction, level});
+    };
+    const auto within = left("Rebel", "3"), above = left("Rebel", "6"), other = left("Empire", "4");
+    expect(within && within->player == 1 && within->level == 3 && other && other->player == 2 && other->level == 4, "#13530: a level is the named player's");
+    expect(above && above->player == 1 && above->level == 5, "#13530: a level above the maximum is held there");
+    expect(!left("Absent", "3") && !left("Neutral", "3") && !cp::script_technology_level(*world, *snapshot, {"LOCK_TECH", 1, "Ship", ""}),
+        "#13530: a declined call and a type lock leave no level");
+}
+// #13530: a story script reads its own level and payment on the next line, and its level is held at the maximum, which only the story's
+// SET_TECH_LEVEL raises first. The stock reward provider writes all of it. Live against a replay with the same scripts, for recordings
+// with and without the writers of their entries, on 1, 2, 4 and 8 workers.
+void script_reads_its_own_level_and_payment() {
+    namespace story = gc::story;
+    namespace auth = eawr::script::authoritative;
+    using Number = eawr::script::numeric::LuaNumber;
+    auto config = story_reward_config();
+    for (auto& row : config.player_economy->players) { row.credits = f(10); row.credit_cap = f(1000000); row.maximum_tech = 3; }
+    const auto root = std::filesystem::temp_directory_path() / ("eawr-script-level-"
+        + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    struct Clean {
+        std::filesystem::path path;
+        ~Clean() { eawr::testing::remove_temp_directory(path); }
+    } clean{root};
+    std::filesystem::create_directories(root / "scripts" / "story");
+    std::ofstream(root / "scripts" / "story" / "Level.lua", std::ios::binary)
+        << "Pumps = 0\nStart = 0\nLowered = 0\nHeld = 0\nOther = 0\nPaid = 0\nNext = 0\nRaised = 0\nfunction Story_Event_Trigger(name) end\n"
+           "function main()\n    while true do\n        Pumps = Pumps + 1\n        local me = Find_Player(\"Rebel\")\n"
+           "        if Pumps == 3 then\n            Start = me.Get_Tech_Level()\n            me.Set_Tech_Level(1)\n            Lowered = me.Get_Tech_Level()\n"
+           "            me.Set_Tech_Level(4)\n            Held = me.Get_Tech_Level()\n            Other = Find_Player(\"Empire\").Get_Tech_Level()\n"
+           "            local before = me.Get_Credits()\n            me.Give_Money(7)\n            Paid = me.Get_Credits() - before\n"
+           "        elseif Pumps == 4 then\n            Next = me.Get_Tech_Level()\n            Story_Event(\"Raise\")\n"
+           "        elseif Pumps == 5 then\n            Raised = me.Get_Tech_Level()\n        end\n"
+           "        coroutine.yield(true)\n    end\nend\n";
+    story::SubPlotDef plot; plot.name = "Level.xml"; plot.script = "Level"; plot.owner = 1;
+    story::EventDef event; event.name = "RAISE"; event.type = "STORY_AI_NOTIFICATION"; event.params[1] = {"Raise"};
+    event.reward_type = "SET_TECH_LEVEL"; event.reward_params[0] = {"Rebel"}; event.reward_params[1] = {"4"};
+    plot.events = {event};
+    const std::vector<story::SubPlotDef> plots{plot};
+    eawr::vfs::MountSpec mount; mount.layer_id = "script-level"; mount.data_root = root;
+    const auto files = eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount});
+    expect(bool(files), "the level script mounts"); if (!files) return;
+    const auto content = cp::GalacticStoryScripts::load(files.value(), plots);
+    expect(bool(content), "the level script loads"); if (!content) return;
+    for (const bool marked : {false, true}) {
+        std::string reference;
+        std::optional<gc::GalacticReplay> tape;
+        for (const auto workers : {1U, 2U, 4U, 8U}) for (const bool replaying : {false, true}) {
+            const std::string where = std::string("#13530 a script's own level and payment") + (marked ? ", with its writers" : "")
+                + (replaying ? ", in a replay, " : ", live, ") + std::to_string(workers) + " workers: ";
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            auto created = replaying ? cp::GameSession::from_replay(*tape) : cp::GameSession::create(config);
+            expect(bool(created), where + "the campaign is created"); if (!created) return;
+            auto game = std::move(created).value();
+            cp::GalacticStoryPlayers players;
+            players.factions = {"Rebel", "Empire"};
+            players.players = {{1, "Rebel"}, {2, "Empire"}};
+            auth::SessionConfig scheduler;
+            scheduler.seed = config.seed; scheduler.galactic_clock = true; scheduler.tick_duration = {1, 30};
+            const auto link = std::make_shared<cp::GalacticStoryLink>();
+            const auto read_world = std::make_shared<const gc::GalacticSession*>(nullptr);
+            auto scripts = cp::create_galactic_story_scheduler(*content.value(), scheduler, false, players,
+                [read_world] { return *read_world ? cp::galactic_world_as_found(**read_world) : nullptr; }, {}, link);
+            auto idle = auth::ScriptScheduler::create(scheduler, {});
+            expect(scripts && idle, where + "the script host is created"); if (!scripts || !idle) return;
+            std::vector<std::string> notes;
+            expect(cp::start_galactic_story_scripts(scripts.value(), *content.value(), notes) && notes.empty(), where + "the script starts");
+            game.set_story_identities({}, {{1, "REBEL"}, {2, "EMPIRE"}}, {});
+            story::Config names; names.factions = {{"REBEL", 1}, {"EMPIRE", 2}};
+            expect(game.install_story(names, {{1, "plot.xml"}}, plots)
+                && game.install_galactic_scripts(std::move(idle).value(), std::move(scripts).value()), where + "the story installs");
+            game.bind_story_scripts(content.value());
+            expect(bool(cp::bind_story_rewards(game, plan(), data())), where + "the stock reward provider binds");
+            auto& world = game.galactic_scripts()->parent_world();
+            *read_world = &world;
+            if (replaying) eawr::script::foc::galactic_ai::NativeActions::bind_economic_replay_owners(world);
+            cp::GalacticWorldImmediateRules rules; rules.credit_multipliers = {{1, f(1)}, {2, f(1)}};
+            expect(game.galactic_scripts()->story_scheduler().set_immediate_effect_host(
+                cp::make_galactic_world_immediate_host(world, std::move(rules), 32), 4) && game.connect_story_link(link), where + "the script host is bound");
+            const auto steps = replaying ? tape->final_tick_count : 8U;
+            for (std::uint64_t at = 0; at < steps; ++at) {
+                const auto stepped = game.step(executor);
+                expect(bool(stepped), where + "the session goes on" + (stepped ? "" : ": " + stepped.error().message)); if (!stepped) return;
+                for (const auto& row : stepped.value().diagnostics)
+                    expect(row.message.find("story script ") == std::string::npos && row.message.find("not applied") == std::string::npos, where + row.message);
+            }
+            std::string read;
+            for (const std::string name : {"Start", "Lowered", "Held", "Other", "Paid", "Next", "Raised"}) {
+                const auto value = game.galactic_scripts()->story_scheduler().read_global(content.value()->entries().front().instance, name);
+                const auto* number = value && value.value() ? std::get_if<Number>(&value.value()->data) : nullptr;
+                read += name + "=" + (number ? std::to_string(static_cast<int>(*number)) : "nothing") + " ";
+            }
+            expect(read == "Start=2 Lowered=1 Held=3 Other=2 Paid=7 Next=3 Raised=4 ", where + "the script reads " + read);
+            const auto snapshot = game.galaxy().snapshot();
+            const auto& account = snapshot->player_economy()->players.front();
+            expect(account.current_tech == 4 && account.maximum_tech == 4, where + "only the reward raises the maximum");
+            if (!replaying) tape = game.record();
+            if (!marked) tape->native_authors.clear();
+            expect(game.galaxy().native_effects().size() == tape->native_effects.size(), where + "no call writes a second entry");
+            const auto state = game.state_sha256() + game.story_engine()->digest();
+            if (reference.empty()) reference = state;
+            expect(state == reference, where + "the galaxy and the plots of the live game on one worker");
+        }
     }
 }
 // WST-20/41 (#12408): the original gives a reward inside its event. The level a story sets therefore reaches the events that are
@@ -1690,7 +1800,7 @@ void story_reward_numbers() {
 }
 } // namespace
 int case_galactic_campaign_setup_tests(int argc, const char* const[]) try {
-    if (argc > 1) installed(); else { load_resource_guards(); numeric_campaign_load(); long_lists_load_whole(); credit_cap_message(); unoffered_types_name_their_layer(); signed_loader_campaign(); full_initial_control(); victory_authoring_contracts(); victory_parameter_tags(); victory_ai_control_follows_campaign_assignment(); campaign_rules_flavour(); planning(); pause_policy_defaults(); order_and_parity(); observer_start(); layout_observer(); provider_refusals(); retained_parent(); story_tech_limit(); script_technology_without_an_entry(); story_tech_reaches_only_live_events(); story_credits_replay(); story_reward_numbers(); }
+    if (argc > 1) installed(); else { load_resource_guards(); numeric_campaign_load(); long_lists_load_whole(); credit_cap_message(); unoffered_types_name_their_layer(); signed_loader_campaign(); full_initial_control(); victory_authoring_contracts(); victory_parameter_tags(); victory_ai_control_follows_campaign_assignment(); campaign_rules_flavour(); planning(); pause_policy_defaults(); order_and_parity(); observer_start(); layout_observer(); provider_refusals(); retained_parent(); story_tech_limit(); script_technology_without_an_entry(); script_reads_its_own_level_and_payment(); story_tech_reaches_only_live_events(); story_credits_replay(); story_reward_numbers(); }
     return galactic_test::failures == 0 ? 0 : 1;
 } catch (const std::exception& error) {
     std::cerr << "FAIL: uncaught: " << error.what() << '\n';

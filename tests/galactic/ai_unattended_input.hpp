@@ -31,7 +31,8 @@ inline std::optional<gc::GameCommand> unattended_human_input(cp::GameSession& ga
         frame.latest = game.galaxy().snapshot(); frame.session_tick = game.completed_tick();
         frame.pending_conflict = std::make_shared<cp::PendingConflictView>(*pending);
         for (const auto& seat : frame.latest->seats()) {
-            order = eawr::platform::battle_choice_order(frame, seat.seat_id, pending->conflict.id, false);
+            order = eawr::platform::battle_choice_order(frame, seat.seat_id, pending->conflict.id, false,
+                eawr::platform::wait_for_battle_forecast(frame));
             if (order) break;
         }
     }
@@ -44,7 +45,7 @@ inline std::optional<gc::GameCommand> unattended_human_input(cp::GameSession& ga
     }
     eawr::testing::require(sequence < UINT64_MAX, "unattended human command sequence exhausted");
     gc::GameCommand command{{game.completed_tick(), order->seat, sequence + 1}, order->payload};
-    const auto submitted = game.submit(command);
+    const auto submitted = game.submit(command, order->forecast);
     eawr::testing::require(static_cast<bool>(submitted), "unattended human command submission refused");
     return command;
 }

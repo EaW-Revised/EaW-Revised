@@ -204,7 +204,7 @@ data::ui::CommandBarCatalog synthetic_catalog() {
 }
 
 // #9404: the Mission Objectives panel reads its look and place from the three authored components, and a campaign
-// battle's primary line is composed from the layer and the local side (debug build: Get_Sandbox_Primary_Objective).
+// battle's primary line is composed from the layer and the local side (debug build).
 void objective_panel_model() {
     const std::string xml = R"(<CommandBarComponents>
 <CommandBarComponent Name="objective_back"><Type>TextButton</Type><Blank_Texture_Name>i_tooltip_back.tga</Blank_Texture_Name>
@@ -711,6 +711,18 @@ void planet_names() {
 <Behavior>SPACE_OBSTACLE, dummy_tooltip</Behavior></SpaceProp>
 <SpaceProp Name="HoverInherited"><Variant_Of_Existing_Type>HoverTooltip</Variant_Of_Existing_Type></SpaceProp>
 <SpaceProp Name="HoverNearMatch"><Behavior>NOT_SELECTABLE DUMMY_TOOLTIP_EXTRA</Behavior></SpaceProp>
+<SpecialStructure Name="HoverFactory"><Behavior>DUMMY_GROUND_STRUCTURE</Behavior>
+<LandBehavior>LAND_OBSTACLE, selectable, REVEAL</LandBehavior></SpecialStructure>
+<SpecialStructure Name="HoverFactoryVariant"><Variant_Of_Existing_Type>HoverFactory</Variant_Of_Existing_Type></SpecialStructure>
+<SpecialStructure Name="HoverFactoryBlank"><Variant_Of_Existing_Type>HoverFactory</Variant_Of_Existing_Type>
+<LandBehavior/></SpecialStructure>
+<SpecialStructure Name="HoverFactoryTBD"><Variant_Of_Existing_Type>HoverFactory</Variant_Of_Existing_Type>
+<LandBehavior>TBD</LandBehavior></SpecialStructure>
+<SpecialStructure Name="HoverFactoryReplacement"><Variant_Of_Existing_Type>HoverFactory</Variant_Of_Existing_Type>
+<LandBehavior>LAND_OBSTACLE, REVEAL</LandBehavior></SpecialStructure>
+<GroundBuildable Name="HoverMarker"><LandBehavior>REVEAL DUMMY_TOOLTIP</LandBehavior></GroundBuildable>
+<GroundBuildable Name="HoverPad"><Behavior>TACTICAL_BUILD_OBJECTS</Behavior>
+<LandBehavior>LAND_OBSTACLE</LandBehavior><Text_ID>TEXT_OBJECT_STAR_SYSTEM_CORUSCANT</Text_ID></GroundBuildable>
 <Container Name="Team"><Behavior>TEAM,SELECTABLE,UNIT_AI,TEAM_LOCOMOTOR</Behavior></Container>
 <Container Name="PlainTeam"><Behavior>TEAM</Behavior></Container>
 <Container Name="ModTeam"><Behavior>TEAM</Behavior><SpaceBehavior>selectable</SpaceBehavior></Container>
@@ -774,6 +786,22 @@ void planet_names() {
         && !ui::world_encyclopedia_admitted("Missing", objects)
         && !ui::world_encyclopedia_admitted("HoverSelectable", nullptr),
         "CARD-20: exact behaviour tokens and an effective game-object definition are required");
+    expect(ui::world_encyclopedia_admitted("HoverFactory", objects, true)
+        && ui::world_encyclopedia_admitted("HoverFactoryVariant", objects, true)
+        && ui::world_encyclopedia_admitted("HoverMarker", objects, true)
+        && ui::world_encyclopedia_admitted("HoverTooltip", objects, true),
+        "CARD-22: land picks admit shared and land behaviours, including inherited factory selectability");
+    expect(ui::world_encyclopedia_admitted("HoverFactoryBlank", objects, true)
+        && ui::world_encyclopedia_admitted("HoverFactoryTBD", objects, true),
+        "CARD-22: blank and TBD land behaviours preserve inherited factory selectability");
+    expect(!ui::world_encyclopedia_admitted("HoverFactoryReplacement", objects, true),
+        "CARD-22: a replacement land list without an admission token removes the inherited card");
+    expect(!ui::world_encyclopedia_admitted("HoverFactory", objects, false)
+        && !ui::world_encyclopedia_admitted("HoverMarker", objects, false)
+        && !ui::world_encyclopedia_admitted("HoverSelectable", objects, true)
+        && !ui::world_encyclopedia_admitted("HoverModSquadron", objects, true)
+        && !ui::world_encyclopedia_admitted("HoverPad", objects, true),
+        "CARD-22: neither another mode's behaviours nor a named build pad alone opens the encyclopedia");
     // CARD-21: a fighter pick and a squadron icon report the squadron purchase type; it is admitted through
     // the team container it creates (the generic team by default), not by its own dummy behaviour.
     expect(ui::world_encyclopedia_admitted("HoverSquadron", objects)

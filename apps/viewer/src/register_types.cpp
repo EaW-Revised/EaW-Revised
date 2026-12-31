@@ -49,7 +49,40 @@
 
 // Keep Windows macros out of the UI and binding headers.
 #ifdef _WIN32
-#include <windows.h>
+#include "helper_program.hpp"
+#include "../../../src/presentation/shader_stage/child_start.hpp"
+#include "../../../src/presentation/shader_stage/role_switch.hpp"
+#include "crash_writer.hpp"
+
+namespace eawr::crash {
+namespace helper = presentation::shader_runtime::helper;
+namespace {
+helper::Child writer;
+}
+Channel start_writer(ULONGLONG deadline) noexcept {
+    try {
+        const auto program = presentation::godot_backend::helper_program("res://common/eawr_shader_helper.exe");
+        helper::ChildPlan plan;
+        plan.program = program.path.native();
+        plan.role_build = program.role_build;
+        plan.role = helper::role_crash;
+        plan.argument = plan.role;
+        plan.shared_bytes = sizeof(Request);
+        plan.memory_bytes = 512U * 1024U * 1024U;
+        plan.head.resize(sizeof(Request));
+        if (helper::start_child(plan, std::chrono::milliseconds(remaining_ms(deadline)), nullptr, writer).outcome == helper::ChildStart::Outcome::started)
+            return {writer.process.get(), writer.request.get(), writer.response.get(), static_cast<Request*>(writer.shared)};
+    } catch (...) {
+        // Use the viewer's in-process dump worker.
+    }
+    return {};
+}
+void stop_writer() noexcept {
+    // The job kills the child. Skip the optional reap wait after the startup deadline.
+    writer.process.reset();
+    writer.stop();
+}
+} // namespace eawr::crash
 #endif
 
 using namespace godot;
@@ -165,6 +198,9 @@ void initialize_eawr_viewer(const ModuleInitializationLevel level) {
                 UtilityFunctions::printerr("EAWR crash handler could not initialize; crash files unavailable");
             else UtilityFunctions::printerr("EAWR crash files will use user://logs (custom log path unavailable)");
         }
+#ifdef _WIN32
+        UtilityFunctions::print("EAWR crash writer: ", crash_writer_name());
+#endif
         for (int64_t index = 0; index < arguments.size(); ++index)
             if (arguments[index] == "--eawr-test-crash") deliberate_test_crash();
 #endif

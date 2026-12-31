@@ -62,6 +62,14 @@ void TacticalSession::Impl::append_canonical_sensor_jams_state(std::vector<std::
         }
 }
 
+void TacticalSession::Impl::append_canonical_beaten_state(std::vector<std::uint8_t>& bytes) const {
+        // PU-06: the accounts beaten on land, only when there are any.
+        if (beaten_players.empty()) return;
+        bytes.insert(bytes.end(), beaten_tag.begin(), beaten_tag.end());
+        sim::detail::append_u64(bytes, beaten_players.size());
+        for (const auto player : beaten_players) sim::detail::append_u32(bytes, player);
+}
+
 void TacticalSession::Impl::append_canonical_pending_creations_state(std::vector<std::uint8_t>& bytes) const {
         // TL-20: script reinforcements still waiting, only when any does.
         if (pending_creations.empty()) return;

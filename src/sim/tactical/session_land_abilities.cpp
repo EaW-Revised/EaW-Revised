@@ -449,7 +449,8 @@ namespace {
 // WST-03, WLAB-20, WAB-04/05: release the shared order target as well as each gun's
 // opportunity. Switching on preserves an existing path, including a pending search.
 void release_squad_target(session_detail::LandSession& land, std::vector<LiveUnit>& live,
-    const std::size_t index, const bool on, const std::uint64_t tick, const bool brake = false) {
+    const std::size_t index, const bool on, const std::uint64_t tick, const bool brake = false,
+    const std::optional<math::Vec3> face = std::nullopt) {
     const auto id = land.movement.squads()[index].object;
     auto* root = session_detail::land_live_unit(live, id);
     if (!root) return;
@@ -466,9 +467,7 @@ void release_squad_target(session_detail::LandSession& land, std::vector<LiveUni
         // WLAB-17: a manual deployment can stop an active hunter. Its stop
         // timestamps the clip even when Hunt is cancelled or expires later.
         const auto start = land.movement.builder_locked(index) ? root->state.order.issued_tick : tick;
-        root->state.order = Order{};
-        root->state.order.kind = OrderKind::stop;
-        root->state.order.issued_tick = start;
+        root->state.order = face ? Order{OrderKind::face, start, *face} : Order{OrderKind::stop, start};
     }
     land.combat_state.targets.at(id).first = invalid_entity_id;
     for (const auto& member : land.movement.members()) {
@@ -837,13 +836,12 @@ bool TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
                 land->searches.erase(squad.object);
                 // LC-31/WLAB-35: cancelling a point releases its gun. A pivot already
                 // admitted finishes, but an approach or a pivot still waiting ends.
-                // The facing order permits another turn until an explicit Stop.
+                // The facing order permits another turn until an explicit Stop. One given
+                // before the cancellation stays in force.
                 const bool single = independent && land->movement.single_body(squad_index);
                 auto* root = single ? session_detail::land_live_unit(live, squad.object) : nullptr;
                 bool keep_turn = false;
-                if (root && root->state.order.kind == OrderKind::stop) {
-                    root->state.order = Order{OrderKind::face, tick, *slot.position};
-                    unit.state.order = root->state.order;
+                if (root && root->state.order.kind == OrderKind::face) {
                     // A moving foot starts the order clock at the mark. For a
                     // walker the clip alone confirms the pivot has opened.
                     const auto members = land->movement.members();
@@ -992,7 +990,7 @@ bool TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
                 const auto* target = session_detail::land_live_unit(live, payload->target);
                 if (target == nullptr) return {Why::target_gone, AbilityRefusal::none};
                 target_radius = detail::type_soft_radius(combat, &motion, target->state.type_id);
-                const bool hostile = players_hostile(snapshot_players, unit.state.owner, target->state.owner);
+                const bool hostile = is_hostile_to(unit.state.owner, target->state.owner);
                 if (!rule.object || (rule.relation == AbilityTargetRelation::hostile && !hostile)
                     || (rule.relation == AbilityTargetRelation::friendly && hostile)) return {Why::bad_target, AbilityRefusal::none};
                 if (ability.land_payload && ability.land_payload->categories) {
@@ -1060,9 +1058,14 @@ bool TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
         }
         if (effect->controls_units() && !land_control_admit(live, unit, *payload, command.key.sequence)) return {Why::admit_refused};
         if (kind == AbilityKind::tactical_bribe && !land_bribe_payable(live, unit, payload->target)) {
-            // The autofire pass asks again on every tick, which the original does not (WLAB-80), so its refusals are silent.
-            if (only_unit == invalid_entity_id) land->cue(LandAbilityCue::Moment::refused, kind, tick, unit, unit, payload->target);
-            return {Why::admit_refused};
+            // WLAB-69: the order stands. land_bribe_retry asks again on every tick, and each refusal requests the fail sound.
+            // The autofire pass also asks on every tick, which the original does not (WLAB-80), so its refusals are silent.
+            const bool standing = slot.target == payload->target;
+            if (only_unit != invalid_entity_id && !standing) return {Why::admit_refused};
+            land->cue(LandAbilityCue::Moment::refused, kind, tick, unit, unit, payload->target);
+            if (!standing) release_squad_target(*land, live, squad_index, false, tick);
+            slot.target = payload->target;
+            return {};
         }
         if (attack && kind == AbilityKind::force_telekinesis) {
             const auto* victim = session_detail::land_live_unit(live, payload->target);
@@ -1128,7 +1131,10 @@ bool TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
             if (approach && !vehicle) return {Why::too_far, AbilityRefusal::none};
             slot.position = payload->position;
             if (vehicle) {
-                release_squad_target(*land, live, squad_index, false, tick);
+                // LC-31: the order to face the point permits a later turn after expiry.
+                // An explicit Stop replaces it, whether or not a shot has launched.
+                const bool single = independent && land->movement.single_body(squad_index);
+                release_squad_target(*land, live, squad_index, false, tick, false, single ? slot.position : std::nullopt);
                 if (approach) return {}; // LC-29 plans the walk from the pending point.
                 static_cast<void>(land->movement.turn_in_place(squad_index, {slot.position->x, slot.position->y},
                     session_detail::land_barrage_yaw(*carrier)));
@@ -1137,6 +1143,7 @@ bool TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
         }
         if (!activate_ability(ability, slot, gate, tick).changed) return {Why::not_ready, AbilityRefusal::none};
         if (kind == AbilityKind::barrage) slot.position = payload->position;
+        if (kind == AbilityKind::tactical_bribe) slot.target = invalid_entity_id; // paid: the order is carried out
         if (kind == AbilityKind::maximum_firepower) slot.target = order->target; // a squad stays the aim when a member dies
         if (ability.recharge_at_activation) slot.ready_tick = tick + land_recharge(live, unit, ability);
         switch (ability_timer(kind, ability.expiration_frames != 0)) {
@@ -1436,18 +1443,55 @@ void TacticalSession::Impl::land_ability_autofire(std::vector<LiveUnit>& live, c
         for (std::size_t index = 0; index < profile->abilities.size() && index < unit->abilities->slots.size(); ++index) {
             const auto& ability = profile->abilities[index];
             const auto& slot = unit->abilities->slots[index];
+            // A bribe that waits for its credits is an order of its own; the pass does not replace it (WLAB-69).
+            if (ability.kind == AbilityKind::tactical_bribe && slot.target != invalid_entity_id) continue;
             if (!offers(ability) || ability_kind_flags(ability.kind).team != holder.container || slot.active
                 || (human && !slot.autofire) || !ability_ready(ability, slot, {}, tick)) continue;
             const auto held = land->combat_state.targets.find(holder.root);
             if (held == land->combat_state.targets.end()) break;
             const auto* target = session_detail::land_live_unit(live, held->second.first);
             if (target == nullptr || (target->durability && target->durability->hull.raw() <= 0)
-                || !players_hostile(snapshot_players, owner, target->state.owner)) break;
+                || !is_hostile_to(owner, target->state.owner)) break;
             refused.clear();
             if (land_ability_command(live, {synthesised_command_key(tick, owner, holder.unit), {holder.root},
                     AbilityPayload{ability.kind, AbilityAction::activate, held->second.first}}, refused, objects_off, spawned,
                     holder.unit)) break;
         }
+    }
+}
+
+std::vector<std::pair<EntityId, EntityId>> TacticalSession::Impl::land_waiting_bribes(std::vector<LiveUnit>& live) const {
+    std::vector<std::pair<EntityId, EntityId>> result;
+    if (land->content.bribes.empty()) return result;
+    for (auto& unit : live)
+        if (const auto* slot = session_detail::land_bribe_order(abilities, unit))
+            result.emplace_back(unit.state.entity_id, slot->target);
+    return result;
+}
+
+// WLAB-69: a bribe that could not be paid stays the unit's order. It is asked again on every tick, as an unrecorded command
+// that a replay derives again: it goes through once the credits are there, and requests the fail sound until then.
+void TacticalSession::Impl::land_bribe_retry(std::vector<LiveUnit>& live,
+    const std::span<const std::pair<EntityId, EntityId>> waiting, const bool objects_off, std::vector<Projectile>& spawned) {
+    std::vector<core::Diagnostic> refused;
+    for (const auto& [id, wanted] : waiting) {
+        auto* unit = session_detail::land_live_unit(live, id);
+        auto* slot = unit ? session_detail::land_bribe_order(abilities, *unit) : nullptr;
+        if (!slot || slot->target != wanted) continue; // this tick's commands or an earlier bribe took its place
+        const auto* target = session_detail::land_live_unit(live, wanted);
+        if (!target || (target->durability && target->durability->hull.raw() <= 0)
+            || !is_hostile_to(unit->state.owner, target->state.owner)) {
+            slot->target = invalid_entity_id;
+            continue;
+        }
+        const auto members = land->movement.members();
+        const auto member = std::ranges::lower_bound(members, id, {}, &LandMovingMember::object);
+        if (member == members.end() || member->object != id) continue;
+        const auto root = land->movement.squads()[member->squad].object;
+        // Any other refusal (out of range, a held caster) keeps the order and is silent.
+        refused.clear();
+        static_cast<void>(land_ability_command(live, {synthesised_command_key(completed_tick, unit->state.owner, id), {root},
+            AbilityPayload{AbilityKind::tactical_bribe, AbilityAction::activate, wanted}}, refused, objects_off, spawned, id));
     }
 }
 
@@ -1502,7 +1546,7 @@ void TacticalSession::Impl::land_charge_service(const std::vector<LiveUnit>& liv
     };
     const auto eligible = [&](PlayerId owner, const LiveUnit& body) {
         return body.durability && body.durability->hull.raw() > 0 && !land->requests.contains(body.state.entity_id)
-            && players_hostile(snapshot_players, owner, body.state.owner);
+            && is_hostile_to(owner, body.state.owner);
     };
     const auto any = [&](PlayerId owner, math::Vec3, math::Fixed, auto within) {
         return std::any_of(live.begin(), live.end(), [&](const auto& body) {
@@ -1775,7 +1819,7 @@ core::Result<void> TacticalSession::Impl::land_drain_start(const std::vector<Liv
                 const auto* other = session_detail::land_live_unit(live, candidate);
                 const auto* profile = other ? combat.find(other->state.type_id) : nullptr;
                 if (!other || !other->durability || !profile
-                    || !players_hostile(snapshot_players, unit.state.owner, other->state.owner)
+                    || !is_hostile_to(unit.state.owner, other->state.owner)
                     || !special_type_matches(data.filter, other->state.type_id, profile->category_bits)) return;
                 const auto distance = land_drain_distance(data, unit.state.position, *other);
                 if (!distance || (victim && *distance >= nearest)) return;
@@ -1867,6 +1911,24 @@ std::vector<LandAbilityRun> TacticalSession::Impl::land_ability_runs() const {
     std::vector<LandAbilityRun> result;
     if (!land) return result;
     for (const auto& effect : land->ongoing_effects) {
+        if (const auto* shot = std::get_if<LandThrow>(&effect); shot && shot->kind == AbilityKind::saber_throw) {
+            const auto& flight = shot->flight;
+            const auto found = handles.find(flight.caster);
+            if (found == handles.end()) continue;
+            const auto& caster = registry.get<Identity>(found->second);
+            const auto* attack = land->content.attack(caster.type_id, shot->kind);
+            if (!attack) continue;
+            const auto& origin = registry.get<Placement>(found->second).position;
+            // On return the destination becomes the caster. The blade is still on the captured line.
+            const auto& aim = shot->returning ? shot->position : shot->destination;
+            math::Vec3 bearing;
+            if (!math::try_subtract(aim.x, origin.x, bearing.x) || !math::try_subtract(aim.y, origin.y, bearing.y)
+                || !math::try_subtract(aim.z, origin.z, bearing.z)) continue;
+            result.push_back({flight.caster, shot->kind, caster.type_id, flight.started,
+                LandSaberView{caster.owner, bearing, shot->position, completed_tick > flight.started + attack->damage_frame,
+                    shot->returning}});
+            continue;
+        }
         const auto* charge = std::get_if<session_detail::LandCharge>(&effect);
         if (!charge || charge->kind != AbilityKind::radioactive_contaminate) continue;
         const auto* profile = abilities.find(charge->type);
@@ -1936,7 +1998,7 @@ core::Result<void> TacticalSession::Impl::land_attack_service(std::vector<LiveUn
             for (auto i = range.begin; i < range.end; ++i) {
                 const auto* body = session_detail::land_live_unit(live, members[i].object);
                 if (!body || !std::binary_search(lure.target_types.begin(), lure.target_types.end(), body->state.type_id)
-                    || !players_hostile(snapshot_players, source.state.owner, body->state.owner)) continue;
+                    || !is_hostile_to(source.state.owner, body->state.owner)) continue;
                 Fixed dx, dy, dz;
                 if (math::try_subtract(body->state.position.x, source.state.position.x, dx)
                     && math::try_subtract(body->state.position.y, source.state.position.y, dy)
@@ -1954,10 +2016,10 @@ core::Result<void> TacticalSession::Impl::land_attack_service(std::vector<LiveUn
             if (!root || land->movement.builder_locked(squad) || session_detail::land_squad_jumping(*land, squad)
                 || (root->state.order.kind == OrderKind::attack && root->state.order.target == source.state.entity_id)) continue;
             land->cancel_boarding(id);
-            session_detail::land_forget_mines(abilities, *root);
+            session_detail::land_forget_waiting(abilities, *root);
             for (const auto& member : land->movement.members())
                 if (auto* child = member.squad == squad ? session_detail::land_live_unit(live, member.object) : nullptr)
-                    session_detail::land_forget_mines(abilities, *child);
+                    session_detail::land_forget_waiting(abilities, *child);
             release_squad_target(*land, live, squad, false, tick);
             // WLU-05/07: the pulse follows this tick's attack walk. Issue for its
             // next pass so ordinary range, fog, flight and replanning rules apply.
@@ -1983,19 +2045,33 @@ core::Result<void> TacticalSession::Impl::land_attack_service(std::vector<LiveUn
         if (!source || !target || !target->durability) continue;
         const auto* data = land->content.attack(source->state.type_id, AbilityKind::force_lightning);
         if (!data) continue;
-        std::vector<EntityId>* struck = nullptr; // the running cast keeps its victims for the bolts
+        session_detail::LandLightning* cast = nullptr; // the running cast keeps its victims for the bolts
         for (auto& effect : land->ongoing_effects)
-            if (auto* cast = std::get_if<session_detail::LandLightning>(&effect); cast && cast->caster == caster) struck = &cast->victims;
-        if (struck) *struck = {primary};
+            if (auto* running = std::get_if<session_detail::LandLightning>(&effect); running && running->caster == caster) cast = running;
+        if (cast) cast->victims = {primary};
+        // WLAB-42: the bolts hold on to the bodies. When the last one leaves the map the cast ends and frees its caster at the
+        // next service, although the clip still runs. A type without a row leaves a body that outlasts the clip.
+        std::uint32_t last_body = 0;
+        bool bodies_leave = true;
+        const auto struck = [&](const TypeId type) {
+            const auto body = land->content.lightning_bodies.find(type);
+            if (body == land->content.lightning_bodies.end()) bodies_leave = false;
+            else last_body = std::max(last_body, body->second);
+        };
+        const auto end_with_bodies = [&] {
+            if (cast && bodies_leave)
+                cast->finish = std::min(cast->finish, cast->started + std::max<std::uint64_t>(last_body, 1));
+        };
+        struck(target->state.type_id);
         hits.push_back({primary, source->state.owner, target->durability->hull, {}, false, DamageKind::force_lightning});
-        if (data->max_victims <= 1 || data->radius <= Fixed{}) continue;
+        if (data->max_victims <= 1 || data->radius <= Fixed{}) { end_with_bodies(); continue; }
         std::array<std::vector<std::size_t>, tick_partition_count> candidates;
         auto found = executor.execute_phase("land-lightning", tick_partition_count, [&](std::size_t part) {
             const auto range = partition_range(part, live.size());
             for (auto i = range.begin; i < range.end; ++i) {
                 const auto& unit = live[i];
                 if (!unit.durability || unit.state.entity_id == primary
-                    || !players_hostile(snapshot_players, source->state.owner, unit.state.owner)) continue;
+                    || !is_hostile_to(source->state.owner, unit.state.owner)) continue;
                 const auto* profile = combat.find(unit.state.type_id);
                 if (!profile || !profile->living_projectile_collision
                     || !special_type_matches(data->filter, unit.state.type_id, profile->category_bits)) continue;
@@ -2014,9 +2090,11 @@ core::Result<void> TacticalSession::Impl::land_attack_service(std::vector<LiveUn
             if (victim.state.owner != player.player_id) continue;
             hits.push_back({victim.state.entity_id, source->state.owner, victim.durability->hull, {}, false,
                 DamageKind::force_lightning});
-            if (struck) struck->push_back(victim.state.entity_id);
+            if (cast) cast->victims.push_back(victim.state.entity_id);
+            struck(victim.state.type_id);
             ++count;
         }
+        end_with_bodies();
     }
     land->lightning.clear();
     // LR11-26/27: collect the first observation per recipient in carrier order. A direct
@@ -2093,7 +2171,7 @@ core::Result<void> TacticalSession::Impl::land_attack_service(std::vector<LiveUn
                 for (auto i = range.begin; i < range.end; ++i) {
                     const auto& unit = live[i];
                     const auto id = unit.state.entity_id;
-                    if (!unit.durability || !players_hostile(snapshot_players, source->state.owner, unit.state.owner)
+                    if (!unit.durability || !is_hostile_to(source->state.owner, unit.state.owner)
                         || std::binary_search(struck.begin(), struck.end(), id)) continue;
                     Fixed x, y, gap;
                     if (math::try_subtract(unit.state.position.x, shot->position.x, x)
@@ -2217,7 +2295,7 @@ core::Result<void> TacticalSession::Impl::land_attack_service(std::vector<LiveUn
                 for (auto i = range.begin; i < range.end; ++i) {
                     const auto& unit = live[i];
                     const auto* profile = combat.find(unit.state.type_id);
-                    if (!unit.durability || !profile || !players_hostile(snapshot_players, source->state.owner, unit.state.owner)
+                    if (!unit.durability || !profile || !is_hostile_to(source->state.owner, unit.state.owner)
                         || !special_type_matches(data->filter, unit.state.type_id, profile->category_bits)) continue;
                     Fixed dx, dy, distance;
                     if (!math::try_subtract(unit.state.position.x, source->state.position.x, dx)
@@ -2289,7 +2367,7 @@ core::Result<void> TacticalSession::Impl::land_attack_service(std::vector<LiveUn
                 for (auto i = range.begin; i < range.end; ++i) {
                     const auto& unit = live[i];
                     const auto* profile = combat.find(unit.state.type_id);
-                    if (!unit.durability || !profile || !players_hostile(snapshot_players, source->state.owner, unit.state.owner)
+                    if (!unit.durability || !profile || !is_hostile_to(source->state.owner, unit.state.owner)
                         || !special_type_matches(data.filter, unit.state.type_id, profile->category_bits)) continue;
                     Fixed dx, dy, distance, delta;
                     if (!math::try_subtract(unit.state.position.x, source->state.position.x, dx)
@@ -2368,7 +2446,7 @@ core::Result<void> TacticalSession::Impl::land_attack_service(std::vector<LiveUn
             for (auto i = range.begin; i < range.end; ++i) {
                 const auto& unit = live[i];
                 const auto id = unit.state.entity_id;
-                if (!unit.durability || !players_hostile(snapshot_players, source->state.owner, unit.state.owner)
+                if (!unit.durability || !is_hostile_to(source->state.owner, unit.state.owner)
                     || std::binary_search(wave->damaged.begin(), wave->damaged.end(), id)) continue;
                 const auto* profile = combat.find(unit.state.type_id);
                 if (!blast && stun && !std::binary_search(land->content.stunnable_types.begin(),

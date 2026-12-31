@@ -32,9 +32,11 @@ enum class RevisedFeature : std::uint8_t {
     unit_icon_colours,
     cursor_size,
     space_fleet_grouping,
+    modern_auto_resolve,
+    auto_resolve_difficulty,
     untagged_story_events_mp, // no Tweaks row: the file only
 };
-inline constexpr std::size_t revised_feature_count = 14;
+inline constexpr std::size_t revised_feature_count = 16;
 
 // The ids, the project's defaults and the values the original game has (RF-03), in the settings record's own integers.
 struct RevisedFeatureSpec final {

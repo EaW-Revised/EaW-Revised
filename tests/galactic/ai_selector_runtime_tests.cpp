@@ -11,6 +11,7 @@
 #include "galactic_ai_outbox_state.hpp"
 #include "galactic_ai_plans.hpp"
 #include "eawr/core/sha256.hpp"
+#include "eawr/script/numeric/q24_boundary.hpp"
 #include "eawr/platform/sim_workers.hpp"
 
 #include <array>
@@ -50,6 +51,7 @@ namespace gc = eawr::sim::galactic;
 namespace auth = eawr::script::authoritative;
 using eawr::sim::math::Fixed;
 std::string assembly_contract(const eawr::sim::PartitionExecutor&, unsigned, bool sparse = true);
+std::string add_force_contract(const eawr::sim::PartitionExecutor&);
 namespace {
 // #7407: a type switch abandons a real plan whose invasion is still held by an older lane slice.
 // The cleanup phase intentionally has no invasion row (the same shape as an overlay-refused admission).
@@ -901,9 +903,662 @@ std::string lost_ship_contract(eawr::platform::ThreadWorkerAdapter& executor, Lo
     }
     return trace;
 }
-// PL-25: a magic plan that names no unit (a cash drop) needs no unit admission facts, so its selection input is complete for a
-// goal without a target. A magic plan that requests units still refuses until those facts are supplied.
-void magic_plan_without_units_contracts() {
+// One plan of one TaskForce for ships of type 100 at planet 10, with the real free store. Ships from 21 on are in it.
+struct StoreFixture {
+    gc::GalacticSession session;
+    Owner owner;
+    eawr::platform::ThreadWorkerAdapter& executor;
+    std::vector<ga::FreestoreFacts> ships;
+    std::uint64_t frame{};
+    static gc::GalacticSetup configured(unsigned ships, bool second_target) {
+        auto out = setup(); out.fleets = {{30, 1, 10, {}}};
+        for (unsigned index = 0; index < ships; ++index) out.fleets.front().members.push_back({21 + index, 100});
+        out.players.push_back({2, 2, 0}); // a ship can change to this owner
+        auto account = out.player_economy->players.front(); account.player = 2; out.player_economy->players.push_back(account);
+        auto fiscal = out.fiscal->players.front(); fiscal.player = 2; out.fiscal->players.push_back(fiscal);
+        auto producer = out.production->players.front(); producer.player = 2; out.production->players.push_back(producer);
+        if (second_target) {
+            out.planets.push_back({20, {f(3), f(4), {}}, 1}); out.fiscal->planets.push_back({20, {}});
+            auto place = out.production->planets.front(); place.planet = 20; out.production->planets.push_back(std::move(place));
+        }
+        return out;
+    }
+    StoreFixture(eawr::platform::ThreadWorkerAdapter& workers, unsigned count, int wanted, bool free_store = true, bool second_target = false)
+        : StoreFixture(workers, count, wanted, free_store, configured(count, second_target)) {}
+    StoreFixture(eawr::platform::ThreadWorkerAdapter& workers, unsigned count, int wanted, bool free_store, gc::GalacticSetup galaxy,
+        ai::AiData ai_data = selector_test::data())
+        : session(must(gc::GalacticSession::create(galaxy))), owner(session, workers, false, std::move(ai_data)), executor(workers) {
+        auto& plan = ai::EngineContractAccess::plan(*owner.engine); plan.allow_free_store = free_store;
+        plan.taskforces.front().teams = {{wanted, wanted, 0, false, {100}}};
+        owner.actions->bind_admission_gate([] { return false; });
+        owner.actions->bind_freestore_validation([](const auto&) { return eawr::core::Result<void>::success(); });
+        std::vector<eawr::sim::EntityId> offered;
+        for (unsigned index = 0; index < count; ++index) {
+            ga::FreestoreFacts ship; ship.object.id = 21 + index; ship.object.type = ship.current_type = 100;
+            ship.object.owner = 1; ship.object.planet = 10; ship.object.kind = ga::FreestoreKind::unit;
+            ship.parent = 30; ship.ai_usable = ship.qualified = true;
+            must(store().update(ship)); offered.push_back(ship.object.id); ships.push_back(ship);
+            owner.facts->freestore.push_back({ship.object.id, ai::real(index), false, 100, false});
+        }
+        must(store().initialize(1, offered));
+    }
+    ga::QualifiedFreestore& store() { return owner.actions->qualified_freestore(); }
+    ai::PlayerAi& player() { return ai::EngineContractAccess::player(*owner.engine); }
+    const std::vector<ai::BuildTask>& tasks() { return player().tasks; }
+    void lose(eawr::sim::EntityId object) {
+        store().lost(object); std::erase_if(owner.facts->freestore, [&](const auto& row) { return row.object == object; });
+    }
+    void under_way(bool moving) { ships.front().enroute = moving; must(store().update(ships.front())); }
+    void produce(const ai::Plan& plan, std::uint64_t sequence) {
+        auth::ServiceReport report; auth::ScriptCommand command; command.issuer = plan.instance; command.sequence = sequence; command.verb = ai::verb_ai;
+        command.arguments = {auth::Value::text("produce"), auth::Value{auth::Handle{ai::handle_taskforce, plan.taskforces.front()}}};
+        report.commands.push_back(std::move(command)); must(owner.engine->after_service(report));
+    }
+    void barrier() {
+        const std::array selected{ga::PlayerSelection{1, "FIXTURE", "NORMAL", {}, {}}};
+        must(owner.engine->begin_galactic_barrier(*owner.world, ga::Clocks{frame, 0}, owner.scripts, owner.sequence, selected, &executor));
+    }
+    void reload() {
+        ai::GoalStateContributor codec(owner.engine, eawr::core::sha256_hex(std::span<const std::uint8_t>{}));
+        const auto saved = must(codec.capture()); const auto native = must(owner.actions->capture());
+        must(codec.restore(saved)); owner.engine->set_galactic_funding(owner.funding); must(owner.actions->restore(native));
+        expect(must(codec.capture()).components == saved.components, "WGA-341 a request loads as it was saved");
+        barrier();
+    }
+    // Switches the planet queues on (WGA-521..524). No producer is known to the estimate from here on, so only a queue finds a planet.
+    void planet_queues() {
+        owner.facts->producers.clear();
+        owner.engine->set_galactic_build_sites([](auto, auto, auto, bool, auto, auto planets) {
+            ai::GalacticBuildSites out;
+            for (const auto planet : planets) if (planet == 10) {
+                ai::GalacticBuildSite site; site.planet = planet; site.build_seconds = site.level_factor = ai::real(1); site.price = f(100);
+                out.sites.push_back(site);
+            }
+            return eawr::core::Result<ai::GalacticBuildSites>::success(std::move(out));
+        });
+    }
+    void service_at(std::uint64_t now) { frame = now; barrier(); service(); }
+    void service() { must(owner.engine->service_galactic_system(1, ga::Service::execution, owner.scripts, owner.sequence)); }
+    bool open(std::size_t index) {
+        const auto& task = tasks().at(index); const auto* block = owner.engine->block(task.block);
+        return block && !block->finished && !task.finished && !task.failed && !task.object;
+    }
+    bool waits(std::size_t index) { return open(index) && tasks()[index].source == 0 && !tasks()[index].completion; }
+    bool buys(std::size_t index) { return open(index) && tasks()[index].source == 2 && tasks()[index].completion && tasks()[index].associated_producer == 10; }
+    std::string trace() {
+        std::string out;
+        for (const auto& task : tasks()) out += std::to_string(task.source) + ":" + std::to_string(task.object) + ":" + std::to_string(task.completion) + ":"
+            + std::to_string(task.finished) + std::to_string(task.failed) + ":" + std::to_string(task.pool_token) + ";";
+        return out + session.state_sha256() + must(owner.actions->state_hash());
+    }
+};
+enum class Room { stock, capped, waiting, placed, ground, orbital, elsewhere, rebid, spare, free_full, free_uncapped, free_spare, free_under_way };
+std::string purchase_room_contract(eawr::platform::ThreadWorkerAdapter& executor, Room kind, bool reload) {
+    using Access = ai::EngineContractAccess;
+    const bool over = kind == Room::stock || kind == Room::capped;
+    const bool existing = kind == Room::free_under_way || kind == Room::free_full || kind == Room::free_uncapped || kind == Room::free_spare;
+    const bool single = existing || over || kind == Room::spare;
+    const bool global = kind == Room::elsewhere || kind == Room::rebid;
+    const bool structure = kind == Room::ground || kind == Room::orbital || global || kind == Room::spare;
+    auto galaxy = StoreFixture::configured(1, true);
+    auto& owner = galaxy.production->players.front();
+    // WGEP-50 rounds a quarter down at admission. Two orders fit the queue, but only one finished unit fits.
+    const auto cost = kind == Room::placed ? Fixed::from_raw(Fixed::scale / 4) : f(1);
+    owner.population_capacity = cost;
+    owner.population_used = over ? f(2) : existing && kind != Room::free_spare ? cost : Fixed{};
+    owner.uses_population_cap = kind != Room::stock && kind != Room::free_uncapped;
+    for (auto& site : galaxy.production->planets) {
+        auto& offer = site.offers.mutable_rows().front();
+        if (structure) {
+            offer.kind = gc::ProductionKind::structure;
+            if (kind == Room::orbital) offer.domain = gc::ProductionDomain::space;
+            site.space_level = site.maximum_space_level = 1;
+            site.space_slots = site.ground_slots = kind == Room::spare ? 2 : 1;
+        } else offer.population = cost;
+    }
+    auto ai_data = selector_test::data();
+    if (global) ai_data.goals.at("GOAL").application = {"GLOBAL"};
+    StoreFixture fixture(executor, 1, single ? 1 : 2, existing, std::move(galaxy), std::move(ai_data));
+    auto& harness = fixture.owner;
+    harness.listen(); fixture.barrier();
+    must(harness.engine->allocate_galactic_goal(1, 0, global ? 0 : harness.engine->target_of_object(10)->id));
+    const auto* plan = Access::reserve_and_attach(*harness.engine, harness.scripts, harness.sequence);
+    expect(plan, "WGA-161 the plan reserves its purchases"); if (!plan) return {};
+    fixture.produce(*plan, 17);
+    if (structure) {
+        harness.engine->set_galactic_build_sites([&](auto, auto target, auto, bool, auto, auto asked) {
+            ai::GalacticBuildSites sites;
+            sites.forced = target != 0;
+            sites.channel = kind == Room::orbital ? gc::ProductionDomain::space : gc::ProductionDomain::ground;
+            const auto snapshot = fixture.session.snapshot();
+            for (const auto& planet : snapshot->production()->planets) {
+                if ((target && planet.planet != target) || !std::binary_search(asked.begin(), asked.end(), planet.planet)
+                    || !planet.objects.empty() || !planet.queues[static_cast<std::size_t>(sites.channel)].empty()) continue;
+                ai::GalacticBuildSite site; site.planet = planet.planet; site.price = f(100); site.level_factor = ai::real(1);
+                // A zero estimate keeps the second bid at 10 while the first starts. The actual build still takes a second.
+                site.build_seconds = ai::real(kind == Room::rebid && planet.planet == 10 ? 0 : 1);
+                sites.sites.push_back(site);
+            }
+            return eawr::core::Result<ai::GalacticBuildSites>::success(std::move(sites));
+        });
+    } else if (kind != Room::placed) fixture.planet_queues();
+    const auto told = [&] {
+        std::string out;
+        for (const auto& event : Access::events(*harness.engine)) {
+            if (event.name == "Main_Production_Failed" && event.arguments.size() == 2)
+                out += std::to_string(std::get<auth::Handle>(event.arguments.back().data).id) + ";";
+            if (event.name == "Main_No_Units_Remaining") out += "empty;";
+        }
+        return out;
+    };
+    const auto check_result = [&] {
+        const auto& block = Access::retained_block(*harness.engine, fixture.tasks().front().block);
+        if (global) {
+            expect(!block.finished && Access::force(*harness.engine).has_types(),
+                "a refused structure still waits for the purchase at the other planet");
+        } else {
+            expect(block.finished && block.result && !Access::force(*harness.engine).has_types(),
+                "a room failure exhausts the types but the completed production block returns true");
+        }
+    };
+    if (kind == Room::free_under_way) fixture.under_way(true);
+    if (existing && reload) fixture.reload();
+    fixture.service_at(0);
+    if (existing) {
+        if (reload) fixture.reload();
+        const auto& task = fixture.tasks().at(0);
+        const auto& block = Access::retained_block(*harness.engine, task.block);
+        const bool full = kind == Room::free_full || kind == Room::free_under_way;
+        if (kind == Room::free_under_way)
+            expect(!fixture.store().reservations(1)->contains(21) && !task.object,
+                "a full cap releases the ship at the first service while it is still under way");
+        expect(task.source == 0 && task.finished && task.failed == full && block.finished && block.result
+            && fixture.store().contains(1, 21) == full && fixture.player().assigned.contains(21) != full
+            && told() == (full ? "100;empty;" : ""), "only a capped plan without room gives the existing ship back");
+        return fixture.trace() + told();
+    }
+    if (kind == Room::capped) {
+        if (reload) fixture.reload();
+        check_result();
+        expect(fixture.tasks().at(0).failed && told() == "100;empty;", "a capped AI over capacity fails before the first queue turn");
+        fixture.service();
+        expect(told() == "100;empty;", "an over-capacity failure is told once");
+        return fixture.trace() + told();
+    }
+    fixture.service_at(30);
+    if (reload) fixture.reload();
+    fixture.service_at(60);
+    expect(fixture.buys(0) && told().empty(), "a stock AI over capacity or a purchase with room starts normally");
+    if (reload) fixture.reload();
+    fixture.service_at(63);
+    if (global) expect(fixture.tasks().at(1).request_planet == (kind == Room::rebid ? 10U : 20U),
+        "the second structure has a bid before the first fills its planet");
+    expect(fixture.buys(0) && (single || (fixture.open(1) && fixture.buys(1) == (kind == Room::placed))) && told().empty(),
+        "WGA-161 both purchases survive with room for one, even when both are placed");
+    std::string trace = fixture.trace();
+    for (unsigned frame = 0; frame < 35; ++frame) (void)must(fixture.session.step(executor));
+    const auto& first = fixture.tasks().at(0);
+    const auto& result = harness.actions->purchases().at(first.completion);
+    expect(result.completed && result.object && !first.finished && told().empty(), "the world finishes before the plan hears");
+    if (!structure) {
+        auto actor = fixture.ships.front(); actor.object.id = result.object;
+        must(fixture.store().update(actor)); // publish the newly built unit's facts before the next task update
+    }
+    fixture.service_at(66);
+    const auto& objects = fixture.session.snapshot()->production()->planets.front().objects;
+    expect(result.completed && !result.failed && objects.size() == 1 && objects.front().id == result.object,
+        "the late check keeps the new unit or structure");
+    if (single) {
+        expect(first.finished && !first.failed && first.object == result.object && told().empty(),
+            "a structure with a spare slot and a stock AI over capacity finish normally");
+        return trace + fixture.trace();
+    }
+    expect(first.finished && first.failed && !first.joined && !first.object && !fixture.player().assigned.contains(result.object)
+        && (structure || fixture.store().contains(1, result.object)), "a late failure leaves a unit free and outside the force");
+    const auto& other = fixture.tasks().at(1);
+    if (structure) {
+        expect(fixture.open(1) && told() == "100;", "only the placed structure fails before the queue's turn");
+        fixture.service_at(96);
+        if (kind == Room::rebid) {
+            expect(fixture.open(1) && other.request_planet == 10 && other.request_until && told() == "100;",
+                "the full planet holds the named request until its next turn");
+            fixture.service_at(126);
+            expect(fixture.open(1) && other.request_planet == 20 && !other.request_until && told() == "100;",
+                "the request returns to the list and the other planet bids");
+            fixture.service_at(156);
+        }
+    }
+    expect(told() == (global ? "100;" : "100;100;empty;"),
+        "each failure tells its type once and only an empty force receives the final signal");
+    expect(global ? fixture.open(1) && other.completion && other.associated_producer == 20
+                  : other.failed && other.finished && !other.request_planet && !other.request_until,
+        "population blocks a peer immediately, while only a required full planet fails a waiting structure on its turn");
+    if (kind == Room::placed) expect(harness.actions->purchases().at(other.completion).failed
+        && fixture.session.snapshot()->production()->planets.front().queues.front().empty(), "the producer cancels the placed peer");
+    const auto events = told();
+    if (reload) fixture.reload();
+    check_result();
+    fixture.service();
+    expect(events == told(), "a second update never repeats the failure");
+    return trace + fixture.trace() + events;
+}
+// WGA-164/341: a reserved ship leaves the player after the request was registered and comes back, without the reservation. By two
+// changes of owner (0), or by Prevent_AI_Usage on and off (1). With `two`, the plan holds a second ship, which stays. `reloads`: a bit
+// for each point of a save and load.
+std::string returned_ship_contract(eawr::platform::ThreadWorkerAdapter& executor, unsigned way, bool two, unsigned reloads) {
+    StoreFixture fixture(executor, two ? 2 : 1, two ? 2 : 1);
+    must(fixture.owner.engine->allocate_galactic_goal(1, 0, fixture.owner.engine->target_of_object(10)->id));
+    const auto* plan = ai::EngineContractAccess::reserve_and_attach(*fixture.owner.engine, fixture.owner.scripts, fixture.owner.sequence);
+    expect(plan, "the plan reserves its ships"); if (!plan) return {};
+    fixture.produce(*plan, 17);
+    if (reloads & 1U) fixture.reload();
+    auto& store = fixture.store();
+    if (way == 0) { auto away = fixture.ships.front(); away.object.owner = 2; must(store.owner_changed(away, false)); }
+    else must(store.prevent_ai_usage(1, 21, true));
+    expect(!store.contains(1, 21), "the ship has left the free store");
+    if (reloads & 2U) fixture.reload();
+    if (!two) { fixture.service(); expect(fixture.tasks().size() == 1 && fixture.waits(0), "WGA-341 the request waits while its ship is lost"); }
+    if (way == 0) must(store.owner_changed(fixture.ships.front(), true));
+    else must(store.prevent_ai_usage(1, 21, false));
+    expect(store.contains(1, 21) && !store.reservations(1)->contains(21), "the ship is back in the free store without its reservation");
+    if (reloads & 4U) fixture.reload();
+    std::string trace;
+    for (unsigned index = 0; index < 3; ++index) { fixture.service(); trace += fixture.trace(); }
+    if (two) expect(fixture.tasks().size() == 2 && fixture.tasks()[0].object == 22 && fixture.tasks()[0].finished && !fixture.tasks()[0].failed && fixture.waits(1),
+        "WGA-164 the ship that came back does not hide the one that the plan still holds");
+    else expect(fixture.waits(0), "WGA-164/341 the ship that came back refuses the request, which goes on waiting");
+    expect(store.contains(1, 21) && fixture.owner.actions->purchases().empty(), "nobody gets the ship that came back, and nothing is bought");
+    return trace;
+}
+// WGA-164/341: a reserved ship is lost before the request is registered, and the free store holds one more ship, which nobody reserved.
+// The request counts only that one. It refuses, so the count is zero and the plan buys. `queued` switches the planet queues on;
+// `reloads` holds a bit for each point of a save and load.
+std::string refused_after_loss_contract(eawr::platform::ThreadWorkerAdapter& executor, bool queued, unsigned reloads) {
+    StoreFixture fixture(executor, 2, 1);
+    auto& owner = fixture.owner;
+    const auto identity = must(owner.engine->allocate_galactic_goal(1, 0, owner.engine->target_of_object(10)->id));
+    const auto* plan = ai::EngineContractAccess::reserve_and_attach(*owner.engine, owner.scripts, owner.sequence);
+    expect(plan, "the plan reserves one of the two ships"); if (!plan) return {};
+    const auto buyer = *plan; // a load replaces the engine's own
+    const auto held = *fixture.store().reservations(1);
+    expect(held.size() == 1, "the other ship is free"); if (held.size() != 1) return {};
+    const auto reserved = held.begin()->first, other = reserved == 21 ? eawr::sim::EntityId{22} : eawr::sim::EntityId{21};
+    fixture.lose(reserved);
+    if (reloads & 1U) fixture.reload();
+    fixture.produce(buyer, 17);
+    expect(fixture.tasks().size() == 1 && fixture.waits(0), "WGA-341 the request counts the ship that is there"); if (fixture.tasks().size() != 1) return {};
+    if (queued) fixture.planet_queues();
+    if (reloads & 2U) fixture.reload();
+    std::string trace;
+    const std::uint64_t last = queued ? 120 : 6;
+    for (std::uint64_t frame = 0; frame <= last; frame += 3) {
+        fixture.service_at(frame); trace += fixture.trace();
+        const auto money = owner.funding->ledger(1)->goals.at(identity->goal);
+        expect(fixture.open(0) && fixture.tasks()[0].source == 2 && money.cost == f(100) && money.unallocated == f(-100),
+            "WGA-164/341/345 the other ship refuses, so the request buys at its own price and does not wait for the lost one");
+        if (frame == 0 && (reloads & 4U)) fixture.reload();
+    }
+    expect(fixture.buys(0) && owner.actions->purchases().size() == 1 && fixture.store().contains(1, other), "one ship is ordered, and the free one stays free");
+    return trace;
+}
+// WGA-99/351: a plan with free creation calls Produce_Force twice in one script turn. What each requested type makes comes from a
+// stand-in for the galaxy. Ship: a ship. Whole: a ship and a base, which is raised but hands back no object, so it fails like
+// a type that makes nothing. Base: the base alone. Some: Whole between two types that make nothing. None: only those two. Hero: a team that asks for one hero three
+// times and gets it once (WGA-63). Nowhere: the plan has no place, so the galaxy is not asked. `queued` switches the planet queues on;
+// `reloads` holds a bit for each point of a save and load.
+enum class Creation { ship, whole, base, some, none, hero, nowhere };
+std::string free_creation_contract(eawr::platform::ThreadWorkerAdapter& executor, Creation kind, bool queued, unsigned reloads) {
+    using Access = ai::EngineContractAccess;
+    using Answer = eawr::core::Result<auth::ValueList>;
+    struct Galaxy final : auth::ImmediateEffectState {
+        Creation kind; explicit Galaxy(Creation value) : kind(value) {}
+        std::unique_ptr<auth::ImmediateEffectState> clone() const override { return std::make_unique<Galaxy>(*this); }
+        Answer apply(std::string_view action, const auth::ValueList&) override {
+            if (action != "galactic.magic_force" || kind == Creation::nowhere) {
+                eawr::core::Diagnostic error; error.code = "EAWR-TEST-0001"; error.message = "the galaxy is asked for nothing else";
+                return Answer::failure(std::move(error));
+            }
+            const auto type = [](std::uint64_t id) { return auth::Value{auth::Handle{foc::handle_type, id}}; };
+            const auth::Value ship{auth::Handle{foc::handle_game_object, 21}};
+            const bool blanks = kind == Creation::some || kind == Creation::none, base = kind == Creation::whole || kind == Creation::base || kind == Creation::some;
+            auth::ValueList actors, rows;
+            if (blanks) rows.push_back(auth::Value{auth::ValueList{type(100)}});
+            if (kind == Creation::ship || kind == Creation::whole || kind == Creation::some) {
+                actors.push_back(ship);
+                rows.push_back(auth::Value{auth::ValueList{type(101), ship}});
+            }
+            if (kind == Creation::hero) {
+                actors.push_back(ship);
+                rows = {auth::Value{auth::ValueList{type(101), ship}}, auth::Value{auth::ValueList{type(101)}}, auth::Value{auth::ValueList{type(101)}}};
+            }
+            if (base) rows.push_back(auth::Value{auth::ValueList{type(102)}});
+            if (blanks) rows.push_back(auth::Value{auth::ValueList{type(103)}});
+            return Answer::success({auth::Value{std::move(actors)}, auth::Value{std::move(rows)}});
+        }
+        Answer query(std::string_view, const auth::ValueList&) const override { return Answer::success({}); }
+    };
+    struct Host final : auth::ImmediateEffectHost {
+        Creation kind; explicit Host(Creation value) : kind(value) {}
+        eawr::core::Result<std::unique_ptr<auth::ImmediateEffectState>> capture() const override {
+            return eawr::core::Result<std::unique_ptr<auth::ImmediateEffectState>>::success(std::make_unique<Galaxy>(kind));
+        }
+        eawr::core::Result<void> publish(std::unique_ptr<auth::ImmediateEffectState>) override { return eawr::core::Result<void>::success(); }
+    };
+    StoreFixture fixture(executor, 1, 1, false);
+    auto& owner = fixture.owner; auto& engine = *owner.engine;
+    auth::ModuleManifest modules;
+    must(modules.add("fixture.lua", "function Base_Definitions() end\nfunction Main_Thread() end\n"
+        "function Main_Production_Failed(tf, type) end\nfunction Default_No_Units_Remaining(tf) end\n"
+        "function Create(tf) first = tf.Produce_Force() assert(first.IsFinished() and first.Result())\n"
+        "second = tf.Produce_Force() assert(second.IsFinished() and second.Result()) end\n"));
+    owner.scripts = must(auth::ScriptScheduler::create({}, std::move(modules)));
+    std::vector<eawr::core::Diagnostic> errors;
+    foc::detail::register_plan_bindings(owner.scripts, owner.host, errors);
+    expect(errors.empty(), "the plan functions register");
+    must(owner.scripts.set_immediate_effect_host(std::make_shared<Host>(kind), 1));
+    fixture.barrier();
+    must(engine.allocate_galactic_goal(1, 0, engine.target_of_object(10)->id));
+    const auto* plan = Access::reserve_and_attach(engine, owner.scripts, owner.sequence);
+    expect(plan, "the plan starts"); if (!plan) return {};
+    const std::vector<std::uint64_t> types = kind == Creation::ship ? std::vector<std::uint64_t>{101} : kind == Creation::whole ? std::vector<std::uint64_t>{101, 102}
+        : kind == Creation::base ? std::vector<std::uint64_t>{102}
+        : kind == Creation::some ? std::vector<std::uint64_t>{100, 101, 102, 103}
+        : kind == Creation::hero ? std::vector<std::uint64_t>{101, 101, 101}
+        : kind == Creation::none ? std::vector<std::uint64_t>{100, 103} : std::vector<std::uint64_t>{100};
+    // The creation provider returns one row per requested type. Keep the order
+    // and its retained type list consistent with those rows.
+    auto& request = Access::force(engine);
+    request.types = types;
+    request.sources.assign(types.size(), 2);
+    request.producers.assign(types.size(), 0);
+    request.pool_tokens.assign(types.size(), 0);
+    Access::plan(engine).magic = true;
+    if (kind == Creation::nowhere) Access::player(engine).running.at(plan->id).target_object = 0;
+    const auto instance = plan->instance; const auto force = plan->taskforces.front();
+    if (queued) fixture.planet_queues();
+    auth::ScriptEvent event; event.key = {owner.scripts.completed_tick() + 1, auth::first_simulation_producer, instance, 0};
+    event.target = instance; event.kind = auth::ScriptEvent::Kind::call; event.name = "Create";
+    event.arguments = {auth::Value{auth::Handle{ai::handle_taskforce, force}}};
+    must(owner.scripts.submit_event(std::move(event)));
+    auto report = must(owner.scripts.service(executor));
+    expect(report.diagnostics.empty(), "a creation that makes nothing is no script error");
+    must(engine.after_service(report));
+    if (reloads & 1U) fixture.reload();
+    const auto told = [&] {
+        std::string out;
+        for (const auto& row : Access::events(engine)) if (row.target == instance && row.arguments.size() > 0) { // the plan's start has none
+            out += row.name;
+            if (row.arguments.size() > 1) out += "=" + std::to_string(std::get<auth::Handle>(row.arguments[1].data).id);
+            out += ";";
+        }
+        return out;
+    };
+    const std::string expected = kind == Creation::ship ? ""
+        : kind == Creation::whole ? "Main_Production_Failed=102;"
+        : kind == Creation::base ? "Main_Production_Failed=102;Default_No_Units_Remaining;"
+        : kind == Creation::some ? "Main_Production_Failed=100;Main_Production_Failed=102;Main_Production_Failed=103;"
+        : kind == Creation::none ? "Main_Production_Failed=100;Main_Production_Failed=103;Default_No_Units_Remaining;"
+        // Of three equal entries the first refusal removes the first and third, the next removes the second.
+        : kind == Creation::hero ? "Main_Production_Failed=101;Main_Production_Failed=101;Default_No_Units_Remaining;"
+        : "Main_Production_Failed=100;Default_No_Units_Remaining;";
+    std::string trace;
+    for (unsigned index = 0; index < 3; ++index) {
+        fixture.service_at(3 * (index + 1)); trace += fixture.trace() + told();
+        expect(told() == expected, "WGA-99/351 each type without an object tells the TaskForce once, and only the last of all ends it: " + told());
+        const auto& tasks = fixture.tasks();
+        expect(tasks.size() == 2 * types.size(), "each call has a task for each requested type");
+        if (tasks.size() != 2 * types.size()) return {};
+        for (std::size_t at = 0; at < tasks.size(); ++at) {
+            const auto type = types[at % types.size()]; const auto& task = tasks[at];
+            const bool made = type == 101 && (kind != Creation::hero || at % types.size() == 0);
+            expect(task.type == type && task.finished && task.failed == !made && task.object == (made ? 21U : 0U) && task.joined == made,
+                "WGA-99 a type without an object fails, a base too, and the ship keeps its own type");
+        }
+        for (const auto id : {tasks.front().block, tasks.back().block}) {
+            const auto& block = Access::retained_block(engine, id);
+            expect(block.finished && block.result, "WGA-351 the finished creation block returns true even without an object");
+        }
+        expect(tasks.front().block != tasks.back().block, "each call has its own block");
+        expect(Access::force(engine).units.size() == (kind == Creation::ship || kind == Creation::whole || kind == Creation::some || kind == Creation::hero ? 1U : 0U), "the TaskForce has what was made");
+        if (index == 0 && (reloads & 2U)) fixture.reload();
+    }
+    // The list was consumed. Ask again through both command paths, with no synthetic failed task.
+    for (bool magic : {true, false}) {
+        Access::plan(engine).magic = magic;
+        auth::ServiceReport empty;
+        auth::ScriptCommand command;
+        command.issuer = instance; command.verb = ai::verb_ai;
+        command.sequence = (fixture.tasks().back().block & 0xffffffffU) + (magic ? 1U : 2U);
+        command.arguments = {auth::Value::text(magic ? "native_magic" : "produce"), auth::Value{auth::Handle{ai::handle_taskforce, force}}};
+        if (magic) command.arguments.push_back(auth::Value{auth::ValueList{}});
+        empty.commands.push_back(command);
+        must(engine.after_service(empty));
+        // The last (paid) probe changes the plan definition after the save configuration was cached.
+        if (magic && reloads) fixture.reload();
+        const auto& block = Access::retained_block(engine, ai::block_id(instance, command.sequence));
+        expect(block.finished && block.result && fixture.tasks().size() == 2 * types.size() && told() == expected,
+            "empty paid and free requests finish immediately without tasks or notices");
+    }
+    return trace;
+}
+// WGA-341/345: a planned purchase counts the ships of its type in the free store before it buys.
+// Pair: the plan has ship 21 and buys a second one. No_store: a plan without the free store buys one. Rivals: one plan holds 21 and
+// another plan of the player buys one. Poor: a pair whose goal has its money at the registration, but not when the count reaches
+// zero. Rich: the other way round. `lost`: 21 goes after the registration, before a request got it. `queued` switches the planet
+// queues on: they place the order in a later turn, and all else is the same.
+enum class Purchase { pair, no_store, rivals, poor, rich };
+std::string counted_purchase_contract(eawr::platform::ThreadWorkerAdapter& executor, Purchase kind, bool lost, unsigned reloads, bool queued = false) {
+    using Access = ai::EngineContractAccess;
+    const bool no_store = kind == Purchase::no_store, rivals = kind == Purchase::rivals;
+    StoreFixture fixture(executor, 1, no_store || rivals ? 1 : 2, !no_store, rivals);
+    auto& owner = fixture.owner;
+    const auto identity = must(owner.engine->allocate_galactic_goal(1, 0, owner.engine->target_of_object(10)->id));
+    const auto* plan = Access::reserve_and_attach(*owner.engine, owner.scripts, owner.sequence);
+    expect(plan, "the plan takes its roster"); if (!plan) return {};
+    const auto ledger = [&](std::uint64_t goal) { return owner.funding->ledger(1)->goals.at(goal); };
+    const auto money = [&](std::int64_t amount) {
+        auto state = owner.funding->state(); auto& category = state.at(1).categories.at(1);
+        category.cash = f(amount); category.available_cash = {}; state.at(1).goals.at(identity->goal).capital = f(amount);
+        must(owner.funding->restore(std::move(state)));
+    };
+    if (kind == Purchase::rich) money(0);
+    const auto first = *plan;
+    std::uint64_t buyer = identity->goal;
+    expect(rivals || (ledger(buyer).cost == f(100) && ledger(buyer).unallocated == f(0)), "the proposal pays for the ship that the plan buys");
+    if (rivals) {
+        const auto outcome = Access::waiting_goal_maintenance(*owner.engine, false, ai::real(100));
+        expect(outcome.waiting_kept, "a second goal is taken up"); if (!outcome.waiting_kept) return {};
+        const auto* second = Access::attach_newest(*owner.engine, owner.scripts, owner.sequence);
+        expect(second, "the second goal gets its plan"); if (!second) return {};
+        buyer = second->goal;
+        expect(ledger(buyer).cost == f(100), "the second plan buys, because the first one holds the ship");
+        const auto other = *second;
+        fixture.produce(first, 17); fixture.produce(other, 18);
+    } else fixture.produce(first, 17);
+    const std::size_t purchase = no_store ? 0 : 1;
+    expect(fixture.tasks().size() == purchase + 1, "each ship has its own request");
+    if (fixture.tasks().size() != purchase + 1) return {};
+    if (no_store) expect(fixture.tasks()[0].source == 2 && ledger(buyer).cost == f(100), "WGA-342 a plan without the free store counts no ship");
+    else expect(fixture.waits(0) && fixture.waits(1) && ledger(buyer).cost == f(0) && ledger(buyer).unallocated == f(100),
+        "WGA-341/345 a planned purchase counts the ship that is there, and its price is not given out yet");
+    if (queued) fixture.planet_queues();
+    if (reloads & 1U) fixture.reload();
+    if (kind == Purchase::poor) money(0);
+    if (kind == Purchase::rich) money(100);
+    if (lost) fixture.lose(21);
+    if (reloads & 2U) fixture.reload();
+    std::string trace;
+    if (!queued) for (unsigned index = 0; index < 3; ++index) {
+        fixture.service(); trace += fixture.trace();
+        if (index == 0 && (reloads & 4U)) fixture.reload();
+    } else {
+        // The queue takes a turn every 31 frames: it names its planet in one and takes the order in the next.
+        std::uint64_t ordered{};
+        for (std::uint64_t frame = 0; frame <= 120; frame += 3) {
+            fixture.service_at(frame); trace += fixture.trace();
+            if (!ordered && !owner.actions->purchases().empty()) ordered = frame;
+            const auto& task = fixture.tasks()[purchase];
+            if (!ordered && (no_store || !lost)) expect(fixture.open(purchase) && task.source == 2 && ledger(buyer).cost == f(100)
+                && ledger(buyer).unallocated == f(0) && ledger(buyer).marked == f(0),
+                "WGA-341/521 the request buys from the first service on, and waits for a planet with its price given out once");
+            if (frame == 45) expect(!ordered && task.request_planet == (lost && !no_store ? 0U : 10U),
+                "WGA-521/523 the planet's queue bids for a request that buys and passes over one that still counts");
+            if ((frame == 0 && (reloads & 4U)) || (frame == 45 && (reloads & 8U))) fixture.reload();
+        }
+        expect((ordered > 45) == (no_store || !lost), "WGA-521 the planet's queue places the order, and only for a request that buys");
+    }
+    const auto paid = ledger(buyer);
+    if (lost && !no_store) expect(fixture.waits(0) && fixture.waits(1) && owner.actions->purchases().empty()
+        && paid.cost == f(0) && paid.unallocated == f(100) && paid.marked == f(0),
+        "WGA-341 both requests counted the ship that was lost: both wait, and no price is given out");
+    else {
+        expect(no_store || (fixture.tasks()[0].object == 21 && fixture.tasks()[0].finished && !fixture.tasks()[0].failed),
+            "WGA-164 the plan that holds the ship gets it");
+        expect(fixture.buys(purchase) && owner.actions->purchases().size() == 1 && paid.cost == f(100) && paid.unallocated == f(0) && paid.marked == f(100),
+            "WGA-341/345 the other request buys at a count of zero, and takes one price");
+    }
+    trace += std::to_string(paid.cost.raw()) + "," + std::to_string(paid.unallocated.raw()) + ";";
+    if ((kind == Purchase::poor || kind == Purchase::rich) && !lost && !owner.actions->purchases().empty()) {
+        const auto build = owner.actions->purchases().begin()->first;
+        const auto run = [&] { for (unsigned frame = 0; frame < 35; ++frame) (void)must(fixture.session.step(executor)); };
+        run();
+        expect(owner.actions->purchases().at(build).completed == (kind == Purchase::rich) && !owner.actions->purchases().at(build).failed,
+            "WGA-157/345 the money that the goal has when the order is placed decides, not the money at the registration");
+        if (kind == Purchase::poor) {
+            money(100); run();
+            expect(owner.actions->purchases().at(build).completed && owner.actions->purchases().size() == 1, "the order goes on once its goal has money, without a second one");
+        }
+        trace += fixture.trace();
+    }
+    return trace;
+}
+// WGA-341/521: two plans each buy one ship of type 100, and the only planet is busy. The first plan also holds ship 21, which is in
+// transit: its purchase counts that ship and buys only after the other request of the plan got it. The purchase of the second plan is
+// registered later, but it buys from the first service on. Both wait for the planet when it is free, and the turn follows the
+// registration. `reloads`: a bit for each point of a save and load.
+std::string registration_order_contract(eawr::platform::ThreadWorkerAdapter& executor, unsigned reloads) {
+    using Access = ai::EngineContractAccess;
+    StoreFixture fixture(executor, 1, 2, true, true);
+    auto& owner = fixture.owner;
+    const auto edit = [&](auto&& change) { auto state = owner.funding->state(); change(state.at(1)); must(owner.funding->restore(std::move(state))); };
+    const auto identity = must(owner.engine->allocate_galactic_goal(1, 0, owner.engine->target_of_object(10)->id));
+    const auto* plan = Access::reserve_and_attach(*owner.engine, owner.scripts, owner.sequence);
+    expect(plan, "the first plan takes its roster"); if (!plan) return {};
+    const auto first = *plan;
+    edit([&](auto& ledger) {
+        auto& category = ledger.categories.at(1); category.cash = f(400);
+        category.available_cash = must(eawr::sim::math::subtract(f(400), ledger.goals.at(identity->goal).capital));
+    });
+    auto& teams = Access::plan(*owner.engine).taskforces.front().teams; const auto two_ships = teams;
+    teams = {{1, 1, 0, false, {100}}};
+    const auto outcome = Access::waiting_goal_maintenance(*owner.engine, false, ai::real(100));
+    expect(outcome.waiting_kept, "a second goal is taken up"); if (!outcome.waiting_kept) return {};
+    plan = Access::attach_newest(*owner.engine, owner.scripts, owner.sequence);
+    expect(plan, "the second goal gets its plan"); if (!plan) return {};
+    const auto second = *plan;
+    teams = two_ships;
+    fixture.produce(first, 17); fixture.produce(second, 18);
+    expect(fixture.tasks().size() == 3 && fixture.waits(0) && fixture.waits(1) && fixture.waits(2), "WGA-341 both purchases count the ship of the first plan");
+    if (fixture.tasks().size() != 3) return {};
+    expect(fixture.tasks()[0].request_order && fixture.tasks()[0].request_order < fixture.tasks()[1].request_order
+        && fixture.tasks()[1].request_order < fixture.tasks()[2].request_order, "WGA-521 a request has its place from its registration on");
+    // Another build of the first plan keeps the planet busy. Its price stays booked on that goal, which has cost and money for it as
+    // well, so both goals can still pay for their own purchases.
+    ga::ActionRequest build; build.kind = ga::ActionKind::produce; build.player = 1; build.plan = first.id; build.type = 100; build.target = 10;
+    const auto busy = must(owner.actions->admit(build));
+    expect(busy.admitted && busy.request, "the planet takes another build");
+    edit([&](auto& ledger) {
+        auto& category = ledger.categories.at(1); category.cash = f(300); category.available_cash = {};
+        auto& busy_goal = ledger.goals.at(first.goal); busy_goal.capital = f(200);
+        busy_goal.cost = must(eawr::sim::math::add(busy_goal.cost, f(100)));
+        ledger.goals.at(second.goal).capital = f(100);
+    });
+    fixture.planet_queues();
+    fixture.under_way(true);
+    if (reloads & 1U) fixture.reload();
+    std::string trace;
+    for (std::uint64_t frame = 0; frame <= 120; frame += 3) {
+        if (frame == 30) fixture.under_way(false);
+        if (frame == 60) must(owner.actions->finish_task(busy.request, false)); // the planet is free
+        fixture.service_at(frame); trace += fixture.trace();
+        const auto& tasks = fixture.tasks();
+        if (frame < 30) expect(fixture.waits(0) && fixture.waits(1) && fixture.open(2) && tasks[2].source == 2 && !tasks[2].completion,
+            "WGA-341 the later purchase buys first, while the earlier one still counts the ship");
+        if (frame == 30) expect(tasks[0].object == 21 && fixture.open(1) && tasks[1].source == 2, "WGA-341 the earlier purchase buys once the ship is given out");
+        if (frame < 60) expect(!tasks[1].completion && !tasks[2].completion && !tasks[1].request_planet && !tasks[2].request_planet,
+            "WGA-523 a busy planet does not bid for a request that its goal can pay");
+        if (frame == 90) expect(!tasks[1].completion && !tasks[2].completion && tasks[1].request_planet == 10 && tasks[2].request_planet == 10,
+            "WGA-523 the free planet bids for both");
+        if ((frame == 15 && (reloads & 2U)) || (frame == 45 && (reloads & 4U)) || (frame == 90 && (reloads & 8U))) fixture.reload();
+    }
+    expect(fixture.buys(1) && fixture.open(2) && !fixture.tasks()[2].completion && owner.actions->purchases().size() == 2,
+        "WGA-341/521 the turn follows the registration, not the moment at which a count reached zero");
+    return trace;
+}
+// WGA-164/307: a plan holds ship 21, and the filter that chooses ships for a new plan leaves it out by now: its route to the stage is
+// blocked, its planet is one that the AI may not use, or the AI does not see it yet. The plan gets it all the same, in the last case
+// once it is seen, and buys nothing for it. With `pair` the plan also buys one ship, and only that one. `queued` switches the planet
+// queues on. `reloads`: a bit for each point of a save and load.
+enum class Hidden { route, planet, view };
+std::string hidden_ship_contract(eawr::platform::ThreadWorkerAdapter& executor, Hidden kind, bool pair, bool queued, unsigned reloads) {
+    using Access = ai::EngineContractAccess;
+    StoreFixture fixture(executor, 1, pair ? 2 : 1, true, true);
+    auto& owner = fixture.owner; auto& engine = *owner.engine;
+    ai::GalacticConnectivity paths; paths.revision = 1; paths.execution_available = true;
+    paths.execution_routes = {{1, 10, 20, false, ai::real(7), ai::real(kind == Hidden::route ? 1 : 0), {}}};
+    paths.goal_reach.push_back({1, 20, "ANY", {20}});
+    must(owner.world->bind(fixture.session.snapshot(), paths, executor, 0, fixture.session.next_entity_id()));
+    fixture.barrier();
+    must(engine.allocate_galactic_goal(1, 0, engine.target_of_object(20)->id));
+    const auto* plan = Access::reserve_and_attach(engine, owner.scripts, owner.sequence);
+    expect(plan, "the plan reserves its ship"); if (!plan) return {};
+    fixture.produce(*plan, 17);
+    expect(fixture.tasks().size() == (pair ? 2U : 1U) && fixture.waits(0) && (!pair || fixture.waits(1)), "WGA-341 the requests count the reserved ship");
+    if (fixture.tasks().size() != (pair ? 2U : 1U)) return {};
+    // From here on the free store is read through the real filter of the selection.
+    auto catalog = std::make_shared<ai::galactic_goals::MaterializedPlanCatalog>();
+    catalog->constraints["FIXTURE"].forces = {{false, false, true, false, {}}};
+    engine.set_galactic_stage_catalog(catalog);
+    engine.set_galactic_stage_garrison([](auto, const auto&, auto) { return eawr::core::Result<bool>::success(false); });
+    engine.set_galactic_stage_combat_skip([](auto, const auto&, auto) { return eawr::core::Result<bool>::success(false); });
+    engine.set_galactic_stage_usability([kind](auto, const auto&, auto) { return eawr::core::Result<bool>::success(kind != Hidden::planet); });
+    const auto filtered = [&] {
+        std::vector<ai::GalacticSelectionObject> out;
+        const auto facts = engine.galactic_freestore_selection_batch(1, 20, engine.plans().front());
+        for (const auto& ship : fixture.ships) if (fixture.store().contains(1, ship.object.id)) {
+            const auto row = must(facts(ship.object.id));
+            if (row.first != ai::galactic_goals::rejected_estimate()) out.push_back({ship.object.id, row.first, row.second, ship.object.type, false});
+        }
+        return out;
+    };
+    engine.set_galactic_freestore([&](auto, auto, const auto&) { return eawr::core::Result<std::vector<ai::GalacticSelectionObject>>::success(filtered()); });
+    if (queued) fixture.planet_queues();
+    if (reloads & 1U) fixture.reload();
+    std::string trace;
+    const std::uint64_t last = queued ? 120 : 12;
+    for (std::uint64_t frame = 0; frame <= last; frame += 3) {
+        fixture.frame = frame; fixture.barrier();
+        const bool unseen = kind == Hidden::view && frame < 6;
+        if (unseen) {
+            auto view = std::make_shared<foc::detail::WorldView>(*owner.host->view);
+            std::erase_if(view->units, [](const auto& unit) { return unit.id == 21; }); owner.host->view = view;
+        }
+        if (fixture.store().contains(1, 21)) expect(filtered().empty() == (kind != Hidden::view || unseen), "BTP-S02 the filter of the selection leaves the ship out");
+        fixture.service(); trace += fixture.trace();
+        const auto& tasks = fixture.tasks();
+        if (unseen) expect(fixture.waits(0) && (!pair || fixture.waits(1)) && fixture.store().contains(1, 21) && owner.actions->purchases().empty(),
+            "WGA-164/307 the request waits for a reserved ship that the AI does not see yet, and buys nothing");
+        else expect(tasks[0].object == 21 && tasks[0].finished && !tasks[0].failed && tasks[0].source == 0 && !fixture.store().contains(1, 21)
+            && owner.actions->purchases().size() <= (pair ? 1U : 0U),
+            "WGA-164 the plan gets its reserved ship whatever the filter of the selection says, and buys no second one for it");
+        if ((frame == 0 && (reloads & 2U)) || (frame == (queued ? 45U : 6U) && (reloads & 4U))) fixture.reload();
+    }
+    expect(owner.actions->purchases().size() == (pair ? 1U : 0U) && (!pair || fixture.buys(1)), "WGA-341 only the planned purchase buys");
+    return trace;
+}
+// PL-25: a magic plan that names no unit (a cash drop) has a complete selection input for a goal without a target. WGA-63: one that
+// names units and takes them from the player's own (MagicPlanStealing) still refuses, because that replacement does not exist.
+void magic_plan_input_contracts() {
     eawr::platform::ThreadWorkerAdapter executor(1);
     auto session = must(gc::GalacticSession::create(setup()));
     Owner owner(session, executor);
@@ -920,10 +1575,166 @@ void magic_plan_without_units_contracts() {
     plans->constraints[plan.name].forces.resize(plan.taskforces.size());
     auto provider = ai::stock_selection_provider(indexed_selection_content(), plans, world, owner.engine, [&] { return published; });
     const auto units = must(provider(1, 0, data().goals.at("GOAL"), plan));
-    expect(!units->complete && !units->missing_facts.empty(), "a magic plan that requests units still names its missing admission facts");
+    expect(units->complete && units->missing_facts.empty(), "a magic plan that requests units has all its facts");
+    plans->constraints[plan.name].magic_stealing = true;
+    const auto stealing = must(provider(1, 0, data().goals.at("GOAL"), plan));
+    expect(!stealing->complete && stealing->missing_facts.size() == 1, "WGA-63 a stealing plan that requests units names its missing replacement");
     for (auto& force : plan.taskforces) { force.teams.clear(); force.required = true; }
     const auto cash = must(provider(1, 0, data().goals.at("GOAL"), plan));
     expect(cash->complete && cash->reachable && cash->missing_facts.empty(), "PL-25 a magic plan without units has a complete selection input");
+}
+// WGA-60/253: what the type itself allows free creation to make. One plain type, and one change for each reason to leave it out.
+void magic_type_contracts() {
+    using Type = ai::GalacticSelectionContentType;
+    const auto plain = [] {
+        Type type; type.value.cost = ai::real(1); type.value.tech = 5; type.hyperspace_capable = true;
+        type.original = std::make_shared<const eawr::units::GalacticType>();
+        return type;
+    };
+    const auto changed = [&](auto&& change) { auto type = plain(); change(type); return ai::galactic_magic_type(type); };
+    const auto original = [&](auto&& change) {
+        auto type = plain(); auto source = std::make_shared<eawr::units::GalacticType>(); change(*source); type.original = source;
+        return ai::galactic_magic_type(type);
+    };
+    expect(ai::galactic_magic_type(plain()), "WGA-60 free creation makes an ordinary type at tech 5 that costs 1");
+    expect(!original([](auto& type) { type.squadron_member = true; }) && !original([](auto& type) { type.ground_company_member = true; })
+        && !changed([](Type& type) { type.craft = true; }), "WGA-60 never a member of a squadron or a company");
+    expect(!original([](auto& type) { type.category_mask = {"Capital", "Super"}; }), "WGA-60 Super alone excludes an unmarked type");
+    expect(changed([](Type& type) { type.special_weapon = true; }), "WGA-60 the space weapon mark alone permits free creation");
+    expect(!changed([](Type& type) { type.transport = true; })
+        && !changed([](Type& type) { type.starbase = true; }) && !changed([](Type& type) { type.ground_base = true; }),
+        "WGA-60 never a transport or a base");
+    expect(!changed([](Type& type) { type.cinematic_only = true; }), "WGEP-18 never a type that is there for cutscenes only");
+    expect(!changed([](Type& type) { type.value.tech = 6; }) && !changed([](Type& type) { type.value.cost = ai::Real{}; }), "WGA-60 never above tech 5 or without a price");
+    expect(!changed([](Type& type) { type.required_planets = {"ALPHA"}; }) && !changed([](Type& type) { type.required_orbiting = {7}; }),
+        "WGA-60 never a type that needs a planet or a unit in orbit");
+    expect(!changed([](Type& type) { type.hyperspace_capable = false; })
+        && changed([](Type& type) { type.hyperspace_capable = false; type.company = true; })
+        && changed([](Type& type) { type.hyperspace_capable = false; type.value.structure = true; }),
+        "WGA-60 only a ground company and a special structure may be without a hyperdrive");
+    expect(changed([](Type& type) { type.named_hero = true; type.value.cost = ai::Real{}; })
+        && !changed([](Type& type) { type.named_hero = type.space_model = true; }) && changed([](Type& type) { type.space_model = true; }),
+        "WGA-60 a named hero needs no price, and one with a space model is left out");
+}
+// WGA-60/253: a magic plan asks for one unit of type 100. Its selection reads the player's build lists and the type registry of the
+// published galaxy, as the purchase admission does. Each case starts allowed or refused; the lists and the living hero then change
+// twice while the campaign runs. Space_model and foreign are facts of the data and stay. Type 101 is an ordinary offer that keeps a
+// production site at the planet; it also carries type 100, and free creation never makes it. `reloads` holds a bit for each point at
+// which the whole game is saved and loaded into fresh owners.
+enum class MagicFact { locked, unlocked, disabled, space_model, living_hero, foreign };
+std::string magic_admission_contract(eawr::platform::ThreadWorkerAdapter& executor, MagicFact fact, bool allowed, unsigned reloads) {
+    using Access = ai::EngineContractAccess;
+    using Session = gc::GalacticSession;
+    auto configured = setup();
+    configured.fleet_control->types.push_back({101, false, true, false});
+    auto offer = configured.production->planets.front().offers.front(); offer.type = 101;
+    configured.production->planets.front().offers.push_back(offer);
+    const bool foreign = fact == MagicFact::foreign && !allowed;
+    configured.production->technology_types = {
+        {100, 2, fact == MagicFact::unlocked, false, foreign ? std::vector<gc::PlayerId>{} : std::vector<gc::PlayerId>{1}}, {101, 2, false, false, {1}}};
+    auto content = indexed_selection_content();
+    for (const gc::TypeId id : {100U, 101U}) {
+        auto& type = content->types.at(id);
+        type.original = std::make_shared<const eawr::units::GalacticType>();
+        type.space_escorts.clear(); type.hyperspace_capable = true;
+    }
+    content->types.at(100).space_model = fact == MagicFact::space_model && !allowed;
+    content->types.at(100).named_hero = fact == MagicFact::space_model || fact == MagicFact::living_hero;
+    content->types.at(101).required_planets = {"ELSEWHERE"};
+    content->carriers[100][0] = {101};
+    auto plans = std::make_shared<ai::galactic_goals::MaterializedPlanCatalog>();
+    plans->constraints["FIXTURE"].forces.resize(1); plans->constraints["FIXTURE"].forces.front().deny_heroes = true;
+    const auto identity = eawr::core::sha256_hex(std::span<const std::uint8_t>{});
+    struct Game {
+        Session session;
+        std::unique_ptr<Owner> owner;
+        std::shared_ptr<const gc::GalacticSnapshot> published;
+    };
+    bool living_hero{};
+    // The galaxy as the plan sees it now. The living hero is a copied actor row beside the published state.
+    const auto publish = [&](Game& game) {
+        const auto snapshot = game.session.snapshot();
+        game.published = snapshot;
+        if (living_hero) {
+            gc::NativeSnapshotChanges changes; changes.touched_planets.emplace();
+            gc::CensusObject hero; hero.id = 900; hero.original_type = hero.current_type = 100; hero.owner = 1; hero.planet = 10;
+            changes.actors = std::make_shared<const std::vector<gc::CensusObject>>(std::vector{hero});
+            game.published = gc::GalacticSnapshot::native_view(snapshot, std::move(changes));
+        }
+        ai::GalacticConnectivity connectivity; connectivity.goal_reach.push_back({1, 10, "ANY", {10}});
+        auto& owner = *game.owner;
+        must(owner.world->bind(snapshot, connectivity, executor, snapshot->completed_tick(), game.session.next_entity_id()));
+        const std::array selected{ga::PlayerSelection{1, "FIXTURE", "NORMAL", {}, {}}};
+        must(owner.engine->begin_galactic_barrier(*owner.world, ga::Clocks{snapshot->completed_tick(), 0}, owner.scripts, owner.sequence,
+            selected, &executor));
+    };
+    const auto open = [&](Session session) {
+        auto game = std::make_unique<Game>(Game{std::move(session), {}, {}});
+        game->owner = std::make_unique<Owner>(game->session, executor, true);
+        auto& owner = *game->owner;
+        Access::plan(*owner.engine).magic = true;
+        owner.engine->set_galactic_selection(ai::stock_selection_provider(content, plans, owner.world, owner.engine,
+            [at = game.get()] { return at->published; }, {}, {}, ai::make_selection_input_cache()));
+        publish(*game);
+        return game;
+    };
+    auto fresh = must(Session::create(configured));
+    (void)must(fresh.step(executor));
+    auto game = open(std::move(fresh));
+    const auto change = [&](bool allow) {
+        if (fact == MagicFact::locked || fact == MagicFact::unlocked)
+            (void)must(game->session.apply_production_lock(Session::script_tech_write(1, 100, allow)));
+        if (fact == MagicFact::disabled) (void)must(game->session.set_production_disabled(1, 100, !allow));
+        if (fact == MagicFact::living_hero) living_hero = !allow;
+        publish(*game);
+    };
+    const auto reload = [&] {
+        auto& old = *game->owner;
+        ai::GoalStateContributor goals(old.engine, identity);
+        const auto world = must(game->session.save_checkpoint_state()); const auto recording = game->session.record();
+        const auto perception = must(old.world->capture()); const auto saved = must(goals.capture());
+        const auto actions = must(old.actions->capture()); const auto funding = old.funding->state();
+        const auto scripts = must(old.scripts.save()); const auto sequence = old.sequence;
+        auto restored = must(Session::from_replay(recording));
+        must(restored.load_checkpoint_state(world));
+        expect(restored.state_sha256() == game->session.state_sha256(), "the build lists load as they were saved");
+        game = open(std::move(restored));
+        auto& next = *game->owner;
+        must(next.world->restore(perception)); must(next.funding->restore(funding)); must(next.actions->restore(actions));
+        must(next.scripts.load(scripts)); next.sequence = sequence;
+        ai::GoalStateContributor native(next.engine, identity); must(native.restore(saved));
+        next.engine->set_galactic_funding(next.funding);
+        publish(*game);
+    };
+    std::string trace;
+    const bool authored = fact == MagicFact::space_model || fact == MagicFact::foreign;
+    // An allowed start of `unlocked` is a type that has been unlocked, a refused one a type that nobody has touched.
+    if (!authored && (fact != MagicFact::unlocked || allowed)) change(allowed);
+    bool expected = allowed;
+    for (unsigned turn = 0; turn < 3; ++turn) {
+        if (turn && !authored) { expected = !expected; change(expected); }
+        if (reloads & (1U << turn)) reload();
+        auto& engine = *game->owner->engine;
+        const auto credits = game->session.snapshot()->player_economy()->players.front().credits;
+        const auto goal = must(engine.allocate_galactic_goal(1, 0, engine.target_of_object(10)->id));
+        expect(goal.has_value(), "the goal finds its magic plan"); if (!goal) return {};
+        const auto potential = Access::selection(engine);
+        expect(potential.valid == expected, "WGA-60/253 the plan can start exactly while the fact allows its unit: case "
+            + std::to_string(static_cast<int>(fact)) + (expected ? ", allowed" : ", refused") + " in turn " + std::to_string(turn));
+        if (expected) expect(potential.units == std::vector<gc::TypeId>{100} && potential.sources == std::vector<std::uint8_t>{2}
+            && potential.cost == ai::Real{}, "WGA-60 the magic plan asks for its one unit and costs its goal nothing");
+        else expect(potential.units.empty(), "a refused unit is not replaced by its carrier");
+        const auto input = must(ai::stock_selection_provider(content, plans, game->owner->world, game->owner->engine,
+            [&] { return game->published; })(1, 10, data().goals.at("GOAL"), Access::plan(engine)));
+        expect(input->complete && input->reachable && input->missing_facts.empty(), "every fact of the plan is supplied, also for a refused unit");
+        expect(input->types.contains(100) == !foreign && input->types.contains(101) == !foreign && input->foreign_types.contains(100) == foreign,
+            "WGA-510 a type of another faction is not proposed, and neither is the ship that carries it");
+        expect(game->session.snapshot()->player_economy()->players.front().credits == credits, "selecting the plan takes no money");
+        trace += std::to_string(goal->goal) + ":" + std::to_string(potential.valid) + ":" + std::to_string(Access::stream_state(engine)) + ":"
+            + game->session.state_sha256() + ";";
+        must(engine.release_galactic_goal(1, goal->goal));
+    }
+    return trace;
 }
 void staging_contracts() {
     ai::PlanDef plan; plan.taskforces.resize(3);
@@ -1223,6 +2034,109 @@ std::string frontier_rebind_contract(const eawr::sim::PartitionExecutor& executo
     return trace + session.state_sha256() + must(world->state_hash());
 }
 }
+// WGA-527: a goal's production time counts its purchases that still wait for a planet queue: one no planet names at its type's own
+// build time (25 s here), one that names planet 10 at that queue's time ahead of it and its build time there (7 s, 3 s for type
+// 101). A held request counts in that time when it has no more time to spare. Maintenance then ends a kept replaceable goal whose
+// time, counted from its proposal, outlasts its expected duration.
+void production_time_contracts() {
+    using Access = ai::EngineContractAccess;
+    eawr::platform::ThreadWorkerAdapter executor(1);
+    enum class Waiting { unnamed, named, held, both_held, faster_held, started };
+    const auto run = [&](Waiting waiting, std::optional<unsigned> maintenance) {
+        auto session = must(gc::GalacticSession::create(setup())); Owner owner(session, executor);
+        Access::two_unit_roster(*owner.engine);
+        const auto identity = must(owner.engine->allocate_galactic_goal(1, 0, owner.engine->target_of_object(10)->id));
+        expect(identity && Access::selected_reservation(*owner.engine), "WGA-527 the fixture reserves a two-unit paid roster");
+        auto& p = Access::player(*owner.engine); p.next_function = p.functions.size();
+        must(owner.engine->service_galactic_system(1, ga::Service::goals, owner.scripts, owner.sequence));
+        const auto plan = p.active.front().plan;
+        Access::add_production_tasks(*owner.engine, 2);
+        owner.engine->set_galactic_build_sites([](auto, auto, auto, bool, auto type, auto planets) {
+            ai::GalacticBuildSites out; out.build_seconds = ai::real(25);
+            for (const auto planet : planets) {
+                ai::GalacticBuildSite site; site.planet = planet; site.build_seconds = ai::real(type == 101 ? 3 : 7);
+                site.level_factor = ai::real(1); site.price = f(100);
+                out.sites.push_back(site);
+            }
+            return eawr::core::Result<ai::GalacticBuildSites>::success(std::move(out));
+        });
+        auto& tasks = p.tasks;
+        const auto hold = [&](ai::BuildTask& task, std::uint64_t order) {
+            task.request_planet = 10; task.request_until = static_cast<std::uint64_t>(owner.engine->frame()) + 450; task.request_order = order;
+        };
+        if (waiting == Waiting::named) tasks[0].request_planet = 10;
+        if (waiting == Waiting::held || waiting == Waiting::both_held || waiting == Waiting::faster_held) hold(tasks[0], 1);
+        if (waiting == Waiting::both_held || waiting == Waiting::faster_held) hold(tasks[1], 2);
+        if (waiting == Waiting::faster_held) tasks[1].type = 101;
+        if (waiting == Waiting::started) { tasks[0].completion = 91; tasks[1].completion = 92; }
+        const auto wait = eawr::script::numeric::from_fixed(must(owner.funding->purchase_wait(1, identity->goal, f(100))));
+        const auto slow = std::max(ai::real(7), wait), fast = std::max(ai::real(3), wait);
+        const auto sum = [](auto a, auto b) { return ai::to_single(a + b); };
+        const auto time = Access::goal_production_seconds(*owner.engine);
+        const ai::Real expected = waiting == Waiting::unnamed ? ai::real(25)
+            : waiting == Waiting::named ? ai::real(32)
+            : waiting == Waiting::held ? sum(ai::real(25), sum(slow, ai::real(7)))
+            : waiting == Waiting::both_held ? sum(sum(slow, slow), ai::real(7))
+            : waiting == Waiting::faster_held ? std::max(sum(slow, ai::real(7)), sum(sum(slow, fast), ai::real(3)))
+            : ai::Real{};
+        if (!maintenance) return time == expected;
+        const auto kept = Access::production_time_maintenance(*owner.engine, *maintenance);
+        const bool culled = waiting != Waiting::started && (*maintenance == 0 || *maintenance == 4);
+        return time == expected && (culled ? kept.empty() && !p.running.contains(plan) && !owner.engine->galactic_goal(1, identity->goal)
+                                           : kept.size() == 1 && p.running.contains(plan));
+    };
+    expect(run(Waiting::unnamed, std::nullopt), "WGA-527 a purchase no planet names counts its type's own build time; of two, the longest");
+    expect(run(Waiting::named, std::nullopt), "WGA-527 one a planet names counts that queue's time ahead of it and its build time there, added to the longest unnamed one");
+    expect(run(Waiting::held, std::nullopt), "WGA-527 one the queue holds counts itself in the time ahead, at the longer of its build time and its funding wait");
+    expect(run(Waiting::both_held, std::nullopt), "WGA-527 a held request with as little time to spare counts in the time ahead");
+    expect(run(Waiting::faster_held, std::nullopt), "WGA-527 a held request with more time to spare does not count in the time ahead");
+    expect(run(Waiting::started, std::nullopt), "WGA-527 a started purchase counts nothing");
+    for (const unsigned maintenance : {0U, 2U, 3U, 4U})
+        expect(run(Waiting::unnamed, maintenance), "WGA-527 a kept replaceable goal whose waiting production, counted from its proposal, outlasts its expected duration ends");
+    expect(run(Waiting::started, 1U), "WGA-527 a goal with nothing waiting is kept");
+}
+// WGA-526: two goals of one category, each buying one unit, in one maintenance pass. The first one started puts its unit's build
+// time on its producer's queue, so the second one's estimate there doubles and exceeds its limit (1.5 times the linear build
+// time): it fails in pass 1 and again when pass 2 draws it, and only the first starts. With a second, idle producer the second
+// goal builds there and starts too.
+void held_production_contracts() {
+    eawr::platform::ThreadWorkerAdapter executor(1);
+    for (const bool second_producer : {false, true}) {
+        auto configured = setup();
+        configured.planets.push_back({20, {f(3), f(4), {}}, 1});
+        configured.fiscal->planets.push_back({20, {}});
+        auto planet = configured.production->planets.front(); planet.planet = 20;
+        configured.production->planets.push_back(std::move(planet));
+        auto timed = data(); timed.goals.at("GOAL").build_time_delay_tolerance = ai::real(3) / ai::real(2);
+        timed.goals.at("GOAL").activation_tracking_duration = ai::real(1000);
+        auto session = must(gc::GalacticSession::create(configured)); Owner owner(session, executor, false, std::move(timed));
+        if (second_producer) {
+            auto row = owner.facts->producers.front(); row.producer = row.planet = 20;
+            owner.facts->producers.push_back(row);
+        }
+        const auto first = must(owner.engine->allocate_galactic_goal(1, 0, owner.engine->target_of_object(10)->id));
+        const auto second = must(owner.engine->allocate_galactic_goal(1, 0, owner.engine->target_of_object(20)->id));
+        expect(first && second && ai::EngineContractAccess::select_proposals(*owner.engine),
+            "WGA-526 fixture proposes one goal for each planet, each selecting one unit to buy within its time");
+        if (!first || !second) continue;
+        auto& p = ai::EngineContractAccess::player(*owner.engine); p.next_function = p.functions.size();
+        must(owner.engine->service_galactic_system(1, ga::Service::goals, owner.scripts, owner.sequence));
+        const auto outcome = ai::EngineContractAccess::held_production_outcome(*owner.engine);
+        if (!second_producer) {
+            expect(outcome.active == std::vector<std::uint64_t>{first->goal} && outcome.producers == std::vector<eawr::sim::EntityId>{10},
+                "WGA-526 a goal that would wait behind the unit the pass just reserved at its only producer does not start");
+            expect(outcome.failures == 2, "WGA-526 it fails once in pass 1 and once more when pass 2 draws it");
+            const auto later = must(owner.engine->allocate_galactic_goal(1, 0, owner.engine->target_of_object(20)->id));
+            expect(later && ai::EngineContractAccess::newest_proposal_estimate(*owner.engine) == ai::real(1),
+                "WGA-526 outside a pass a proposal's estimate counts only the real queue");
+        } else {
+            expect(outcome.active.size() == 2 && outcome.producers.size() == 2 && outcome.producers[0] != 0 && outcome.producers[1] != 0
+                && outcome.producers[0] != outcome.producers[1] && outcome.failures == 0,
+                "WGA-526 the second goal builds at the idle producer and both start");
+        }
+    }
+}
+
 int main() {
     try {
         {
@@ -1240,7 +2154,8 @@ int main() {
         }
         staging_contracts();
         stage_site_order_contracts();
-        magic_plan_without_units_contracts();
+        magic_plan_input_contracts();
+        magic_type_contracts();
         staged_paid_build_leaves_freestore();
         goal_reach_index_contracts();
         shared_planet_list_contracts();
@@ -1253,22 +2168,116 @@ int main() {
             for (const auto& trace : traces) expect(trace == garrison_trace, "proposal garrison facts equal at 1/2/4/8 workers");
         }
         producer_admission_contracts();
+        std::string add_force_baseline;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            const auto trace = add_force_contract(eawr::platform::ThreadWorkerAdapter(workers));
+            if (add_force_baseline.empty()) add_force_baseline = trace;
+            expect(trace == add_force_baseline, "#11911 Add_Force gives the same plans and world at 1/2/4/8 workers");
+        }
+        production_time_contracts();
+        held_production_contracts();
         std::string baseline;
         std::string stopped_selection_baseline;
         std::array<std::string, 5> running_baselines;
         std::array<std::string, 10> zero_desire_baselines;
         std::array<std::string, 5> refused_invasion_baselines;
         std::array<std::string, 3> native_identity_baselines;
-        std::array<std::string, 26> assembly_baselines;
+        std::array<std::string, 30> assembly_baselines;
         std::string frontier_baseline;
         std::string pending_switch_baseline;
         std::array<std::string, 8> shared_ship_baselines;
         std::array<std::string, 15> lost_ship_baselines;
+        std::array<std::string, 4> returned_ship_baselines;
+        std::array<std::string, 10> counted_purchase_baselines;
+        std::array<std::string, 10> queued_purchase_baselines;
+        std::string registration_order_baseline;
+        std::array<std::string, 12> hidden_ship_baselines;
+        std::array<std::string, 2> refused_after_loss_baselines;
+        std::array<std::string, 14> free_creation_baselines;
+        std::array<std::string, 12> magic_admission_baselines;
         std::array<std::string, 3> queued_loss_baselines;
         std::string sparse_force_baseline;
+        std::map<Room, std::string> room_baselines;
         std::string indexed_selection_baseline, named_team_baseline, escort_selection_baseline;
         for (const auto count : {1U, 2U, 4U, 8U}) {
             eawr::platform::ThreadWorkerAdapter executor(count);
+            for (const auto kind : {Room::stock, Room::capped, Room::waiting, Room::placed, Room::ground, Room::orbital,
+                    Room::elsewhere, Room::rebid, Room::spare, Room::free_full, Room::free_uncapped, Room::free_spare, Room::free_under_way}) {
+                const auto trace = purchase_room_contract(executor, kind, false);
+                expect(purchase_room_contract(executor, kind, true) == trace, "WGA-161 waiting and placed purchases survive reload identically");
+                auto& baseline = room_baselines[kind];
+                if (baseline.empty()) baseline = trace; else expect(trace == baseline, "WGA-161 agrees on 1/2/4/8 workers");
+            }
+            for (const auto kind : {Purchase::pair, Purchase::no_store, Purchase::rivals, Purchase::poor, Purchase::rich}) for (const bool lost : {false, true}) {
+                const auto straight = counted_purchase_contract(executor, kind, lost, 0);
+                for (const unsigned reloads : {1U, 2U, 4U, 7U})
+                    expect(counted_purchase_contract(executor, kind, lost, reloads) == straight,
+                        "WGA-341 a planned purchase counts and buys the same after a save and load at any point");
+                auto& baseline_of = counted_purchase_baselines[2 * static_cast<std::size_t>(kind) + (lost ? 1U : 0U)];
+                if (baseline_of.empty()) baseline_of = straight;
+                else expect(straight == baseline_of, "WGA-341 a planned purchase counts and buys the same on 1/2/4/8 workers");
+                const auto queued = counted_purchase_contract(executor, kind, lost, 0, true);
+                for (const unsigned reloads : {1U, 2U, 4U, 8U, 15U})
+                    expect(counted_purchase_contract(executor, kind, lost, reloads, true) == queued,
+                        "WGA-341/521 a planned purchase meets the planet queues the same after a save and load at any point");
+                auto& queued_baseline = queued_purchase_baselines[2 * static_cast<std::size_t>(kind) + (lost ? 1U : 0U)];
+                if (queued_baseline.empty()) queued_baseline = queued;
+                else expect(queued == queued_baseline, "WGA-341/521 a planned purchase and the planet queues agree on 1/2/4/8 workers");
+            }
+            {
+                const auto straight = registration_order_contract(executor, 0);
+                for (const unsigned reloads : {1U, 2U, 4U, 8U, 15U})
+                    expect(registration_order_contract(executor, reloads) == straight,
+                        "WGA-341/521 the turn follows the registration also after a save and load at any point");
+                if (registration_order_baseline.empty()) registration_order_baseline = straight;
+                else expect(straight == registration_order_baseline, "WGA-341/521 the turn follows the registration on 1/2/4/8 workers");
+            }
+            for (const bool queued : {false, true}) {
+                const auto straight = refused_after_loss_contract(executor, queued, 0);
+                for (const unsigned reloads : {1U, 2U, 4U, 7U})
+                    expect(refused_after_loss_contract(executor, queued, reloads) == straight,
+                        "WGA-341 a request that the other ship refuses buys the same after a save and load at any point");
+                auto& baseline_of = refused_after_loss_baselines[queued ? 1U : 0U];
+                if (baseline_of.empty()) baseline_of = straight;
+                else expect(straight == baseline_of, "WGA-341 a request that the other ship refuses buys the same on 1/2/4/8 workers");
+            }
+            for (const auto kind : {Creation::ship, Creation::whole, Creation::base, Creation::some, Creation::none, Creation::hero, Creation::nowhere}) for (const bool queued : {false, true}) {
+                const auto straight = free_creation_contract(executor, kind, queued, 0);
+                for (const unsigned reloads : {1U, 2U, 3U})
+                    expect(free_creation_contract(executor, kind, queued, reloads) == straight,
+                        "WGA-99/351 a free creation ends the same after a save and load at any point");
+                auto& baseline_of = free_creation_baselines[2 * static_cast<std::size_t>(kind) + (queued ? 1U : 0U)];
+                if (baseline_of.empty()) baseline_of = straight;
+                else expect(straight == baseline_of, "WGA-99/351 a free creation ends the same on 1/2/4/8 workers");
+            }
+            for (const auto fact : {MagicFact::locked, MagicFact::unlocked, MagicFact::disabled, MagicFact::space_model, MagicFact::living_hero,
+                    MagicFact::foreign}) for (const bool allowed : {false, true}) {
+                const auto straight = magic_admission_contract(executor, fact, allowed, 0);
+                for (const unsigned reloads : {1U, 2U, 4U, 7U})
+                    expect(magic_admission_contract(executor, fact, allowed, reloads) == straight,
+                        "WGA-60/253 a magic plan is allowed or refused the same after a save and load at any point");
+                auto& baseline_of = magic_admission_baselines[2 * static_cast<std::size_t>(fact) + (allowed ? 1U : 0U)];
+                if (baseline_of.empty()) baseline_of = straight;
+                else expect(straight == baseline_of, "WGA-60/253 a magic plan is allowed or refused the same on 1/2/4/8 workers");
+            }
+            for (const auto kind : {Hidden::route, Hidden::planet, Hidden::view}) for (const bool pair : {false, true}) for (const bool queued : {false, true}) {
+                const auto straight = hidden_ship_contract(executor, kind, pair, queued, 0);
+                for (const unsigned reloads : {1U, 2U, 4U, 7U})
+                    expect(hidden_ship_contract(executor, kind, pair, queued, reloads) == straight,
+                        "WGA-164 a plan gets its hidden ship the same after a save and load at any point");
+                auto& baseline_of = hidden_ship_baselines[4 * static_cast<std::size_t>(kind) + (pair ? 2U : 0U) + (queued ? 1U : 0U)];
+                if (baseline_of.empty()) baseline_of = straight;
+                else expect(straight == baseline_of, "WGA-164 a plan gets its hidden ship the same on 1/2/4/8 workers");
+            }
+            for (const unsigned way : {0U, 1U}) for (const bool two : {false, true}) {
+                const auto straight = returned_ship_contract(executor, way, two, 0);
+                for (unsigned reloads = 1; reloads < 8; ++reloads)
+                    expect(returned_ship_contract(executor, way, two, reloads) == straight,
+                        "WGA-341 a request whose ship came back waits the same after a save and load at any point");
+                auto& baseline_of = returned_ship_baselines[2 * way + (two ? 1U : 0U)];
+                if (baseline_of.empty()) baseline_of = straight;
+                else expect(straight == baseline_of, "WGA-341 a request whose ship came back waits the same on 1/2/4/8 workers");
+            }
             for (const auto kind : {LostShip::shared, LostShip::alone, LostShip::pair, LostShip::drained, LostShip::triple}) for (unsigned loss = 0; loss < 3; ++loss) {
                 if (kind == LostShip::drained && loss != 0) continue; // its first ship is lost before the calls
                 const auto straight = lost_ship_contract(executor, kind, loss, 0);

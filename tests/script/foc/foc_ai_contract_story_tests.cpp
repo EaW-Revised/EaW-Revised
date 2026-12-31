@@ -229,7 +229,7 @@ void script_actor_contracts() {
     const auto scene = [](const Side side, const bool type) -> Prepare {
         return [=](foc::detail::Host& host, foc::detail::WorldView&) {
             host.setup.faction_names = {"REBEL", "EMPIRE", "UNDERWORLD", "HOSTILE"};
-            host.setup.campaign_players = {{"UNDERWORLD", 7, true}, {"EMPIRE", 8, false}};
+            host.setup.campaign_players = {{"UNDERWORLD", 7, true}, {"EMPIRE", 8, false}, {"HOSTILE", 9, false}};
             if (side == Side::none) { host.setup.campaign_players.push_back({"REBEL", 1, type}); return; }
             foc::AiPlayer player;
             player.player = 1; player.faction = "REBEL"; player.profile = type;
@@ -259,17 +259,28 @@ void script_actor_contracts() {
              std::pair{Side::human_standby, "a skirmish human whose side has a stand-in"},
              std::pair{Side::none, "a campaign player without a side and without a type"}})
         ends_the_script(story_run("Me().Enable_As_Actor() Mark(1)", {}, scene(side, false)), std::string("TL-27: Enable_As_Actor for ") + name);
-    // Before the call: a known faction that has no side in the battle answers nil without a note, so a raid script that makes
-    // HOSTILE an actor stops at the method call on nil. This is how it is today, not how it should be.
-    const auto raid = story_run("local hostile = Find_Player('HOSTILE') Flag(hostile == nil) Mark(1) hostile.Enable_As_Actor() Mark(2)",
+    const auto raid = story_run("local hostile = Find_Player('HOSTILE') Flag(hostile.Is_Valid()) hostile.Enable_As_Actor() Mark(1)",
         {}, scene(Side::computer, true));
-    expect(raid.loaded && raid.flags == std::vector<bool>{true} && raid.marks == std::vector<int>{1} && !raid.codes.empty(),
-        "TL-27: a script that makes a faction without a side an actor fails at the nil Find_Player gave it");
+    ends_the_script(raid, "TL-27: the campaign player has no AI");
+    expect(raid.flags == std::vector<bool>{true} && !raid.messages.empty()
+        && raid.messages.front().find("Enable_As_Actor") != std::string::npos,
+        "SSU-11: the raid finds a valid player and reaches the actor call");
 }
 
 } // namespace
 
 void battle_story_contracts() {
+    const Prepare lobby = [](foc::detail::Host& host, foc::detail::WorldView&) {
+        host.setup.faction_names = {"REBEL", "EMPIRE", "HOSTILE"};
+        host.setup.players = {{5, "REBEL", false, true, ""}, {2, "REBEL", false, false, ""}, {6, "HOSTILE", false, false, ""}};
+        for (const auto& player : host.setup.players) host.players.emplace(player.player, &player);
+    };
+    const auto lookup = story_run("Flag(Find_Player('rebel').Get_ID() == 2) Flag(Find_Player('Hostile').Is_Valid()) "
+        "Flag(Find_Player('Empire') == nil) Mark(1)", {}, lobby);
+    expect(lookup.loaded && !lookup.ended && lookup.codes.empty() && lookup.flags == std::vector<bool>{true, true, true},
+        "SSU-11: lowest lobby ID, extra faction and an unchosen playable faction");
+    ends_the_script(story_run("Find_Player('Unknown_Faction') Mark(1)", {}, lobby), "SSU-11: unknown skirmish faction");
+    ends_the_script(story_run("Find_Player('Hostile').Enable_As_Actor() Mark(1)", {}, lobby), "TL-27: extra skirmish player");
     weapon_switch_contracts();
     ability_effect_contracts();
     script_actor_contracts();
@@ -326,10 +337,27 @@ void battle_story_contracts() {
     bad_call("Game_Message(number)", "Game_Message(4)");
     bad_call("Game_Message(2 args)", "Game_Message('A', 'B')");
 
-    valid_call("Add_Objective", "Add_Objective('TEXT_OBJ')");
-    valid_call("Add_Objective(extra)", "Add_Objective('TEXT_OBJ', 1, 2)");
+    // OPC-26: a skirmish has no objective list, so the call is noted there and the script goes on.
+    const Prepare skirmish = [](foc::detail::Host& host, foc::detail::WorldView&) { host.setup.perception.campaign_game = false; };
+    for (const std::string call : {"Add_Objective('TEXT_OBJ')", "Add_Objective('TEXT_OBJ', 1, 2)"}) {
+        const auto run = story_run(call + " Mark(1)", {}, skirmish);
+        expect(run.loaded && run.marks == std::vector<int>{1} && run.commands == 0
+            && only_code(run, std::string(auth::codes::unsupported_api)), "OPC-26: " + call + " is noted in a skirmish");
+    }
     bad_call("Add_Objective()", "Add_Objective()");
     bad_call("Add_Objective(number)", "Add_Objective(1)");
+    // In a campaign battle it stages its name, the key and whether the text is battle information, with no note.
+    const Prepare campaign = [](foc::detail::Host& host, foc::detail::WorldView&) { host.setup.perception.campaign_game = true; };
+    for (const auto& [call, information] : std::vector<std::pair<std::string, std::string>>{{"Add_Objective('TEXT_OBJ')", "0"},
+            {"Add_Objective('TEXT_OBJ', false)", "0"}, {"Add_Objective('TEXT_OBJ', true)", "1"}}) {
+        const auto run = story_run(call + " Mark(1)", {}, campaign);
+        std::vector<std::string> words;
+        if (run.issued.size() == 1 && run.issued[0].verb == foc::verb_presentation_call)
+            for (const auto& argument : run.issued[0].arguments)
+                if (const auto* word = std::get_if<std::string>(&argument.data)) words.push_back(*word);
+        expect(run.loaded && run.marks == std::vector<int>{1} && run.codes.empty()
+            && words == std::vector<std::string>{"Add_Objective", "TEXT_OBJ", information}, "OPC-26: " + call + " stages its words");
+    }
 
     for (const char* name : {"Add_Planet_Highlight", "Remove_Planet_Highlight"}) {
         valid_call(name, std::string(name) + "(Unit())");

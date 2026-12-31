@@ -25,7 +25,7 @@ bool TeamDockModel::refresh(const TeamResearchView& view,
         [&](const auto& player) { return player.player_id == view.local; });
     const bool team = local != view.players.end() && !local->neutral
         && std::any_of(view.players.begin(), view.players.end(), [&](const auto& player) {
-            return !player.neutral && player.player_id != view.local && player.team_id == local->team_id;
+            return !player.neutral && player.player_id != view.local && view.players.allied(view.local, player.player_id);
         });
     bool layout_changed = completed_first_ != policy.completed_first;
     completed_first_ = policy.completed_first;
@@ -72,7 +72,7 @@ bool TeamDockModel::refresh(const TeamResearchView& view,
     const bool local_valid = local != view.players.end() && !local->neutral;
     if (local_valid && (team || !policy.require_teammate)) for (const auto& ledger : view.ledgers) {
         if ((!policy.include_local && ledger.player == view.local)
-            || !tactical::players_allied(view.players, view.local, ledger.player)) continue;
+            || !view.players.allied(view.local, ledger.player)) continue;
         const auto classify = [&](const tactical::TypeId type) -> const TeamResearchType* {
             const auto found = std::find_if(types.begin(), types.end(),
                 [&](const auto& upgrade) { return upgrade.type == type; });

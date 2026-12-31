@@ -47,7 +47,7 @@ struct Row final {
     sim::tactical::TeamId team{};
     bool has_team{};      // false for a bystander and for a seat the snapshot does not know
     bool local{};
-    bool ally{};          // on the local player's team (the local row included)
+    bool ally{};          // allied from the local player's perspective (including the local row)
     bool spectator{};
     bool eliminated{};
     Link link{Link::connected};
@@ -75,7 +75,7 @@ void apply_start_factions(std::span<Row> rows, const Players& players) {
 // The snapshot-side facts the model reads. The caller owns the spans for the duration of the call.
 struct Input final {
     std::span<const SeatInfo> seats;
-    std::span<const sim::tactical::SnapshotPlayer> players;
+    sim::tactical::SnapshotRelations players;
     std::span<const sim::tactical::EconomyView> economy;
     std::span<const sim::tactical::PlayerId> eliminated; // players with nothing left standing, ascending
     sim::tactical::PlayerId local{};

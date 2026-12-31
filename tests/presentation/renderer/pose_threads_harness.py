@@ -235,6 +235,7 @@ struct SpacePopulation {
         std::optional<std::uint32_t> model_mesh{};
         bool skinned=true;
         bool cloak_shown{};
+        std::optional<bool> dome_upgraded{};
     };
     using GatedInstance = Piece;
     struct Index {
@@ -308,6 +309,10 @@ struct SpacePopulation {
     bool diagnostic_fighter(std::size_t ship) const noexcept { return ship < diagnostic_fighters_.size() && diagnostic_fighters_[ship] != 0; }
     std::vector<bool> live_retired_, live_death_clone_;
     std::vector<AnimatedInstance> animated_instances_;
+    std::vector<std::uint32_t> idle_instance_offsets_,idle_instance_indices_,idle_uploaded_indices_;
+    std::size_t idle_instance_indexed_count_{};
+    bool idle_instance_index_dirty_=true;
+    void ensure_idle_instance_index();
     std::vector<std::vector<animation::BonePose>> contact_bones_;
     std::vector<std::string> upload_failures_;
     std::uint64_t idle_sample_failures_{};
@@ -330,7 +335,7 @@ struct SpacePopulation {
     std::vector<scene::SpacePlacementDecision> decisions_;
     std::vector<std::optional<std::size_t>> live_decisions_;
     std::map<std::string,std::uint64_t> blast_meshes_shown_;
-    std::uint64_t instance_count_{},attachments_drawn_{},shield_shells_shown_{},stealth_shells_shown_{};
+    std::uint64_t instance_count_{},attachments_drawn_{},base_shield_domes_shown_{},shield_shells_shown_{},stealth_shells_shown_{};
     void pose_units(GodotRenderer&,std::uint32_t,const particles::StepExecutor*);
     void take_idle_disturbance(GodotRenderer&);
     void pose_shown_units(GodotRenderer&,std::span<const LivePose>,const particles::StepExecutor*);
@@ -340,7 +345,8 @@ struct SpacePopulation {
     bool attached_art_shown(const GatedInstance&) const;
     bool switched_off_by_cloak(const GatedInstance&,bool) const;
     void reuse_attachments(std::size_t,std::size_t);
-    void refresh_instances(const particles::StepExecutor*);
+    std::map<std::size_t,bool> live_domes_;
+    void refresh_instances(const particles::StepExecutor*,bool pieces_gathered=false);
 };
 __FUNCTIONS__
 
@@ -619,6 +625,26 @@ int main() {
     assert(GodotRenderer::builds==0 && visibility.piece_visibility_.empty());
     check_land_turrets(nullptr);
     {
+        // LBS-12: dome and cone share a colour and switch together. The two surfaces count as one base shield.
+        SpacePopulation p; p.live_shown_={true}; p.live_defend_={true}; p.live_stealth_={false}; p.live_alternates_={false};
+        p.live_blast_charged_={false}; p.live_blast_charging_={false};
+        for (const auto offset : {0U,2U}) for (const bool upgraded : {false,true}) {
+            SpacePopulation::Piece dome; dome.instance={offset + (upgraded ? 2U : 1U),900}; dome.live=0; dome.shield=true;
+            dome.dome_upgraded=upgraded; p.pieces_.push_back(dome);
+        }
+        Executor workers(2);
+        for (const particles::StepExecutor* run : {static_cast<const particles::StepExecutor*>(nullptr),
+                static_cast<const particles::StepExecutor*>(&workers)}) {
+            p.live_domes_.clear(); p.refresh_instances(run); assert(p.instances_.empty());
+            for (const bool upgraded : {false,true}) {
+                p.live_domes_={{0,upgraded}}; p.refresh_instances(run);
+                assert(p.instances_.size()==2 && p.instances_[0].entity_id==(upgraded ? 2U : 1U));
+                assert(p.instances_[1].entity_id==(upgraded ? 4U : 3U));
+                assert(p.instance_count_==0 && p.base_shield_domes_shown_==1 && p.shield_shells_shown_==0);
+            }
+        }
+    }
+    {
         auto p=visibility_population(); p.live_script_hidden_meshes_.resize(3);
         p.pieces_[3].model_mesh=8; p.refresh_instances(nullptr);
         const auto has_piece=[&] { return std::any_of(p.instances_.begin(), p.instances_.end(),
@@ -822,8 +848,7 @@ int main() {
         serial_visibility.refresh_instances(nullptr); v.refresh_instances(&executor);
         same_visibility(v,serial_visibility); assert(v.piece_counts_.data()==counts_data);
         {
-            // UA-12: a death clone's attached art leaves with its hidden attach bone, serial and on workers;
-            // a live ship's art is gated by its hardpoint state alone.
+            // HPT-07 / UA-12: the current socket hides its art on both a clone and a live ship.
             auto clone_population=[] {
                 SpacePopulation p; p.live_shown_={true,true}; p.live_death_clone_={true,false};
                 p.hardpoint_states_={{scene::HardpointState::intact}}; p.contact_bones_.resize(2);
@@ -837,10 +862,15 @@ int main() {
                 return p;
             };
             auto serial_clone=clone_population(); serial_clone.refresh_instances(nullptr);
-            assert(serial_clone.instances_.size()==1 && serial_clone.instances_[0].entity_id==2);
+            assert(serial_clone.instances_.empty());
             auto worker_clone=clone_population(); worker_clone.refresh_instances(&executor); same_visibility(worker_clone,serial_clone);
+            serial_clone.contact_bones_[1][2].visible=true; serial_clone.refresh_instances(nullptr);
+            assert(serial_clone.instances_.size()==1 && serial_clone.instances_[0].entity_id==2);
             serial_clone.contact_bones_[0][2].visible=true; serial_clone.refresh_instances(nullptr);
             assert(serial_clone.instances_.size()==2);
+            serial_clone.hardpoint_states_[0][0]=scene::HardpointState::destroyed;
+            serial_clone.refresh_instances(nullptr);
+            assert(serial_clone.instances_.empty());
         }
         {
             // WST-12: a cloaked ship keeps the second of two turrets that share one model file; everything else goes.

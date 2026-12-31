@@ -1,6 +1,7 @@
 #include "eawr/net/tcp_transport.hpp"
 #include "eawr/net/lan_directory.hpp"
 #include "eawr/net/lan_credentials.hpp"
+#include "relay_claim.hpp"
 #include "platform_socket.hpp"
 #include "eawr/core/sha256.hpp"
 
@@ -9,6 +10,7 @@
 #include <atomic>
 #include <deque>
 #include <limits>
+#include <map>
 #include <utility>
 #include <charconv>
 #include <mutex>
@@ -18,6 +20,13 @@
 namespace eawr::net {
 namespace {
 using Bytes = std::vector<std::uint8_t>;
+// One kind byte, version, three length-prefixed fields, row count and the maximum set of named factions.
+// Only seat_offers needs more than the ordinary 2 KiB mesh control budget.
+constexpr std::uint32_t seat_offer_limit = 1 + 4 + 3 * 2 + relay::campaign_name_max + 2 * 128 + 4
+    + max_seat_offers * (4 + 2 + seat_offer_name_max + 4);
+constexpr std::uint32_t control_limit(const TcpMessage kind) {
+    return kind == TcpMessage::seat_offers ? seat_offer_limit : 2048U;
+}
 using Clock = std::chrono::steady_clock;
 struct EraseBytes {
     Bytes& bytes;
@@ -247,7 +256,8 @@ struct TcpTransport::Impl {
             std::string code, reason;
             if (!string(body, code, 13) || !string(body, reason, 1024) || !body.empty()
                 || (!code.starts_with("EAWR-NET-02") && !code.starts_with("EAWR-NET-080")
-                    && !code.starts_with("EAWR-NET-13") && !code.starts_with("EAWR-NET-101")) || code.size() != 13) {
+                    && !code.starts_with("EAWR-NET-13") && !code.starts_with("EAWR-NET-101") && !code.starts_with("EAWR-NET-154")
+                    && !code.starts_with("EAWR-NET-1774") && !code.starts_with("EAWR-NET-182")) || code.size() != 13) {
                 refuse("EAWR-NET-0203", "Malformed transport refusal"); return;
             }
             if (!failure) failure = error(std::move(code), std::move(reason));
@@ -317,8 +327,9 @@ struct TcpTransport::Impl {
             }
             inbound_bytes += body.size();
             inbound.push_back({remote(), Bytes(body.begin(), body.end())});
-        } else if (kind >= TcpMessage::mesh_join && kind <= TcpMessage::mesh_open && mesh_controls) {
-            if (state != LinkState::open || bytes.size() > 2048 || controls.size() >= 16) {
+        } else if (((kind >= TcpMessage::mesh_join && kind <= TcpMessage::mesh_open)
+                || (kind >= TcpMessage::seat_claim && kind <= TcpMessage::seat_offers)) && mesh_controls) {
+            if (state != LinkState::open || bytes.size() > control_limit(kind) || controls.size() >= 16) {
                 refuse("EAWR-NET-1301", "Invalid mesh control phase or capacity"); return;
             }
             controls.push_back(std::move(bytes));
@@ -424,7 +435,7 @@ struct TcpTransport::Impl {
                 if (prefix_size == prefix.size()) {
                     const auto length = u32(prefix);
                     // Control frames have a separate small cap; reject the prefix before allocation.
-                    const auto limit = std::max(options.max_frame_size + 1, 2048U);
+                    const auto limit = std::max(options.max_frame_size + 1, mesh_controls ? seat_offer_limit : 2048U);
                     if (length == 0 || length > limit) { refuse("EAWR-NET-0204", "Wire frame length exceeds limit or is zero"); return; }
                     payload.resize(length); payload_size = 0;
                 }
@@ -531,6 +542,7 @@ struct TcpTransport::Mesh {
         index(host ? 0U : options.peers), links(options.peers), confirmed(options.peers),
         pair_sent(options.peers), ready(options.peers), released(options.peers), endpoints(options.peers), secrets(options.peers) {}
     ~Mesh() { socket::close(listener); }
+#include "tcp_transport_claims.inc"
     static core::Result<std::unique_ptr<Impl>> dial(std::string address, std::uint16_t port, TcpOptions config) {
         config.peers = 2; config.seat = 0; config.staging_capacity = false;
         auto connection = TcpTransport::connect(std::move(address), port, std::move(config));
@@ -545,7 +557,7 @@ struct TcpTransport::Mesh {
         stopping = true;
         socket::close(listener); listener = socket::invalid;
         for (auto& link : links) if (link) { link->cancelled = true; link->stop(); }
-        pending.clear();
+        pending.clear(); drop_claims();
     }
     // A wrong control ends only the stream it came on, like any other malformed message. From the host it ends this
     // player's join; once the match is open, the session's rules for a lost host decide the rest.
@@ -556,7 +568,7 @@ struct TcpTransport::Mesh {
         link.refuse("EAWR-NET-1301", std::move(message));
     }
     bool queue(Impl& link, Bytes bytes, bool admission = false) {
-        if (bytes.size() > 2048 || link.outbound.size() >= options.queue_frames
+        if (bytes.empty() || bytes.size() > control_limit(static_cast<TcpMessage>(bytes.front())) || link.outbound.size() >= options.queue_frames
             || link.outbound_bytes > options.queue_bytes || bytes.size() + 4 > options.queue_bytes - link.outbound_bytes) {
             if (admission) link.refuse("EAWR-NET-1301", "Mesh candidate control queue capacity exceeded");
             else fail("Mesh control queue capacity exceeded");
@@ -670,7 +682,11 @@ struct TcpTransport::Mesh {
         } else if (hosting && kind == TcpMessage::mesh_ready && roster_seen && !opened && !ready[from] && body.empty()) ready[from] = true;
         else if (!hosting && from == 0 && kind == TcpMessage::mesh_open && ready_sent && !opened && body.empty()) {
             opened = true; socket::close(listener); listener = socket::invalid;
-        } else refuse_control(from, "Unexpected mesh control, sender or phase");
+        } else if (asking && from == 0 && kind == TcpMessage::seat_parked && !granted && body.size() == 4) parked = true;
+        else if (asking && from == 0 && kind == TcpMessage::seat_offers) take_offers(body);
+        else if (asking && from == 0 && kind == TcpMessage::seat_grant) take_grant(body);
+        else if (!hosting && from == 0 && kind == TcpMessage::seat_moved) take_moved_seat(body);
+        else refuse_control(from, "Unexpected mesh control, sender or phase");
     }
     void accept_candidate() {
         if (listener != socket::invalid && pending.size() < options.peers) {
@@ -724,6 +740,9 @@ struct TcpTransport::Mesh {
         bootstrap_seen = true; options.peers = count; options.staging_capacity = links[0]->remote_staging;
         links.resize(count); confirmed.resize(count); pair_sent.resize(count); ready.resize(count); released.resize(count);
         endpoints.resize(count); secrets.resize(count);
+        if (asking && !options.staging_capacity) {
+            failure = relay::claim_refusal(relay::claim_not_taking); fail("This room takes nobody after Start"); return;
+        }
         if (!options.staging_capacity && count == 2) {
             // Retain the original two-seat path and its recovery when the host
             // advertises it (including a directly joined campaign room).
@@ -771,7 +790,8 @@ struct TcpTransport::Mesh {
             if (!candidate->controls.empty()) { candidate->refuse("EAWR-NET-1301", "Duplicate mesh admission controls"); continue; }
             const auto kind = static_cast<TcpMessage>(bytes.front());
             auto body = std::span<const std::uint8_t>(bytes).subspan(1);
-            if (hosting && (!roster_seen || options.staging_capacity) && kind == TcpMessage::mesh_join) {
+            if (hosting && options.staging_capacity && kind == TcpMessage::seat_claim) park_claim(candidate, body);
+            else if (hosting && (!roster_seen || options.staging_capacity) && kind == TcpMessage::mesh_join) {
                 assignment(*candidate, body);
                 if (!stopping && !candidate->closing) {
                     const auto seat = candidate->index; links[seat] = std::move(candidate);
@@ -781,7 +801,7 @@ struct TcpTransport::Mesh {
                 if (!pair_identity(body, from) || (links[from] && links[from]->state != LinkState::closed)) { candidate->refuse("EAWR-NET-1302", "Invalid or occupied mesh pair"); continue; }
                 if (repairing) {
                     if (!auth) { candidate->refuse("EAWR-NET-1016", "Confidential repair credentials are unavailable"); continue; }
-                    candidate->set_auth(*auth, index, from);
+                    candidate->set_auth(pair_auth(from), index, from);
                     // A dialer may coalesce its first challenge with mesh_pair.
                     // Classify this pre-binding queue once under the new auth
                     // owner; ordinary application data still fails before proof.
@@ -803,10 +823,10 @@ struct TcpTransport::Mesh {
                 negotiate_bootstrap();
                 if (stopping || direct_bootstrap) return;
             }
-            if (link.auth) {
+            if (link.auth || pair_epoch[peer] != 0) {
                 // Replacement edges already retain their seat/roster. Bootstrap
                 // controls cannot alter or fail that mesh, even before proof.
-                link.controls.clear();
+                running_controls(peer, link);
                 if (link.authenticated() && link.state == LinkState::open) confirmed[peer] = true;
             } else {
                 while (!link.controls.empty()) {
@@ -834,6 +854,11 @@ struct TcpTransport::Mesh {
                 if (link.failure && !failure && !(options.staging_capacity && frozen_mask)) failure = link.failure;
                 fail("Peer disconnected while building the mesh" + (link.failure ? ": " + link.failure->message : std::string{})); return;
             }
+        }
+        pump_claims();
+        if (asking && !granted && links[0] && links[0]->state == LinkState::open && !pair_sent[0]) {
+            if (!queue(*links[0], claim_frame())) return;
+            pair_sent[0] = true;
         }
         if (!hosting && !repairing && links[0] && links[0]->state == LinkState::open && !pair_sent[0]) {
             Bytes bytes{static_cast<std::uint8_t>(TcpMessage::mesh_join)};
@@ -976,6 +1001,45 @@ core::Result<std::unique_ptr<TcpTransport>> TcpTransport::connect(std::string ad
     auto result = std::unique_ptr<TcpTransport>(new TcpTransport(std::move(impl)));
     result->reconnect_endpoint_ = {reconnect_address, port};
     return core::Result<std::unique_ptr<TcpTransport>>::success(std::move(result));
+}
+core::Result<std::unique_ptr<TcpTransport>> TcpTransport::claim_seat(std::string address, std::uint16_t port, TcpOptions options, TcpSeatClaim claim) {
+    if (!relay::identity_valid(claim.identity) || claim.name.empty() || !relay::claim_text_valid(claim.name, 20) || !relay::claim_text_valid(claim.content, 128))
+        return core::Result<std::unique_ptr<TcpTransport>>::failure(error("EAWR-NET-1300", "Invalid request for a seat"));
+    options.staging_capacity = true; options.seat = 0;
+    auto opened = connect(std::move(address), port, std::move(options));
+    if (opened) opened.value()->mesh_->asking = std::move(claim);
+    return opened;
+}
+std::optional<SeatOfferList> TcpTransport::seat_offers() const { return mesh_ ? mesh_->offered : std::nullopt; }
+bool TcpTransport::seat_parked() const { return mesh_ && mesh_->parked; }
+bool TcpTransport::seat_granted() const { return mesh_ && mesh_->granted && !mesh_->stopping; }
+core::Result<void> TcpTransport::enter_match(TcpRejoinAuth keys, std::uint64_t pair_epoch, std::vector<std::string> identities) {
+    if (!mesh_) return core::Result<void>::failure(error("EAWR-NET-1790", "Only a newcomer enters a match"));
+    if (auto entered = mesh_->enter(keys, pair_epoch, std::move(identities)); !entered) return entered;
+    return repair_closed_links(std::move(keys)); // dials the lower seats and listens for the higher ones
+}
+void TcpTransport::allow_claims(bool on, std::uint32_t free_seats, const SeatOfferList& offers) {
+    if (mesh_ && mesh_->hosting) mesh_->allow_claims(on, free_seats, relay::wire_list(offers));
+}
+std::optional<SeatClaimNotice> TcpTransport::next_claim() {
+    if (!mesh_ || mesh_->claim_notices.empty()) return {};
+    auto notice = std::move(mesh_->claim_notices.front()); mesh_->claim_notices.pop_front(); return notice;
+}
+std::optional<SeatClaimClosed> TcpTransport::next_claim_closed() {
+    if (!mesh_ || mesh_->claims_ended.empty()) return {};
+    auto closed = std::move(mesh_->claims_ended.front()); mesh_->claims_ended.pop_front(); return closed;
+}
+void TcpTransport::accept_claim(std::uint32_t number, PeerIndex seat) { if (mesh_ && mesh_->hosting) mesh_->answer_claim(number, seat, 0); }
+void TcpTransport::refuse_claim(std::uint32_t number, SeatClaimRefusal reason) {
+    if (mesh_ && mesh_->hosting) mesh_->answer_claim(number, {}, relay::claim_refusal_number(reason));
+}
+std::string TcpTransport::roster_identity(PeerIndex seat) const { return mesh_ ? mesh_->person(mesh_->shown, seat) : std::string{}; }
+std::string TcpTransport::seat_identity(PeerIndex seat) const { return mesh_ ? mesh_->person(mesh_->seated, seat) : std::string{}; }
+core::Result<void> TcpTransport::hand_over_seat(const TcpSeatHandover& row) {
+    if (!mesh_) return core::Result<void>::failure(error("EAWR-NET-1790", "This room cannot give a seat to somebody new"));
+    auto handed = mesh_->hand_over(row);
+    if (handed && repair_auth_ && row.seat < repair_auth_->seat_tokens.size()) repair_auth_->seat_tokens[row.seat] = row.key;
+    return handed;
 }
 core::Result<void> TcpTransport::send(PeerIndex to, std::span<const std::uint8_t> frame) {
     if (mesh_) {
@@ -1161,7 +1225,7 @@ core::Result<void> TcpTransport::reopen_staging_listener() {
 void TcpTransport::close() {
     if (mesh_) {
         socket::close(mesh_->listener); mesh_->listener = socket::invalid;
-        mesh_->pending.clear(); mesh_->stopping = true;
+        mesh_->pending.clear(); mesh_->drop_claims(); mesh_->stopping = true;
         for (auto& edge : mesh_->links) if (edge) {
             edge->cancelled = true;
             if (edge->state == LinkState::open) {
@@ -1206,7 +1270,7 @@ core::Result<void> TcpTransport::repair_closed_links(std::optional<TcpRejoinAuth
             if (peer < mesh.index) {
                 auto connected = Mesh::dial(mesh.endpoints[peer].host, mesh.endpoints[peer].port, mesh.options);
                 if (!connected) return core::Result<void>::failure(connected.error());
-                mesh.links[peer] = std::move(connected).value(); mesh.links[peer]->set_auth(*repair_auth_, mesh.index, peer);
+                mesh.links[peer] = std::move(connected).value(); mesh.links[peer]->set_auth(mesh.pair_auth(peer), mesh.index, peer);
             } else needs_listener = true;
         }
         if (needs_listener && mesh.listener == socket::invalid) {

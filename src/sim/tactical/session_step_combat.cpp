@@ -41,6 +41,23 @@
 
 namespace eawr::sim::tactical {
 
+namespace {
+// The shot type a flight was launched with; null when its owner's profile no longer names it.
+const ShotProfile* launched_shot(const CombatTable& combat, const ProjectileProfileKey& key) {
+    const auto* launch_profile = combat.find(key.type);
+    if (!launch_profile) return nullptr;
+    if (key.kind == ProjectileProfileKind::death) {
+        const auto index = key.weapon & ~death_projectile_slot_flag;
+        return index < launch_profile->death_projectiles.size() ? &launch_profile->death_projectiles[index] : nullptr;
+    }
+    const auto weapon = std::find_if(launch_profile->weapons.begin(), launch_profile->weapons.end(),
+        [&](const WeaponProfile& entry) { return entry.hardpoint == key.weapon; });
+    if (weapon == launch_profile->weapons.end()) return nullptr;
+    const auto& selected = detail::fired_projectile(*weapon, key.kind, key.holder);
+    return selected ? &*selected : nullptr;
+}
+} // namespace
+
 void session_detail::Tick::record_damage_change(const LiveUnit& target, const math::Fixed before,
     const EntityId source, const UnitStage* const staged) {
     // WIS-02: the damage routine's live branch (alive after a hull decrease) offers a Take_Damage stream to the
@@ -230,7 +247,8 @@ core::Result<void> session_detail::Tick::special_weapons() {
         std::size_t offset = 0;
         for (const auto& event : output.events) {
             if (event.kind != CombatEventKind::weapon_fired) continue;
-            const auto& shot = input.source.profile->weapons.front().shot;
+            const auto& shot = detail::fired_projectile(input.source.profile->weapons.front(),
+                detail::fired_projectile_kind(event.outcome), input.source.lucky_holder_type);
             if (!shot) continue;
             const auto target_radius = detail::projectile_target_radius(view, input.source, &input.target);
             if (!target_radius) return core::Result<void>::failure(target_radius.error());
@@ -451,7 +469,17 @@ core::Result<void> session_detail::Tick::projectile_inputs() {
                     continue;
                 }
                 auto stepped = detail::step_projectile(view, flying[index], scratch);
-                if (stepped && impl_->land)
+                bool meets_ground = static_cast<bool>(impl_->land);
+                if (stepped && meets_ground && flying[index].profile_key) {
+                    // LR2-14: a DEFAULT shot on its way to its target passes the ground; one that has missed meets it.
+                    const auto* shot = launched_shot(impl_->combat, *flying[index].profile_key);
+                    if (shot && shot->default_category) {
+                        const auto heading = detail::heads_for_target(view, stepped.value());
+                        if (!heading) { fail(index, heading.error()); continue; }
+                        meets_ground = !heading.value();
+                    }
+                }
+                if (stepped && meets_ground)
                     stepped = land_projectile_contact(impl_->land->occupancy.terrain(), std::move(stepped).value(),
                         &impl_->land->projectile_crossings[partition]);
                 if (!stepped) {
@@ -566,11 +594,7 @@ core::Result<void> session_detail::CombatPhases::launch_shots() {
                 [&](const WeaponProfile& entry) { return entry.hardpoint == event.weapon; });
             // AB-66 (#561): an ion shot flies the weapon's ability shot.
             if (weapon == weapons.end()) continue;
-            const auto& shot = (event.outcome & fired_lucky_shot) != 0U ? lucky_shot(*weapon, shooter->lucky_holder_type)
-                : (event.outcome & fired_ability_shot) != 0U ? weapon->ability_shot
-                : (event.outcome & fired_barrage_shot) != 0U ? weapon->barrage_shot
-                : (event.outcome & fired_maximum_firepower_shot) != 0U ? weapon->maximum_firepower_shot
-                : (event.outcome & fired_charged_shot) != 0U && weapon->charged_shot ? weapon->charged_shot : weapon->shot;
+            const auto& shot = detail::fired_projectile(*weapon, detail::fired_projectile_kind(event.outcome), shooter->lucky_holder_type);
             if (!shot) continue;
             const auto& delays = weapon->muzzle_delays;
             const auto muzzle = event.presentation_muzzle;
@@ -623,11 +647,7 @@ core::Result<void> session_detail::CombatPhases::launch_shots() {
                     continue;
                 }
                 projectile.value().profile_key = ProjectileProfileKey{shooter->type_id, event.weapon,
-                    (event.outcome & fired_lucky_shot) != 0U ? ProjectileProfileKind::lucky_shot
-                    : (event.outcome & fired_ability_shot) != 0U ? ProjectileProfileKind::ability
-                    : (event.outcome & fired_barrage_shot) != 0U ? ProjectileProfileKind::barrage
-                    : (event.outcome & fired_maximum_firepower_shot) != 0U ? ProjectileProfileKind::maximum_firepower
-                    : (event.outcome & fired_charged_shot) != 0U ? ProjectileProfileKind::charged_blast : ProjectileProfileKind::ordinary,
+                    detail::fired_projectile_kind(event.outcome),
                     (event.outcome & fired_lucky_shot) != 0U ? shooter->lucky_holder_type : TypeId{}};
                 if ((event.outcome & fired_charged_shot) != 0U) {
                     // WAD-36: instance direct damage only; selected-type area budget is unchanged.
@@ -1109,7 +1129,7 @@ core::Result<void> session_detail::CombatPhases::apply_direct_impact(const UnitS
             auto& unit = entry.second;
             const auto* health = context_.impl_->health_profile(unit);
             if (health == nullptr || !health->ion_stun_effect || !unit.durability || unit.durability->hull.raw() <= 0
-                || !players_hostile(context_.impl_->snapshot_players, projectile.owner, unit.state.owner)
+                || !context_.impl_->is_hostile_to(projectile.owner, unit.state.owner)
                 || !within_range(flight->contact, unit.state.position, projectile.ion_stun->radius, RangeMetric::spatial)) continue;
             context_.impl_->ion_stun_unit(unit, *projectile.ion_stun, context_.tick);
         }
@@ -1168,25 +1188,7 @@ core::Result<bool> session_detail::Tick::redirect_projectile_impact(const UnitSt
         CombatRandom direction_random(impl_->setup.seed, tick, projectile.id, redirect_blaster_direction_slot);
         for (const auto* handler : handlers) {
             const auto* shooter_profile = impl_->combat.find(source->second.state.type_id);
-            if (!projectile.profile_key) continue;
-            const auto& key = *projectile.profile_key;
-            const auto* launch_profile = impl_->combat.find(key.type);
-            if (!launch_profile) continue;
-            const ShotProfile* shot = nullptr;
-            if (key.kind == ProjectileProfileKind::death) {
-                const auto index = key.weapon & ~death_projectile_slot_flag;
-                if (index < launch_profile->death_projectiles.size()) shot = &launch_profile->death_projectiles[index];
-            } else {
-                const auto weapon = std::find_if(launch_profile->weapons.begin(), launch_profile->weapons.end(),
-                    [&](const WeaponProfile& entry) { return entry.hardpoint == key.weapon; });
-                if (weapon == launch_profile->weapons.end()) continue;
-                const auto& selected = key.kind == ProjectileProfileKind::lucky_shot ? lucky_shot(*weapon, key.holder)
-                    : key.kind == ProjectileProfileKind::ability ? weapon->ability_shot
-                    : key.kind == ProjectileProfileKind::barrage ? weapon->barrage_shot
-                    : key.kind == ProjectileProfileKind::maximum_firepower ? weapon->maximum_firepower_shot
-                    : key.kind == ProjectileProfileKind::charged_blast && weapon->charged_shot ? weapon->charged_shot : weapon->shot;
-                if (selected) shot = &*selected;
-            }
+            const ShotProfile* shot = projectile.profile_key ? launched_shot(impl_->combat, *projectile.profile_key) : nullptr;
             if (!shot) continue;
             if (handler->kind == SpecialAbilityKind::absorb_blaster) {
                 // WABS-03: missiles and grenades are refused before the draw.
@@ -1313,7 +1315,7 @@ core::Result<void> session_detail::Tick::commit_projectile_flight(std::size_t& f
             if (profile && profile->invulnerability.on_detonation) {
                 // LR11-12 (#10843): the original target first, without radius or mask, when allied; then allied radius
                 // recipients while capacity is left. Overlapping deliveries add their frames on the one countdown
-                // (Add_Invulnerability_Frames); a unit only a script made invulnerable keeps its flag untouched.
+                // (as in the original); a unit only a script made invulnerable keeps its flag untouched.
                 std::vector<EntityId> targets;
                 std::erase_if(spawn->recipients, [&](const WeakenRecipient& pending) {
                     if (pending.expires != 0) return false;
@@ -1355,7 +1357,7 @@ core::Result<void> session_detail::Tick::commit_projectile_flight(std::size_t& f
     }
     if ((flight->expired || flight->hit) && flight->projectile.combat_mod.enabled
         && flight_index < flights_->combat_mod_recipients.size()) {
-        // Add_Combat_Modifier_To_Enemies: one live modifier per target and projectile type; a recipient that
+        // The modifier hand-out to nearby enemies: one live modifier per target and projectile type; a recipient that
         // already holds one keeps it untouched and gets no new status particle.
         const auto& mod = flight->projectile.combat_mod;
         using Effect = std::remove_cvref_t<decltype(impl_->concentrate_effects)>::value_type;
@@ -1406,6 +1408,14 @@ core::Result<void> session_detail::Tick::commit_projectile_flight(std::size_t& f
     const auto target = staged.find(*flight->hit);
     // LBS-05: a raised dome takes the direct damage whole; the blast is still delivered at the crossing.
     if (flight->dome || target == staged.end() || !target->second.durability) {
+        // The projectile still detonates on the surface. Publish its terminal pose without
+        // reporting a hit on the generator or duplicating a stationary ability's own effect.
+        if (flight->dome && !ability_spawn) {
+            const auto& shot = flight->projectile;
+            combat_events.push_back(CombatEvent{tick, CombatEventKind::projectile_expired,
+                shot.shooter, shot.weapon, shot.id, no_hardpoint, flight->from, flight->contact,
+                static_cast<std::uint32_t>(ProjectileExpiryReason::base_shield_contact), shot.target});
+        }
         auto delivered = deliver_blast(flight_index);
         if (!delivered) return core::Result<void>::failure(delivered.error());
         return core::Result<void>::success();
@@ -1981,7 +1991,7 @@ core::Result<void> session_detail::Tick::service_buzz_droids(UnitStage& staged, 
             for (const auto* candidate : candidates) {
                 const auto& unit = *candidate;
                 if (unit.state.entity_id == state.droid || !unit.durability || unit.durability->hull.raw() <= 0
-                    || !players_hostile(impl_->snapshot_players, droid.state.owner, unit.state.owner)) continue;
+                    || !impl_->is_hostile_to(droid.state.owner, unit.state.owner)) continue;
                 const auto* profile = impl_->combat.find(unit.state.type_id);
                 const auto* footprint = impl_->motion.footprint(unit.state.type_id);
                 // WAB-73: authored locomotor presence is independent of a usable motion profile.

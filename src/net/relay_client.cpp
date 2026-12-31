@@ -417,6 +417,8 @@ core::Result<OnlineRoomPage> NetworkOnlineLobby::list(std::string after, std::ui
     if (!reply) return core::Result<OnlineRoomPage>::failure(reply.error());
     auto decoded = room_page(reply.value()); if (!decoded) impl_->drop_connection(); return decoded;
 }
+// On a connection of its own: an older relay answers the unknown message by closing the connection it came on.
+core::Result<RunningGamePage> NetworkOnlineLobby::running(std::string after) { return NetworkSeatClaim::running(impl_->options, std::move(after)); }
 core::Result<OnlineRoomPublication> NetworkOnlineLobby::publish(OnlineRoomMetadata value, std::string password) {
     return publish_bridge(std::move(value), std::move(password), {}, {});
 }

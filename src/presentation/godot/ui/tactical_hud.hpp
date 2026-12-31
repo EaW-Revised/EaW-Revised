@@ -213,6 +213,7 @@ public:
         // where each one went.
         bool probe{};
         bool land_radar{};
+        bool bombardment{};
     };
 
     explicit TacticalHud(Options options);
@@ -408,6 +409,8 @@ public:
     void advance_script_fade(double delta);
     void set_order_mode(std::string_view active, bool enabled);
     void set_order_shortcut(std::string_view order, std::string_view caption);
+    void set_bombardment_handler(std::function<void()> handler);
+    void set_bombardment(const presentation::ui::SpecialWeaponButton& view);
     void set_special_weapon_handler(std::function<void()> handler);
     void set_special_weapon(const presentation::ui::SpecialWeaponButton& view);
     // HCB-15: the authored b_retreat slot; a disabled glyph until a campaign caller publishes a view.

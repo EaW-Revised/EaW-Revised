@@ -16,6 +16,7 @@
 // WGA-284..299: economy readers consume immutable completed inputs.
 #include "galactic_support.hpp"
 #include "galactic_ai_world.hpp"
+#include "galactic_ai_execution.hpp"
 #include "../../src/campaign/galactic_ai_lane_inbox.hpp"
 #include "ai_script_evaluators.hpp"
 #include "galactic_ai_funding.hpp"
@@ -427,6 +428,10 @@ std::string ground_leaves(unsigned workers) {
             "    if p ~= nil and p.Get_ID() == PlayerObject.Get_ID() then value = value + 1 end end\n"
             "  if PlayerObject.Get_Faction_Name() == \"EMPIRE\" then value = value + 10 end\n"
             "  if Find_Player(\"Nobody\") == nil then value = value + 100 end return value end"},
+        {"Data/Scripts/Evaluators/CustomMissingFaction.lua",
+            "calls = 0\n"
+            "function Evaluate(name) calls = calls + 1\n"
+            "  if Find_Player(name) == nil then return calls end return 0 end"},
         // The shape of the stock ownership evaluators: ask for each player's perception and count a missing answer as 0.
         {"Data/Scripts/Evaluators/CustomAsk.lua",
             "function Evaluate() local own, other = Find_Player(\"Empire\"), Find_Player(\"Rebel\")\n"
@@ -434,6 +439,7 @@ std::string ground_leaves(unsigned workers) {
             "  if a == nil then a = 0 end if b == nil then b = 0 end return a + 10 * b end"}};
     host.host->galactic_planets_by_name = std::make_shared<const std::map<std::string, std::uint64_t>>(
         std::map<std::string, std::uint64_t>{{"CORUSCANT", 10}, {"MIDDLE", 11}, {"FAR", 20}, {"FLEET", 50}});
+    host.host->setup.faction_names = {"EMPIRE", "REBEL", "NOBODY"};
     auto evaluators = must(foc::tactical_ai_detail::ScriptEvaluators::create(host.host, modules));
     host.engine.attach_script_evaluators(evaluators);
     expect(host.query("LUASUM") == real(5), "generic Script_ dispatch preserves ordered string/number arguments");
@@ -451,6 +457,17 @@ std::string ground_leaves(unsigned workers) {
     }
     expect(host.query("LUAPLANET") == real(3), "the galactic evaluators host FindPlanet (case-insensitive hit, nil on a miss)");
     expect(host.query("LUAFACTION") == real(113), "GA-10 the galactic AI scripts find an authored faction in any case and read it in capitals");
+    {
+        const auto lookup = [&](std::string name) {
+            return evaluators->evaluate("CUSTOMMISSINGFACTION", 1, nullptr, {{"PARAMETER_SCRIPT_NAME", name}});
+        };
+        expect(!lookup("MissingSide").value, "PE-29 an unknown faction fails the evaluator lookup");
+        const auto errors = evaluators->take_faction_errors();
+        expect(errors.size() == 1 && errors.front().message == "Find_Player -- unknown faction MissingSide.",
+            "the evaluator forwards one unknown faction error");
+        expect(lookup("Nobody").value == real(1) && evaluators->take_faction_errors().empty(),
+            "PE-29 the next lookup reloads fresh globals and a known faction without a player is silent");
+    }
     expect(host.query("LUAALLPLANETS") == real(321), "GA-08 a galactic evaluator lists every planet, newest first");
     expect(!host.query("LUACORRUPTED"), "WGA-451 a galaxy that publishes no corruption leaves the count unavailable, not zero");
     // WGA-451: the evaluator's Is_Corrupted reads the committed corruption of the completed galaxy it runs in.
@@ -871,6 +888,54 @@ void perception_survives_a_malformed_enum() {
         && !loaded.value()->has_equation("By_Category") && notes.size() == 2,
         "only the equation file that needs the malformed names is skipped with it");
     std::filesystem::remove_all(root);
+}
+
+void galactic_find_player_passes() {
+    namespace auth = eawr::script::authoritative;
+    namespace ga = foc::galactic_ai;
+    const eawr::sim::InlineExecutor executor;
+    Host host;
+    host.host->setup.faction_names = {"EMPIRE", "REBEL", "PIRATES", "NOBODY"};
+    for (const bool freestore : {false, true}) {
+        const std::string path = freestore ? "Data/Scripts/FreeStore/Lookup.lua" : "Data/Scripts/AI/Plans/Lookup.lua";
+        auth::ModuleManifest modules;
+        std::string source = R"(
+function Base_Definitions() end
+function main()
+    if Find_Player("Nobody") == nil then print("absent") end
+    coroutine.yield(true)
+    if Find_Player("MissingSide") == nil then print("after error") end
+    coroutine.yield(true)
+    print("unexpected resume")
+end
+)";
+        if (!freestore) source += "Create_Thread('main')";
+        must(modules.add(path, std::move(source)));
+        auth::SessionConfig config;
+        config.galactic_clock = true;
+        config.retire_on_lua_error = false;
+        config.preserve_output_on_lua_error = true;
+        auto scripts = must(auth::ScriptScheduler::create(config, std::move(modules)));
+        std::vector<eawr::core::Diagnostic> errors;
+        foc::detail::register_plan_bindings(scripts, host.host, errors);
+        expect(errors.empty(), "galactic plan bindings register");
+        must(scripts.create_instance(1, path));
+        if (freestore) must(ga::attach_freestore(scripts, {1, 1}, true));
+
+        const auto absent = must(scripts.service(executor));
+        expect(absent.diagnostics.empty() && absent.removed_instances.empty()
+            && absent.log.size() == 1 && absent.log.front().message == "absent",
+            path + " a defined faction without a player answers nil silently");
+        const auto unknown = must(scripts.service(executor));
+        expect(unknown.diagnostics.size() == 1 && unknown.diagnostics.front().code == auth::codes::invalid_request
+            && unknown.diagnostics.front().message == "Find_Player -- unknown faction MissingSide.",
+            path + " reports the unknown faction once");
+        expect(unknown.log.size() == 1 && unknown.log.front().message == "after error"
+            && unknown.exited_instances == std::vector<std::uint64_t>{1},
+            path + " finishes the current pass before exiting");
+        const auto next = must(scripts.service(executor));
+        expect(next.log.empty() && next.diagnostics.empty(), path + " never resumes after the error");
+    }
 }
 
 // GOL-17: a script's lookup is the AI's own read, from a private store.
@@ -1514,6 +1579,7 @@ int case_galactic_ai_economy_tokens_tests(int argc, char** argv) {
         for (const auto workers : {2U, 4U, 8U}) expect(contracts(workers) == baseline, "1/2/4/8 source token and save equality");
         const auto human_counts = observed_human_counts(1);
         for (const auto workers : {2U, 4U, 8U}) expect(observed_human_counts(workers) == human_counts, "observed human counts 1/2/4/8 equality");
+        galactic_find_player_passes();
         script_world_lookups();
         perception_survives_a_malformed_enum();
         const auto next_baseline = next_technology(1);

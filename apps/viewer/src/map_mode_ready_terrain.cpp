@@ -50,9 +50,10 @@ const std::string terrain_relief_shader = land_look::terrain_shader(true, true);
 } // namespace
 
 std::string MapMode::State::terrain_material_program() const {
-    return land_look::ground_with_fogs(*renderer, policy == lighting::Policy::off ? terrain_surface_shader
+    auto program = land_look::ground_with_fogs(*renderer, policy == lighting::Policy::off ? terrain_surface_shader
             : draws_ground_relief() ? terrain_relief_shader : terrain_lit_shader,
         fog || land_fog, land_fog.has_value());
+    return water_drawn == land_look::WaterLook::mirror ? land_look::ground_in_mirror(std::move(program)) : program;
 }
 
 void MapMode::State::record_terrain_slots(const terrain::Mesh& mesh) {
@@ -117,6 +118,7 @@ bool MapMode::State::upload_terrain_surface(const terrain::Mesh& mesh, const ter
         if (!declared) return fail_ready("terrain fog consumer " + std::to_string(next_asset)
             + ": " + core::format_diagnostic(declared.error()));
     }
+    renderer->set_mirrored(next_entity); // LWD-16; the water and the tracks have no part in their own mirror
     instances.push_back({next_entity++, next_asset++, identity_transform()});
     ++uploaded_surfaces;
     return true;

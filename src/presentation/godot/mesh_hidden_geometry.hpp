@@ -2,6 +2,7 @@
 
 #include "eawr/assets/assets.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 
@@ -43,6 +44,14 @@ template <typename Mesh>
     };
     const std::size_t count = surface.indices.empty() ? surface.vertices.size() : surface.indices.size();
     if (count % 3 != 0) return false;
+    // UA-C6: rigid triangles share one influence. Check dense positions
+    // once, then scan the indices. A non-finite vertex may be unreferenced,
+    // so let the original corner check decide that case.
+    if (rigid && count >= surface.vertices.size()
+        && std::all_of(surface.vertices.begin(), surface.vertices.end(), valid_vertex)) {
+        return std::all_of(surface.indices.begin(), surface.indices.end(),
+            [&](const auto corner) { return corner < surface.vertices.size(); });
+    }
     for (std::size_t index = 0; index < count; index += 3) {
         const std::array<std::size_t, 3> corners = surface.indices.empty()
             ? std::array<std::size_t, 3>{index, index + 1, index + 2}

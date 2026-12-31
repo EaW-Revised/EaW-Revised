@@ -9,7 +9,7 @@ namespace eawr::launcher {
 inline constexpr int kExitHelperRefused = 2;
 
 struct HelperCall {
-    enum class Kind { launcher, refused, shader, film } kind = Kind::launcher;
+    enum class Kind { launcher, refused, shader, film, crash } kind = Kind::launcher;
     std::array<const wchar_t*, 4> values{};   // shader and film: the three handles, and the package folder or the film library
 };
 // What a start asks for. `marked`: the variable that only the game gives its helper is set. `line`: the whole command line, for a

@@ -83,7 +83,7 @@ Today's design [code and docs]:
   payloads are produced on every peer and never sent (`include/eawr/net/galactic_adapter.hpp:16-24`,
   `docs/net-mesh.md`).
 - **Seats command, players own** (ADR-020). Co-op means up to 8 human seats on one faction against AI.
-  Versus means exactly two human sides, one faction each (`include/eawr/sim/galactic/mp_roster.hpp:104-131`).
+  Versus means two to eight human sides, one faction each (`include/eawr/sim/galactic/mp_roster.hpp:104-131`).
   At least two humans are required (`:114`).
 - **Battles.** Inside battles the seats split control of mobile units (legacy EAWR-4590). Every conflict with a human
   side goes to Begin/Auto-resolve voting (GCMP D10, `src/campaign/game_session_lifecycle.cpp:921-934, 952-973`).

@@ -1,6 +1,7 @@
 // EAWR.exe: the quiet first-run launcher. A GUI-subsystem program (no console window, ever):
 // finds the player's Forces of Corruption install, starts the bundled Godot
 // runtime with no console window and reports problems in readable dialogs. See launcher_flow.cpp.
+#include "engine_home.hpp"
 #include "helper_role.hpp"
 #include "instance.hpp"
 #include "launcher_flow.hpp"
@@ -80,6 +81,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (options.user_data.empty()) options.user_data = default_user_data_dir();
     if (!options.game_root) options.game_root = environment_path(L"EAWR_EAW_GAME_ROOT");
     if (!options.godot) options.godot = environment_path(L"EAWR_GODOT_EXECUTABLE");
+    options.engine_home = default_engine_home();
     options.report_folder = environment_path(L"EAWR_REPORT_FOLDER").value_or(fs::path());
     if ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) options.choose_game = true;
 

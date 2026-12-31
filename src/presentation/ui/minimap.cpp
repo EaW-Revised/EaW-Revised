@@ -1,5 +1,6 @@
 #include "eawr/core/from_chars.hpp"
 #include "eawr/presentation/ui/minimap.hpp"
+#include "eawr/sim/tactical/snapshot.hpp"
 #include "eawr/presentation/ui/faction_colour.hpp"
 #include "eawr/core/text.hpp"
 #include "eawr/presentation/renderer.hpp"
@@ -404,6 +405,11 @@ std::optional<std::array<float, 3>> neutral_fog_colour(const MinimapSettings& se
     const auto neutral = faction_colour(settings, "Neutral");
     if (!neutral) return std::nullopt;
     return std::array<float, 3>{neutral->r / 255.0F, neutral->g / 255.0F, neutral->b / 255.0F};
+}
+
+void TacticalColourInput::apply_relations(const sim::tactical::TacticalSnapshot& snapshot,
+    const sim::tactical::PlayerId local, const sim::tactical::PlayerId owner) {
+    if (campaign && simplified && owner != local && !snapshot.relations().hostile(local, owner)) simplified = false;
 }
 
 std::optional<data::ui::Rgba8> resolved_faction_colour(const MinimapSettings& settings, const std::string_view faction,
@@ -968,6 +974,7 @@ void MinimapFog::resize(const std::uint32_t width, const std::uint32_t height) {
     back_.assign(bytes, 0);
     next_row_ = 0;
     full_ = true;
+    cleared_when_hidden_ = false;
     land_source_.reset();
 }
 
@@ -1026,12 +1033,97 @@ bool MinimapFog::advance(const MinimapExtents& extents, const std::span<const Mi
 
 bool MinimapFog::advance(const MinimapExtents& extents, const MinimapFogCells& cells, const data::ui::Rgba8 fog,
                          const bool show) {
-    return advance(extents, [&cells](const double x, const double y) { return cells.revealed(x, y); }, fog, show);
+    if (width_ == 0 || height_ == 0) return false;
+    if (!show) {
+        if (cleared_when_hidden_) return false;
+        if (next_row_ == 0) std::fill(back_.begin(), back_.end(), std::uint8_t{0});
+        const std::uint32_t last = full_ ? height_ : std::min(height_, next_row_ + rows_per_frame);
+        next_row_ = last;
+        full_ = false;
+        if (next_row_ < height_) return true;
+        front_.swap(back_);
+        next_row_ = 0;
+        ++passes_;
+        cleared_when_hidden_ = true;
+        return true;
+    }
+    cleared_when_hidden_ = false;
+    if (next_row_ == 0) std::fill(back_.begin(), back_.end(), std::uint8_t{0});
+    const std::uint32_t last = full_ ? height_ : std::min(height_, next_row_ + rows_per_frame);
+    const double world_width = extents.max_x - extents.min_x;
+    const double world_height = extents.max_y - extents.min_y;
+    const bool has_grid = (cells.values || cells.rows) && cells.cell > 0.0;
+    const double inv_cell = has_grid ? 1.0 / cells.cell : 0.0;
+    const double inv_w = world_width / static_cast<double>(width_);
+    const double inv_h = 1.0 / static_cast<double>(height_);
+    for (std::uint32_t row = next_row_; row < last; ++row) {
+        const double y = extents.min_y + (1.0 - static_cast<double>(row) * inv_h) * world_height;
+        if (y < extents.playable_min_y || y > extents.playable_max_y) continue;
+        const std::vector<std::uint8_t>* cell_row_ptr = nullptr;
+        std::size_t flat_row_offset = 0;
+        bool row_in_grid = false;
+        if (has_grid) {
+            const double cr = std::floor((cells.top - y) * inv_cell);
+            if (cr >= 0.0 && cr < static_cast<double>(cells.tall)) {
+                const auto r_idx = static_cast<std::size_t>(cr);
+                if (cells.rows) {
+                    if (r_idx < cells.rows->size() && (*cells.rows)[r_idx]) {
+                        cell_row_ptr = (*cells.rows)[r_idx].get();
+                        row_in_grid = true;
+                    }
+                } else if (cells.values) {
+                    flat_row_offset = r_idx * cells.wide;
+                    row_in_grid = true;
+                }
+            }
+        }
+        std::uint8_t* row_out = back_.data() + static_cast<std::size_t>(row) * width_ * 4U;
+        for (std::uint32_t column = 0; column < width_; ++column) {
+            const double x = extents.min_x + static_cast<double>(column) * inv_w;
+            if (x < extents.playable_min_x || x > extents.playable_max_x) continue;
+            bool revealed = false;
+            if (row_in_grid) {
+                const double cc = std::floor((x - cells.left) * inv_cell);
+                if (cc >= 0.0 && cc < static_cast<double>(cells.wide)) {
+                    const auto c_idx = static_cast<std::size_t>(cc);
+                    if (cell_row_ptr) revealed = c_idx < cell_row_ptr->size() && (*cell_row_ptr)[c_idx] != 0;
+                    else revealed = (flat_row_offset + c_idx) < cells.values->size() && (*cells.values)[flat_row_offset + c_idx] != 0;
+                }
+            }
+            if (revealed) continue;
+            std::uint8_t* texel = row_out + static_cast<std::size_t>(column) * 4U;
+            texel[0] = fog.r;
+            texel[1] = fog.g;
+            texel[2] = fog.b;
+            texel[3] = fog.a;
+        }
+    }
+    next_row_ = last;
+    full_ = false;
+    if (next_row_ < height_) return true;
+    front_.swap(back_);
+    next_row_ = 0;
+    ++passes_;
+    return true;
 }
 
 bool MinimapFog::advance(const MinimapExtents& extents, const std::function<bool(double, double)>& revealed_at,
                          const data::ui::Rgba8 fog, const bool show) {
     if (width_ == 0 || height_ == 0) return false;
+    if (!show) {
+        if (cleared_when_hidden_) return false;
+        if (next_row_ == 0) std::fill(back_.begin(), back_.end(), std::uint8_t{0});
+        const std::uint32_t last = full_ ? height_ : std::min(height_, next_row_ + rows_per_frame);
+        next_row_ = last;
+        full_ = false;
+        if (next_row_ < height_) return true;
+        front_.swap(back_);
+        next_row_ = 0;
+        ++passes_;
+        cleared_when_hidden_ = true;
+        return true;
+    }
+    cleared_when_hidden_ = false;
     if (next_row_ == 0) std::fill(back_.begin(), back_.end(), std::uint8_t{0});
     const std::uint32_t last = full_ ? height_ : std::min(height_, next_row_ + rows_per_frame);
     const double world_width = extents.max_x - extents.min_x;
@@ -1039,11 +1131,10 @@ bool MinimapFog::advance(const MinimapExtents& extents, const std::function<bool
     for (std::uint32_t row = next_row_; row < last; ++row) {
         // The texel's corner in the world: row 0 is the top (largest Y).
         const double y = extents.min_y + (1.0 - static_cast<double>(row) / height_) * world_height;
+        if (y < extents.playable_min_y || y > extents.playable_max_y) continue;
         for (std::uint32_t column = 0; column < width_; ++column) {
             const double x = extents.min_x + static_cast<double>(column) / width_ * world_width;
-            const bool playable = x >= extents.playable_min_x && x <= extents.playable_max_x
-                && y >= extents.playable_min_y && y <= extents.playable_max_y;
-            if (!playable || !show) continue;
+            if (x < extents.playable_min_x || x > extents.playable_max_x) continue;
             if (revealed_at(x, y)) continue;
             std::uint8_t* texel = back_.data() + (static_cast<std::size_t>(row) * width_ + column) * 4U;
             texel[0] = fog.r;

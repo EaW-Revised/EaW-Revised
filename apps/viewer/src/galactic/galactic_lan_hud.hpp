@@ -12,6 +12,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -25,7 +26,11 @@ struct LanPlayer {
     std::string faction;
     // The lobby supplies the configured fallback (including a remaining co-op human).
     std::string departure_control;
+    sim::galactic::PlayerId owner{}; // the faction's player number in the campaign
 };
+// A faction of the campaign, and what the notice of a departure says when its only player leaves.
+struct LanFaction { sim::galactic::PlayerId player{}; std::string name, departure_control; };
+inline constexpr std::string_view lan_shared_departure = "remaining players control the faction";
 
 // Used by both campaign handoff paths and the battle HUD: peer IDs belong to
 // chat, seat IDs belong to the controller policy and its colour table.
@@ -72,6 +77,7 @@ void update_battle_chat_colours(std::vector<presentation::ui::match_chat::SeatCo
         {"catchup_in_progress", "another recovery is already in progress"},
         {"catchup_cancelled", "the recovery was cancelled"},
         {"recovery_source_lost", "the player helping with the return was lost; the attempt was dropped and can be tried again"},
+        {"battle_running", "the players are in a battle"},
     };
     for (const auto& row : rows)
         if (code == row.code) return std::string(row.standing ? "No recovery possible: " : "Recovery refused: ") + row.text + ".";
@@ -127,7 +133,7 @@ private:
 }
 
 // The Rejoin entry and its progress screen (hot join PR A). A pure function of the view so tests read it without Godot.
-// `synced_recent` shows the short "back in sync" line after a completed rejoin.
+// `synced_recent` shows the short "back in sync" line after a completed rejoin; `joined`: it was the way in of a new person.
 struct LanRejoinScreen {
     bool shown{};
     bool button{};               // the Rejoin button is offered
@@ -138,7 +144,7 @@ struct LanRejoinScreen {
     std::optional<double> progress; // 0..1 of the current stage, when it has a measure
 };
 [[nodiscard]] inline LanRejoinScreen lan_rejoin_screen(const presentation::godot_backend::GalacticLanView& view,
-    std::span<const LanPlayer> players, const bool synced_recent) {
+    std::span<const LanPlayer> players, const bool synced_recent, const bool joined = false) {
     using presentation::godot_backend::GalacticLanPhase;
     using presentation::godot_backend::GalacticLanReason;
     using Stage = presentation::godot_backend::GalacticLanRejoinStage;
@@ -150,13 +156,22 @@ struct LanRejoinScreen {
     const auto seconds = [](const std::uint64_t ms) { return std::to_string((ms + 500) / 1000) + " s"; };
     const auto kib = [](const std::uint64_t bytes) { return std::to_string((bytes + 1023) / 1024) + " KiB"; };
     LanRejoinScreen screen;
+    // Hot join C4: a person who was never in this match comes in by the same steps, but has nothing to go back to.
+    if (view.entering && (rejoin.stage == Stage::none || view.recovery_refusal == "battle_running")) {
+        screen.shown = screen.quit = true;
+        screen.title = "Joining the game";
+        screen.detail = view.recovery_refusal == "battle_running" ? "The players are in a battle. You join when it is over."
+            : "Asking the host for the current state...";
+        if (rejoin.elapsed_ms) screen.timing = "Elapsed: " + seconds(rejoin.elapsed_ms);
+        return screen;
+    }
     if (rejoin.stage != Stage::none) {
         screen.shown = true;
         screen.quit = true;
-        screen.alone = rejoin.can_continue_alone;
-        screen.title = "Rejoining the match";
+        screen.alone = !view.entering && rejoin.can_continue_alone;
+        screen.title = view.entering ? "Joining the game" : "Rejoining the match";
         switch (rejoin.stage) {
-        case Stage::waiting: screen.detail = "Reconnecting to the other players..."; break;
+        case Stage::waiting: screen.detail = view.entering ? "Connecting to the other players..." : "Reconnecting to the other players..."; break;
         case Stage::requesting: screen.detail = "Asking " + name_of(rejoin.source) + " for the match as it stands..."; break;
         case Stage::receiving:
             screen.detail = "Receiving the match from " + name_of(rejoin.source) + ": " + kib(rejoin.received_bytes) + " of " + kib(rejoin.total_bytes);
@@ -218,9 +233,9 @@ struct LanRejoinScreen {
     }
     if (synced_recent && view.phase != GalacticLanPhase::ended && rejoin.synced_count) {
         screen.shown = true;
-        screen.title = "Back in the match";
+        screen.title = joined ? "You joined the game" : "Back in the match";
         screen.detail = "Synchronised with the other players at tick " + std::to_string(rejoin.synced_tick) + ".";
-        screen.timing = "Rejoin took " + seconds(rejoin.synced_elapsed_ms) + ".";
+        screen.timing = (joined ? "Joining took " : "Rejoin took ") + seconds(rejoin.synced_elapsed_ms) + ".";
     }
     return screen;
 }
@@ -440,8 +455,9 @@ public:
         });
         std::vector<sim::SeatId> departure_lines;
         for (const auto seat : view.departed) {
-            const auto at = departed_since_.try_emplace(seat, now_ms).first;
-            if (now_ms < at->second || now_ms - at->second < departure_notice_ms) departure_lines.push_back(seat);
+            // To a new person on the way in nobody's departure is news, and its own seat is one that has nobody yet.
+            const auto since = departed_since_.try_emplace(seat, view.entering ? std::nullopt : std::optional{now_ms}).first->second;
+            if (since && (now_ms < *since || now_ms - *since < departure_notice_ms)) departure_lines.push_back(seat);
         }
         // #11147: a removal's line lives as long, from the moment this model first hears of it.
         std::vector<sim::SeatId> removal_lines;
@@ -503,7 +519,8 @@ private:
     std::optional<std::string> refusal_seen_;
     std::optional<std::uint64_t> refusal_since_;
     std::map<RefusalKey, Stamp> refusals_;
-    std::map<sim::SeatId, std::uint64_t> departed_since_, removed_since_;
+    std::map<sim::SeatId, std::optional<std::uint64_t>> departed_since_; // empty: no news
+    std::map<sim::SeatId, std::uint64_t> removed_since_;
 };
 
 } // namespace eawr::viewer::galactic

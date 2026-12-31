@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <limits>
 #include <string_view>
 #include <tuple>
 #include <utility>
@@ -20,6 +21,12 @@ constexpr std::chrono::milliseconds extension_limit{max_elapsed_ms - 60'000};
 // A smoothed RTT above this is not a measurement of an interactive game link.
 constexpr std::uint32_t max_rtt_ms = mesh_rtt_unmeasured;
 constexpr std::size_t report_size = 1 + 8 + 8 + 2 + 2 + 2 + 2 + 2 + 4 + 4 * max_match_seats;
+
+// Zero is the steady-state report. Keep the maximum out of both recovery and live incidents.
+constexpr auto last_incident = std::numeric_limits<std::uint64_t>::max() - 1;
+constexpr std::uint64_t next_incident(std::uint64_t current) {
+    return current >= last_incident ? 1 : current + 1;
+}
 
 core::Diagnostic diagnostic(std::string_view code, std::string message) {
     core::Diagnostic result;
@@ -293,7 +300,7 @@ bool MeshIncident::removal_confirmed(PeerIndex seat) const {
 }
 
 bool MeshIncident::restore_counter(std::uint64_t counter) {
-    if (!counter || phase_ != Phase::quiet || incident_ != 1 || revision_ || have_report_) return false;
+    if (!counter || counter > last_incident || phase_ != Phase::quiet || incident_ != 1 || revision_ || have_report_) return false;
     incident_ = counter; return true;
 }
 void MeshIncident::keep_removals(const MeshIncident& replaced) {
@@ -302,6 +309,11 @@ void MeshIncident::keep_removals(const MeshIncident& replaced) {
         departed.seats = static_cast<MeshSeats>(departed.seats & ~active_);
         departed.last_sent = Time{0};
     }
+    std::erase_if(departed_, [](const Departed& departed) { return departed.seats == 0; });
+}
+void MeshIncident::forget_removal(const PeerIndex seat) {
+    if (seat >= max_match_seats) return;
+    for (auto& departed : departed_) departed.seats = static_cast<MeshSeats>(departed.seats & ~mesh_seat(seat));
     std::erase_if(departed_, [](const Departed& departed) { return departed.seats == 0; });
 }
 void MeshIncident::set_active(MeshSeats active, const bool pair_rule) {
@@ -597,6 +609,9 @@ core::Result<void> MeshIncident::receive(const Received& frame, Time now) {
         if (!decoded) return core::Result<void>::failure(decoded.error());
         if (sender >= max_match_seats || sender == self_ || !(active_ & mesh_seat(sender))) return core::Result<void>::success();
         const auto& report = decoded.value().report;
+        // Reject jumps before they can displace the sender's current report in heard_.
+        const bool one_ahead = report.incident == next_incident(incident_);
+        if (report.incident > incident_ && !one_ahead) return core::Result<void>::success();
         // #11147: the host alone removes players, and only over its own authenticated pair.
         if (sender == options_.host && options_.drop_after && report.incident != 0) {
             if (decoded.value().ejected & mesh_seat(self_)) {
@@ -607,16 +622,17 @@ core::Result<void> MeshIncident::receive(const Received& frame, Time now) {
         }
         // A late duplicate of an older report of the same stream must not undo a newer one.
         const auto& known = heard_[sender];
-        const bool newer = !known || (report.incident == 0 ? (known->report.incident != 0 || report.revision >= known->report.revision)
+        const bool newer = !known || (known->report.incident == last_incident && report.incident == 1)
+            || (report.incident == 0 ? (known->report.incident != 0 || report.revision >= known->report.revision)
             : (report.incident > known->report.incident || (report.incident == known->report.incident && report.revision >= known->report.revision)));
         if (newer) heard_[sender] = Heard{report, now};
         // A seat that pledged a restoration and missed its confirmation is still in that incident while the others closed it and
-        // count a later one. The same active set means that nobody was removed in between (a departure changes the set), so
+        // count the next one. The same active set means that nobody was removed in between (a departure changes the set), so
         // this seat takes their number and starts over in it. Otherwise neither side ever hears the other again.
         // A seat that pledged a removal stays with it: the others may confirm it at any moment, and one report with an invented number
         // must not take this seat out of it (legacy #12368).
         const bool pledged_removal = policy_ && policy_->decision() && policy_->decision()->outcome == MeshLossOutcome::departure;
-        if (phase_ == Phase::running && !pledged_removal && report.incident > incident_ && decoded.value().active == active_) {
+        if (phase_ == Phase::running && !pledged_removal && one_ahead && decoded.value().active == active_) {
             incident_ = report.incident; phase_ = Phase::quiet; policy_.reset();
         }
         if (report.incident == 0 || report.incident != incident_) return core::Result<void>::success();
@@ -830,7 +846,7 @@ core::Result<void> MeshIncident::service(Time now, bool receive_drained) {
         MeshIncidentResult result;
         result.kind = MeshIncidentResult::Kind::restored; result.incident = incident_; result.survivors = active_;
         finish(std::move(result));
-        ++incident_;
+        incident_ = next_incident(incident_);
         // The decider keeps resending the frozen confirmation until the pledge window closes (a late seat may still need it).
         if (frozen_) tails_.push_back({*frozen_, base_ + round_offset_ + deadline + decision_window, now, seals_});
         phase_ = Phase::quiet; policy_.reset(); proposal_.reset(); frozen_.reset(); confirmed_ = false;
@@ -888,7 +904,7 @@ void MeshIncident::settled() {
     if (const auto& taken = policy_->confirmation_taken(); taken && (taken->proposal.active & ~taken->survivors) != 0 && departed_.size() < max_match_seats)
         departed_.push_back({*taken, static_cast<MeshSeats>(taken->proposal.active & ~taken->survivors), Time{0}, seals_});
     const auto survivors = policy_->decision() ? policy_->decision()->survivors : active_;
-    ++incident_;
+    incident_ = next_incident(incident_);
     phase_ = Phase::quiet; policy_.reset(); proposal_.reset(); frozen_.reset(); removed_ = 0; confirmed_ = false;
     active_ = static_cast<MeshSeats>(survivors & active_);
     was_open_ &= active_;

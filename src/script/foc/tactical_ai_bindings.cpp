@@ -198,7 +198,7 @@ core::Result<ValueList> find_nearest(const Host& host, BindingContext& context, 
     for (const ViewUnit& unit : created) rows.push_back(&unit);
     for (const ViewPlayer& player : host.view->players) {
         if (host.neutral(player.id)) continue;
-        if (player_filter && host.allied(player.id, *player_filter) != ally) continue;
+        if (player_filter && host.allied(*player_filter, player.id) != ally) continue;
         for (const ViewUnit* row : rows) {
             const ViewUnit& unit = *row;
             // WSW-01: persistent planetary sources are attachment handles, not combat targets.
@@ -214,7 +214,7 @@ core::Result<ValueList> find_nearest(const Host& host, BindingContext& context, 
             if ((category_mask & categories) == 0) continue;
             // WNO-11: this query forces raw object fog; SK-45 only relaxes unforced planning.
             // A staged creation has no fog row yet; its own side always sees it.
-            if (player_filter && !((unit.id & tactical::script_creation_namespace) != 0 && host.allied(player.id, *player_filter))
+            if (player_filter && !((unit.id & tactical::script_creation_namespace) != 0 && host.allied(*player_filter, player.id))
                 && object_fogged(*host.view, unit, *player_filter, never_fogged(type))) continue;
             const auto length = distance(*origin, unit.position);
             if (!length) continue;
@@ -560,9 +560,17 @@ void register_globals(ScriptScheduler& scripts, const HostPtr& host, std::vector
         context.issue_presentation(std::string(verb_presentation_call), {Value::text("Game_Message"), Value::text(*as_text(arguments[0]))});
         return none();
     });
-    add("Add_Objective", [](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+    // OPC-26: Add_Objective(text key[, battle information]) appends to the battle's objective list. A campaign battle stages the call
+    // for the viewer, in command order with the story's objective rewards; no other host has an objective list, and notes it.
+    add("Add_Objective", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         if (arguments.empty() || as_text(arguments[0]) == nullptr) return fail("Add_Objective expects a text key");
-        context.report(authoritative::codes::unsupported_api, "Add_Objective is unavailable: a battle hosts no objective list");
+        if ((host->ai_world && host->ai_world->goal_mode() == "GALACTIC") || !host->setup.perception.campaign_game) {
+            context.report(authoritative::codes::unsupported_api, "Add_Objective: no objective list is hosted here; script continues");
+            return none();
+        }
+        const auto* information = arguments.size() > 1 ? std::get_if<bool>(&arguments[1].data) : nullptr;
+        context.issue_command(std::string(verb_presentation_call), {Value::text("Add_Objective"), Value::text(*as_text(arguments[0])),
+            Value::text(information != nullptr && *information ? "1" : "0")});
         return none();
     });
     for (const std::string_view name : {"Add_Planet_Highlight", "Remove_Planet_Highlight"})
@@ -701,9 +709,16 @@ void register_globals(ScriptScheduler& scripts, const HostPtr& host, std::vector
         if (commandable == players.end()) return std::nullopt;
         return commandable->player_id;
     };
+    // A reveal's command sequence names it: sequences never repeat within an instance.
+    const auto fog_reveal_id = [](const BindingContext& context) -> std::optional<std::uint64_t> {
+        constexpr unsigned sequence_bits = 20;
+        if (context.instance() >= (std::uint64_t{1} << (63 - sequence_bits)) || context.command_sequence() >= (std::uint64_t{1} << sequence_bits))
+            return std::nullopt;
+        return ((context.instance() << sequence_bits) | context.command_sequence()) + 1;
+    };
     // V-25: FogOfWar.Reveal(player, object or position, radius[, outer radius]) holds a circle of cells in that player's grid
     // until Undo_Reveal on the object it answers releases them. The radius is the outer one too when none is given.
-    add("FogOfWar.Reveal", [host, fog_issuer](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+    add("FogOfWar.Reveal", [host, fog_issuer, fog_reveal_id](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         if (!host->view) return fail("FogOfWar.Reveal: command only valid in a tactical game");
         if (arguments.size() < 2) return fail("FogOfWar.Reveal: requires at least 2 parameters: (player, object)");
         const Handle* player = as_handle(arguments[0], handle_player);
@@ -724,15 +739,39 @@ void register_globals(ScriptScheduler& scripts, const HostPtr& host, std::vector
         if (!position) return fail("FogOfWar.Reveal: unable to get a valid position from parameter 2");
         const auto issuer = fog_issuer(context, static_cast<tactical::PlayerId>(player->id));
         if (!issuer) return fail("FogOfWar.Reveal: tactical game has no command issuer");
-        // The reveal's command sequence names it: sequences never repeat within an instance.
-        constexpr unsigned sequence_bits = 20;
-        if (context.instance() >= (std::uint64_t{1} << (63 - sequence_bits)) || context.command_sequence() >= (std::uint64_t{1} << sequence_bits))
-            return fail("FogOfWar.Reveal: reveal handle space exhausted");
-        const auto id = ((context.instance() << sequence_bits) | context.command_sequence()) + 1;
+        const auto id = fog_reveal_id(context);
+        if (!id) return fail("FogOfWar.Reveal: reveal handle space exhausted");
         context.issue_command(std::string(verb_fog_reveal), {number(LuaNumber(static_cast<std::int64_t>(*issuer))), arguments[0],
             number(numeric::from_fixed(position->x)), number(numeric::from_fixed(position->y)), number(*inner), number(*outer),
-            handle(handle_fog_reveal, id)});
-        return one(handle(handle_fog_reveal, id));
+            handle(handle_fog_reveal, *id)});
+        return one(handle(handle_fog_reveal, *id));
+    });
+    // V-26: FogOfWar.Temporary_Reveal(player, object or position, radius) shows the circle once and holds nothing: the reveal and its
+    // release go out together, so the cells clear and then regrow like ones a passing unit left (V-15). It answers nothing.
+    add("FogOfWar.Temporary_Reveal", [host, fog_issuer, fog_reveal_id](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        if (!host->view) return script_error_exit(context, "FogOfWar.Temporary_Reveal: command only valid in a tactical game");
+        if (arguments.size() < 2) return fail("FogOfWar.Temporary_Reveal: requires at least 2 parameters: (player, object)");
+        const Handle* player = as_handle(arguments[0], handle_player);
+        if (player == nullptr || player->id > std::numeric_limits<tactical::PlayerId>::max()
+            || host->view->player(static_cast<tactical::PlayerId>(player->id)) == nullptr)
+            return fail("FogOfWar.Temporary_Reveal: expected a player object as first parameter");
+        if (arguments.size() == 2) {
+            context.report(authoritative::codes::unsupported_api, "FogOfWar.Temporary_Reveal: the form without a radius is not hosted yet");
+            return none();
+        }
+        const auto* radius = std::get_if<LuaNumber>(&arguments[2].data);
+        if (radius == nullptr) return fail("FogOfWar.Temporary_Reveal: the reveal radius must be a number");
+        const auto position = position_of(*host, arguments[1]);
+        if (!position) return fail("FogOfWar.Temporary_Reveal: unable to get a valid position from parameter 2");
+        const auto issuer = fog_issuer(context, static_cast<tactical::PlayerId>(player->id));
+        if (!issuer) return fail("FogOfWar.Temporary_Reveal: tactical game has no command issuer");
+        const auto id = fog_reveal_id(context);
+        if (!id) return fail("FogOfWar.Temporary_Reveal: reveal handle space exhausted");
+        const auto by = number(LuaNumber(static_cast<std::int64_t>(*issuer)));
+        context.issue_command(std::string(verb_fog_reveal), {by, arguments[0], number(numeric::from_fixed(position->x)),
+            number(numeric::from_fixed(position->y)), number(*radius), number(*radius), handle(handle_fog_reveal, *id)});
+        context.issue_command(std::string(verb_fog_undo_reveal), {by, handle(handle_fog_reveal, *id)});
+        return none();
     });
     // V-25: Undo_Reveal() releases the reveal's cells; a second undo, or one on the object form's answer, does nothing.
     if (auto added = scripts.register_method(handle_fog_reveal, "Undo_Reveal",
@@ -995,7 +1034,7 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         };
     };
     const auto object = [&](std::string_view name, Binding binding) {
-        if (name == "Fire_Special_Weapon" || name == "Can_Move" || name == "Build")
+        if (name == "Fire_Special_Weapon" || name == "Can_Move")
             binding = guard_dynamic_read(name, std::move(binding));
         // Lookups inside the call see the caller's own staged creations.
         binding = [call = std::move(binding)](BindingContext& context, const ValueList& arguments) {
@@ -1520,10 +1559,7 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
             const auto fixed = numeric::to_fixed(*seconds);
             if (!fixed || fixed.value().raw() < 0)
                 return script_error_exit(context, "Force_Ability_Recharge -- invalid value for parameter 2.  Expected non-negative number");
-            const auto raw = fixed.value().raw();
-            constexpr std::int64_t scale = std::int64_t{1} << 24;
-            frames = (raw / scale) * 30 + ((raw % scale) * 30) / scale; // trunc(seconds x 30)
-            frames = std::min<std::int64_t>(frames, std::numeric_limits<std::uint32_t>::max());
+            frames = tactical::truncated_frames(fixed.value(), std::numeric_limits<std::uint32_t>::max());
         }
         auto issuer = static_cast<tactical::PlayerId>(unit->owner);
         if (host->world != nullptr) {
@@ -1816,7 +1852,7 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
             // that names a friendly or neutral object has nothing to attack, so it is a move to the object.
             if (verb == verb_attack_move && target->object != 0) {
                 if (const ViewUnit* named = host->view->find(target->object);
-                    named != nullptr && (named->owner == unit->owner || host->neutral(named->owner) || host->allied(unit->owner, named->owner))) {
+                    named != nullptr && !host->enemy(unit->owner, named->owner)) {
                     target->object = 0;
                 }
             }
@@ -1848,8 +1884,7 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         context.issue_command(std::string(verb_attack), std::move(command));
         // EX-31: attack admission refuses a target that is no enemy (WHZ-51), and an object that cannot move keeps its blocks.
         const AiType* type = host->type(unit->type);
-        if (type != nullptr && type->locomotor && target->owner != 0 && !host->neutral(target->owner)
-            && !host->allied(target->owner, unit->owner)) new_orders(context, *unit);
+        if (type != nullptr && type->locomotor && target->owner != 0 && host->enemy(unit->owner, target->owner)) new_orders(context, *unit);
         return one(std::move(block));
     });
     // #449 plan needs. GameObject.Get_Shield: the shield fraction (0 without shields).
@@ -2121,7 +2156,8 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
             const auto* permission = host->economy(issuer);
             if (permission == nullptr || !permission->special_weapons_enabled || !host->snapshot) return none();
             // WSW-40: frozen gun readiness/admission, independent of the human player clock.
-            const auto admitted = tactical::manual_special_fire_admission(*host->snapshot, unit->id, target->id);
+            const auto admitted = tactical::manual_special_fire_admission(*host->snapshot, unit->id, target->id, true,
+                host->world ? &host->world->combat() : nullptr);
             if (!admitted) return core::Result<ValueList>::failure(admitted.error());
             if (!admitted.value()) return none();
             issue_special_fire(context, *unit, *target, issuer, tactical::SpecialFireAdmission::ai_object);
@@ -2172,11 +2208,24 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
     // arguments; the type is a name or a type handle, the optional Boolean adds the owner's faction-menu
     // and allow-construction checks (refusal answers false). The receiver needs build-pad behaviour and
     // neither an under-construction nor a completed child. It starts construction for the receiver's
-    // owner with the local-debit and start-feedback flags false (WBP-09): no debit here. The mod's own
+    // owner, human or AI, with the local-debit and start-feedback flags false (WBP-09): no debit here. The mod's own
     // money adjustment (Give_Money after Build) and the TaskForce reservation (WBP-47/48) are the only
     // charges. Checks use the completed view; duplicate same-barrier starts answer true and are dropped
     // in ordered command resolution. A malformed call or an occupied or cooling pad reports an error and nil.
+    // In an object script's turn (#12263) the call waits for the turn's serial round, as Get_Build_Pad_Contents does, and
+    // checks the completed view there; a call that cannot be suspended keeps the tripwire.
     object("Build", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        if (host->in_object_turn && !host->object_turn_serial_round) {
+            if (!context.serial_continuation_eligible())
+                return fail_turn_read("object turn dynamic-read tripwire: Build (not at a suspendable call)");
+            context.request_serial();
+            return none();
+        }
+        std::optional<CompletedScope> scope;
+        if (host->object_turn_serial_round) {
+            if (!host->completed_view) return fail_turn_read("object turn dynamic-read tripwire: Build has no completed view");
+            scope.emplace(*host);
+        }
         const auto refuse = [&](const std::string& message) -> core::Result<ValueList> {
             context.report(authoritative::codes::script_error, "GameObject.Build -- " + message);
             return none();
@@ -2220,9 +2269,11 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         if (world.economy().disabled_types.contains(type->type_id)) return refuse("the type is disabled in this match");
         if (host->view->tick < state->second.cooldown_until) return refuse("the pad is not ready for new construction");
         if (object_fogged(*host->view, *pad, owner, never_fogged(host->type(pad->type)))) return refuse("the pad is not revealed to its owner");
-        if (!host->ai(owner)) return refuse("GameObject.Build is hosted for AI-owned pads; the owner has no AI");
-        context.issue_command(std::string(verb_pad_build), {number(LuaNumber(static_cast<std::int64_t>(owner))),
-            arguments[0], handle(handle_type, type->type_id)});
+        const auto account = world.economy().player_at(owner, host->view->tick);
+        if (!account) return refuse("the pad's owner has no account in this battle");
+        ValueList order{number(LuaNumber(static_cast<std::int64_t>(owner))), arguments[0], handle(handle_type, type->type_id)};
+        if (!account->ai || !host->ai(owner)) order.push_back(boolean(true)); // the unpaid start of a pad no AI runs
+        context.issue_command(std::string(verb_pad_build), std::move(order));
         return one(boolean(true));
     });
     // SOS-16, WSD-10: a squadron craft's parent is its live team container; any
@@ -2307,6 +2358,9 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
     player("Is_Human", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
         const auto self = static_cast<tactical::PlayerId>(std::get<Handle>(arguments[0].data).id);
         const auto found = host->players.find(self);
+        // WGS-P10: on the galaxy a faction a person took over is human while a person controls it.
+        if (const auto human = found != host->players.end() && host->ai_world ? host->ai_world->human_controls(self) : std::nullopt)
+            return one(boolean(*human));
         return one(boolean(found != host->players.end() && !host->ai(self) && !found->second->neutral));
     });
     // OPC-C1 (#8641): Is_Neutral() answers the player's faction neutral flag (FH-20; the same flag Is_Human and Is_Enemy read). A
@@ -2328,12 +2382,12 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         const Handle* other = arguments.size() > 1 ? as_handle(arguments[1], handle_player) : nullptr;
         if (other == nullptr) return fail("Is_Enemy expects a player");
         const auto id = static_cast<tactical::PlayerId>(other->id);
-        return one(boolean(!host->neutral(id) && !host->neutral(self) && !host->allied(self, id)));
+        return one(boolean(host->enemy(self, id)));
     });
     player("Get_Enemy", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
         const auto self = static_cast<tactical::PlayerId>(std::get<Handle>(arguments[0].data).id);
         for (const AiPlayer& other : host->setup.players) {
-            if (!other.neutral && !host->allied(self, other.player)) return one(handle(handle_player, other.player));
+            if (host->enemy(self, other.player)) return one(handle(handle_player, other.player));
         }
         return none();
     });
@@ -2406,8 +2460,8 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
                 [](const auto& entry, const tactical::TypeId wanted) { return entry.first < wanted; });
             if (level != levels->end() && level->first == id) return one(number(LuaNumber(static_cast<std::int64_t>(level->second))));
         }
-        // A host without that table (the galactic AI) answers from its rows. A type it holds no level for is a named script
-        // error, never a guessed 0; the row of a ground type in a land battle says 0 without having read the tag.
+        // A host without that table (the galactic AI) answers from its rows. A type without a row, or in a land battle any type
+        // the table holds no level for, is a named script error, never a guessed 0.
         const auto* found = host->type(id);
         if (found == nullptr || host->setup.domain == tactical::BattleDomain::land)
             return fail("Type.Get_Tech_Level: tech level metadata unavailable");

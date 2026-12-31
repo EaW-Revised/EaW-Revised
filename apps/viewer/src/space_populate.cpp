@@ -1,5 +1,6 @@
 #include "space_populate.hpp"
 #include "land_damage_assets.hpp"
+#include "map_prop_textures.hpp"
 #include "eawr/core/load_profile.hpp"
 #include "eawr/presentation/space/space.hpp"
 #include "eawr/presentation/space/script_mesh_hide.hpp"
@@ -35,6 +36,11 @@ namespace {
 } // namespace
 
 // SpacePopulation::SpacePopulation and ~SpacePopulation are in space_populate_arrivals.cpp, where PendingAppend is complete.
+
+void SpacePopulation::prewarm_map_textures(GodotRenderer& renderer, const std::span<const sim::EntityId> props) const {
+    const auto surfaces = map_prop_surfaces(options_.placed_ships, hull_surface_assets_, props);
+    if (!surfaces.empty()) renderer.prewarm_textures(surfaces);
+}
 
 void SpacePopulation::prefetch_damage_textures(GodotRenderer& renderer, const LandDamageAssets& damage) const {
     // Composition already chose and uploaded each surface's material. Only streamed
@@ -112,8 +118,8 @@ bool SpacePopulation::is_marker(const std::uint64_t scene_ordinal) const {
 bool SpacePopulation::attached_art_shown(const GatedInstance& piece) const {
     if (!piece.gate || piece.gate->art != HardpointGate::Art::attached_model || !piece.live) return true;
     const std::size_t ship = *piece.live;
-    if (ship >= live_death_clone_.size() || ship >= contact_bones_.size()) return true;
-    return animation::clone_attached_art_shown(live_death_clone_[ship], piece.gate->bone, contact_bones_[ship]);
+    if (ship >= contact_bones_.size()) return true;
+    return animation::attached_art_shown(piece.gate->bone, contact_bones_[ship]);
 }
 
 void SpacePopulation::reuse_attachments(const std::size_t ship, const std::size_t source) {
@@ -146,7 +152,7 @@ bool SpacePopulation::live_attachment_bound(const std::size_t ship, const std::s
 }
 
 std::optional<sim::math::Vec3> SpacePopulation::live_hardpoint_anchor(
-    const sim::EntityId entity, const std::size_t slot, const std::uint32_t bone, const sim::math::Vec3& bind) const {
+    const sim::EntityId entity, const std::size_t slot, const std::uint32_t bone) const {
     // Use the occupying model's submitted attachment and posed socket. A retired slot,
     // a hidden attachment or a death clone must never stand in for the live body.
     const auto found = contact_live_ships_.find(entity);
@@ -161,13 +167,6 @@ std::optional<sim::math::Vec3> SpacePopulation::live_hardpoint_anchor(
         return std::nullopt;
     const auto frame = live_bone_frame(entity, bone);
     if (!frame || !frame->visible) return std::nullopt;
-    // Model_To_Attach is composed at its owner's bind socket, even during
-    // animation. Inline equipment instead follows the posed owner bone.
-    if (!attachment.model.empty()) {
-        const auto world = sim::math::transform_point(*live_transforms_[ship], bind);
-        if (!world) return std::nullopt;
-        return world.value();
-    }
     const auto& rows = frame->transform.rows;
     return sim::math::Vec3{rows[0][3], rows[1][3], rows[2][3]};
 }
@@ -182,12 +181,14 @@ bool SpacePopulation::hide_sub_object(const sim::EntityId entity, const std::str
 }
 
 void SpacePopulation::rebuild_piece_index() {
+    idle_instance_index_dirty_ = true;
     piece_index_.rebuild(live_decisions_.size(), pieces_, live_clip_instances_, [](const GatedInstance& piece) {
         return !piece.shield && !piece.cloak && (!piece.gate || piece.gate->art != HardpointGate::Art::attached_model);
     });
 }
 
 void SpacePopulation::append_piece_index(const std::size_t first_piece, const std::size_t first_clip) {
+    idle_instance_index_dirty_ = true;
     piece_index_.append(live_decisions_.size(), pieces_, first_piece, live_clip_instances_, first_clip,
         [](const GatedInstance& piece) {
             return !piece.shield && !piece.cloak && (!piece.gate || piece.gate->art != HardpointGate::Art::attached_model);
@@ -201,13 +202,22 @@ void SpacePopulation::gather_frame_pieces() {
         }, frame_pieces_);
 }
 
-void SpacePopulation::refresh_instances(const particles::StepExecutor* workers) {
+void SpacePopulation::refresh_instances(const particles::StepExecutor* workers, const bool pieces_gathered) {
     FrameTimer timer(trace_frames_ ? &refresh_ms_ : nullptr);
     instances_.clear();
     std::uint64_t shells = 0;
     std::uint64_t cloaks = 0;
+    std::uint64_t domes = 0;
+    std::uint64_t dome_surfaces = 0;
+    // A placement's dome and cone are adjacent, and all their surfaces belong to one shield.
+    std::optional<std::size_t> last_dome;
+    const auto count_dome = [&](const std::optional<std::size_t> ship) {
+        ++dome_surfaces;
+        if (last_dome != ship) ++domes;
+        last_dome = ship;
+    };
     attachment_marks_.clear();
-    gather_frame_pieces();
+    if (!pieces_gathered) gather_frame_pieces();
     if (!workers) {
         for (const std::size_t index : frame_pieces_) {
             const GatedInstance& piece = pieces_[index];
@@ -216,7 +226,11 @@ void SpacePopulation::refresh_instances(const particles::StepExecutor* workers) 
                 && live_script_hidden_meshes_[*piece.live].contains(*piece.model_mesh)) continue;
             if (piece.live && piece.alternate && *piece.alternate != live_alternates_[*piece.live]) continue;
             if (piece.shield) {
-                if (!piece.live || *piece.live >= live_defend_.size() || !live_defend_[*piece.live]) continue;
+                if (piece.dome_upgraded) {
+                    const auto dome = piece.live ? live_domes_.find(*piece.live) : live_domes_.end();
+                    if (dome == live_domes_.end() || dome->second != *piece.dome_upgraded) continue;
+                    count_dome(piece.live);
+                } else if (!piece.live || *piece.live >= live_defend_.size() || !live_defend_[*piece.live]) continue;
                 ++shells;
             }
             // WST-12: the cloak swaps the hull and hardpoints for the STEALTH sub-object.
@@ -253,7 +267,11 @@ void SpacePopulation::refresh_instances(const particles::StepExecutor* workers) 
                 && live_script_hidden_meshes_[*piece.live].contains(*piece.model_mesh)) return false;
             if (piece.live && piece.alternate && *piece.alternate != live_alternates_[*piece.live]) return false;
             if (piece.shield) {
-                if (!piece.live || *piece.live >= live_defend_.size() || !live_defend_[*piece.live]) return false;
+                if (piece.dome_upgraded) {
+                    const auto dome = piece.live ? live_domes_.find(*piece.live) : live_domes_.end();
+                    if (dome == live_domes_.end() || dome->second != *piece.dome_upgraded) return false;
+                    counts[slot] |= 16;
+                } else if (!piece.live || *piece.live >= live_defend_.size() || !live_defend_[*piece.live]) return false;
                 counts[slot] |= 1;
             }
             // WST-12: the cloak swaps the hull and hardpoints for the STEALTH sub-object.
@@ -282,6 +300,7 @@ void SpacePopulation::refresh_instances(const particles::StepExecutor* workers) 
             static_cast<void>(space::prepare_population_visibility(frame_pieces_.size(), piece_visibility_, nullptr, visible));
         for (std::size_t slot = 0; slot < frame_pieces_.size(); ++slot) {
             if (counts[slot] & 1) ++shells;
+            if (counts[slot] & 16) count_dome(pieces_[frame_pieces_[slot]].live);
             if (counts[slot] & 2) { ++shells; ++cloaks; }
             if (counts[slot] & 4) ++blast_meshes_shown_["charged"];
             if (counts[slot] & 8) ++blast_meshes_shown_["buildup"];
@@ -294,7 +313,8 @@ void SpacePopulation::refresh_instances(const particles::StepExecutor* workers) 
     }
     instance_count_ = instances_.size() - shells;
     attachments_drawn_ = attachment_marks_.count();
-    shield_shells_shown_ = std::max(shield_shells_shown_, shells - cloaks);
+    shield_shells_shown_ = std::max(shield_shells_shown_, shells - cloaks - dome_surfaces);
+    base_shield_domes_shown_ = std::max(base_shield_domes_shown_, domes);
     stealth_shells_shown_ = std::max(stealth_shells_shown_, cloaks);
 }
 

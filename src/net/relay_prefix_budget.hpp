@@ -22,6 +22,8 @@ struct PrefixBudget : Budget {
     std::size_t live{}, unpaired{}, directory_rooms{};
     Budget directory, directory_principals, directory_hashes;
     Budget menu; // menu channel traffic (kinds 50..57), apart from the legacy per-prefix budget
+    Budget claim; // connections that ask for a seat of a started match or list running games (kinds 58..69)
+    Budget claim_looks; // looks at what a started match offers (relay_claim.hpp)
     Budget room; // room member traffic (kinds 34..49 and its renew/ping), apart from the legacy per-prefix budget
     RelayServer::Clock::time_point guess_cooldown{};
     std::deque<RelayServer::Clock::time_point> guesses;
@@ -37,6 +39,7 @@ struct PrefixBudget : Budget {
         return live == 0 && directory_rooms == 0 && unpaired == 0 && (expiries.empty() || now - expiries.back() >= std::chrono::minutes(1))
             && (directory_principals.operations == 0 || now - directory_principals.window >= std::chrono::minutes(1))
             && (directory_hashes.operations == 0 || now - directory_hashes.window >= std::chrono::minutes(1))
+            && (claim_looks.operations == 0 || now - claim_looks.window >= std::chrono::minutes(1))
             && now >= guess_cooldown
             && (guesses.empty() || now - guesses.back() >= std::chrono::minutes(1));
     }
@@ -53,7 +56,7 @@ public:
                 entry = entries_.erase(entry);
             else { entry->second.refresh(now); entry->second.directory.refresh(now);
                 entry->second.directory_principals.refresh(now); entry->second.directory_hashes.refresh(now);
-                entry->second.room.refresh(now); entry->second.menu.refresh(now);
+                entry->second.room.refresh(now); entry->second.menu.refresh(now); entry->second.claim.refresh(now);
                 entry->second.prune_guesses(now); entry->second.prune_expiries(now); ++entry; }
         }
     }
@@ -96,6 +99,12 @@ public:
         budget.guesses.push_back(now);
         if (budget.guesses.size() >= 5) budget.guess_cooldown = now + std::chrono::seconds(60);
         if (alias_form) global_guesses_.push_back(now);
+    }
+    // False: this prefix looked too often in the last minute. Counts the look.
+    bool look_allowed(const std::string& prefix, RelayServer::Clock::time_point now, std::size_t limit) {
+        auto& looks = entries_.at(prefix).claim_looks; looks.refresh(now);
+        if (looks.operations >= limit) return false;
+        ++looks.operations; return true;
     }
     // A seat reservation of this prefix expired unattached. Two outstanding reservations per prefix give at most four
     // expiries a minute and each also counts as a failed guess, so on their own they would stay below the five-guess

@@ -125,9 +125,9 @@ public:
     bool publish_damage_changes{true}; // transient observer switch, never canonical
     std::unique_ptr<session_detail::LandSession> land;
     [[nodiscard]] core::Result<void> initialize_land(const TacticalContent& content);
-    // #10201: executes a reinforcement call-in between two ticks (session_paused.cpp). Success(false): changes nothing, the birth
+    // #10201: executes an economy command between two ticks (session_paused.cpp). Success(false): changes nothing, the command
     // waits for the next tick.
-    [[nodiscard]] core::Result<bool> service_reinforcement(const PlayerCommand& command);
+    [[nodiscard]] core::Result<bool> service_paused_economy(const PlayerCommand& command, bool call_ins_only);
     void record_paused_frame(const PlayerCommand& command);
     // #12483: whether the session can still take this order: every issuer keeps a reserved share of the order limit.
     [[nodiscard]] bool order_room(const PlayerCommand& command);
@@ -149,6 +149,11 @@ public:
         std::vector<core::Diagnostic>& diagnostics, bool objects_off, std::vector<Projectile>& spawned,
         EntityId only_unit = invalid_entity_id);
     [[nodiscard]] AbilityTargetRule land_ability_target_rule(AbilityKind kind) const;
+    // WLAB-69: each unit whose bribe waits for its credits, ascending, with the target.
+    [[nodiscard]] std::vector<std::pair<EntityId, EntityId>> land_waiting_bribes(std::vector<LiveUnit>& live) const;
+    // WLAB-69: asks those bribes again, after the tick's own commands.
+    void land_bribe_retry(std::vector<LiveUnit>& live, std::span<const std::pair<EntityId, EntityId>> waiting,
+        bool objects_off, std::vector<Projectile>& spawned);
     // WAB-36, WLAB-80: each unit offers its squad's attack target to its autofired targeted abilities.
     void land_ability_autofire(std::vector<LiveUnit>& live, bool objects_off, std::vector<Projectile>& spawned);
     void land_charge_service(const std::vector<LiveUnit>& live, std::vector<session_detail::LandObjectCommand>& hits,
@@ -181,6 +186,7 @@ public:
     // WLAB-85: moves the tick's cues into the published list, with who could see each, and drops the old ones.
     void publish_land_cues(const SensorField& field, std::span<const TacticalInstance> instances);
     [[nodiscard]] std::vector<LandAbilityRun> land_ability_runs() const;
+    void append_jammers(const LiveUnit& unit, std::vector<JammingEffect>& rows) const;
     // WLAB-68: the running repair of one company, from its held special slot; nothing for any other holder.
     [[nodiscard]] std::optional<LandBeamView> land_repair_view(TypeId type, const AbilityState& state) const;
     [[nodiscard]] std::uint32_t land_recharge(const std::vector<LiveUnit>& live, const LiveUnit& unit,
@@ -203,19 +209,28 @@ public:
     void land_control_after_combat(std::vector<LiveUnit>& live);
     void land_force_disable_service(const std::vector<LiveUnit>& live);
     void land_weapon_swap_service(const std::vector<LiveUnit>& live); // WLAB-71 (#3239)
-    void land_base_shield_service(const std::vector<LiveUnit>& live); // LBS-02..04
+    [[nodiscard]] core::Result<void> land_base_shield_service(const std::vector<LiveUnit>& live,
+        const PartitionExecutor& executor); // LBS-02..04
     void land_shield_crossing_service(std::vector<LiveUnit>& live); // LBS-07
+    [[nodiscard]] std::vector<LandBaseShieldView> land_base_shield_views(const std::vector<LiveUnit>& live) const;
     [[nodiscard]] bool land_base_shield_covers(const std::vector<LiveUnit>& live, const math::Vec3& point) const; // LBS-06
     void land_jump_service(std::vector<LiveUnit>& live);              // WLAB-16 (#7084, land_jump.cpp)
-    // LC-64..68 (session_land_strike.cpp): the orbital bombardment records, a strike call and the per-tick service.
+    // LC-58..68 (session_land_strike.cpp): the bombing run and orbital bombardment records, a strike call and the per-tick
+    // service.
     void initialize_land_strikes();
+    [[nodiscard]] std::vector<LandStrikeView> land_strike_views(const std::vector<LiveUnit>& live) const;
     [[nodiscard]] std::optional<std::size_t> land_bombardment_index(PlayerId player) const noexcept;
     [[nodiscard]] Event land_strike_command(const std::vector<LiveUnit>& live, const PlayerCommand& command,
         const LandStrikePayload& strike, std::uint64_t tick);
-    [[nodiscard]] core::Result<void> land_strike_service(const std::vector<LiveUnit>& live, std::vector<Projectile>& spawned,
-        std::vector<PlayerId>& spent);
-    // The economy commits its staged ledgers, so the cards of a finished bombardment are removed after it.
-    void land_strike_spend(const std::vector<PlayerId>& spent);
+    [[nodiscard]] core::Result<void> land_strike_service(std::vector<LiveUnit>& live, std::vector<Projectile>& spawned,
+        std::vector<std::pair<PlayerId, LandStrikeKind>>& spent);
+    [[nodiscard]] Event land_bombing_command(Event event, const LandStrikePayload& strike, std::uint64_t tick,
+        const std::vector<LiveUnit>& live);
+    [[nodiscard]] core::Result<void> land_bombing_service(std::vector<LiveUnit>& live, std::vector<Projectile>& spawned,
+        std::vector<std::pair<PlayerId, LandStrikeKind>>& spent);
+    [[nodiscard]] bool land_strike_allowed(const std::vector<LiveUnit>& live, PlayerId player, LandStrikeKind kind) const;
+    // The economy commits its staged ledgers, so the cards of a finished run or bombardment are removed after it.
+    void land_strike_spend(const std::vector<std::pair<PlayerId, LandStrikeKind>>& spent);
     [[nodiscard]] std::vector<std::uint8_t> land_bytes(bool partitioned) const;
     void encode_land_partition(std::size_t partition) const;
     [[nodiscard]] core::Result<void> restore_land(std::span<const std::uint8_t> bytes);
@@ -353,12 +368,20 @@ public:
     [[nodiscard]] bool prune_upgrade_holders(std::vector<PlayerEconomy>& accounts,
         const std::vector<LiveUnit>& live) const;
 
+    // Derived from executed story commands. Entry setup and its replay binding stay immutable.
+    std::map<PlayerId, ScriptStoryPayload> active_switches;
+    core::Result<void> bind_profiles(const DifficultyScale& scale);
+    core::Result<void> switch_difficulty(const ScriptStoryPayload& command, UnitStage* staged);
+    core::Result<void> restore_difficulty();
+
     // WPR-51: a changed maximum adds its delta to current hull/shield/energy; hardpoints scale.
     enum class BonusAdjustment { legacy, gain, loss, ownership };
     // `previous` (ownership only): the profile the unit had before the transfer, when the new owner's
-    // difficulty scales it differently (WTA-46); the percentages restore against it.
+    // difficulty scales it differently (WTA-46). A switch away from AI uses the incoming
+    // factors on current points instead of restoring percentages against the old maxima.
     [[nodiscard]] core::Result<void> apply_bonuses(LiveUnit& unit, const CombatBonuses& bonuses,
-        BonusAdjustment adjustment = BonusAdjustment::legacy, const DurabilityProfile* previous = nullptr) const;
+        BonusAdjustment adjustment = BonusAdjustment::legacy, const DurabilityProfile* previous = nullptr,
+        const DifficultyScale* replacement = nullptr) const;
     [[nodiscard]] core::Result<void> transfer_owner(LiveUnit& unit, PlayerId owner,
         const CombatBonuses& bonuses, EntityId controller_root = invalid_entity_id) const;
     [[nodiscard]] SeatId output_controller(PlayerId owner, SeatId preferred, std::uint64_t ordinal) const;
@@ -545,7 +568,7 @@ public:
     [[nodiscard]] std::vector<PlayerId> weatherproof_players(std::span<const LiveUnit> live) const; // ascending ID
     [[nodiscard]] WeatherSight weather_sight(std::span<const LiveUnit> live) const; // WLEN-18; empty outside land
     void publish_staged(const std::vector<LiveUnit>& live, std::vector<Event> events,
-        std::vector<CombatEvent> combat_events);
+        std::vector<CombatEvent> combat_events, bool restoring = false);
 
     // #530: each ledger with its owner's population (PU-21) for presentation.
     [[nodiscard]] std::vector<PadView> pad_views() const;
@@ -559,6 +582,9 @@ public:
         const std::vector<PlayerEconomy>& staged_ledgers, const std::map<EntityId, PopulationShare>& staged_shares) const;
 
     [[nodiscard]] bool allied(const PlayerId left, const PlayerId right) const;
+    [[nodiscard]] bool is_hostile_to(PlayerId left, PlayerId right) const {
+        return players_hostile(snapshot_players, left, right, &combat);
+    }
 
     // WRB-05, WRB-06, WRB-13, WABS-01: the enabled Redirect_Blaster and Absorb_Blaster handlers of `defender` that react to a shot from `attacker`,
     // in authored order. A handler is enabled when an Enable_Ability of a completed upgrade names it for the defender's
@@ -871,6 +897,9 @@ public:
     // overrides are serial (one index and ordered team state).
     // `replaced`: the view of this same tick that the new one replaces. Its spatial index and team rosters move into the new
     // view when no unit entered, left, moved or changed owner since; its unit rows stay readable.
+    // BP-01: bit k is set when players[k] or an ally has a living object with the base-power ability.
+    [[nodiscard]] core::Result<std::uint64_t> base_power_players(const std::vector<LiveUnit>& units,
+        const PartitionExecutor& executor) const;
     [[nodiscard]] core::Result<detail::CombatWorld> combat_world(std::vector<LiveUnit>& units,
         const std::vector<std::pair<EntityId, math::Vec3>>& starts, const std::uint64_t frame,
         const PartitionExecutor& executor, bool cease_fire,
@@ -928,6 +957,7 @@ public:
     void append_canonical_pending_creations_state(std::vector<std::uint8_t>& bytes) const;
     void append_canonical_departures_state(std::vector<std::uint8_t>& bytes) const;
     void append_canonical_sensor_jams_state(std::vector<std::uint8_t>& bytes) const;
+    void append_canonical_beaten_state(std::vector<std::uint8_t>& bytes) const;
     // TL-22: where a departing unit stands after one more frame of its flight.
     [[nodiscard]] core::Result<math::Vec3> departure_step(const UnitState& unit) const;
     void append_canonical_pads_state(std::vector<std::uint8_t>& bytes) const;

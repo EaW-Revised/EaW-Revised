@@ -9,6 +9,18 @@
 
 namespace eawr::presentation::godot_backend {
 
+// MAT-23, GM-03. For a synchronous launch, let the two stream workers start on
+// the first two hull surfaces while the rest of the slot is being composed.
+// Never walk the whole model looking for work, or predict a conditional piece.
+template <class Unit, class Piece, class Request>
+void prefetch_arrival_hull(const Unit& slot, std::span<const Piece> hull, Request request) {
+    if (!slot.launch_slot || slot.death_clone || slot.projectile_slot || slot.placement_preview || slot.construction) return;
+    for (const auto& piece : hull.first(std::min<std::size_t>(2, hull.size()))) {
+        if (!piece.upload || piece.gate || piece.cloak_hidden || piece.cloak_shown || piece.alternate || piece.blast_charged) continue;
+        request(piece.upload->renderer_asset);
+    }
+}
+
 // Whether the initial compose of a live session decodes its textures ahead on reader threads (scene::TexturePrefetch, which
 // also builds the mip chains of #5989), and with how many readers. Presentation only: it changes when a texture is decoded,
 // never what the simulation sees. With the read-ahead on, a texture it fails to decode or has not started is decoded and

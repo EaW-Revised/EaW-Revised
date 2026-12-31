@@ -27,8 +27,14 @@ template <> struct Fields<session_detail::LandDuel> {
     }
 };
 
+template <> struct Fields<LandWeaponClock> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.clip, v.outgoing, v.variant, v.prior_variant, v.blend_ticks, v.step, v.prior_step,
+            v.cursor, v.prior, v.blend, v.facing, v.roll, v.last_shot, v.relax_frames);
+    }
+};
 template <> struct Fields<session_detail::LandCombatState> {
-    template <class A, class T> static void apply(A& a, T& v) { a(v.targets); }
+    template <class A, class T> static void apply(A& a, T& v) { a(v.targets, v.weapon_clocks); }
 };
 
 template <> struct Fields<session_detail::LandTelekinesis> {
@@ -138,6 +144,18 @@ template <> struct Fields<session_detail::LandBombardment> {
     }
 };
 
+template <> struct Fields<session_detail::LandBomber> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.position, v.end, v.marker, v.pitch, v.state, v.next_fire, v.pulse, v.object);
+    }
+};
+
+template <> struct Fields<session_detail::LandBombingRun> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.player, v.available, v.active, v.available_frame, v.last_run_frame, v.heading, v.bombers);
+    }
+};
+
 template <> struct Fields<session_detail::LandLanding> {
     template <class A, class T> static void apply(A& a, T& v) {
         a(v.sequence, v.owner, v.company, v.position, v.yaw, v.created_frame, v.pool_token, v.seat.value, v.garrison,
@@ -214,10 +232,12 @@ template <> struct Fields<LandPivotStep> {
     template <class A, class T> static void apply(A& a, T& v) { a(v.clip, v.elapsed, v.rate, v.exit_after_step); }
 };
 inline bool stores_braking_step(const LandWalkerMotion& motion) { return motion.pivot_ticks[0] != 0; }
+inline bool stores_move_step(const LandWalkerMotion& motion) { return motion.frames[1] != 0; }
 template <> struct Fields<LandWalkerMotion> {
     template <class A, class T> static void apply(A& a, T& v) {
         a(v.frames, v.steps, v.pivot_rate, v.pivot_ticks, v.pivot, v.cursor, v.variant, v.turn_only);
         if (stores_braking_step(v)) a(v.prior_step);
+        if (stores_move_step(v)) a(v.move_step);
     }
 };
 template <> struct Fields<LandMovingMember> {
@@ -250,13 +270,14 @@ template <> struct Fields<LandMovingSquad> {
     }
 };
 // Version 16 (G-04..G-09): the garrison records. Hidden occupants are archived with the whole live-unit field list.
+// Version 62 (LC-38): a walking entrant's tick of its last failed walk to the entrance (optional u64) follows its fade frames.
 template <> struct Fields<LandMovement::DetachedSquad> {
     template <class A, class T> static void apply(A& a, T& v) { a(v.squad, v.members); }
 };
 template <> struct Fields<session_detail::LandGarrisonEntry> {
     template <class A, class T> static void apply(A& a, T& v) {
-        a(v.entrant, v.host, v.host_type, v.bone, v.value, v.phase, v.destroy_with_host, v.fade_frames, v.host_position,
-            v.host_facing, v.request, v.target, v.detached, v.hidden);
+        a(v.entrant, v.host, v.host_type, v.bone, v.value, v.phase, v.hovering_host, v.fade_frames, v.unplanned,
+            v.host_position, v.host_facing, v.request, v.target, v.detached, v.hidden);
     }
 };
 template <> struct Fields<LandContactSettings> {

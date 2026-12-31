@@ -11,6 +11,7 @@
 #include "eawr/scene/mesh_levels.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdint>
 #include <optional>
@@ -182,6 +183,17 @@ inline constexpr std::string_view stealth_mesh_name = "stealth";
     }
     material.bindings.push_back({std::string(meshshield_time_binding), 0.0F});
     return material;
+}
+
+// LBS-12: the dome of a land base shield takes its object's colour in place of the material's own `Color`.
+inline void tint_shield(MaterialDescription& material, const std::array<float, 4>& colour) {
+    const assets::Vec4f value{colour[0], colour[1], colour[2], colour[3]};
+    for (MaterialBinding& binding : material.bindings) {
+        if (!shield_name_equal(binding.name, "Color")) continue;
+        binding.value = value;
+        return;
+    }
+    material.bindings.push_back({"Color", value});
 }
 
 } // namespace eawr::presentation::godot_backend

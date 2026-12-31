@@ -14,8 +14,9 @@ add_executable(foc_ai_contract_tests
     foc_ai_contract_presentation_calls_tests.cpp
     foc_ai_contract_evaluator_tests.cpp
     foc_ai_contract_build_tests.cpp
-    foc_ai_contract_rules_tests.cpp)
-target_link_libraries(foc_ai_contract_tests PRIVATE eawr::script_foc eawr::platform eawr::platform_live_ai eawr::vfs)
+    foc_ai_contract_rules_tests.cpp
+    foc_ai_contract_land_goals_tests.cpp)
+target_link_libraries(foc_ai_contract_tests PRIVATE eawr::script_foc eawr::platform eawr::platform_live_ai eawr::skirmish eawr::units eawr::data eawr::vfs)
 target_include_directories(foc_ai_contract_tests PRIVATE "${PROJECT_SOURCE_DIR}/src/script/foc")
 target_compile_features(foc_ai_contract_tests PRIVATE cxx_std_20)
 # The layering-library test input is embedded at configure time (the test must not read a source path at run time).
@@ -31,6 +32,10 @@ add_test(NAME foc_ai_contracts COMMAND foc_ai_contract_tests)
 add_test(NAME foc_ai_reachable_target COMMAND foc_ai_contract_tests --reachable-target)
 add_test(NAME foc_ai_script_evaluators COMMAND foc_ai_contract_tests --script-evaluators)
 add_test(NAME foc_ai_object_build COMMAND foc_ai_contract_tests --object-build)
+add_test(NAME foc_ai_land_goals COMMAND foc_ai_contract_tests --land-goals)
+# WLAI-13..18: the stock land goal equations on a control point domination start of every lobby faction.
+eawr_add_game_data_test(NAME foc_ai_land_goals_stock COMMAND foc_ai_contract_tests --installed-land-goals)
+set_tests_properties(foc_ai_land_goals_stock PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" LABELS "game-data" TIMEOUT 1800)
 add_test(NAME foc_ai_galactic_freestore_stock COMMAND foc_ai_contract_tests --installed-galactic-freestore)
 set_tests_properties(foc_ai_galactic_freestore_stock PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:")
 add_test(NAME foc_ai_tsw_plan_stock COMMAND foc_ai_contract_tests --installed-tsw-plan)
@@ -69,6 +74,13 @@ target_include_directories(foc_ai_cell_fog_tests PRIVATE "${PROJECT_SOURCE_DIR}/
 target_compile_features(foc_ai_cell_fog_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(foc_ai_cell_fog_tests)
 add_test(NAME foc_ai_cell_fog COMMAND foc_ai_cell_fog_tests)
+
+add_executable(foc_ai_land_perception_tests ai_land_perception_tests.cpp)
+target_link_libraries(foc_ai_land_perception_tests PRIVATE eawr::script_foc eawr::platform eawr::skirmish)
+target_include_directories(foc_ai_land_perception_tests PRIVATE "${PROJECT_SOURCE_DIR}/src/script/foc")
+target_compile_features(foc_ai_land_perception_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(foc_ai_land_perception_tests)
+add_test(NAME foc_ai_land_perception COMMAND foc_ai_land_perception_tests)
 
 add_executable(foc_contrast_module_admission_tests contrast_module_admission_tests.cpp)
 target_link_libraries(foc_contrast_module_admission_tests PRIVATE eawr::script_foc eawr::platform eawr::vfs)

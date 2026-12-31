@@ -14,7 +14,7 @@
 #include <vector>
 
 // #82 P2-19: the local player's battle selection (docs/behaviour/foc-battle-selection.md). Picking,
-// click, box, type and control-group selection follow the FoC debug build's GamePlayUI and Player
+// click, box, type and control-group selection follow the FoC debug build's in-battle UI and player
 // rules; where the remake stands in for an engine query (a model's collision mesh, the render scene's
 // rectangle query) the note says so. Presentation only: nothing here enters a command, the replay or a
 // hash. Orders leave through OrderInput (command_sink.hpp), which this selection feeds.
@@ -52,14 +52,14 @@ struct PickRay {
     Vec3f direction{};
 };
 
-// A unit's pick volume: a model-space box and the model-to-world transform (row-major 3x4,
-// rotation then translation). The remake's stand-in for FoC's per-model collision test.
+// Drawn bounds and the model-to-world transform (row-major 3x4). Point picking can use
+// different geometry in this same frame without changing the box used by the UI.
 struct UnitBox {
     std::array<float, 12> model_to_world{1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F};
     Vec3f low{};
     Vec3f high{};
     // #8313: the box over the hull's own pieces (shield bubble, cloak and gate meshes left out); only the
-    // world-UI bar anchor reads it, picking keeps `low`/`high`.
+    // world-UI bar anchor reads it.
     Vec3f hull_low{};
     Vec3f hull_high{};
     bool has_hull{};
@@ -83,13 +83,14 @@ struct PickMesh {
     std::vector<Node> nodes;     // over the triangles from `loose` on; empty: every triangle is tested
     bool indexed{};              // index_pick_mesh has run (a mesh of only loose triangles has no nodes either)
     std::uint32_t loose{};       // the first triangles, in no node: without a usable area, so always tested
+    bool authored_box{};         // FD-10: low/high are the collision primitive itself
 };
 // The mesh with its bounds filled in; empty triangles give an empty mesh.
 [[nodiscard]] PickMesh make_pick_mesh(std::vector<std::array<Vec3f, 3>> triangles);
 // Adds the nodes (triangles without a usable area move to the front). A pick gives the same answer without them, only slower,
 // so a mesh is worth this once something with it can be pointed at.
 void index_pick_mesh(PickMesh& mesh);
-// The ray parameter where the ray first meets a triangle of the placed mesh (row-major 3x4), or nothing.
+// The ray parameter where the ray first meets the placed triangles or authored box (row-major 3x4), or nothing.
 [[nodiscard]] std::optional<double> mesh_contact(const PickRay& ray, const std::array<float, 12>& model_to_world,
                                                  const PickMesh& mesh) noexcept;
 
@@ -113,7 +114,7 @@ struct BattleUnit {
     bool decoration{};
     UnitBox box{};
     // #665 (WSU-10 to WSU-12): the pick volume. The type's collision mesh in the box's frame
-    // (null or empty: the box stands in for it, project policy), and its
+    // (null requests the legacy box, an empty mesh has no contact), and its
     // Mouse_Collide_Override_Sphere_Radius (0: none), a sphere around `position` that the ray hits
     // when it misses the mesh.
     const PickMesh* mesh{};
@@ -162,7 +163,7 @@ enum class SelectionDrag { none, preview, box };
 // Where the ray enters the box (world coordinates), or nothing when it misses or the box is empty.
 [[nodiscard]] std::optional<Vec3f> ray_box_contact(const PickRay& ray, const UnitBox& box) noexcept;
 // Where the ray first meets the unit's pick volume (world coordinates), WSU-10: its collision mesh
-// (or its box without one), or else its override sphere.
+// or authored collision box, or else its override sphere.
 [[nodiscard]] std::optional<Vec3f> pick_contact(const PickRay& ray, const BattleUnit& unit) noexcept;
 
 // The unit under the ray (WSU-10): FoC keeps the hit with the highest contact Z. Ties keep the
@@ -199,6 +200,17 @@ enum class RightRelease : std::uint8_t { ignored, compass, click, cancel };
 [[nodiscard]] RightRelease right_release(std::optional<std::array<float, 2>> press,
                                          std::array<float, 2> release, float drag_select_distance,
                                          float drag_click_distance) noexcept;
+
+// OF-06: use the submitted point action and the terrain hit for this gesture.
+// The upper drag limit cancels moves, but a point guard still uses the press.
+[[nodiscard]] inline std::optional<Vec3f> land_order_feedback_hit(OrderMode point_order, RightRelease gesture,
+    const std::optional<Vec3f>& press, const Vec3f& release) noexcept {
+    if (point_order == OrderMode::none) return std::nullopt;
+    if (gesture == RightRelease::click) return release;
+    if (gesture == RightRelease::compass || (gesture == RightRelease::cancel && point_order == OrderMode::guard))
+        return press;
+    return std::nullopt;
+}
 
 // O-6 / MV-40: shared group heading in [0, 360), rounded to a tenth of a degree.
 [[nodiscard]] std::optional<sim::math::Fixed> compass_yaw(const Vec3f& press, const Vec3f& release) noexcept;
@@ -294,7 +306,7 @@ public:
     // generic and team heroes) join unless the action's Include_Heroes data turns them off.
     bool bulk(std::span<const BattleUnit> units, std::optional<ScreenRect> viewport = std::nullopt,
               bool include_heroes = true);
-    // Adds the own units of `type` on screen (Select_All_Objects_Of_Type_On_Screen).
+    // Adds the own units of `type` on screen.
     bool type_on_screen(sim::tactical::TypeId type, std::span<const BattleUnit> units, const ScreenRect& viewport);
     // WSU-38 (#550): the same test for a craft type: adds every own squadron with a craft of
     // `craft_type` on screen, whether or not its icon is. Returns whether it added any.

@@ -219,14 +219,28 @@ template <class Refusal>
 [[nodiscard]] core::Result<battle::BattleStart> space_entry_presentation_start(
     const ConflictRecord&, const skirmish::StartInputs&);
 
+struct AutoResolveBattleContext;
+struct AutoResolveBattleSide;
+// Project a prepared side through the same deployment, retreat and difficulty rules as space entry.
+bool populate_space_solver_side(const ConflictRecord&, const SpaceEntryInputs&, const SpaceEntrySide&,
+    const PendingRetreatRules*, std::span<const std::string> station_levels,
+    const script::foc::AiDifficultyAdjustment*, AutoResolveBattleSide&, std::vector<std::string>& notes);
+[[nodiscard]] core::Result<std::vector<sim::EntityId>> select_initial_force_ids(const ConflictRecord&,
+    const SpaceEntryInputs&, const SpaceEntrySide&, std::vector<std::string>& notes);
+
 class StockSpaceEntry final {
 public:
     // Immutable simulation closure, evaluated once for new multiplayer preparation; SP/restore never pay this cost.
     [[nodiscard]] const core::PreparedContentIdentity& prepared_identity(const vfs::Vfs&) const;
+    void auto_resolve_context(const ConflictRecord&, const sim::galactic::GalacticSnapshot&, AutoResolveBattleContext&,
+        const GameSession::BattleAiTypes& switched = {}) const;
+    // #14131: the same difficulty modifiers and controller switches for a ground battle. It needs nothing else of a space entry.
+    void auto_resolve_land_difficulty(const ConflictRecord&, AutoResolveBattleContext&,
+        const GameSession::BattleAiTypes& switched = {}) const;
     void memory_inventory(diagnostics::GcMemory&) const;
     [[nodiscard]] std::vector<core::LoadNote> load_notes() const;
     [[nodiscard]] core::Result<ResolvedConflictEntry> resolve(const ConflictRecord&,
-        const sim::galactic::GalacticSnapshot&, sim::EntityId first_free) const;
+        const sim::galactic::GalacticSnapshot&, sim::EntityId first_free, const GameSession::BattleAiTypes& switched = {}) const;
     [[nodiscard]] core::Result<sim::tactical::TacticalContent> content(const ConflictRecord&) const;
     [[nodiscard]] core::Result<void> decorate_result(const ConflictRecord&,
         const sim::tactical::TacticalSession&, BattleResult&) const;
@@ -267,6 +281,8 @@ public:
 private:
     struct Impl;
     explicit StockSpaceEntry(std::shared_ptr<const Impl>);
+    [[nodiscard]] std::optional<script::foc::AiDifficultyAdjustment> solver_adjustment(const AutoResolveBattleContext&,
+        const AutoResolveBattleSide&, const std::string& faction, const std::string& map_name, const GameSession::BattleAiTypes& switched) const;
     std::shared_ptr<const Impl> impl_;
     friend core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(
         const vfs::Vfs&, const data::Catalog&, const data::galactic::GalacticData&,
@@ -275,6 +291,12 @@ private:
 // CGS-22: only an absent variant base (EAWR-XML-0008) lets stock preparation skip a named object type; every other
 // resolve failure still refuses the campaign start.
 [[nodiscard]] bool stock_name_skippable(const core::Diagnostic&);
+[[nodiscard]] sim::tactical::StoryDifficulty campaign_battle_scales(const script::foc::AiDifficultyAdjustment&);
+// Combat and economy share the current campaign controller's adjustment at battle entry.
+[[nodiscard]] std::optional<script::foc::AiDifficultyAdjustment> campaign_battle_adjustment(
+    const script::foc::AiDifficultyTable&, sim::tactical::PlayerId, sim::tactical::AiLevel,
+    const GameSession::BattleAiTypes& initial, const GameSession::BattleAiTypes& switched);
+
 // D10 / #8171: a multiplayer room agrees ONE difficulty entry name, but every AI player type authors its own entry names
 // per level (stock: Easy_Default/Normal_Default/Hard_Default; a skirmish-style type: other names). The agreed name is
 // therefore turned into a LEVEL once, and each AI slot then looks that level up in its own player type. Nothing requires

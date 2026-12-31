@@ -87,6 +87,16 @@ void configure_galactic_ai_lane_executor() {
 }
 
 namespace {
+void note_changed_auto_resolve(const campaign::GameSession& game, const campaign::AutoResolverInputs& inputs,
+                               std::vector<core::LoadNote>& notes) {
+    if (!game.saved_auto_resolve_rules_differ(campaign::auto_resolver_file_fingerprint(inputs))) return;
+    auto& note = notes.emplace_back();
+    note.code = galactic::diagnostic_codes::invalid_setup;
+    note.file = "data/xml/revisedautoresolve.xml";
+    note.action = core::LoadAction::accepted;
+    note.message = "RevisedAutoResolve.xml differs from this save. New battles use the current rules.";
+}
+
 constexpr std::string_view prebattle_save_name = "Auto Save";
 
 // Diagnostic timing is opt-in; the mutex wait probes log after releasing the lock.
@@ -239,18 +249,33 @@ std::optional<CampaignTacticalView> campaign_tactical_view_for_observer(const Li
     return view;
 }
 
+campaign::ForecastTicket wait_for_battle_forecast(const LiveGameFrame& frame) {
+    if (!frame.pending_conflict || !frame.pending_conflict->forecast) return {};
+    if (frame.latest && frame.latest->multiplayer()) return {}; // a networked vote never waits for it
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    do {
+        if (auto shown = frame.pending_conflict->forecast()) return shown;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while (std::chrono::steady_clock::now() < deadline);
+    throw std::runtime_error("battle forecast timed out");
+}
+
 std::optional<LiveGameOrder> battle_choice_order(const LiveGameFrame& frame,
-    galactic::SeatId seat, sim::EntityId conflict, bool tactical) {
+    galactic::SeatId seat, sim::EntityId conflict, bool tactical, campaign::ForecastTicket shown) {
     const auto pending = frame.pending_conflict;
     if (!frame.latest || !pending || !pending->choice_ready || pending->conflict.id != conflict
-        || (!tactical && pending->arbitration.forced_tactical)
+        || (tactical ? pending->land.active : pending->arbitration.forced_tactical) // #14112: a land prompt has no Begin
         || (pending->alert && !(tactical ? pending->alert->begin_admitted : pending->alert->resolve_admitted))) return std::nullopt;
     const auto seats = frame.latest->seats();
     const auto issuer = std::find_if(seats.begin(), seats.end(), [&](const auto& row) { return row.seat_id == seat; });
     if (issuer == seats.end() || !issuer->active || issuer->kind != galactic::SeatKind::human
         || (issuer->player != pending->conflict.invader && issuer->player != pending->conflict.defender)
         || (pending->alert && pending->alert->local != issuer->player)) return std::nullopt;
-    return LiveGameOrder{seat, galactic::BattleChoice{conflict, tactical}, {}};
+    LiveGameOrder order{seat, galactic::BattleChoice{conflict, tactical}, {}};
+    // A networked vote is the plain command: a ticket exists on one machine only.
+    if (!tactical && shown && !frame.latest->multiplayer() && shown->status == campaign::AutoResolveForecast::Status::ready)
+        order.forecast = std::move(shown);
+    return order;
 }
 
 std::optional<LiveGameOrder> pending_battle_retreat_order(const LiveGameFrame& frame, galactic::SeatId seat, sim::EntityId conflict) {
@@ -550,11 +575,11 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
     using ResolverInputsResult = core::Result<std::shared_ptr<const campaign::AutoResolverInputs>>;
     std::future<std::optional<ResolverInputsResult>> resolver_work;
     if (overlap && exact_checkpoint.empty())
-        resolver_work = core::run_beside([&filesystem, &catalog, &data, &types, &plan, unit_work, tables_of, stopped]() -> std::optional<ResolverInputsResult> {
+        resolver_work = core::run_beside([&filesystem, &filesystem_owner, &catalog, &data, &types, &plan, unit_work, tables_of, stopped]() -> std::optional<ResolverInputsResult> {
             const auto tables = tables_of(unit_work);
             if (stopped()) return std::nullopt;
             core::gc_load::Scope scope("prep.resolver_inputs");
-            return campaign::prepare_auto_resolver_inputs(filesystem, catalog, data, types, plan, tables);
+            return campaign::prepare_auto_resolver_inputs(filesystem, catalog, data, types, plan, tables, filesystem_owner);
         });
     // Fresh root construction does not consume the space provider. Keep it on
     // this thread, and defer its refusal until all earlier stages have passed.
@@ -593,10 +618,16 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
         if (resolver_work.valid()) built = resolver_work.get();
         else {
             step.emplace("prep.resolver_inputs");
-            built = campaign::prepare_auto_resolver_inputs(filesystem, catalog, data, types, plan, shared_tables);
+            built = campaign::prepare_auto_resolver_inputs(filesystem, catalog, data, types, plan, shared_tables, filesystem_owner,
+                !exact_checkpoint.empty());
         }
         if (built && *built) resolver_inputs = std::move(*built).value();
     }
+    // The modern auto-resolve builds its profiles from these tables at the end of this preparation. Only the restored
+    // session tells whether a save uses it.
+    auto profile_tables = !exact_checkpoint.empty()
+            || plan.galaxy().auto_resolve_selection.solver == galactic::AutoResolveSolverId::modern
+        ? shared_tables : nullptr;
     step.reset();
     if (stopped()) return cancelled();
     auto provider = space_work.get();
@@ -954,7 +985,7 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
             story_only = false;
         }
     }
-    shared_tables.reset(); // also when no native AI was prepared: the shared load is never kept past the runtime preparation
+    shared_tables.reset(); // also when no native AI was prepared: only profile_tables keeps the shared load any longer
     if (installed_runtime) {
         // The runtime hosts every script of the campaign, and its type identities are the ones the scripts hold.
         const auto& runtime = *installed_runtime;
@@ -1029,6 +1060,15 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
     step.reset();
     auto impl = std::make_unique<Impl>(std::move(root).value(), std::move(configuration));
     impl->space_load_notes = provider.value()->load_notes();
+    {
+        auto& game = *impl->root.game();
+        if (const auto* installed = game.modern_auto_resolver_inputs(); installed && !exact_checkpoint.empty())
+            note_changed_auto_resolve(game, *installed, impl->space_load_notes);
+        const ThreadWorkerAdapter pool(std::clamp<std::size_t>(ThreadWorkerAdapter::hardware_worker_count(), 1, ThreadWorkerAdapter::max_worker_count));
+        const auto notes = game.report_auto_resolver_notes(pool);
+        impl->space_load_notes.insert(impl->space_load_notes.end(), notes.begin(), notes.end());
+    }
+    profile_tables.reset();
     if (installed_runtime) {
         auto notes = ai_plan_load_notes(installed_runtime->plans.plans.size(), installed_runtime->plans.skipped_plans);
         impl->space_load_notes.insert(impl->space_load_notes.end(), std::make_move_iterator(notes.begin()), std::make_move_iterator(notes.end()));
@@ -1207,6 +1247,7 @@ public:
             if (const auto* request = std::get_if<galactic::SaveRequest>(&command.payload); request && request->slot > 0)
                 save_token_ = std::max(save_token_, static_cast<std::uint64_t>(request->slot));
         }
+        frame_.auto_resolve_selection = session_->auto_resolve_selection();
         if (auto pending = session_->pending_conflict_view())
             frame_.pending_conflict = std::make_shared<const campaign::PendingConflictView>(std::move(*pending));
         if (const auto* conflict = session_->conflict()) {
@@ -1342,7 +1383,7 @@ public:
     // fact: the recorded arbitration is untouched. A battle that cannot be fought here, or whose start was refused, keeps
     // Auto-Resolve, or the prompt would have no way out.
     void publish_auto_resolve_exclusion(const CampaignServiceConfiguration& services) {
-        if (!frame_.pending_conflict || !frame_.tactical_available || !services.retreat_policy
+        if (!frame_.pending_conflict || frame_.pending_conflict->land.active || !frame_.tactical_available || !services.retreat_policy
             || refused_choice_ == frame_.pending_conflict->conflict.id) return;
         const auto policy = services.retreat_policy(frame_.pending_conflict->conflict);
         // An unknown prevention scan (the flattened force list omits an outer container) does not take the button away.
@@ -1366,10 +1407,12 @@ public:
             frame_.retreat_policy = services.retreat_policy(*frame_.conflict);
             if (frame_.retreat_policy) frame_.retreat_policy->conflict = frame_.conflict->id;
         }
+        // #14112: no land conflict can be fought, and its prompt offers no fight: there is no refusal to publish for it.
+        const bool land = frame_.pending_conflict && frame_.pending_conflict->conflict.layer == campaign::BattleLayer::land;
         if (frame_.pending_conflict && services.tactical_capability) {
             const auto capability = services.tactical_capability(frame_.pending_conflict->conflict);
             frame_.tactical_available = bool(capability);
-            if (!capability) {
+            if (!capability && !land) {
                 frame_.tactical_refusal = capability.error().message;
                 frame_.tactical_refusal_code = capability.error().code;
             }
@@ -1422,7 +1465,7 @@ public:
             }
             frame_.battle_presentation = prepared_battle_;
         }
-        if (frame_.pending_conflict && !frame_.tactical_available && frame_.tactical_refusal.empty()) {
+        if (frame_.pending_conflict && !land && !frame_.tactical_available && frame_.tactical_refusal.empty()) {
             frame_.tactical_refusal = "Tactical content is unavailable for this conflict.";
             frame_.tactical_refusal_code = galactic::diagnostic_codes::invalid_setup;
         }
@@ -1623,16 +1666,16 @@ public:
         // during a child while the galaxy's tick stays frozen.
         if (stepped.value().galaxy != frame_.latest) {
             std::size_t event_index{}, feedback_index{};
-            const auto publish_feedback = [&] {
+            const auto publish_feedback = [&](bool recover_approaches = false) {
                 while (feedback_index < pending_feedback_.size()
-                    && pending_feedback_[feedback_index].preceding_events <= event_index) {
+                    && (recover_approaches || pending_feedback_[feedback_index].preceding_events <= event_index)) {
                     LiveGalacticEvent published{};
                     const auto notice = pending_feedback_[feedback_index++];
                     if (notice.kind == galactic::GalacticFeedbackNotice::Kind::enemy_approaching) {
                         const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                             Clock::now().time_since_epoch()).count());
                         if (!approach_throttle_.admit(notice.player, now)) continue;
-                    }
+                    } else if (recover_approaches) continue;
                     published.cursor = ++galactic_cursor_;
                     published.feedback = notice;
                     galactic_events_.push_back(std::move(published));
@@ -1679,6 +1722,10 @@ public:
                 ++event_index;
             }
             publish_feedback();
+            // WGM-89: the conflict tail can remove a landing or carried orbit
+            // request when its fleet departs. Recover WGUI-114/122 warnings
+            // staged beyond the shortened event list without replaying other cues.
+            if (feedback_index < pending_feedback_.size()) publish_feedback(true);
             pending_feedback_.clear();
         }
     }
@@ -1974,6 +2021,10 @@ public:
             }
             published_load_note_count_ = note_count;
         }
+        // #14030: what the modern auto-resolve reports once a switch during play has prepared its profiles. Not through
+        // the galaxy's notes, which keep one runtime note per code and object.
+        for (auto& note : session_->take_late_auto_resolver_notes())
+            if (options_.load_note_sink) pending_load_notes_.push_back(std::move(note));
         if (session_->debug_used().used()) debug_used_.store(true, std::memory_order_relaxed);
         {
             const gc_profile::Scope capture_scope(gc_profile::Phase::pub_capture_saves); // #9742: diagnostic counters only
@@ -2034,9 +2085,10 @@ public:
         }
         frame_.auto_resolve_outcome = published_outcome_view_;
         for (const auto& response : stepped.value().battle_choice_responses) {
-            choice_responses.push_back({response.conflict, 0, response.seat, response.refusal});
+            choice_responses.push_back({response.conflict, 0, response.seat, response.refusal, response.refusal_key});
             if (!response.refusal.empty()) refused_choice_ = response.conflict;
         }
+        frame_.auto_resolve_selection = session_->auto_resolve_selection();
         if (auto pending = session_->pending_conflict_view())
             frame_.pending_conflict = std::make_shared<const campaign::PendingConflictView>(std::move(*pending));
         {
@@ -2069,7 +2121,7 @@ public:
                     "live game seat sequence exhausted"));
             } else {
                 const galactic::GameCommand command{{order.tick.value_or(tick), order.seat, sequence + 1}, std::move(order.payload)};
-                if (auto submitted = session_->submit(command); !submitted) reject(command.key.seat, command.payload, submitted.error());
+                if (auto submitted = session_->submit(command, order.forecast); !submitted) reject(command.key.seat, command.payload, submitted.error());
                 else { ++sequence; accepted = true; }
             }
         }
@@ -2336,6 +2388,9 @@ public:
         published_.notify_all();
     }
 
+    std::vector<LiveSaveSeating> seating_changes() const {
+        return options_.step_driver ? options_.step_driver->seating_changes() : std::vector<LiveSaveSeating>{};
+    }
     // #8807: a local save of this peer's last agreed state, for a match that ended without the other players. Caller holds
     // state_mutex_ (the simulation thread is between steps or gone) and not mutex_: the capture is a full checkpoint.
     core::Result<checkpoint::Checkpoint> capture_local_save(const LiveSaveRequest& request) {
@@ -2350,7 +2405,7 @@ public:
             saved.value().sections.push_back(save_detail::encode_campaign(*identity));
         }
         saved.value().sections.push_back(checkpoint::encode_build_identity(core::build_identity()));
-        if (auto seating = save_detail::seating_section(options_.saves)) saved.value().sections.push_back(std::move(*seating));
+        if (auto seating = save_detail::seating_section(options_.saves, seating_changes())) saved.value().sections.push_back(std::move(*seating));
         return saved;
     }
 
@@ -2371,7 +2426,7 @@ public:
             static_cast<std::uint16_t>(checkpoint::SectionId::presentation_hints), 1, false, presentation_hints});
         if (const auto identity = save_detail::save_campaign(options_.saves, session_->galaxy().seats(), seat))
             container.value().sections.push_back(save_detail::encode_campaign(*identity));
-        if (auto seating = save_detail::seating_section(options_.saves)) container.value().sections.push_back(std::move(*seating));
+        if (auto seating = save_detail::seating_section(options_.saves, seating_changes())) container.value().sections.push_back(std::move(*seating));
         return container;
     }
 
@@ -2500,7 +2555,7 @@ public:
             if (const auto identity = save_detail::save_campaign(options_.saves, session_->galaxy().seats(), request.seat))
                 saved.value().sections.push_back(save_detail::encode_campaign(*identity));
             saved.value().sections.push_back(checkpoint::encode_build_identity(core::build_identity()));
-            if (auto seating = save_detail::seating_section(options_.saves)) saved.value().sections.push_back(std::move(*seating));
+            if (auto seating = save_detail::seating_section(options_.saves, seating_changes())) saved.value().sections.push_back(std::move(*seating));
             outcome.phase = LiveSavePhase::captured;
             queue_disk_save(token, std::move(request), std::move(saved).value());
         }
@@ -2872,7 +2927,8 @@ public:
             const auto reject = [&](galactic::SeatId seat, const galactic::CommandPayload& payload, const core::Diagnostic& error) {
                 rejected.push_back(error);
                 if (const auto* choice = std::get_if<galactic::BattleChoice>(&payload))
-                    choice_responses.push_back({choice->conflict, 0, seat, error.message});
+                    choice_responses.push_back({choice->conflict, 0, seat, error.message,
+                        error.code == campaign::forecast_changed.key ? error.code : std::string{}});
                 if (const auto* save = std::get_if<galactic::SaveRequest>(&payload)) {
                     const std::lock_guard lock(mutex_);
                     const auto token = static_cast<std::uint64_t>(save->slot);
@@ -2942,6 +2998,25 @@ public:
                 { const std::lock_guard lock(mutex_); if (stopping_) return; }
                 {
                     const gc_profile::Scope submit_scope(gc_profile::Phase::tick_submit_input);
+                    std::erase_if(due_orders, [&](const LiveGameOrder& order) {
+                        const auto* choice = std::get_if<galactic::BattleChoice>(&order.payload);
+                        if (!order.forecast || !choice || choice->tactical
+                            || session_->validate_forecast(choice->conflict, order.forecast)) return false;
+                        core::Diagnostic changed;
+                        changed.code = campaign::forecast_changed.key;
+                        changed.message = campaign::forecast_changed.english;
+                        reject(order.seat, order.payload, changed);
+                        // A driven, paused session may publish no new tick after a refusal.
+                        // Replace its reader now so the panel can poll the new job.
+                        if (auto pending = session_->pending_conflict_view(order.seat)) {
+                            auto refreshed = std::make_shared<const campaign::PendingConflictView>(std::move(*pending));
+                            const std::lock_guard lock(mutex_);
+                            frame_.pending_conflict = refreshed;
+                            if (auto at = view_frames_.find(order.seat); at != view_frames_.end())
+                                at->second.pending_conflict = std::move(refreshed);
+                        }
+                        return true;
+                    });
                     submit_pending_input(tick, due_commands, command_order, due_orders, reject, accepted);
                 }
                 if (accepted || paced) {
@@ -3822,6 +3897,14 @@ core::Result<std::unique_ptr<PreparedLiveRestore>> LiveGameSession::prepare_load
                     checkpoint::attribute_build(refusal, saved.value(), core::build_identity());
             return Result::failure(std::move(refusal));
         }
+        {
+            auto& session = restored.value().session;
+            auto& destination = restored.value().load_notes;
+            if (const auto* installed = session.modern_auto_resolver_inputs())
+                note_changed_auto_resolve(session, *installed, destination);
+            const auto notes = session.report_auto_resolver_notes(executor);
+            destination.insert(destination.end(), notes.begin(), notes.end());
+        }
         // #8171: a multiplayer restore settles an unenterable battle through the auto-resolver on every peer.
         if (restored.value().session.galaxy().multiplayer() && !restored.value().session.has_auto_resolver())
             return Result::failure(diagnostic("EAWR-SAVE-0104", "A multiplayer game needs an auto-resolver to settle a battle that cannot be entered."));
@@ -3943,9 +4026,10 @@ UnattendedAdvance advance_unattended(LiveGameSession& live, const std::uint64_t 
             continue;
         } // running, or an auto-resolve in progress steps the paused galaxy itself
         if (waiting->kind == LiveAwaitedInput::Kind::conflict_choice && waiting->conflict != answered_conflict && frame.latest) {
+            const auto shown = fight ? campaign::ForecastTicket{} : wait_for_battle_forecast(frame);
             const auto answer = [&](const bool tactical) {
                 for (const auto& seat : frame.latest->seats()) {
-                    if (const auto order = battle_choice_order(frame, seat.seat_id, waiting->conflict, tactical)) {
+                    if (const auto order = battle_choice_order(frame, seat.seat_id, waiting->conflict, tactical, shown)) {
                         live.submit(*order);
                         answered_conflict = waiting->conflict;
                         ++out.answered;
@@ -3958,7 +4042,9 @@ UnattendedAdvance advance_unattended(LiveGameSession& live, const std::uint64_t 
             // The asked answer first. Resolve is refused for a forced-tactical conflict, a single-button alert and a queued
             // campaign conflict (resolve_admitted): that is answered with Fight instead of stalling the run (#7003). A refused
             // Fight is not retried as Resolve.
-            if (answer(fight) || (!fight && answer(true))) continue; // otherwise an unadmitted choice falls through to the named stall below
+            // #14112: a land prompt has no Fight, so Resolve is its only answer.
+            const bool land = frame.pending_conflict && frame.pending_conflict->land.active;
+            if (answer(fight && !land) || (!fight && !land && answer(true))) continue; // otherwise an unadmitted choice falls through to the named stall below
         }
         // A forced battle nobody is asked about is set up by the session itself; its tick stands still meanwhile, which
         // for a large mod battle takes longer than a wait for input may.

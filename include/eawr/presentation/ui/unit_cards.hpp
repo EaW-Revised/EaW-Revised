@@ -35,11 +35,11 @@ struct CardUnit {
     sim::EntityId id{};                 // the unit, or the squadron's container
     std::vector<sim::EntityId> members; // what selecting the card selects: the unit, or the live craft
     std::string type;                   // object type name (a squadron's is the squadron type)
-    std::uint32_t ability{ability_none}; // the type's first unit ability (Get_Unit_Ability)
+    std::uint32_t ability{ability_none}; // the type's first unit ability (looked up by index)
     std::uint8_t ability_status{};      // ability state; units of one type stack only when it matches
     bool squadron{};
-    double health{1.0};                 // Get_Display_Health_Percent, or Get_Team_Health for a squadron
-    std::optional<double> shield;       // Get_Shield_Percent for a shielded unit; never for a squadron
+    double health{1.0};                 // display health, 0 to 1; for a squadron its joint health
+    std::optional<double> shield;       // shield over maximum for a shielded unit; never for a squadron
     std::uint32_t second_ability{ability_none}; // #454: the type's second unit ability (a second button)
     std::optional<double> energy{};
 };
@@ -80,7 +80,7 @@ struct SelectedUnit {
 // squadron shows as itself.
 [[nodiscard]] std::vector<CardUnit> card_units(std::span<const SelectedUnit> selection);
 
-// Update_Tactical_Selections: its bars have Max_Bar_Level + 1 levels.
+// The selection cards: their bars have Max_Bar_Level + 1 levels.
 [[nodiscard]] std::int32_t health_level(double health, std::int32_t max_bar_level) noexcept;
 
 enum class BorderPiece : std::uint8_t { full, left, centre, right }; // Icon_Alternate_Texture_Name order
@@ -118,7 +118,7 @@ struct CardLayout {
 [[nodiscard]] CardLayout layout_unit_cards(std::span<const CardUnit> units, std::size_t slots,
                                            std::int32_t max_bar_level = 10);
 
-// A left release on the card at `slot` (Component_Logic_Tactical_Select); the selection it leaves.
+// A left release on the card at `slot` (CARD-5); the selection it leaves.
 // Without Shift a single card selects its unit when the selection has one ability group, else the
 // card's whole ability group; a stacked card selects every card unit of its type. With Shift the
 // card's unit (or, stacked, every card unit of its type) leaves the selection. Nothing changes on a

@@ -64,8 +64,9 @@ struct BattlePromptState {
     const bool alert_local = pending.alert && pending.alert->local == local;
     const bool forced = pending.arbitration.forced_tactical || (alert_local && pending.alert->single_button);
     const bool fighter = state.role == BattleLocalRole::voter || state.role == BattleLocalRole::co_op_teammate;
-    state.begin_shown = fighter && (!alert_local || pending.alert->visible);
-    state.auto_shown = state.begin_shown && !forced;
+    const bool shown = fighter && (!alert_local || pending.alert->visible);
+    state.begin_shown = shown && !pending.land.active; // #14112: a land prompt has no Begin
+    state.auto_shown = shown && !forced;
     state.begin_enabled = state.begin_shown && pending.choice_ready && frame.tactical_available
         && platform::battle_choice_order(frame, seat, id, true).has_value();
     state.auto_enabled = state.auto_shown && pending.choice_ready && platform::battle_choice_order(frame, seat, id, false).has_value();

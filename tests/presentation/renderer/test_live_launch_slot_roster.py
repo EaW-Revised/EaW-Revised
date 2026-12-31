@@ -187,8 +187,11 @@ namespace live_session_detail { std::string json(const std::string& text) { retu
 using live_session_detail::json;
 namespace data { enum class Category { game_object }; struct Catalog { std::optional<int> resolve(const std::string&, Category) const { return 1; } }; }
 namespace vfs { struct Vfs { bool stat(const std::string&) const { return true; } }; }
+namespace space { template<class Vector> void reserve_geometric(Vector& values, const std::size_t wanted) {
+    if (wanted > values.capacity()) values.reserve(std::max(wanted, values.capacity() * 2));
+} }
 struct GodotRenderer {
-    struct Budget { std::uint64_t device_bytes{}, other_bytes{}, resident_bytes{}; bool constrained{}; std::string source{"unprobed"}; };
+    struct Budget { std::uint64_t device_bytes{}, other_bytes{}, resident_bytes{}; bool constrained{}; std::string source{"unprobed"}; std::uint64_t overflow_bytes{}; };
     struct Memory { Budget budget; std::uint64_t device_total{}; };
     enum class ProxyOutcome { reserved, refused_budget, allocation_failed, invalid_recipe };
     struct ProxyResult { ProxyOutcome outcome{ProxyOutcome::reserved}; std::size_t bytes{}, first_slot{}; };
@@ -409,6 +412,7 @@ struct LiveSessionView {
     std::set<tactical::TypeId> launch_slot_types_;
     std::set<tactical::TypeId> land_structure_types_;
     std::set<tactical::TypeId> land_member_types_;
+    std::set<tactical::TypeId> land_bomber_types_;
     std::set<std::pair<tactical::PlayerId, tactical::TypeId>> launch_demand_;
     bool launch_demand_valid_{};
     bool launch_demanded(tactical::PlayerId owner, tactical::TypeId type);
@@ -560,7 +564,7 @@ int main() {
             LiveSessionView view;
             view.options_.land = land;
             view.start_.emplace(); view.tables_.emplace(); view.setup_.emplace();
-            view.tables_->units = {{"Land_Barracks"}, {"Land_Prop"}};
+            view.tables_->units = {{"Land_Barracks"}, {"Land_Prop"}, {"Land_Bomber"}};
             for (const auto& type : view.tables_->units) view.presentation_types_.emplace(skirmish::type_id(type.id), &type);
             view.land_structure_types_.insert(skirmish::type_id("Land_Barracks"));
             view.arrival_slots_.filesystem = &filesystem; view.arrival_slots_.catalog = &catalog;
@@ -578,6 +582,10 @@ int main() {
         if (!member || !land.placed_ships_[*member].land_motion) return 34;
         // LR7-14: the landed member gets its melee duel clips once; the pad's structure has none.
         if (land.placed_ships_[*member].duel_binds != 1 || land.placed_ships_[*ship].duel_binds != 0) return 35;
+        // LC-60: a bombing run's bomber gets its slot in the frame the run creates it.
+        if (land.ship_of(704, skirmish::type_id("Land_Bomber"), 1)) return 37;
+        land.land_bomber_types_.insert(skirmish::type_id("Land_Bomber"));
+        if (!land.ship_of(705, skirmish::type_id("Land_Bomber"), 1)) return 38;
         auto space = make(false);
         if (space.ship_of(702, skirmish::type_id("Land_Barracks"), 1)) return 33;
     }
@@ -1321,6 +1329,8 @@ struct PopulationStorage {
         live_effect_alternates_;
     std::vector<std::size_t> posed_ships_;
     bool posed_known_{};
+    std::vector<int> camera_objects_;
+    std::set<std::size_t> camera_faded_ships_;
     std::vector<std::optional<int>> live_bounds_, live_hull_bounds_, live_transforms_;
     unsigned shadow_receiving_ = 3, shadow_variant_failures_ = 4;
     std::optional<std::uint32_t> pending_unit_sample_, last_unit_sample_, animation_sample_, effect_sample_;
@@ -1366,11 +1376,15 @@ bool storage_contract() {
     if (storage.land_clips_ != std::vector<std::optional<int>>({7, 9, 3})
         || storage.land_idle_ != std::vector<std::optional<int>>({1, 2, 3})) return false;
     storage.bind_players_.players = {5};
+    storage.camera_objects_ = {1};
+    storage.camera_faded_ships_ = {0};
     storage.grow();
     if (storage.bind_players_.players.size() != 1) return false; // An append keeps the shared bind-pose Players.
+    if (storage.camera_objects_ != std::vector<int>{1} || !storage.camera_faded_ships_.contains(0)) return false;
     storage.composed_ = false;
     storage.grow();
     return storage.land_attacks_.empty() && storage.base_power_clips_.empty()
+        && storage.camera_objects_.empty() && storage.camera_faded_ships_.empty()
         && storage.land_treads_.empty() && storage.land_holster_bones_.empty() && storage.land_clips_.empty() && storage.land_idle_.empty() && storage.bind_players_.players.empty()
         && storage.live_shown_ == std::vector<bool>({true, true, true})
         && !storage.posed_known_ && storage.posed_ships_.empty() // a new composition has posed nothing yet

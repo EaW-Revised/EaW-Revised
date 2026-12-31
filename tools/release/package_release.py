@@ -83,10 +83,10 @@ PLAYER_SUMS = "SHA256SUMS"
 REVISED_LAYER_RELPATH = Path("Revised")
 REVISED_LAYER_MANIFEST = ROOT / "tools/release/revised-layer-manifest.json"
 REVISED_LAYER_README = "The Revised voice and hotkey layer is included and enabled by default."
-# The bundled runtime must be byte-identical to the pinned patched build (EAWR fork b6a872469, MSVC lto=full;
+# The bundled runtime must be byte-identical to the pinned patched build (EAWR fork b664db561, MSVC lto=full;
 # third_party/godot/README.md), not only report its version. The maintainer-only remote-run tooling keeps pinning the
 # stock official exe for its probes, so the two pins differ on purpose.
-PINNED_GODOT_SHA256 = "c8957f663a24369fa9569851542bb660c7712f73e4d20cc6382c627ac3b53a9d"
+PINNED_GODOT_SHA256 = "e3a5e966bb89c1ac6d1c37193e414aa97e2049fec93340105ef4f4dbdd46403c"
 # The Linux x64 player engine, still built from fork commit 5b733a90f (tools/engine_pins.json eawr-5b733a90f-linux-x64, glibc 2.38 floor).
 PINNED_GODOT_SHA256_LINUX = "3faca5ebc469ee3c2bcee1da59337233660df0c2a644699f04c139da891f0c50"
 DEBUG_GUIDE = ROOT / "docs" / "debug-build.md"

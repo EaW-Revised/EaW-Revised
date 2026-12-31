@@ -4,11 +4,11 @@
 
 | Status | Pairs |
 |---|---:|
-| applied | 1213 |
+| applied | 1219 |
 | &nbsp;&nbsp;applied: consumer found for the same tag elsewhere, not reviewed | 14 |
-| partial | 1106 |
-| todo | 6974 |
-| &nbsp;&nbsp;todo: checked and missing | 1265 |
+| partial | 1108 |
+| todo | 6966 |
+| &nbsp;&nbsp;todo: checked and missing | 1257 |
 | &nbsp;&nbsp;todo: not checked yet | 5709 |
 | presentation-later | 0 |
 | foc-ignores | 92 |
@@ -2565,7 +2565,6 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Ranged_Target_Z_Adjust | applied | ship (src/sim/tactical/session_land_combat.cpp) | LC-26, LC-27, LC-30, LC-33, LC-34 | — | src/sim/tactical/session_land_combat.cpp | Land bodies use the shared combat profile classification; land target/fire, projectile flight and direct/blast damage apply the authored row. The initial slice policies and remaining land systems are documented in docs/behaviour/land-combat-slice.md. |
 | Select_Box_Z_Adjust | todo | application not recorded | — | 3776 | — | no code reads this tag on origin/main (exact and case-insensitive grep); basis: reviewed |
 | SFXEvent_Select | partial | eligible live land skirmish speakers (apps/viewer/src/battle_audio_events.cpp); missing: unbound definitions and objects outside local land selection | BA-L-02 | 10870 | apps/viewer/src/battle_audio_events.cpp | The local land roster supplies one eligible member per selected squad for ranking and event selection.; basis: reviewed |
-| Space_Layer | todo | application not recorded | — | 3776 | — | Read only by space motion/domain tags (domain_tags.cpp, unit_motion.cpp); land code does not read it; basis: reviewed |
 | Tactical_Health | applied | ship (src/sim/tactical/session_land_combat.cpp) | LC-26, LC-27, LC-30, LC-33, LC-34 | — | src/sim/tactical/session_land_combat.cpp | Land bodies use the shared combat profile classification; land target/fire, projectile flight and direct/blast damage apply the authored row. The initial slice policies and remaining land systems are documented in docs/behaviour/land-combat-slice.md. |
 | Targeting_Max_Attack_Distance | applied | ship (src/sim/tactical/session_land_combat.cpp) | LC-26, LC-27, LC-30, LC-33, LC-34 | — | src/sim/tactical/session_land_combat.cpp | Land bodies use the shared combat profile classification; land target/fire, projectile flight and direct/blast damage apply the authored row. The initial slice policies and remaining land systems are documented in docs/behaviour/land-combat-slice.md. |
 | UnitCollisionClass | partial | land build pads: the authored class of the pad collision body (include/eawr/skirmish/land_content.hpp); land company members (include/eawr/skirmish/land_content.hpp); missing: objects outside adapted land companies | LC-94, WLPA-66; WLPA-35 | 1450 | include/eawr/skirmish/land_content.hpp |  Authored land-company adapter applies this value; raw passability bits, collision ordering and animation completion are explicit gates (docs/behaviour/land-content-adapter.md).; basis: reviewed |
@@ -2620,6 +2619,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Obstacle_Y_Offset | partial | ordinary static LAND_OBSTACLE instances at initialization (include/eawr/skirmish/land_content.hpp); ordinary static land obstacles with explicit content gates (src/skirmish/land_start.cpp); ordinary static land obstacles with explicit content gates (src/units/unit_tables_land.cpp); missing: non-obstacle roles, combined-object geometry and live invalidation | WLPA-61, WLPA-62, WLPA-63, WLPA-64, WLPA-65, WLPA-66; WLPA-07, WLPA-09; WLPA-03, WLPA-07, WLPA-08 | 1450 | include/eawr/skirmish/land_content.hpp; src/skirmish/land_start.cpp; src/units/unit_tables_land.cpp | Ordinary land static initialization uses model/proxy collision geometry, true refinement default and behavior passability; raw enum-bit qualification remains explicit.; SCOPE-LAND |
 | Radar_Icon_Size | applied | admitted land radar icons (src/presentation/ui/minimap.cpp); admitted land radar icons (src/presentation/ui/minimap.cpp) | MM-08, MM-17; none recorded | — | src/presentation/ui/minimap.cpp | Two positive values set fixed half extents for admitted land icons. Draw-to-scale replaces them only with a land scale and, for individual objects, positive world extents. Points use separate sizing.; basis: reviewed |
 | Reveal_During_Setup_Phase | todo | application not recorded | — | 3776 | — | no reader found; basis: reviewed |
+| Space_Layer | partial | ordinary land aircraft approaching tracked buildings (src/sim/tactical/session_land.cpp); static land objects with SPACE_OBSTACLE (src/units/unit_tables_land.cpp); missing: other layers and mobile objects | LR6-16; LR6-16 | 3776 | src/sim/tactical/session_land.cpp; src/units/unit_tables_land.cpp | The Corvette bit admits the building to the flight height sweep.; basis: reviewed |
 
 ## GroundBuildable, GroundStructure, GroundVehicle
 
@@ -3500,6 +3500,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | SFXEvent_Attack | partial | eligible live land skirmish speakers (apps/viewer/src/battle_audio_events.cpp); missing: unbound definitions and objects outside local land selection | BA-L-02 | 10870 | apps/viewer/src/battle_audio_events.cpp | The local land roster supplies one eligible member per selected squad for ranking and event selection.; basis: reviewed |
 | SFXEvent_Engine_Moving_Loop | partial | published land skirmish bodies (apps/viewer/src/battle_audio_events.cpp); missing: map-only or unbound definitions without a live body | BA-L-01 | 10870 | apps/viewer/src/battle_audio_events.cpp | The viewer resolves effective body cues at preparation and routes published land events through BattleAudio.; basis: reviewed |
 | SFXEvent_Guard | todo | application not recorded | — | 3776 | — | no land SFX dispatch on main; basis: reviewed |
+| Space_Layer | todo | application not recorded | — | 3776 | — | Mobile land bodies have no layer-specific avoidance consumer.; basis: reviewed |
 | SurfaceFX_Name | todo | application not recorded | — | 3228 | — | LC-16 land selector read for loaded bodies, direct companies and placed types. No gameplay application yet.; basis: reviewed |
 | Targeting_Priority_Set | applied | whole class (src/sim/tactical/combat_targeting.cpp); whole class (src/sim/tactical/session_land_combat.cpp) | LC-28; LC-28, LC-29 | — | src/sim/tactical/combat_targeting.cpp; src/sim/tactical/session_land_combat.cpp | the squad leader's set ranks scan candidates in the land step; a type without a set scores every candidate 1.0 (a per-unit Lua override is not hosted); basis: reviewed |
 | Walk_Animation_Speed | applied | live land company members (apps/viewer/src/live_session_land.cpp) | WLAN-03, WLAN-06, WLAN-12 | — | apps/viewer/src/live_session_land.cpp | basis: reviewed |
@@ -3960,7 +3961,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Alternate_Max_Speed | partial | land JET_PACK flight rows (ratios over Max_Speed) (include/eawr/skirmish/land_content.hpp); land JET_PACK flight (src/sim/tactical/land_jump.cpp); land types that use several locomotors and author Alternate_Max_Speed (src/units/unit_tables_land.cpp); missing: land types without Uses_Multiple_Locomotors | WLAB-16; WLAB-16; WLAB-16 | 3239 | include/eawr/skirmish/land_content.hpp; src/sim/tactical/land_jump.cpp; src/units/unit_tables_land.cpp | Read for land types that use several locomotors: the JET_PACK flight speed is the walking speed times Alternate_Max_Speed over Max_Speed (WLAB-16, &#35;7084).; basis: reviewed |
 | Asteroid_Damage_Hit_Particles | todo | application not recorded | — | 3776 | — | read only by battle_effects_prepare.cpp (space impact looks); no land view reads it; basis: reviewed |
 | Attack_Animation_Is_Overlay | partial | land company members (apps/viewer/src/space_populate_arrivals.cpp); missing: land objects outside a company, space units | UA-15 | 6215 | apps/viewer/src/space_populate_arrivals.cpp | The viewer plays a land shot's ATTACK clip as a layer over the member's own clip. Presentation only.; basis: reviewed |
-| Auto_Deploys | partial | automatic land vehicles with paired deployment clips (src/sim/tactical/land_movement.cpp); automatic land vehicles with paired deployment clips (src/units/unit_tables_land.cpp); missing: other ground vehicles | LDA-01; LDA-01 | 1454 | src/sim/tactical/land_movement.cpp; src/units/unit_tables_land.cpp | An independent vehicle with automatic deployment, a positive short-walk limit and no manual slot opens at rest.; basis: reviewed |
+| Auto_Deploys | partial | automatic land vehicles with paired deployment clips (src/sim/tactical/land_movement.cpp); DEPLOY holders with bound clips (src/sim/tactical/session_land.cpp); automatic land vehicles with paired deployment clips (src/units/unit_tables_land.cpp); missing: ground vehicles without a DEPLOY ability | LDA-01; WLAB-90; LDA-01 | 1454 | src/sim/tactical/land_movement.cpp; src/sim/tactical/session_land.cpp; src/units/unit_tables_land.cpp | An independent vehicle with automatic deployment, a positive short-walk limit and no manual slot opens at rest. A holder of DEPLOY packs up for a move order unless the tag is off.; basis: reviewed |
 | Burning_Damage_Per_Second | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | Cache_Crusher_Boxes | todo | application not recorded | — | 1453 | — | no land reader of tag name on origin/main (plan ticket; open state unchecked); basis: reviewed |
 | Converted_To_Enemy_Die_Time_Seconds | applied | converted land units (src/sim/tactical/session_land_combat.cpp) | WLAB-83 | — | src/sim/tactical/session_land_combat.cpp | Read by the land body loader; sets how fast a unit a conversion blast turned loses its hull (absent: 120 s).; basis: reviewed |
@@ -5427,12 +5428,12 @@ and are plain numbers. Code locations are repository paths without identifier an
 
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
-| LensFlare/Flare/Diffuse | todo | application not recorded | — | 650 | — | &#91;vfx-models&#93; LensFlares definitions are not loaded; no code under src/ or apps/ reads the class.; basis: reviewed |
-| LensFlare/Flare/Fraction | todo | application not recorded | — | 650 | — | &#91;vfx-models&#93; LensFlares definitions are not loaded; no code under src/ or apps/ reads the class.; basis: reviewed |
-| LensFlare/Flare/Num_Slots | todo | application not recorded | — | 650 | — | vfx-models: No reader or runtime consumer for this class/tag exists in src/, apps/ or include/; authored Num_Slots behavior remains unwired.; basis: reviewed |
-| LensFlare/Flare/Radius | todo | application not recorded | — | 653 | — | vfx-models: No reader or runtime consumer for this class/tag exists in src/, apps/ or include/; authored Radius behavior remains unwired. Previous context: no loader reads it (the scan's match is an unrelated particle property); basis: reviewed |
-| LensFlare/Flare/Slot_X | todo | application not recorded | — | 650 | — | vfx-models: No reader or runtime consumer for this class/tag exists in src/, apps/ or include/; authored Slot_X behavior remains unwired.; basis: reviewed |
-| LensFlare/Flare/Slot_Y | todo | application not recorded | — | 650 | — | vfx-models: No reader or runtime consumer for this class/tag exists in src/, apps/ or include/; authored Slot_Y behavior remains unwired.; basis: reviewed |
+| LensFlare/Flare/Diffuse | applied | space sky (src/presentation/space/lens_flare.cpp) | LFL-01, LFL-09 | — | src/presentation/space/lens_flare.cpp | Colour of a part of the sun's lens flare.; basis: reviewed |
+| LensFlare/Flare/Fraction | applied | space sky (src/presentation/space/lens_flare.cpp) | LFL-04 | — | src/presentation/space/lens_flare.cpp | Place of a part on the line from the sun through the middle of the picture.; basis: reviewed |
+| LensFlare/Flare/Num_Slots | applied | space sky (src/presentation/space/lens_flare.cpp) | LFL-02 | — | src/presentation/space/lens_flare.cpp | Cells along one side of the flare texture.; basis: reviewed |
+| LensFlare/Flare/Radius | applied | space sky (src/presentation/space/lens_flare.cpp) | LFL-03 | — | src/presentation/space/lens_flare.cpp | Size of a part of the sun's lens flare.; basis: reviewed |
+| LensFlare/Flare/Slot_X | applied | space sky (src/presentation/space/lens_flare.cpp) | LFL-02 | — | src/presentation/space/lens_flare.cpp | Column of the texture cell.; basis: reviewed |
+| LensFlare/Flare/Slot_Y | applied | space sky (src/presentation/space/lens_flare.cpp) | LFL-02 | — | src/presentation/space/lens_flare.cpp | Row of the texture cell.; basis: reviewed |
 
 ## LightningEffect
 

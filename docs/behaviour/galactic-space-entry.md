@@ -200,23 +200,18 @@ multipliers. This preserves a staged source removal saved before the next tick.
 Skirmish keeps domain 3 and its
 existing content encoding. No new parent save section is introduced.
 
-Nonparticipant ownership uses WGT-123's validated native relationship classes.
-Participants, admitted modifier/structure owners and bound neutral scenery are
-projected from frozen faction relationships and authoritative live relation
-tables. Allied owners share a label; distinct hostile classes receive labels in
-ascending owner order after the two combatants. Labels do not encode owner IDs or
-claim the original's numeric team values. Each directed ally/enemy/neutral pair
-involving a newly bound owner must match the tactical predicate, otherwise the
-named `WGT-123 relationship seam` refuses the required modifier/galactic binding.
-The already-admitted combatant pair keeps its existing opposing-side contract;
-its directed asymmetries remain a separate tactical-model boundary. Unbound map
-owners retain the shared phantom, neutral or removal path. A bound map-only NPC
-uses a projected label when representable and the existing phantom path
-otherwise; a required modifier or galactic-structure owner cannot use that
-fallback. Unused galactic factions receive no explicit entry slot, though the
-shared map builder can still create background players. Original numeric teams and
-faction relationships are separate mechanisms; copying the default team zero
-would incorrectly ally tactical enemies in this representation.
+WGT-123 projects mutual alliances to teams for fog and victory, keeping the
+combatants apart. Two seats still use team relations. For pairs involving
+a background player, battle entry resolves each player by faction as on battle
+return. It takes each direction from the live galaxy row, including a neutral
+answer, and falls back to the faction lists for a missing row. A required
+modifier or orbital owner can therefore have asymmetric relations. Incomplete
+or duplicate scene-owner tables still fail admission. Map-only owners keep
+the existing stand-in fallback when the teams cannot represent them.
+
+Campaign recordings carry the starting table when it differs from teams.
+Older recordings use team rules. A directional script stance takes precedence
+over a recorded pair, subject to faction neutrality (TL-24).
 
 
 ## Pad children (WGT-84)

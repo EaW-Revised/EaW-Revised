@@ -212,6 +212,7 @@ core::Result<void> validate_combat(const CombatTable& table) {
                 || !range_ok(weapon.range) || !cone_ok(weapon.cone_width) || !cone_ok(weapon.cone_height)
                 || weapon.min_recharge_hundredths > weapon.max_recharge_hundredths
                 || weapon.max_recharge_hundredths > max_recharge_hundredths || weapon.pulse_count == 0
+                || weapon.spawn_limit_frames > max_recharge_hundredths * logical_frames_per_second / 100U
                 || weapon.pulse_delay_frames > max_recharge_hundredths || !point_in_bounds(weapon.fire_a)
                 || !point_in_bounds(weapon.fire_b) || !axes_ok(weapon.fire_axes, false)
                 || weapon.manual_cooldown_frames > 108000
@@ -477,7 +478,7 @@ CombatState initial_combat(
         const auto& weapon = profile.weapons[slot];
         CombatRandom random(seed, frame, unit, spawn_slot_flag | slot);
         // Retail spawn rule: a countdown in [0, trunc(max recharge seconds x fps)].
-        const auto limit = weapon.max_recharge_hundredths * logical_frames_per_second / 100U;
+        const auto limit = weapon.spawn_limit_frames.value_or(detail::recharge_frames(weapon.max_recharge_hundredths));
         WeaponState weapon_state;
         weapon_state.countdown = random.uniform(0, limit);
         weapon_state.pulses_left = weapon.pulse_count;

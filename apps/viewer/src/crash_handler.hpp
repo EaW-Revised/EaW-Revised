@@ -4,6 +4,8 @@ namespace eawr::presentation::godot_backend {
 // The character of std::filesystem::path::c_str(): native UTF-16 on Windows, bytes elsewhere.
 #ifdef _WIN32
 using NativePathChar = wchar_t;
+// Effective mode after installation, including a failed helper start.
+const char* crash_writer_name() noexcept;
 #else
 using NativePathChar = char;
 #endif

@@ -22,6 +22,63 @@
 // sim state; no draw here touches the simulation's random streams.
 namespace eawr::presentation::live {
 
+// WLAN-27: the appended ability flights and the caster's hand change ownership on the
+// same presented tick. Keep the newer position for interpolation only for continuing
+// flights. Ordinary combat projectiles always use the newer snapshot as before.
+class PresentedFlights final {
+public:
+    using Shot = sim::tactical::Projectile;
+    using Rows = std::span<const Shot>;
+
+    PresentedFlights() = default;
+    PresentedFlights(const PresentedFlights&) = delete;
+    PresentedFlights& operator=(const PresentedFlights&) = delete;
+
+    template <class Snapshot>
+    const Snapshot& select(const Snapshot& previous, const Snapshot& latest, const double presented_tick) {
+        const auto& presented = presented_tick < static_cast<double>(latest.completed_tick()) ? previous : latest;
+        tick_ = presented.completed_tick();
+        const auto presented_abilities = presented.render_projectiles().subspan(presented.projectiles().size());
+        first_ability_ = presented_abilities.empty() ? std::nullopt
+            : std::optional{presented_abilities.front().id};
+        const auto combat = latest.projectiles();
+        const auto next = latest.render_projectiles().subspan(combat.size());
+        // Borrow the snapshot in steady flight. Only a change of ownership with
+        // other flights still on screen can require a mixed list.
+        mixed_.clear();
+        if (presented_abilities.empty()) {
+            rows_ = combat;
+        } else if (std::ranges::equal(presented_abilities, next, {}, &Shot::id, &Shot::id)) {
+            rows_ = latest.render_projectiles();
+        } else if (combat.empty() && next.empty()) {
+            rows_ = presented_abilities;
+        } else {
+            mixed_.reserve(combat.size() + presented_abilities.size());
+            mixed_.assign(combat.begin(), combat.end());
+            auto future = next.begin();
+            for (const auto& flight : presented_abilities) {
+                while (future != next.end() && future->id < flight.id) ++future;
+                mixed_.push_back(future != next.end() && future->id == flight.id ? *future : flight);
+            }
+            rows_ = mixed_;
+        }
+        return presented;
+    }
+
+    // The snapshots must remain alive through this frame's draw.
+    [[nodiscard]] Rows rows() const noexcept { return rows_; }
+    [[nodiscard]] bool ability(const std::uint64_t id) const noexcept {
+        return first_ability_ && id >= *first_ability_;
+    }
+    [[nodiscard]] std::uint64_t tick() const noexcept { return tick_; }
+
+private:
+    Rows rows_;
+    std::vector<Shot> mixed_;
+    std::optional<std::uint64_t> first_ability_;
+    std::uint64_t tick_{};
+};
+
 // BP-01: the tag value a battle's projectiles and effect objects take their model from. Each battle reads
 // its own tag and never the other one: an object without it has no model there.
 [[nodiscard]] constexpr std::string_view battle_model_name(const std::string_view land_model,
@@ -197,10 +254,8 @@ struct ProjectilePose {
 [[nodiscard]] std::optional<std::uint64_t> hit_projectile(std::span<const sim::tactical::Projectile> before,
                                                           const sim::tactical::CombatEvent& event) noexcept;
 
-// WPJ-31: which detonation particle a projectile_expired event presents. A shot that met the terrain
-// (reason ground_contact, land only) uses its Projectile_Ground_Detonation_Particle and suppresses the
-// lifetime detonation; every other expiry uses Projectile_Lifetime_Detonation_Particle.
-enum class TerminalParticle : std::uint8_t { lifetime, ground };
+// WPJ-31, LBS-05: terrain and base shield contacts each replace the lifetime particle once.
+enum class TerminalParticle : std::uint8_t { lifetime, ground, base_shield };
 [[nodiscard]] TerminalParticle terminal_particle(const sim::tactical::CombatEvent& expired) noexcept;
 
 // BP-64: a stand-in key for a hit whose projectile is unknown: a mix of the event's tick,

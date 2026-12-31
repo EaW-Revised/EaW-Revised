@@ -194,6 +194,17 @@ core::Result<FleetDeparture> prepare_fleet_departure(const Fleet& fleet, const M
     } catch (const InvalidMovement& error) { return core::Result<FleetDeparture>::failure(error.diagnostic); }
 }
 
+core::Result<void> place_fleet_in_orbit(FleetMotion& motion, math::Vec3 planet) {
+    const auto x = math::add(planet.x, Fixed::from_raw(18 * Fixed::scale));
+    const auto y = math::add(planet.y, Fixed::from_raw(10 * Fixed::scale));
+    if (!x) return core::Result<void>::failure(x.error());
+    if (!y) return core::Result<void>::failure(y.error());
+    motion.position = {x.value(), y.value(), planet.z};
+    motion.facing = {{}, one, {}};
+    motion.transit.reset(); // The goal and velocity exist only in transit.
+    return core::Result<void>::success();
+}
+
 core::Result<void> validate_movement_setup(const GalacticSetup& setup) {
     if (!setup.movement) {
         for (const auto& f : setup.fleets) if (f.motion != FleetMotion{})
@@ -217,7 +228,12 @@ core::Result<void> validate_movement_setup(const GalacticSetup& setup) {
             (void)r; // LSA-11/12: retain signed authored factors; movement consumes them below.
             for (const auto& q : setup.planets) (void)access(s, p.player_id, q.id);
         }
-        for (const auto& p : setup.planets) if (planet(s, p.id).bounds_half_z.raw() < 0) invalid("negative planet movement bounds");
+        for (const auto& p : setup.planets) {
+            if (planet(s, p.id).bounds_half_z.raw() < 0) invalid("negative planet movement bounds");
+            // Creation commits after admission. Check that every orbit is representable before play.
+            FleetMotion orbit;
+            checked(place_fleet_in_orbit(orbit, p.position));
+        }
         for (const auto& t : s.types) if (t.type == 0
             || (t.squadron && t.fleet_container) || (t.transport && (t.squadron || t.fleet_container))) invalid("invalid authored movement type");
         if (s.raid) {
@@ -485,6 +501,12 @@ core::Result<void> GalacticSession::Impl::retreat_departure(PlayerId player, Pla
         auto planet = std::find_if(impl.control->planets.begin(), impl.control->planets.end(), [&](const auto& row) { return row.planet == source; });
         if (planet == impl.control->planets.end()) return invalid_return("surface retreat needs its planet presence");
         Fleet fleet; fleet.id = impl.next_id; fleet.owner = player; fleet.orbit = source;
+        // WGM-140: the first of the slots 1 and 2 that no other fleet of the player holds there, else slot 0.
+        for (const std::uint8_t slot : {std::uint8_t{1}, std::uint8_t{2}}) if (!fleet.orbit_slot
+            && std::none_of(impl.fleets.begin(), impl.fleets.end(), [&](const auto& row) {
+                const auto& other = impl.registry.get<session_detail::FleetData>(row.second);
+                return other.owner == player && other.orbit == source && other.orbit_slot == slot;
+            })) fleet.orbit_slot = slot;
         for (const auto& force : planet->landed) if (living(force)) fleet.members.push_back({force.id, force.type});
         // WGM-140/141: with no other planet the destination is the source. The survivors still leave the surface; the departure
         // below is refused like the orbital fallback (WGM-99), so their new fleet stays in the source orbit.
@@ -499,6 +521,9 @@ core::Result<void> GalacticSession::Impl::retreat_departure(PlayerId player, Pla
             std::vector<EntityId> departed;
             for (const auto& member : fleet.members) departed.push_back(member.id);
             impl.unpublish_surface_departures(source, departed);
+            // The planet's production row counts what is landed and names who holds the ground: without the ones that left.
+            std::vector<GalacticEvent> unused;
+            impl.update_production_control(static_cast<std::size_t>(planet - impl.control->planets.begin()), impl.completed_tick, unused, false);
             impl.note_orbit_link(fleet.id, source); // the lifted transports link before they leave
             departing.insert(departing.begin(), fleet.id);
             events.push_back({impl.completed_tick, GalacticEventKind::fleet_created, {}, fleet.id, 0, source, GalacticRejectReason::none});
@@ -723,6 +748,31 @@ core::Result<bool> session_detail::native_orbit_conflict(const Fleet& fleet,
     } catch (const InvalidMovement& error) { return core::Result<bool>::failure(error.diagnostic); }
 }
 
+core::Result<bool> GalacticSession::story_orbit_conflict(const GalacticSnapshot& view, const Fleet& fleet) const {
+    using Result = core::Result<bool>;
+    const auto* movement = view.movement();
+    if (!movement || fleet.raid_destination == fleet.orbit) return Result::success(false);
+    // Publication refreshes access before relinking. Ask the same provider on the service's
+    // view without changing the live rows or publishing an event during a script transaction.
+    std::vector<MovementAccess> fresh;
+    std::span<const MovementAccess> rows = movement->access;
+    if (impl_->movement_access_provider) {
+        const InlineExecutor executor;
+        auto provided = impl_->movement_access_provider(view, executor);
+        if (!provided) return Result::failure(provided.error());
+        fresh = std::move(provided).value();
+        rows = fresh;
+    }
+    const auto at = std::ranges::find_if(rows, [&](const auto& row) {
+        return row.player == fleet.owner && row.planet == fleet.orbit;
+    });
+    if (at == rows.end() || !at->accessible || !at->potential_conflict) return Result::success(false);
+    try {
+        return Result::success(view.actor_records().empty() ? !skips_combat(*movement, fleet.members)
+            : !checked(fleet_combat_skip(fleet, view.actor_records(), movement)));
+    } catch (const InvalidMovement& error) { return Result::failure(error.diagnostic); }
+}
+
 core::Result<void> GalacticSession::Impl::recheck_movement_orbit(EntityId target,
     std::uint64_t tick, std::vector<GalacticEvent>& events, const bool announce) {
     // WGM-154: planets select the first live orbit-list entry, fleets need a planet parent.
@@ -764,7 +814,7 @@ core::Result<void> GalacticSession::recheck_native_orbit(PlayerId owner, FleetId
     const auto at = impl_->fleets.find(id);
     if (at != impl_->fleets.end() && impl_->registry.get<session_detail::FleetData>(at->second).owner != owner)
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_setup, "native orbit recheck differs from its owned planet parent"));
-    return impl_->recheck_live_orbit(*this, owner, id, false);
+    return impl_->recheck_live_orbit(*this, owner, id, Impl::OrbitRecheck::carried_rows_kept);
 }
 core::Result<void> GalacticSession::recheck_native_orbit_for_next_step(PlayerId invader, FleetId id, const PartitionExecutor& executor) {
     if (native_shadow())
@@ -774,9 +824,10 @@ core::Result<void> GalacticSession::recheck_native_orbit_for_next_step(PlayerId 
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_setup, "a carried orbit recheck needs a known invader"));
     // The original decides from the fleets in orbit at the link (WGM-32); the rows still describe the orbit before the new unit.
     if (auto refreshed = refresh_movement_access(executor); !refreshed) return refreshed;
-    return impl_->recheck_live_orbit(*this, invader, id, true);
+    return impl_->recheck_live_orbit(*this, invader, id, Impl::OrbitRecheck::carried);
 }
-core::Result<void> GalacticSession::Impl::recheck_live_orbit(GalacticSession& world, PlayerId player, FleetId id, const bool carry) {
+core::Result<void> GalacticSession::Impl::recheck_live_orbit(GalacticSession& world, PlayerId player, FleetId id, const OrbitRecheck mode) {
+    const bool carry = mode != OrbitRecheck::unheard;
     if (failed || !movement_inputs || !fleets.contains(id))
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_setup, "native orbit recheck requires its live movement actor"));
     const auto& fleet = registry.get<session_detail::FleetData>(fleets.at(id));
@@ -792,8 +843,10 @@ core::Result<void> GalacticSession::Impl::recheck_live_orbit(GalacticSession& wo
         carry_conflict(planet, player);
     snapshot = publish_native_snapshot(std::move(events));
     if (!native_applying) if (auto delivered = deliver_actor_changes(); !delivered) return delivered;
-    // The journal names the planet of a carried recheck, so a replay carries its conflict too.
-    return journal_native_receipt(world, NativeEffectKind::orbit_recheck, player, id, carry ? planet : 0, false, nullptr, {true, id});
+    // The journal names the planet of a carried recheck, so a replay carries its conflict too, and says whether the access rows were
+    // brought up to date before it.
+    return journal_native_receipt(world, NativeEffectKind::orbit_recheck, player, id, carry ? planet : 0,
+        mode == OrbitRecheck::carried_rows_kept, nullptr, {true, id});
 }
 void GalacticSession::Impl::carry_conflict(const PlanetId planet, const PlayerId invader) {
     if (std::none_of(carried_conflicts.begin(), carried_conflicts.end(), [&](const auto& row) { return row.planet == planet; }))
@@ -833,6 +886,9 @@ std::vector<GalacticEvent> GalacticSession::Impl::carried_conflict_events(
     const std::span<const CarriedConflict> conflicts, const std::uint64_t tick) const {
     std::vector<GalacticEvent> events;
     for (const auto& conflict : conflicts) {
+        if (!movement_inputs) continue;
+        const auto& permitted = access(*movement_inputs, conflict.invader, conflict.planet);
+        if (!permitted.accessible || !permitted.potential_conflict) continue;
         FleetId first{}; auto entry = std::numeric_limits<std::uint64_t>::max();
         for (const auto& [id, handle] : fleets) {
             const auto& fleet = registry.get<session_detail::FleetData>(handle);

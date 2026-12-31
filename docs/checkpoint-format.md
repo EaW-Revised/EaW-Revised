@@ -165,7 +165,7 @@ skipped. IDs from 0x8000 are never part of a state hash.
 | 15 | galactic-abilities | live ability preparations and lifecycle | galaxy sections |
 | 16 | campaign-scoring | ordered build, death and ownership counters | galaxy sections |
 | 17 | galactic-owner | full world/session barrier, consumed and future command/native cursors, admission queues, child owners and the story plot state, including pending actor changes and their AI-usage writes; each planet's production offer table is a pool index | galaxy v56 |
-| 18 | land-state | terrain identity, Domination hold, start light, occupancy, squad paths, movement, base shields, bombardments, weather, and retained contacts | optional v57, absent for space |
+| 18 | land-state | terrain identity, Domination hold, start light, occupancy, squad paths, movement, base shields, bombardments, bombing runs, weather, and retained contacts | optional v67, absent for space |
 | 20 | tactical-host | a standalone battle's script host: Lua scheduler, routed script commands, routing cursors, native AI | skirmish saves, v2, below |
 | 21 | offer-pool | the one copy of every planet's production offer table and, since v88, of the income offer basis | required, galaxy v56, [Offer pool](#offer-pool) |
 | 22 | battle-debug | a battle used debug commands: first tick, count, last inner opcode (marker for the Load list); written only when used | optional, standalone battle saves, v1 |
@@ -194,7 +194,7 @@ fingerprints and writes this table. A change that writes the same bytes is store
 | child-log | 1 | section 10 |
 | child-state | 13 | section 11 |
 | child-state-layout | 38 | the base layout number at the head of section 11; optional layouts add their bits |
-| land-state | 57 | section 18 |
+| land-state | 67 | section 18 |
 | tactical-host | 2 | section 20 |
 | battle-debug | 1 | section 22 |
 | galaxy | 92 | sections 1 to 9, 15 to 17 and 21 |
@@ -213,7 +213,7 @@ fingerprints and writes this table. A change that writes the same bytes is store
 | population-census | 2 | the population census |
 | economy-corruption | 3 | the corruption economy |
 | observer-setup | 3 | the observer setup |
-| ability-setup | 15 | the galactic ability setup |
+| ability-setup | 17 | the galactic ability setup |
 | ability-state | 11 | the galactic ability state |
 | retreat | 3 | the battle's retreat state |
 | lua-battle | v5 | a battle's Lua scheduler |
@@ -252,7 +252,10 @@ fingerprints and writes this table. A change that writes the same bytes is store
 | name-record | 1 | section 0x8005 |
 | script-text-record | 1 | section 0x8006 |
 | skirmish-hints | 4 | section 0x8000 of a skirmish save |
-| campaign-hints | 7 | section 0x8000 of a campaign save |
+| campaign-hints | 8 | section 0x8000 of a campaign save |
+| child-parking-sides | 33554432 | optional section 11 layout bit for parking side fields |
+| child-script-stances | 134217728 | optional section 11 layout bit for directional script stances |
+| campaign-start-relations | 512 | optional campaign extension 10 bit for directed starting relations |
 <!-- save-record-versions: end -->
 
 ### Seats (ID 2, version 1)
@@ -327,7 +330,26 @@ tick of the battle; `RestoreWork` counts the ticks re-simulated and the bytes re
 child-state section replaces this once a battle's full state can be restored; a reader then
 accepts both.
 
-### Land state (ID 18, version 57)
+### Land state (ID 18, version 67)
+
+Version 67 appends the active MOVE rate in fixed-point frames per tick to each walker record
+with a first end clip. This preserves the stop window after a moving turn (LR13-18/24).
+
+Version 66 adds the weapon animation clocks after the target map of the land combat record: a count, then for each
+unit in ascending ID order its ID and the playing and outgoing clip, the playing and outgoing attack variant (one byte
+each), eight fixed-point values (blend length, playback step, outgoing step, cursor, outgoing cursor, blend weight,
+facing and roll), the completed tick of the last shot (u64, zero before the first) and the frames left in the
+attack stance (u32). A load refuses a clock whose unit is not live or whose values are out of range. 64 and 65 are
+reserved for other changes.
+
+Version 63 keeps version 62's layout. It marks the base shield power gate (LBS-03): the land content identity now carries
+whether each base shield type needs base power.
+
+Version 62 adds to each garrison record (LC-38), after its fade frames, the tick its walk to the entrance last found no
+reachable spot (optional u64; only a walking record has one).
+
+Version 61 adds the identity of each bomber's live object at the end of its bomber record (LC-60, LC-61). A load refuses a bomber that is not a live object of its run's player and its row's bomber type, or one bound to any other land record.
+Version 60 adds the bombing run records after the bombardment records, one per bombing run row in row order: the player, availability, whether a run is under way, the due frame, the frame of the last run, the run heading and the bombers of a run under way (position, path end, marker, pitch, state, next fire frame, burst count) (LC-58..61). 58 and 59 are reserved for other changes.
 
 Version 57 appends the attack leg to each flying member after its secondary facing (LR6-18).
 One byte identifies no leg (0), approach (1) or extension (2). An active leg adds two fixed-point
@@ -369,7 +391,7 @@ Version 25 adds the LC-71 Domination hold immediately after the Clear bit. A pre
 byte of 1 precedes the recipient (u32) and remaining service count (i64). A zero
 byte means no hold. These fields and the version enter the canonical land hash.
 Restore checks the objective roster against live owners and resumes the saved count.
-It never starts a hold from the roster. Both land version words must match version 57.
+It never starts a hold from the roster. Both land version words must match version 67.
 
 Version 24 changes how a transport's deployed group count identifies the consumed prefix of
 `Company_Units` (LR5-11). For each successful call, start at the next authored entry. Consume one
@@ -598,7 +620,8 @@ Version **88** stores every player's collected salvage in the latest battle resu
 Version **89** adds the story rewards and script calls that wait for the next story service to the end of the campaign owner blob, only when any wait (WST-20, WST-31).
 Version **90** adds to each galaxy player whether a story's `TUTORIAL_PLAYER` made it the tutorial player (WST-146).
 Version **91** adds to each planet's credit siphon its source's type and the type of the transport it came in (WGCH-105), so that a siphon whose source left can still be neutralized.
-Version **92** adds to the ability set-up the ascending list of the types with the authored generic-hero mark (WGCH-52); its own version is 15.
+Version **92** adds to the ability set-up the ascending list of the types with the authored generic-hero mark (WGCH-52); its own version is 15. Its version **16** adds a sabotage ability's own absence and is written only when a set-up authors one (WGCH-70/77); the section stays at 92 and set-up 15 is still read. Its version **17** adds the ascending list of the types that keep generic heroes from siphoning credits (WGCH-39/103) at the end and is written only when that list is not empty; the section stays at 92, and set-ups 15 and 16 are still read.
+The auto-resolve rules (legacy EAWR-3148) sit in the recorded setup (replay extension tag 20) and are written only when they are not the default, so the section stays at 92 and earlier saves read as the original solver.
 The current galaxy section version is **92** (`galaxy_section_version` in `include/eawr/checkpoint/game.hpp`),
 with galactic rules **7**, GC state encoding **27** (domain `eawr-galactic-state-v16`) and galactic replay
 format **16**; the per-version notes below say what each version added. Since galaxy section
@@ -1008,13 +1031,17 @@ replacing the old one. Its first publication is the saved galaxy or child fronti
 child exposes its snapshot, fog and feed immediately, then waits for its prepared scene's readiness
 handshake before resuming or reporting load success. Presentation hints retain selection,
 summary acknowledgement and once-only briefing completion independently of simulation state.
-The viewer's hint payload is `EAWRUIS` and version byte 7, four u64 values (returned and automatic summary conflict,
+The viewer's hint payload is `EAWRUIS` and version byte 8, four u64 values (returned and automatic summary conflict,
 selected planet, briefing conflict), a u8 briefing-done flag, a u32 count of fleet positions with a u64 fleet ID and
-an i64 index each, the automatic summary as a u32 byte count and bytes, then a u8 that is 1 when a battle view follows,
+an i64 index each, the automatic summary as a u32 byte count and bytes, then a u8 that is 1 when a battle view follows.
+After the optional battle view come the saving seat (u32), its production tab (u8, 0 for ground or 1 for space),
 and last the script-set state of the dialog shells (SGC-19 in `docs/behaviour/story-gui-calls.md`): a u32 count of calls (name,
 u32 parameter count, parameters) and a u32 count of selected buttons; every text is a u32 size and its bytes.
-Version 6 ends before the dialog-shell state and version 5 before the battle-view byte; both still load
+Only the saving seat restores its tab. Other seats and versions 5 through 7 start on ground. A planet without a
+surface still forces space. Version 7 omits the seat and tab. Version 6 also omits the dialog-shell state and
+version 5 ends before the battle-view byte. All three still load
 (`apps/viewer/src/galactic/galactic_save_hints.hpp`). A payload of another version or shape restores no hints.
+A viewer supporting only through version 7 loads the campaign but ignores the entire version 8 hint payload.
 
 #### Battle view hints
 
@@ -1130,6 +1157,22 @@ retail task team-index save/load asymmetry.
 Goal payload version 7 also retains the Potential target-contrast-disabled choice made by
 unstaged GC Produce_Force (WGA-341); it is independent of the authored IgnoreTarget flag.
 
+Campaign extension 10 adds 512 to the payload version for a new story battle or when
+any starting relation differs from teams. Story scripts can change teams while unrelated
+stances keep their starting values. The last part holds a uint32 roster count followed
+in player ID order by three uint64 masks per player (defined, allied, enemy). Bits identify
+target roster positions.
+A defined pair with neither outcome is neutral. The masks exclude self and pairs of seats.
+The reader rejects overlapping outcomes, outcomes outside the defined mask, unknown positions,
+wrong counts and, outside story battles, redundant tables. Older child logs without this
+part use team relations even in a story battle.
+
+TL-24 adds 134217728 to the domain only when a story battle has directional script stances.
+After any changed movement rules and before the state fields, a uint64 count precedes strictly
+increasing (caller, other) uint32 player ID pairs, each followed by one boolean byte (ally if true,
+enemy if false). Both players must exist and differ, and at least one must have no seat. An empty
+flagged table is invalid. With the bit absent the override table starts empty.
+
 The combined campaign and tactical field inventory uses raw child-state domain 38 plus the additions below (lower domains are refused as an unsupported child state domain),
 including retained garrison tech, the manual hangar readiness flag (FL-17), and the
 appended Lucky explicit-autofire-preference and spent-lock booleans in each ability
@@ -1164,6 +1207,7 @@ FC-78 adds 131072 (up to 262181 with the other adds) while a unit holds a jammin
 TL-16 adds 262144 (up to 524325 with the other adds) while a scripted arrival still holds at its start (a `Cinematic_Hyperspace_In` delay past 25 frames): each arrival then archives, after its scripted flag, its uint32 hold (the frames it still waits at frame 0). The addition is absent when no arrival holds, and a +262144 domain with none is noncanonical and refused, as is a hold on an arrival that is not scripted, is past frame 0, or is longer than 2^31 - 26. The arrival's canonical state bytes carry the hold in the word after its frame (zero without one).
 Space-weapon-fire A-02 adds 524288 (up to 1048613 with the other adds) when any live unit's combat state holds an attack order's hardpoint handoff: each combat state then archives, after the T-10 values when present, the boolean split flag, the uint64 ordered target and the uint32 ordered hardpoint. The addition is absent when no unit holds one, a +524288 domain with none is noncanonical and refused, and so is a combat state that holds an ordered target or hardpoint without the split flag. A combat state's canonical bytes carry the same three values after the T-10 values, behind an all-ones word, only when one of them is set.
 FC-61 adds 2097152 (up to 3145765 with the other adds) while an ordinary turret whose type has power clips stands without base power or still plays its power-up clip: every ordinary turret then ends with its uint32 count of turret turns left to wait. The addition is absent when every count is zero, and a +2097152 domain with none, or with a count above the length of the type's clip, is refused. The +1048576 bit is reserved and refused. The turret's canonical bytes carry the count after the return-to-rest byte, which then has bit 2 set, only when it is not zero.
+PU-06 adds 67108864 while an account is beaten on land (its alliance lost its last ground structure): after the jamming stamps, when any, the checkpoint then carries the beaten accounts, a uint64 count and each uint32 player in ascending ID. The addition is absent when nobody is beaten, so other checkpoints keep their bytes, and a +67108864 domain with none, in space, without the losing-team bonus's structure types, or with a player that has no account is refused.
 When the content has a reversed battlefield modifier, the state also carries the lasting player modifiers after the command
 bonuses (WBR-04), sorted, each the source ID, the declared profile and the owner. Such content has its own identity, so no
 other battle's bytes change.
@@ -1592,6 +1636,6 @@ the other players is not renewed and can be older than the window.
 
 ### Fleet grouping
 
-Tactical domain increment 4194304 matches replay tag 27. In that domain a sliced search footprint appends the Q24 hull sweep and room, and each tracked leaf appends its Q24 resting room. The old domain omits all three fields.
+Tactical domain increment 4194304 matches replay tag 27. Increment 33554432 accompanies any grouping, changed or retained movement domain. Without 33554432 an older active save reads the original fields and retains its exact hash through restore. The next battle tick adopts the default side share and records the transition in replay tag 27. Frozen searches with no side fields finish using circles. A sliced search footprint includes sweep, room, hull half width, side room and optional ordered yaw. A leaf includes its resting room, side room and optional facing override (zero vector when absent). Changed rules append the Q24 side share.
 
-The live space movement overrides use child domain increment 8388608 and the ordered SpaceMovementRules fields only when changed. A reset with retained formation data uses 16777216 when the start rule was off. The grouping layout adds a fleet key, local XY offset, heading and pacing flag to a participating waypoint route and the bounded list of ignored members and transit flag to sliced searches. In that layout each saved motion profile includes the Q24 minimum turning speed share after the bank angle. Zero selects AV-17. Restoring a sliced search repeats its speed choice from those frozen limits before replaying the recorded expansions. Canonical waypoint version 3 records participating routes. MRUL records changed movement rules. Without changes or fleet state an off battle retains its previous bytes.
+The live space movement overrides use child domain increment 8388608 and the ordered SpaceMovementRules fields only when changed. A reset with retained formation data uses 16777216 when the start rule was off. The grouping layout adds a fleet key, local XY offset, heading and pacing byte (0 idle, 1 ordinary shared landing, 2 fleet turn with a passing check, 3 such a turn after its landing) to a participating waypoint route and the bounded list of ignored members and transit flag to sliced searches. In that layout each saved motion profile includes the Q24 minimum turning speed share after the bank angle. Zero selects AV-17. Restoring a sliced search repeats its speed choice from those frozen limits before replaying the recorded expansions. Canonical waypoint version 3 records participating routes. MRUL records changed movement rules. Without changes or fleet state an off battle retains its previous bytes.

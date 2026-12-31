@@ -164,6 +164,7 @@ void space(const GalacticTypeTable& types) {
     input.defender_entries.push_back(50);
     const auto transport_squadron = strength(conflict(), input, modified_types);
     expect(transport_squadron.gathered.sides[0].combatants[0].transport
+        && !transport_squadron.gathered.sides[0].combatants[0].transport_object
         && transport_squadron.sides[0].force[1] == f(0) && transport_squadron.sides[0].weakest == 0,
         "WAR-24 ordinary transport squadron contributes neither own power nor weakest selection");
     for (auto& type : modified_types.types) if (type.name == "BombSquad") type.named_hero = true;
@@ -192,6 +193,7 @@ void land(const GalacticTypeTable& types) {
         "WAR-14 first landed transport determines side A without base");
     expect(no_base.sides[0].force == result.sides[0].force && no_base.sides[0].weakest == 40
         && no_base.gathered.sides[0].combatants.back().planet
+        && !no_base.gathered.sides[0].combatants.back().transport_object
         && no_base.gathered.sides[0].combatants.back().type.empty(),
         "WAR-15/22 baseless planet retains all persistent structure power and categories without base or weakest power");
     auto raid = conflict(BattleLayer::land); raid.raid = true; input.raid_entries = {30};
@@ -426,6 +428,7 @@ void type_resolution(const GalacticTypeTable& types) {
     input.fleets[0] = fleet(11, 3, {input.objects[0]});
     actual = strength(conflict(), input, types);
     expect(actual.gathered.sides[0].combatants[0].type == "FinalShip" && !actual.gathered.sides[0].combatants[0].transport
+        && actual.gathered.sides[0].combatants[0].transport_object && actual.sides[0].weakest == 40
         && actual.sides[0].force[1] == f(90) && actual.sides[0].superweapon_killer == 0,
         "transport payload resolves power type; transport exclusion tests resolved type, killer ignores runtime payload");
     input.objects[0] = object(40, 3, "HeroCompany"); input.objects.push_back(object(56, 3, "HeroCompany"));

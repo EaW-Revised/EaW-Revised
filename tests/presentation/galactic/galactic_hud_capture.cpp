@@ -750,6 +750,7 @@ bool CaptureHudFixture::configure_hud(GalacticMode::State& state) {
                 && options.hud_fixture != "objectives-audio"
                 && options.hud_fixture != "audio-mixer"
                 && options.hud_fixture != "known" && options.hud_fixture != "masked" && options.hud_fixture != "history"
+                && options.hud_fixture != "income-clear"
                 && options.hud_fixture != "known-zero" && options.hud_fixture != "discovered-only" && options.hud_fixture != "known-none"
                 && options.hud_fixture != "production" && options.hud_fixture != "production-unlocks"
                 && options.hud_fixture != "capture-live" && !options.hud_fixture.starts_with("clock-mp-") && !galactic_view::fleet_hud_fixture(options.hud_fixture)
@@ -766,7 +767,9 @@ bool CaptureHudFixture::configure_hud(GalacticMode::State& state) {
                 && options.hud_fixture != "hack-fractional"
                 && !galactic_view::weapon_action_live_fixture(options.hud_fixture)
                 && !galactic_view::black_market_fixture(options.hud_fixture)
+                && !options.hud_fixture.starts_with("battle-forecast-")
                 && !options.hud_fixture.starts_with("battle-retreat") && options.hud_fixture != "battle-choice" && options.hud_fixture != galactic_view::battle_choice_surface && options.hud_fixture != "battle-land" && options.hud_fixture != "battle-progress"
+                && !options.hud_fixture.starts_with("battle-land-prompt-")
                 && options.hud_fixture != "battle-single" && options.hud_fixture != "battle-begin"
                 && options.hud_fixture != "battle-refusal" && options.hud_fixture != "battle-observer"
                 && options.hud_fixture != "battle-passive" && options.hud_fixture != "battle-side-voted"
@@ -781,6 +784,7 @@ bool CaptureHudFixture::configure_hud(GalacticMode::State& state) {
         }
         galactic_view::PlanetHudFacts fact;
         fact.planet = 101; fact.discovered = true; fact.display_name = "Synthetic Alpha";
+        if (options.hud_fixture == "income-clear") fact.visible_income = 123456.0;
         fact.name_colour = {185.0F / 255.0F, 40.0F / 255.0F, 39.0F / 255.0F};
         fact.surface_accessible = options.hud_fixture == "accessible";
         if (options.hud_fixture.starts_with("corruption-hover")) fact.local_benefits_from_corruption = true;
@@ -815,6 +819,11 @@ void CaptureHudFixture::update_hud(GalacticMode::State& state) {
     auto& audio = state.audio;
     auto& command_catalog = state.command_catalog;
     auto& hud_updates = state.hud_updates;
+    // GCLW-01: let the wide readout reach the bar before clearing the selection.
+    if (synthetic_ && name_ == "income-clear" && hud_updates >= 5 && state.selected_planet && !state.selected_hud.income.empty()) {
+        const auto planets = state.selection_planets();
+        state.apply_selection(state.map_input.cancel_world(planets, state.seat_flight().state()));
+    }
     if (!synthetic_ && name_ == "cache-corruption-load" && state.game && corruption_fixture_owner_seen_
         && !corruption_fixture_repaused_
         && (corruption_fixture_owner_.owner_before(state.owner_lifetime)
@@ -924,7 +933,10 @@ std::optional<bool> CaptureHudFixture::choose_battle(GalacticMode::State& state,
     using enum galactic_view::BattleChoice;
     if (choice == continue_galaxy || choice == invade) battle_dialog_fixture.phase = galactic_view::BattleDialogPhase::hidden;
     else if (choice == auto_resolve) {
-        if (options.hud_fixture == "battle-refusal" && battle_dialog_fixture.response_revision == 0) {
+        if (options.hud_fixture == "battle-forecast-changed" && battle_dialog_fixture.response_revision == 0) {
+            battle_dialog_fixture.forecast_changed = true;
+            ++battle_dialog_fixture.response_revision;
+        } else if (options.hud_fixture == "battle-refusal" && battle_dialog_fixture.response_revision == 0) {
             battle_dialog_fixture.refusal = "Conflict choice refused; try again.";
             ++battle_dialog_fixture.response_revision;
         } else battle_dialog_fixture.phase = galactic_view::BattleDialogPhase::progress;
@@ -943,7 +955,8 @@ bool CaptureHudFixture::battle_dialog(GalacticMode::State& state) {
         auto& view = battle_dialog_fixture;
         view.conflict = 9001; view.planet = "Coruscant"; view.involved = options.hud_fixture != "battle-observer" && options.hud_fixture != "battle-passive";
         view.passive = options.hud_fixture == "battle-passive"; // #8353: the multiplayer prompt of a fight the player is not in
-        view.pending_land = options.hud_fixture == "battle-land";
+        view.land_prompt = options.hud_fixture.starts_with("battle-land-prompt-"); // #14112: a land conflict that waits
+        view.pending_land = options.hud_fixture == "battle-land" || view.land_prompt;
         view.phase = (options.hud_fixture == "battle-choice" || options.hud_fixture == galactic_view::battle_choice_surface || options.hud_fixture == "battle-refusal" || view.pending_land
             || options.hud_fixture == "battle-single" || options.hud_fixture == "battle-begin" || view.passive
             || options.hud_fixture == "battle-side-voted" || options.hud_fixture == "battle-timeout"
@@ -978,6 +991,29 @@ bool CaptureHudFixture::battle_dialog(GalacticMode::State& state) {
             settings.gameplay.pending_retreat_button = !options.hud_fixture.ends_with("-off");
             ActiveSettings::set(std::move(settings));
         }
+        if (view.land_prompt) {
+            const bool defender = options.hud_fixture.ends_with("-defender");
+            view.local_invader = !defender; view.fight_allowed = false;
+            view.fight_refusal = galactic_view::BattleClickRefusal::unavailable;
+            view.pending_retreat = {!defender, defender ? campaign::PendingRetreatRefusal::unavailable : campaign::PendingRetreatRefusal::none, 0};
+            view.tactical_refusal = "the fixture has no tactical provider for land";
+            galactic_view::show_tactical_refusal(view, view.tactical_refusal); // the owner's path of that sentence to the advisor line
+            // The Retreat option of space battles is off, and the button must show all the same.
+            auto settings = ActiveSettings::get() ? *ActiveSettings::get() : presentation::ui::PlayerSettings{};
+            settings.gameplay.pending_retreat_button = false;
+            ActiveSettings::set(std::move(settings));
+            // A mod whose single-button shell cannot be used: its model is absent, or it is one without the button.
+            const bool no_shell = options.hud_fixture.ends_with("-no-shell");
+            if (no_shell || options.hud_fixture.ends_with("-no-button")) {
+                const auto* shell = state.command_catalog.find("story_pending_battle_shell");
+                const auto* other = state.command_catalog.find("corruption_shell");
+                if (!shell || !other) { state.failure = "the land prompt fixture needs the mounted battle and corruption shells"; return false; }
+                auto changed = *shell;
+                const std::string model = no_shell ? "absent_fixture_shell.alo" : std::string(other->text(data::ui::Field::model_name));
+                for (auto& field : changed.fields) if (field.field == data::ui::Field::model_name) field.value = model;
+                static_cast<void>(state.command_catalog.add(std::move(changed)));
+            }
+        }
         view.retreat_allowed = view.phase == galactic_view::BattleDialogPhase::progress; view.won = true;
         if (options.hud_fixture.starts_with("battle-join")) {
             view.join = true; view.join_allowed = view.join_sides_allowed = !options.hud_fixture.ends_with("-disabled");
@@ -996,6 +1032,45 @@ bool CaptureHudFixture::battle_dialog(GalacticMode::State& state) {
         if (view.passive) { view.pending_multiplayer = true; view.pending_countdown = 12; view.choice_ready = false; }
         view.sides[0] = {"Empire", "", {0.9F, 0.2F, 0.2F}, {"Imperial Star Destroyer", "TIE Fighter", "TIE Fighter", "TIE Bomber", "TIE Scout"}, {}, {}};
         view.sides[1] = {"Rebel Alliance", "", {0.2F, 0.9F, 0.2F}, {"Mon Calamari Cruiser", "X-wing"}, {}, {}};
+        if (options.hud_fixture.starts_with("battle-forecast-")) {
+            view.phase = galactic_view::BattleDialogPhase::choice;
+            view.tactical_available = true;
+            view.forecast_waiting = options.hud_fixture.ends_with("-waiting");
+            if (view.forecast_waiting) {
+                view.auto_allowed = false;
+                view.auto_refusal = galactic_view::BattleClickRefusal::not_ready;
+            } else if (!options.hud_fixture.ends_with("-hidden")) {
+                auto ticket = std::make_shared<campaign::AutoResolveForecast>();
+                ticket->status = campaign::AutoResolveForecast::Status::ready;
+                ticket->even = options.hud_fixture.ends_with("-even");
+                ticket->victory = !options.hud_fixture.ends_with("-reversal");
+                ticket->verdict = ticket->victory ? campaign::forecast_wins[ticket->even ? 3 : 1] : campaign::forecast_defeats[3];
+                if (!ticket->victory) ticket->comment = campaign::forecast_reversal;
+                using Q = sim::math::Fixed;
+                ticket->player.strength_share = Q::from_raw(ticket->even ? Q::scale / 2 : Q::scale * 2 / 3);
+                ticket->enemy.strength_share = Q::from_raw(Q::scale - ticket->player.strength_share.raw());
+                ticket->player.losses = campaign::forecast_losses[ticket->victory ? 0 : 2];
+                ticket->enemy.losses = campaign::forecast_losses[1];
+                view.incomplete_intel = options.hud_fixture.ends_with("-unknown") || options.hud_fixture.ends_with("-partial")
+                    || options.hud_fixture.ends_with("-no-count");
+                const std::size_t types = options.hud_fixture.ends_with("-overflow") ? 13 : 4;
+                // Synthetic campaigns have no live roster. Sample the mounted art directly.
+                for (const auto& item : state.production_art) {
+                    const auto& art = item.second;
+                    if (art.icon.empty() || !art.max_health || art.station) continue;
+                    view.forecast_icons.push_back(art.icon);
+                    ticket->player.units.push_back({view.forecast_icons.size(), view.forecast_icons.size(), view.forecast_icons.size() == 1});
+                    if (!view.incomplete_intel || options.hud_fixture.ends_with("-partial"))
+                        view.opposition.push_back({art.icon, 2, false, false});
+                    if (view.forecast_icons.size() == types) break;
+                }
+                if (view.incomplete_intel && !options.hud_fixture.ends_with("-no-count")) {
+                    view.opposition.push_back({"i_button_unknown.tga", 2, false, true});
+                    view.opposing_population = 13;
+                }
+                view.forecast = std::move(ticket);
+            }
+        }
         if (view.passive) { view.sides[0].units = 5; view.sides[1].units = 2; }
         view.results.losses[0] = {{"TIE_Fighter", "TIE Fighter", 2}};
         view.results.losses[1] = {{"X_Wing", "X-wing", 3}};

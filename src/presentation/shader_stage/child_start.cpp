@@ -190,7 +190,9 @@ struct LaunchAttempt {
             || !SetInformationJobObject(child.job.get(), JobObjectBasicUIRestrictions, &windows, sizeof(windows))) return fail("limits");
 
         OwnedHandle token;
-        if (!low_token(token)) return fail("rights");
+        // The crash writer needs to write beside the log and inspect the viewer's threads.
+        // Run only that role as the caller. Shader and film workers still run at low integrity.
+        if (plan.role != role_crash && !low_token(token)) return fail("rights");
         // In the job from its first moment: if the game dies here, no helper stays behind.
         Attributes attributes(2);
         HANDLE jobs[]{child.job.get()};
@@ -212,9 +214,15 @@ struct LaunchAttempt {
         // DETACHED_PROCESS, not CREATE_NO_WINDOW: the helper gets no console at all, so no console host
         // is started for it under any theory. With the GUI subsystem (apps/viewer/CMakeLists.txt) that is
         // belt and braces. The two flags are mutually exclusive; the helper uses no console in any case.
-        if (!CreateProcessAsUserW(token.get(), plan.program.c_str(), command.data(), nullptr, nullptr, TRUE,
-                DETACHED_PROCESS | EXTENDED_STARTUPINFO_PRESENT | BELOW_NORMAL_PRIORITY_CLASS | (role ? CREATE_UNICODE_ENVIRONMENT : 0U),
-                role ? environment.data() : nullptr, nullptr, &startup.StartupInfo, &made)) {
+        const DWORD flags = DETACHED_PROCESS | EXTENDED_STARTUPINFO_PRESENT | BELOW_NORMAL_PRIORITY_CLASS
+            | (role ? CREATE_UNICODE_ENVIRONMENT : 0U);
+        auto* const block = role ? environment.data() : nullptr;
+        const BOOL started = plan.role == role_crash
+            ? CreateProcessW(plan.program.c_str(), command.data(), nullptr, nullptr, TRUE,
+                flags, block, nullptr, &startup.StartupInfo, &made)
+            : CreateProcessAsUserW(token.get(), plan.program.c_str(), command.data(), nullptr, nullptr, TRUE,
+                flags, block, nullptr, &startup.StartupInfo, &made);
+        if (!started) {
             code = GetLastError();
             step = "process";
             return code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND ? Outcome::missing : Outcome::failed;

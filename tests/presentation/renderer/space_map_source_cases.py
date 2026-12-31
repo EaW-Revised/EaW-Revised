@@ -51,7 +51,7 @@ class SpaceSourceCases:
         self.assertNotIn("renderer", measure)
         self.assertNotIn("uploaded_", measure)
         register = materials.split("SpacePopulation::register_surface_upload(", 1)[1].split("SpacePopulation::upload_planet_surface(", 1)[0]
-        self.assertIn("measure_surface(model, mesh_index, submesh_index)", register)
+        self.assertIn("measure_surface(model, mesh_index, submesh_index, poses)", register)
         # Every drawn-surface refusal (hull upload, planet-material skip, charge mesh, attached hardpoint model) keeps its bounds.
         self.assertEqual(arrivals.count("keep_unuploaded_bounds(batch, "), 4)
         for site in ('upload_failed " + surface.shader);', 'planet_skipped);', 'upload_failed " + submesh.shader);'):
@@ -60,6 +60,7 @@ class SpaceSourceCases:
         # The surface is measured from a held model copy (a split load step can run after the raw pointer was dropped).
         keep = arrivals.split("void SpacePopulation::keep_unuploaded_bounds(", 1)[1].split("void SpacePopulation::compose_hull_pieces(", 1)[0]
         self.assertIn("cache.shared_model(model_path)", keep)
+        self.assertIn("measure_surface(loaded.value(), mesh_index, submesh_index, &batch.surface_poses)", keep)
         # The queued bounds grow the same boxes the pieces grow, in the commit, before any piece is read.
         commit = arrivals.split("bool SpacePopulation::commit_composed_pieces(", 1)[1].split("bool SpacePopulation::finish_composed_range(", 1)[0]
         self.assertIn("for (const auto& kept : batch.unuploaded_bounds) grow_pick_bounds(", commit)

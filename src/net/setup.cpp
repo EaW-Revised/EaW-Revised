@@ -352,6 +352,9 @@ struct SetupRuntime final : SessionMonitor, MessageTransport {
     core::Result<void> on_departure(PeerIndex peer, std::uint64_t tick) override {
         return providers.monitor->on_departure(peer, tick);
     }
+    core::Result<void> on_vacant_peer(PeerIndex peer, std::uint64_t since) override {
+        return providers.monitor->on_vacant_peer(peer, since);
+    }
     std::vector<PeerIndex> waiting_for_peers() const override { return providers.monitor->waiting_for_peers(); }
     std::vector<PeerIndex> false_match_ends() const override { return providers.monitor->false_match_ends(); }
     core::Result<void> settle_match_ends(std::span<const PeerIndex> lost = {}) override { return providers.monitor->settle_match_ends(lost); }

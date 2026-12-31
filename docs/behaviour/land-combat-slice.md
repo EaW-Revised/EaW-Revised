@@ -16,6 +16,23 @@ preparation; an object wins an exact tie. A terrain/water terminal publishes one
 projectile-expired event with ground-contact reason 6, at that contact, and detonates
 through the shared blast service once.
 
+### Shots and hills
+
+A unit in range fires at its target even with a hill between them. In the original neither fog nor the weapon's
+feasibility test looks at the terrain (LR2-13, LR2-17, debug build), and ours does not either. The shot's flight decides:
+
+- A laser, missile, rocket, grenade or falling bomb ends at the first ground it meets (LR2-01, LR2-05, LR2-07, LR2-11).
+- A `DEFAULT` shot passes the ground while it heads for its target (LR2-14): on each axis its step has the sign of the
+  way to the aimed hardpoint, else to the target's position plus `Ranged_Target_Z_Adjust`. Once it has missed, or its
+  target is gone, the ground stops it. In stock data these are the melee hits, the MZ-8's pulse cannon, Tyber Zann's gun
+  and that of the disruptor mercenary.
+
+The original's second exempt state, a shot without a category, is not matched to data: what an absent
+`Projectile_Category` becomes there is unread. Here such a shot meets the ground. A step or a way of exactly zero counts
+as its own sign, which is our reading.
+
+No rule read so far moves a unit to a clear position. That was not run in the original (LR2-U3).
+
 ### Autonomous weapon reach
 
 LC-27/29 and LC-31 through LC-33 use one eligibility check for new and held
@@ -150,9 +167,8 @@ placed the walker without a teleport. The enemy was a stationary tank.
 
 With the tank already in front during the rear Barrage, the walker fired at
 it 30 frames after expiry. Without a tank and with opportunity fire disabled
-it kept the rear bearing. Both trials had zero travel. The simulation uses
-the first shot time saved for the Barrage (WLAB-35) to distinguish the stop
-that plants the gun from a subsequent Stop order.
+it kept the rear bearing. Both trials had zero travel. The simulation records
+the order to face the Barrage point separately from an explicit Stop (WLAB-35).
 
 Cancelling the ability before the first shot releases the point without
 starting the countdown. In the original on Naboo, cancellation one frame
@@ -163,7 +179,38 @@ order and finishes only a pivot that has started. During a walking
 redirect the simulation drops the pending turn on cancellation until
 the first pivot clip opens, including the frame when the foot plants.
 Cancellation during the coast remains unverified in the original.
-Stop late in the opening pivot can still let the original fire at the point.
+
+**Stop before the first Barrage shot (WLAB-35).** On Naboo (debug build,
+2026-12-28, orders from a script), a scout received a mark about 150 units
+behind it. There was no other target at Stop.
+
+| Stop after the mark | Hull | Barrage |
+|---|---|---|
+| 1 frame | Kept its bearing | No shot, still reported as on after 408 frames |
+| 5 frames | Opening finished about frame 8, exit about frame 13, bearing unchanged | Dropped the attack target at once, no shot, still reported as on after 408 frames |
+| 22 frames | Finished the step and planted after about 141.6 degrees | First shot at frame 31 or 32, normal duration, no turn to a tank placed later |
+
+After Stop at frame 5, the scout briefly picked up a tank introduced behind
+it on five sampled scans. The barrel swung about 51 degrees and returned.
+The samples do not establish that the tank caused that swing. The simulation
+releases the gun to scan again. The hull stays put and the gun drops a
+contact outside its arc between scans.
+
+With the mark about 420 units away, Stop at frame 15 halted the approach.
+The scout dropped the target and never fired. Barrage still showed as on
+about 300 frames later.
+
+The simulation uses the first leg step as the commitment point. This is
+inferred from the captures. The opening can go directly to the exit. Once
+a step starts, the walker finishes it (142.5 degrees for the opening and
+first full step) and the turret can cover the remaining 37.5 degrees.
+The player's Stop and a script's `Stop` share the order handler
+([TL-21](foc-tactical-ai.md)).
+
+**Open** — whether a walker stopped early fires at an enemy inside its arc,
+and what an early Stop does when the mark is already in the arc. The precise
+boundary between the rear trials at frames 5 and 22, Stop during a coast,
+and Stop after the first shot also remain unverified.
 
 Not matched: an AT-AT that found a target 70 behind it, inside its minimum range
 of 90, walked out by itself (70 to 120). Here only an ordered target does that.
@@ -232,9 +279,9 @@ This binding adds no repair, recharge or named ability service to land.
 The world UI uses the hovered body's visible equipment, including on a
 member picked through a squad. It requires the resolved aim slot, living
 part and visible socket. Attached models also require a submitted surface.
-Their markers follow the bind socket on the drawn hull, while inline
-equipment follows the posed bone. A hostile reticle order names that body
-and slot. Selection and ordinary hull clicks keep their original root.
+Attached models and their markers follow the current socket on the drawn
+hull. Inline equipment follows the same posed skeleton. A hostile reticle
+order names that body and slot. Selection and ordinary hull clicks keep their original root.
 The shield bar for an equipped body follows its published online state.
 Destroyed parts lose their targets and use the shared attachment and
 damage art gates. A damageable mounted model with a resolved bind socket
@@ -274,9 +321,11 @@ Shield generators, ability links, special weapons and manually assigned
 guns supply no automatic fire here.
 The holder's active `ROCKET_ATTACK` slot selects the mount's `Fire_When_In_*`
 flags and the body's independent `Fire_Weapon_When_In_*` flags (WLAB-18).
-Deploy holders gate body and mount fire by deployment state (LC-31). Binding still
-defers a mount restricted to one deployment state unless its body weapon has
-the same restrictions, so complementary mobile and deployed mounts stay unbound.
+Deploy holders gate body and mount fire by deployment state (LC-31). A mount may
+have the opposite rule of its body weapon: the SPMA-T's small guns fire packed
+and its body gun deployed, the Dark Trooper III's launchers fire deployed and its
+body gun packed. On a type that never deploys, binding still defers a mount
+restricted to one deployment state unless its body weapon has the same restrictions.
 
 The existing partitioned weapon service and checkpoint weapon records cover
 these slots. Content identities and shot sequences can change for affected
@@ -308,12 +357,45 @@ The following choices remain unqualified retail questions. Their named constants
 - Q2: LC-30 supplies a one-second scan interval plus keyed jitter up to half a second.
   Candidate ties use stable entity IDs; retail player/candidate order is unqualified.
 - Q3: idle units do not chase on their own. An explicit Attack on a target beyond the squad's
-  attack distance walks the squad towards it (an approach slot at 0.9 of the reach from the target,
+  attack distance walks the squad towards it (a lone approach slot at 0.9 of the reach from the target,
   re-read once a second, re-planned when the target has moved by a quarter of the reach); the
   squad stops 10 inside the edge of its reach (below), or earlier in reach when its walk brings it no nearer: at the plain
   attack distance from a target squad, and at the attack distance less 10 from the wall of a building. A squad that already
   reaches the target fires from where it stands. A packed launcher deploys on arrival, by the same
   test as an order in reach: inside its minimum range, or with no gun that may fire at the target, it stays packed.
+  LC-29 (debug build): an Attack that sends several squads forward assigns destinations together.
+  The approach distance includes the smaller hard half extent of the target, or the soft radius for
+  a hardpoint. A squad closer than that distance plus `Solo_Attack_Range` and its own hard radius
+  approaches alone. Inside `Short_Range_Attack_Formation_Coefficient` times the approach distance
+  a formation recruits only its own type. Other recruitment and slots follow LMF-02 and LMF-06.
+  The shortest approach distance gives the outside of the first arc. Each arc takes as many formations
+  as fit, allowing the greatest half depth on both sides of their centres. A deeper formation that
+  fails to fit still sets the depth consumed before the next arc. Placement starts in the
+  middle and works out in lateral order, trying blocked places five degrees farther round.
+  The original also maps a single formation left outside reach. It adds `BetweenFormationSpacing`
+  to the half extents of both the arriving member and its neighbour. The summed area of the
+  neighbours it hits must stay below 15 percent of the original formation area. The target's own
+  box is excluded from that sum.
+  `Base_Land_Targeting_Arc_Angle_Coefficient` starts at 0.2 in stock data, giving 72 degrees to each
+  side. A failed layout subtracts 0.2 and tries again while the coefficient exceeds -1.
+  A new group Attack includes squads still moving under the order it replaces. Ours uses the
+  direct bearing in place of the arrival segment around bends. Squads without a legal group
+  layout keep their individual approaches.
+  Early stopping on a shared approach works by rank (debug build). The last rank still walking
+  can span several rows. Every member of that rank must be in reach and outside minimum range
+  before any of them stops early. A raised non-allied base shield separating any shooter from
+  its target also holds the rank on its route (LBS-10). The dome radius is reduced by the
+  shooter's hard radius. An ordinary dome counts if any ordinary weapon projectile does shield
+  damage. An upgraded dome always counts. Each member then checks its own box for overlap. This lets
+  the front row fire while it advances far enough for the rear row to come into reach.
+  We use the LMF-06 hero and range ordering and the movement service's overlap check.
+  Mixed-type range equivalence and the original crush and infantry exceptions to this stop
+  check are not reproduced here.
+  On a chase recheck a stationary vehicle outside reach can take a fresh place on the arc.
+  The retry starts at the body's actual position even if its path anchor went farther. It uses
+  the checked destination directly. Later retries that tick see the chosen box at its new position
+  and heading in squad order. The retry keeps a neighbour's active detour under the usual
+  path replacement rule (WLPA-105).
   A squad ordered onto a target that is too close walks away from it (LC-31; debug build, the attack path's minimum range
   adjustment and its clipping). Too close is its own `Targeting_Min_Attack_Distance` plus the target's half size. That is the
   front half size. The side one counts only for a squad within 0.7 of exactly side on: the test compares the offset along the
@@ -403,15 +485,15 @@ The following choices remain unqualified retail questions. Their named constants
 - Q4: death frees movement/contact and occupancy state immediately. Surviving slots
   retain their offsets. Empty squad roots, requests and pending searches are removed.
   Corpse/death-clone selection and persistence belong to the presentation follow-up.
-- Q5, land bolt launch presentation deviation (WWP-47). Ordinary object weapons
-  launch in the simulation from the authored bind-pose muzzle in the member transform.
-  On the firing frame the land viewer draws the bolt at the selected barrel's animated muzzle.
-  Over the first flight segment it interpolates to the next simulated position. In the stock
-  stormtrooper trial the animated rifle differed from the bind point by 10.9 to 15.2 world units.
-  The simulation uses its original launch, travel time and hit tests. Without a resolved pose
-  the bolt follows the simulated path throughout. Contained shooters retain LC-103's host origin.
-  A preview from the newer snapshot cannot pin an earlier clip's muzzle for the firing tick.
-  The first segment samples the firing root even when the viewer skipped that tick.
+- Q5, land bolt launch (WWP-47, [WDP-09](space-weapon-fire.md)). The simulation
+  uses the selected animated muzzle before the shot restarts the attack clip.
+  In a stock walker trace all 65 Barrage bolts matched the preceding sample of
+  their selected barrel within 0.001 world units. On the firing frame that barrel
+  had already moved a median 1.777 units.
+  The viewer can see a new projectile while the previous skeleton is still posed.
+  It holds that marker through the restart, then interpolates to the first simulated
+  flight step. A missed sample or unresolved marker keeps the simulated origin.
+  Contained shooters retain LC-103's host origin.
 
   For ordinary infantry body weapons, the viewer turns toward the visible combat target.
   A firing step uses the actual shot bearing, including lead and scatter. The model's

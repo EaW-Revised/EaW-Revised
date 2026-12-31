@@ -381,7 +381,7 @@ float row_rise(const Box& row, const float panel_top, const float handle_top, co
 
 std::optional<RowBetweenQueues> row_between_queues(const std::span<const Box> candidates, const Box& tray,
     const std::span<const Box> space, const std::span<const Box> ground, const float margin, const float least_pitch,
-    const BarPicture* art) {
+    const BarPicture* art, const bool stacked) {
     if (space.empty() || ground.empty()) return std::nullopt;
     const auto around = [](const std::span<const Box> boxes) {
         Box all = boxes.front();
@@ -401,7 +401,7 @@ std::optional<RowBetweenQueues> row_between_queues(const std::span<const Box> ca
     const float middle = tray.x + tray.width * 0.5F;
     const Box plate = art_around(*row, margin, art);
     const float gap = 2.0F * std::max(middle - plate.x, plate.right() - middle);
-    if (!((tray.width - gap) / static_cast<float>(2U * queue_strip_slots) >= least_pitch)) return std::nullopt;
+    if (!((tray.width - gap) / static_cast<float>(2U * strip_slots(stacked)) >= least_pitch)) return std::nullopt;
     return RowBetweenQueues{*row, gap};
 }
 

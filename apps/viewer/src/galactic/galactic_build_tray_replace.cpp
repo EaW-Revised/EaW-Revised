@@ -28,6 +28,11 @@ namespace eawr::presentation::godot_backend {
 namespace tray = presentation::ui::build_tray;
 namespace {
 
+bool stacked_queues(const GalacticMode::State& state) {
+    const auto& snapshot = state.displayed_snapshot;
+    return snapshot && snapshot->production() && tray::stack_queue(snapshot->production()->maximum_human_queue);
+}
+
 constexpr float kHandleWidthShare = 0.8F;  // the handle between the two queues is narrower than the add-on tray's
 constexpr float kRidingMargin = 4.0F;      // reference units of art kept around the controls that ride
 constexpr float kRowReach = 12.0F;         // reference units between two neighbours of one row of controls (GBT-29)
@@ -324,10 +329,10 @@ void GalacticBuildTray::follow_slots(GalacticMode::State& state) {
 
 float GalacticBuildTray::place_queue_strip(GalacticMode::State& state, const float left, const float right,
     const float edge, const float centre_gap) {
-    // GBT-19: the 7 + 7 stacked strip stands on the tray's top edge; the bar's own queue slots are hidden while it does.
+    // GBT-19: the queue strip stands on the tray's top edge; the bar's own queue slots are hidden while it does.
     lifts_ = {};
     return queue_strip_.place(state, *tray_layer(state), *layout_,
-        {left, right, edge, centre_gap, border_ > 0.0F});
+        {left, right, edge, centre_gap, border_ > 0.0F, stacked_queues(state)});
 }
 
 void GalacticBuildTray::follow_replaced(GalacticMode::State& state) {
@@ -411,7 +416,7 @@ void GalacticBuildTray::find_row_between(GalacticMode::State& state, const Rect2
             if (const auto* anchor = state.command_anchors.find(name)) queues[domain].push_back(box_of(anchor->rect, placement));
     const ShellPicture picture(*state.command_bar);
     row_between_ = tray::row_between_queues(boxes, box_of(grid), queues[1], queues[0], kRidingMargin * ui,
-        tray::least_queue_pitch * ui, &picture);
+        tray::least_queue_pitch * ui, &picture, stacked_queues(state));
     auto all_queues = queues[0];
     all_queues.insert(all_queues.end(), queues[1].begin(), queues[1].end());
     row_under_ = tray::row_under_queues(boxes, box_of(grid), all_queues);
@@ -624,6 +629,9 @@ void GalacticBuildTray::draw_riding_art(GalacticMode::State& state, const std::v
             PackedFloat32Array(), mesh.texture->get_rid());
         riding_items_.push_back(item);
     }
+    // Back to front in the bar's mesh order (HCB-09a).
+    for (std::size_t index = 0; index < riding_items_.size(); ++index)
+        rendering->canvas_item_set_draw_index(riding_items_[index], tray::layer_draw_index(index, riding_items_.size()));
 }
 
 void GalacticBuildTray::clear_riding_art() {

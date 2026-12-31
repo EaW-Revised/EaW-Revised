@@ -4,11 +4,11 @@
 
 | Status | Pairs |
 |---|---:|
-| applied | 71 |
+| applied | 72 |
 | &nbsp;&nbsp;applied: consumer found for the same tag elsewhere, not reviewed | 2 |
 | partial | 85 |
-| todo | 272 |
-| &nbsp;&nbsp;todo: checked and missing | 9 |
+| todo | 271 |
+| &nbsp;&nbsp;todo: checked and missing | 8 |
 | &nbsp;&nbsp;todo: not checked yet | 263 |
 | presentation-later | 2 |
 | foc-ignores | 23 |
@@ -218,7 +218,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
-| AI_BuildTaskReservationSeconds | todo | application not recorded | — | 1965 | — | The planet-build reservation timer is not read by the galactic AI.; basis: reviewed |
+| AI_BuildTaskReservationSeconds | applied | whole class (src/script/foc/galactic_ai_build_queue.cpp) | WGA-522 | — | src/script/foc/galactic_ai_build_queue.cpp | basis: reviewed |
 | AI_FogCellsPerThreatCell | applied | whole class (src/script/foc/ai_service.cpp) | G-07, PG-01, PG-02, RO-1, TCFA-07, WTA-04 | — | src/script/foc/ai_service.cpp | Static audit: src/script/foc/ai_data.cpp reads the tag into fog_cells_per_threat_cell; the cited consumer applies it. The M2 start command does not initialize/trace the AI service.; TCFA-07; basis: reviewed |
 | AI_LandThreatRangeCap | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: GC.; basis: auto |
 | AI_SpaceAreaThreatScaleFactor | applied | whole class (src/script/foc/ai_perception.cpp) | G-07, PG-05, TCFA-07 | — | src/script/foc/ai_perception.cpp | Static audit: src/script/foc/ai_data.cpp reads the tag into area_threat_scale; the cited consumer applies it. The M2 start command does not initialize/trace the AI service.; TCFA-07; basis: reviewed |

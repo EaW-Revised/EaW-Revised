@@ -21,6 +21,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -777,9 +778,9 @@ void super_laser_loading() {
         const std::string colour = authored_colour ? "<Line_Color>12,34,56,78</Line_Color>" : "<Beam_Color>1,2,3,4</Beam_Color>";
         const std::string handler = "<Abilities SubObjectList=\"Yes\"><Super_Laser_Ability Name=\"Test_Beam\">"
             "<Activation_Style>User_Input</Activation_Style><Activation_Max_Range>300</Activation_Max_Range>"
-            "<Damage_Per_Frame>20</Damage_Per_Frame><Fire_Delay>0.15</Fire_Delay>" + colour
+            "<Damage_Per_Frame>20</Damage_Per_Frame><Fire_Delay>2.1</Fire_Delay>" + colour
             + (authored_colour ? "<Face_Target>true</Face_Target><Turn_Rate>-1.0f</Turn_Rate><Firing_Cone>10.0f</Firing_Cone>"
-                "<Fire_Frame>60</Fire_Frame><Attack_Anim_Sub_Index>1</Attack_Anim_Sub_Index><Fire_Continuation>0.5</Fire_Continuation>" : "")
+                "<Fire_Frame>60</Fire_Frame><Attack_Anim_Sub_Index>1</Attack_Anim_Sub_Index><Fire_Continuation>0.7</Fire_Continuation>" : "")
             + "</Super_Laser_Ability></Abilities>";
         write_fixture(tree.root, with_second_frigate(with_abilities(layer_xml("15", "0.8"),
             "<Unit_Ability><Type>SUPER_LASER</Type><GUI_Activated_Ability_Name>Test_Beam</GUI_Activated_Ability_Name>"
@@ -793,7 +794,7 @@ void super_laser_loading() {
         expect(profile && t::ability_slot(*profile, t::AbilityKind::super_laser).has_value(), "WSPL-01: ability kind loads");
         if (!profile || profile->special.empty()) continue;
         const auto& special = profile->special.front();
-        expect(special.kind == t::SpecialAbilityKind::super_laser && special.fire_delay_frames == 4,
+        expect(special.kind == t::SpecialAbilityKind::super_laser && special.fire_delay_frames == 62,
             "WSPL-03: delay seconds convert to truncated logical frames");
         const std::array<std::uint8_t, 4> expected = authored_colour ? std::array<std::uint8_t, 4>{12, 34, 56, 78}
                                                                      : std::array<std::uint8_t, 4>{255, 255, 255, 255};
@@ -809,22 +810,31 @@ void super_laser_loading() {
             "WSPL-08: Firing_Cone reads, defaulting to 45");
         expect(special.laser_fire_frame == (authored_colour ? eawr::units::Fixed::from_raw(60 * eawr::units::Fixed::scale) : eawr::units::Fixed{})
             && special.laser_anim_sub_index == (authored_colour ? 1U : 0U)
-            && special.laser_continuation_frames == (authored_colour ? 15U : 0U),
+            && special.laser_continuation_frames == (authored_colour ? 21U : 0U),
             "WSPL-08: Fire_Frame, Attack_Anim_Sub_Index and Fire_Continuation read, defaulting to zero");
     }
 }
 
 void jamming_parameters_load() {
     for (const auto style : {"Space_Automatic", "Combat_Automatic", "User_Input"}) {
-    for (const auto duration : {"0", "0.5", "2.5"}) {
+    for (const auto duration : {"0", "0.5", "2.1", "2.5"}) {
         TempTree tree;
         write_fixture(tree.root, with_second_frigate(with_abilities(layer_xml("15", "0.8"), "",
             "<Abilities SubObjectList=\"Yes\"><Sensor_Jamming_Ability Name=\"Test_Jammer\">"
             "<Activation_Style>" + std::string(style) + "</Activation_Style><Duration_In_Secs>" + std::string(duration)
-            + "</Duration_In_Secs></Sensor_Jamming_Ability></Abilities>")));
+            + "</Duration_In_Secs><Owner_Particle_Effect> Authored_Jammer_Effect </Owner_Particle_Effect>"
+            "</Sensor_Jamming_Ability></Abilities>")));
         const auto tables = load_layers({tree.root});
         expect(static_cast<bool>(tables), "WJM-01: style and duration fixture loads");
         if (!tables) continue;
+        auto other = *tables;
+        for (auto& unit : other.units) for (auto& special : unit.special_abilities) special.jamming_owner_particle = "Other_Effect";
+        expect(eawr::units::content_identity(other) == eawr::units::content_identity(*tables),
+            "WJM-02: a presentation-only jammer particle preserves save and replay identity");
+        for (auto& unit : other.units) unit.team_special_abilities = unit.special_abilities;
+        const auto team_identity = eawr::units::content_identity(other);
+        for (auto& unit : other.units) for (auto& special : unit.team_special_abilities) special.jamming_owner_particle.clear();
+        expect(eawr::units::content_identity(other) == team_identity, "WJM-02: team particle names also preserve identity");
         const auto loaded = eawr::units::ability_table(*tables, {});
         expect(static_cast<bool>(loaded), "WJM-01: jammer fixture binds");
         if (!loaded) continue;
@@ -832,8 +842,24 @@ void jamming_parameters_load() {
         expect(profile && !profile->special.empty(), "WJM-01: jammer handler survives loading");
         if (!profile || profile->special.empty()) continue;
         const auto& jammer = profile->special.front();
+        if (std::string_view(duration) == "2.1")
+            expect(jammer.jamming_duration_frames == 62, "TC-05: jammer truncates the binary32 product");
         expect(jammer.kind == t::SpecialAbilityKind::sensor_jamming
             && jammer.style == t::special_activation_style(style), "WJM-01: authored style reaches the handler");
+        expect(jammer.jamming_owner_particle == "Authored_Jammer_Effect", "WJM-02: the authored owner particle reaches the handler");
+        auto malformed = *tables;
+        for (auto& unit : malformed.units) if (!unit.special_abilities.empty()) {
+            auto invalid = jammer;
+            invalid.name = "Bad";
+            invalid.service_interval = t::max_ability_frames + 1U;
+            invalid.jamming_owner_particle = "Wrong";
+            unit.special_abilities.insert(unit.special_abilities.begin(), invalid);
+        }
+        std::vector<eawr::core::Diagnostic> notes;
+        const auto lenient = eawr::units::ability_table(malformed, {}, nullptr, true, eawr::units::ContentErrors::skip_object, &notes);
+        const auto* kept = lenient ? lenient.value().find(profile->type_id) : nullptr;
+        expect(kept && kept->special.size() == 1 && kept->special.front().jamming_owner_particle == "Authored_Jammer_Effect",
+            "WJM-02: a rejected earlier handler leaves the particle on the compiled jammer");
         t::AbilityTable isolated;
         t::UnitAbilityProfile source; source.type_id = profile->type_id; source.special = {jammer};
         isolated.profiles = {source};
@@ -1663,6 +1689,40 @@ void unit_type_policy_combat() {
             && run.frigate->weapons.front().shot->ion_stun
             && run.frigate->weapons.front().shot->ion_stun->frames == t::max_ion_stun_frames,
         "SKP-17: the stun lasts the supported hour");
+    run = policy_run(*base, [](eawr::units::UnitTables& tables) {
+        const auto time = Fixed::from_decimal("2.1").value();
+        if (auto* point = first_weapon_hardpoint(tables, "Test_Frigate")) point->weapon->pulse_delay_seconds = time;
+        for (auto& unit : tables.units) {
+            if (unit.id != "Test_Frigate") continue;
+            auto& weapon = unit.tactical_super_weapon.emplace();
+            weapon.power_up_countdown_seconds = time;
+            weapon.attack_clip_seconds = Fixed::from_decimal("0.7").value();
+        }
+    });
+    expect(run.frigate && !run.frigate->weapons.empty() && run.frigate->weapons.front().pulse_delay_frames == 62,
+        "TC-05: weapon pulse delay truncates after binary32 multiplication");
+    expect(run.frigate && run.frigate->tactical_super_weapon && run.frigate->tactical_super_weapon->power_up_frames == 62
+            && run.frigate->tactical_super_weapon->attack_anim_frames == 21,
+        "TC-05: superweapon countdown and attack clip truncate after binary32 multiplication");
+    // The spawn draw uses seconds directly, independently of the integer burst recharge draw.
+    for (const auto& [seconds, hundredths, limit] : {std::tuple{"0.2", 20U, 6U}, std::tuple{"0.4", 40U, 12U},
+             std::tuple{"4.2", 419U, 125U}, std::tuple{"4.7", 469U, 141U}}) {
+        run = policy_run(*base, [&](eawr::units::UnitTables& tables) {
+            if (auto* point = first_weapon_hardpoint(tables, "Test_Frigate")) {
+                const auto time = Fixed::from_decimal(seconds).value();
+                point->weapon->min_recharge_seconds = point->weapon->max_recharge_seconds = time;
+            }
+        });
+        expect(run.frigate && !run.frigate->weapons.empty()
+            && run.frigate->weapons.front().min_recharge_hundredths == hundredths
+            && run.frigate->weapons.front().max_recharge_hundredths == hundredths
+            && run.frigate->weapons.front().spawn_limit_frames == limit,
+            std::string("TC-05: independent hardpoint recharge and spawn bounds at ") + seconds + " s");
+        if (!run.frigate || run.frigate->weapons.empty()) continue;
+        t::CombatRandom draw(12345, 0, 1, t::spawn_slot_flag);
+        expect(t::initial_combat(*run.frigate, 12345, 0, 1).weapons.front().countdown == draw.uniform(0, limit),
+            "TC-05: the spawn draw uses the unquantized maximum seconds");
+    }
     // TC-05 (IS-01): the stun's frames are the truncated binary32 product.
     for (const auto& [seconds, frames] : {std::pair{"0.2", 6U}, std::pair{"0.4", 12U}, std::pair{"0.7", 21U}, std::pair{"1.0", 30U}, std::pair{"1.2", 36U}, std::pair{"2.1", 62U}}) {
         run = policy_run(*base, [&](eawr::units::UnitTables& tables) {

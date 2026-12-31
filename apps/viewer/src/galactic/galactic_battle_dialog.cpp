@@ -1,4 +1,6 @@
 #include "live_battle_bounty.hpp"
+#include "eawr/campaign/forecast_display.hpp"
+#include "eawr/data/ui/auto_resolve_text.hpp" // include-guard: keep (auto_resolve_texts English fallback table)
 #include "notice_text.hpp"
 #include "eawr/battle/start.hpp"
 #include "galactic_mode_internal.hpp"
@@ -8,6 +10,7 @@
 #include "eawr/data/retail_values.hpp"
 #include "ui/theme_builder.hpp"
 #include <godot_cpp/classes/theme.hpp>
+#include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 #include <algorithm>
 
@@ -51,6 +54,125 @@ bool GalacticMode::State::build_battle_dialog() {
         return data::ui::to_utf8(lookup.text(key));
     };
     battle_text = style.text;
+    auto forecast_style = campaign::load_forecast_presentation(*filesystem, galaxy ? galaxy->local.faction : std::string{});
+    auto& skin = style.skin;
+    skin = std::move(forecast_style.skin);
+    const campaign::ForecastDisplay defaults;
+    const auto resolve_piece = [this](const std::string& source) -> std::string {
+        const auto dot = source.find('.');
+        const auto bracket = source.find('[');
+        if (bracket == std::string::npos) return source;
+        if (dot >= bracket || !source.ends_with(']')) return {};
+        const auto* part = command_catalog.find(source.substr(0, dot));
+        const auto field = data::ui::field_from_tag(source.substr(dot + 1, bracket - dot - 1));
+        if (!part || !field) return {};
+        std::size_t index{};
+        const auto end = source.data() + source.size() - 1;
+        const auto parsed = std::from_chars(source.data() + bracket + 1, end, index);
+        const auto list = part->list(*field);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || index >= list.size()) return {};
+        return list[index];
+    };
+    // Resolve once per mounted HUD. A missing override must not turn every hover into a warning.
+    for (const auto member : {
+            &campaign::ForecastDisplay::body,
+            &campaign::ForecastDisplay::edge,
+            &campaign::ForecastDisplay::glow,
+            &campaign::ForecastDisplay::divider,
+            &campaign::ForecastDisplay::header,
+            &campaign::ForecastDisplay::population,
+            &campaign::ForecastDisplay::hero_frame,
+            &campaign::ForecastDisplay::own_hero,
+            &campaign::ForecastDisplay::enemy_hero,
+            &campaign::ForecastDisplay::track,
+            &campaign::ForecastDisplay::stronger,
+            &campaign::ForecastDisplay::even,
+            &campaign::ForecastDisplay::weaker,
+            &campaign::ForecastDisplay::blue,
+            &campaign::ForecastDisplay::missing,
+            &campaign::ForecastDisplay::unknown}) {
+        galactic_view::resolve_forecast_piece(skin.*member, defaults.*member, [&](const std::string& source) {
+            const auto name = resolve_piece(source);
+            return command_texture_optional(name).is_valid() ? name : std::string{};
+        }, [](const std::string& source) {
+            UtilityFunctions::push_warning(String::utf8(("Forecast asset unavailable: " + source).c_str()));
+        });
+    }
+    // Some replacement atlases retain named, fully transparent slots. Sample
+    // the same centre as the HUD tooltip theme, once while mounting the skin.
+    const auto centre_alpha = [this](const std::string& name) {
+        const auto texture = command_texture_optional(name);
+        const auto pixels = texture.is_valid() ? texture->get_image() : Ref<Image>{};
+        if (pixels.is_null() || pixels->is_empty()) return 0.0F;
+        if (pixels->is_compressed() && pixels->decompress() != godot::OK) return 0.0F;
+        return pixels->get_pixel(pixels->get_width() / 2, pixels->get_height() / 2).a;
+    };
+    if (centre_alpha(skin.divider) == 0) skin.divider = skin.glow;
+    style.plain_headers = centre_alpha(skin.header) == 0;
+    const auto alpha = centre_alpha(skin.body);
+    const auto floor_alpha = skin.body_floor * .01F;
+    // At full opacity the second pass reaches the authored popup's dense
+    // interior. An explicit opacity reduction disables this compensation.
+    if (skin.body_opacity == 100 && alpha > 0 && alpha < floor_alpha)
+        style.body_underlay = std::min(1.0F, (floor_alpha - alpha) / (alpha * (1.0F - alpha)));
+    const auto* header = command_catalog.find(skin.face);
+    if (!header) {
+        UtilityFunctions::push_warning("Forecast font component unavailable, using encyclopedia header");
+        header = command_catalog.find(defaults.face);
+    }
+    if (header) {
+        const auto face = hud_fonts->resolve({std::string(header->text(data::ui::Field::font_name)),
+            header->integer(data::ui::Field::font_point_size).value_or(7)}, "english");
+        style.face = hud_fonts->font(face, true);
+        if (const auto c = header->color(data::ui::Field::text_color))
+            style.ink = Color(c->r / 255.0F, c->g / 255.0F, c->b / 255.0F);
+    }
+    // Use the effective end-dialog title and the map popup's icon caption, including mod overrides.
+    const auto card_font = [&](const std::string& component, const std::string& requested, int points) {
+        const auto resolved = hud_fonts->resolve({requested, points}, "english");
+        const auto font = requested.empty() || resolved.face.empty() ? Ref<Font>{} : hud_fonts->font(resolved);
+        const auto used = font.is_valid() ? resolved.face : std::string("header fallback");
+        UtilityFunctions::print(String::utf8(("Forecast font " + component + " requested " +
+            (requested.empty() ? "missing component" : requested) + ", using " + used).c_str()));
+        return font.is_valid() ? font : style.face;
+    };
+    model::FontRequest title_font{};
+    if (const auto* summary = catalog->script.find("IDD_BATTLE_END_DIALOG")) {
+        for (const auto& control : summary->controls) {
+            if (control.id_name != skin.verdict_face) continue;
+            const auto font = catalog->font(*summary, control);
+            if (font.spec && font.spec->face)
+                title_font = {*font.spec->face, static_cast<int>(font.spec->size.value_or(12))};
+            break;
+        }
+    }
+    style.verdict_face = card_font(skin.verdict_face, title_font.face, title_font.point_size);
+    const auto* count_component = command_catalog.find(skin.count_face);
+    style.count_face = card_font(skin.count_face,
+        count_component ? std::string(count_component->text(data::ui::Field::font_name)) : std::string{},
+        count_component ? count_component->integer(data::ui::Field::font_point_size).value_or(6) : 6);
+    style.forecast_text = [keys = std::move(forecast_style.text_keys), text = style.text](std::string_view slot) {
+        const auto at = keys.find(std::string(slot));
+        if (at == keys.end()) return std::string{};
+        auto result = text(at->second);
+        if (result.empty() || result == at->second)
+            for (const auto& entry : data::ui::auto_resolve_texts)
+                if (entry.slot == slot) return data::ui::to_utf8(entry.english);
+        return result;
+    };
+    style.advisor_point = [this]() -> std::optional<Vector2> {
+        if (!command_bar || !advisor_anchor_present || !command_bar->is_visible_in_tree()) return {};
+        const auto point = model::shell_to_screen({encyclopedia_anchor.x, encyclopedia_anchor.y, 0, 0},
+            command_bar->placement());
+        if (point.x <= 0 || point.y <= 0) return {};
+        return Vector2(static_cast<float>(point.x), static_cast<float>(point.y));
+    };
+    style.card_sound = [this, open = skin.open_sound, close = skin.close_sound, idle = skin.play_shell_idle == "true"](bool opening) {
+        if (opening && idle && shell_clip) shell_clip->playback().request();
+        const auto& cue = opening ? open : close;
+        if (audio && cue != "none" && cue != "inherit_button_hover") audio->ui_sound(cue);
+    };
+
     // WGP-34: the summary picture belongs to the local faction.
     if (audio_catalog && content) for (const auto& [player, faction] : content->factions) {
         auto resolved = audio_catalog->resolve(faction.faction, data::Category::faction);
@@ -109,8 +231,8 @@ bool GalacticMode::State::build_battle_dialog() {
         }
         return built;
     };
-    style.pending = [this, texture = style.texture, text = style.text](Vector2 size, bool single, bool passive, bool join) {
-        auto built = build_pending_battle_hud(*filesystem, command_catalog, *hud_fonts, command_faction, size, single, passive, join, texture,
+    style.pending = [this, texture = style.texture, text = style.text](Vector2 size, bool single, bool passive, bool join, bool land) {
+        auto built = build_pending_battle_hud(*filesystem, command_catalog, *hud_fonts, command_faction, size, single, passive, join, land, texture,
             [this](std::string_view name) { return shell_texture(name); }, text,
             [this](const std::string& cue) { if (audio) audio->ui_sound(cue); });
         if (built.frame && kit_theme_builder) built.frame->set_theme(kit_theme_builder(size));
@@ -153,7 +275,7 @@ void GalacticMode::State::service_battle_dialog(double delta) {
     static_cast<void>(delta);
     if (!battle_dialog) return;
     if (options.hud_provider) options.hud_provider->publish_battle(*this);
-    battle_dialog->service_layout();
+    battle_dialog->service_layout(delta, save_controls && save_controls->visible());
     if (audio) {
         const auto& view = battle_dialog->view();
         audio->battle_summary(view.conflict, view.phase == galactic_view::BattleDialogPhase::summary, view.won);

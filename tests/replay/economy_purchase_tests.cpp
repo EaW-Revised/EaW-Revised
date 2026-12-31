@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -588,6 +589,175 @@ void test_income() {
         if (reference.empty()) reference = hashes;
         else expect(hashes == reference, "PU-08 named dock lifecycle hashes equal on 1/2/4/8 workers");
     }
+}
+
+// PU-06, WBF-23 (legacy #11881): between exactly three groups of allies, the two that earn less than the leading one each get
+// their difference to it times the authored percentage, every frame.
+void test_losing_team_bonus() {
+    constexpr tactical::PlayerId third = 3;
+    constexpr tactical::PlayerId fourth = 4;
+    const auto rate = Fixed::from_decimal("0.25").value();
+    using Gains = std::map<tactical::PlayerId, std::int64_t>;
+    // The rule itself. `space`: the star base condition applies.
+    {
+        using Row = tactical::TeamIncome;
+        const auto row = [](const tactical::PlayerId player, const tactical::TeamId team, const std::int64_t income,
+                             const bool beaten = false, const bool starbase = false) {
+            return Row{player, team, units(income), beaten, starbase, {}};
+        };
+        const auto paid = [&](std::vector<Row> rows, const bool space = false) {
+            const auto done = tactical::share_losing_team_bonus(rows, rate, space);
+            expect(static_cast<bool>(done), "PU-06: the bonus is worked out");
+            Gains result;
+            for (const auto& account : rows) result.emplace(account.player, account.bonus.raw());
+            return result;
+        };
+        const std::vector<Row> rows{row(1, 5, 12), row(2, 7, 8), row(3, 9, 4), row(4, 9, 0)};
+        const Gains expected{{1, 0}, {2, one}, {3, 0}, {4, 2 * one}};
+        expect(paid(rows) == expected, "PU-06: incomes 12, 8, (4, 0) at 25% pay 0, 1, (0, 2)");
+        expect(paid({rows[3], rows[1], rows[2], rows[0]}) == expected, "PU-06: the order of the accounts does not matter");
+        expect(paid({rows[0], rows[1]}) == Gains{{1, 0}, {2, 0}}, "PU-06: two groups never get a bonus");
+        expect(paid({row(1, 5, 12), row(2, 7, 8), row(3, 9, 4), row(4, 11, 0)}) == Gains{{1, 0}, {2, 0}, {3, 0}, {4, 0}},
+            "PU-06: with four independent sides nobody gets anything");
+        expect(paid({row(1, 5, 12), row(2, 7, 4), row(3, 9, 4)}) == Gains{{1, 0}, {2, 2 * one}, {3, 2 * one}},
+            "PU-06: two lower groups at the same income each get their full bonus");
+        expect(paid({row(1, 5, 12), row(2, 7, 12), row(3, 9, 4)}) == Gains{{1, 0}, {2, 0}, {3, 2 * one}},
+            "PU-06: a group level with the leader has no difference to make up");
+        expect(paid({row(1, 5, 12), row(2, 7, 8), row(3, 9, 0), row(4, 9, 0)}) == Gains{{1, 0}, {2, one}, {3, 3 * one / 2}, {4, 3 * one / 2}},
+            "PU-06: a group without income shares in equal parts");
+        expect(paid({row(1, 5, 24), row(2, 7, 24), row(3, 9, 4), row(4, 9, 2), row(5, 9, 2)})
+                == Gains{{1, 0}, {2, 0}, {3, 2 * one}, {4, 3 * one}, {5, 3 * one}},
+            "PU-06: three members get 1/2, 3/4 and 3/4 of a bonus of 4, more than the bonus together");
+        expect(paid({rows[0], rows[1], rows[2], row(4, 9, 0, true)}) == Gains{{1, 0}, {2, one}, {3, 0}, {4, 0}},
+            "PU-06: the part of a beaten member goes to nobody");
+        expect(paid({rows[0], rows[1], row(3, 9, 0, true), row(4, 9, 0)}) == Gains{{1, 0}, {2, one}, {3, 0}, {4, 3 * one / 2}},
+            "PU-06: a beaten member still counts in the shares of the others");
+        expect(paid({rows[0], rows[1], row(3, 9, 0, true), row(4, 9, 0, true)}) == Gains{{1, 0}, {2, one}, {3, 0}, {4, 0}},
+            "PU-06: a wholly beaten group is still the third group, but is not paid");
+        expect(paid(rows, true) == Gains{{1, 0}, {2, 0}, {3, 0}, {4, 0}}, "PU-06: in space a group without a star base gets nothing");
+        expect(paid({rows[0], row(2, 7, 8, false, true), row(3, 9, 4, false, true), row(4, 9, 0, false, true)}, true) == expected,
+            "PU-06: in space a group with a star base is paid like on land");
+        auto free = rows;
+        expect(static_cast<bool>(tactical::share_losing_team_bonus(free, Fixed{}, false))
+                && std::all_of(free.begin(), free.end(), [](const Row& account) { return account.bonus == Fixed{}; }),
+            "PU-06: a zero percentage pays nothing");
+    }
+    // Group 1 has two stations, group 2 one, group 3 (two players) none, but it may hold a star base without income.
+    enum class Sides { two, three, four };
+    struct Case {
+        Sides sides{Sides::three};
+        Fixed rate{};
+        std::optional<tactical::PlayerId> base_owner{};
+        bool leaves{}; // the fourth player leaves the battle in the first frame
+        bool base_falls{}; // the extra star base is destroyed in the third frame
+        bool structures{}; // the star base's type also has the ground-structure role
+    };
+    const auto battle = [&](const Case& test) {
+        auto start = setup();
+        const auto team = test.sides == Sides::two ? 1U : 2U;
+        start.players.push_back({third, team, rebel, tactical::player_flag_commandable});
+        start.players.push_back({fourth, test.sides == Sides::four ? 3U : team, empire, tactical::player_flag_commandable});
+        start.units.push_back({3, station_type, human, at(-3000, 1000), math::identity_quat(), {}});
+        if (test.base_owner) start.units.push_back({4, ship_type, *test.base_owner, at(0, 4000), math::identity_quat(), {}});
+        start.departure_policy = tactical::MultiplayerDeparturePolicy{{human, ai, third, fourth}};
+        return start;
+    };
+    tactical::CombatTable bases; // the station and, as a base without a stream, the ship type
+    for (const auto type : {ship_type, station_type}) {
+        tactical::CombatProfile profile;
+        profile.type_id = type;
+        profile.star_base = true;
+        bases.profiles.push_back(profile);
+    }
+    tactical::DurabilityTable health;
+    tactical::DurabilityProfile base_health;
+    base_health.type_id = ship_type;
+    base_health.max_hull = units(10);
+    health.profiles = {base_health};
+    const auto content = [&](const Fixed share, const bool structures) {
+        auto economy = rules();
+        economy.players.push_back({third, units(1000), 2, false, Fixed{}});
+        economy.players.push_back({fourth, units(2000), 2, true, Fixed{}});
+        economy.losing_team_bonus = share;
+        if (structures) economy.ground_structures = {ship_type};
+        return economy;
+    };
+    struct Run {
+        std::vector<std::string> hashes;
+        Gains gained;
+    };
+    constexpr std::int64_t frames = 10;
+    const auto run = [&](const Case& test, const unsigned workers) {
+        Run result;
+        const auto economy = content(test.rate, test.structures);
+        const auto create = [&] {
+            return tactical::TacticalSession::create(battle(test), sensors, health, motion(), std::nullopt, bases, {}, {}, economy);
+        };
+        auto created = create();
+        expect(static_cast<bool>(created), "PU-06: the battle is created");
+        if (!created) return result;
+        auto& world = created.value();
+        if (test.leaves)
+            expect(static_cast<bool>(world.submit({{0, fourth, 0}, {}, tactical::QuitPayload{}})), "PU-06: the player leaves");
+        if (test.base_falls)
+            expect(static_cast<bool>(world.submit({{2, *test.base_owner, 1}, {4}, tactical::DamagePayload{units(100)}})),
+                "PU-06: the star base is hit");
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::optional<tactical::TacticalSession> loaded; // saved and loaded half-way, then stepped beside the live one
+        for (std::int64_t frame = 0; frame < frames; ++frame) {
+            const auto stepped = world.step(executor);
+            expect(static_cast<bool>(stepped), "PU-06: a step succeeds");
+            if (!stepped) return result;
+            result.hashes.push_back(stepped.value().state_sha256);
+            if (loaded) {
+                const auto resumed = loaded->step(executor);
+                expect(resumed && resumed.value().state_sha256 == result.hashes.back(), "PU-06: a loaded battle goes on the same");
+            }
+            if (frame != frames / 2) continue;
+            const auto saved = world.save_checkpoint_state();
+            auto fresh = create();
+            const bool restored = saved && fresh && fresh.value().load_checkpoint_state(saved.value());
+            expect(restored, "PU-06: the battle saves and loads");
+            if (restored) loaded.emplace(std::move(fresh).value());
+        }
+        for (const auto& account : economy.players)
+            result.gained[account.player] = ledger(world, account.player)->credits.raw() - account.credits.raw();
+        auto replay = tactical::TacticalSession::from_replay(world.record(), sensors, health, motion(), std::nullopt, bases, {}, {}, economy);
+        expect(static_cast<bool>(replay), "PU-06: the recording binds");
+        if (!replay) return result;
+        for (const auto& hash : result.hashes) {
+            const auto stepped = replay.value().step(executor);
+            expect(stepped && stepped.value().state_sha256 == hash, "PU-06: the recording plays back exactly");
+        }
+        return result;
+    };
+    const auto base = rules();
+    const auto station = base.income.front().per_frame.raw() + base.income.front().bonuses.front().per_frame.raw();
+    const auto middle = math::multiply(Fixed::from_raw(station), rate).value().raw();
+    const auto each = math::multiply(Fixed::from_raw(2 * station), rate).value().raw() / 2;
+    const auto reference = run({Sides::three, rate, fourth}, 1);
+    expect(each > 0 && reference.gained == Gains{{human, frames * 2 * station}, {ai, frames * (station + middle)},
+            {third, frames * each}, {fourth, frames * each}},
+        "PU-06: each lower group gets a quarter of its own difference; an ally's star base is enough");
+    for (const auto workers : {2U, 4U, 8U})
+        expect(run({Sides::three, rate, fourth}, workers).hashes == reference.hashes, "PU-06: hashes equal on 1/2/4/8 workers");
+    expect(run({Sides::three, rate, third}, 1).gained == reference.gained, "PU-06: its own star base is enough too");
+    const Gains third_group_unpaid{{human, frames * 2 * station}, {ai, frames * (station + middle)}, {third, 0}, {fourth, 0}};
+    expect(run({Sides::three, rate, std::nullopt}, 1).gained == third_group_unpaid, "PU-06: a group without a star base gets nothing in space");
+    expect(run({Sides::three, rate, human}, 1).gained == third_group_unpaid, "PU-06: an enemy's star base does not count");
+    const auto left = run({Sides::three, rate, third, true}, 1);
+    expect(left.gained.at(third) == frames * each && left.gained.at(fourth) == frames * each,
+        "PU-06: a player that left is still paid while its alliance has a star base");
+    const auto fallen = run({Sides::three, rate, third, false, true, true}, 1);
+    expect(fallen.gained.at(third) > 0 && fallen.gained.at(third) < frames * each && fallen.gained.at(ai) == frames * (station + middle),
+        "PU-06: the bonus ends with the star base");
+    expect(!fallen.hashes.empty() && fallen.hashes == run({Sides::three, rate, third, false, true, false}, 1).hashes,
+        "PU-06: in space the loss of a ground structure marks nobody");
+    const Gains streams_only{{human, frames * 2 * station}, {ai, frames * station}, {third, 0}, {fourth, 0}};
+    expect(run({Sides::four, rate, fourth}, 1).gained == streams_only, "PU-06: four independent sides get no bonus");
+    expect(run({Sides::three, Fixed{}, fourth}, 1).gained == streams_only, "PU-06: zero turns the bonus off");
+    expect(run({Sides::two, rate, fourth}, 1).hashes == run({Sides::two, Fixed{}, fourth}, 1).hashes,
+        "PU-06: a battle of two teams is the same with and without it");
 }
 
 // PC-02, PU-15, PU-16.

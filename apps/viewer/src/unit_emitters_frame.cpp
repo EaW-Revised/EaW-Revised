@@ -969,7 +969,7 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
         const auto player = std::find_if(players.begin(), players.end(),
             [viewer](const auto& entry) { return entry.player_id == viewer; });
         return player != players.end() && (instance->visible_to & (std::uint64_t{1} << (player - players.begin())))
-            && !(instance->stealth_invisible && tactical::players_hostile(players, viewer, instance->owner));
+            && !(instance->stealth_invisible && snapshot.relations().hostile(viewer, instance->owner));
     };
     ++frames_count_;
     // Historical poses use the old slot binding, but every birth query (including the folded

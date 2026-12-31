@@ -115,7 +115,7 @@ inline core::Result<void> land_hunt_service(const auto& session, LandSession& la
                 if (published == instances.end() || published->entity_id != candidate.object
                     || (session.fog && !(published->visible_to & (std::uint64_t{1} << seat)))) continue;
                 const auto* enemy = land_live_unit(roster, candidate.object);
-                if (!enemy || !players_hostile(session.snapshot_players, owner, enemy->state.owner)) continue;
+                if (!enemy || !session.is_hostile_to(owner, enemy->state.owner)) continue;
                 const auto* type = abilities.find(enemy->state.type_id);
                 enemies.push_back({enemy->state.position, false, type && type->force_sensitive});
                 if (enemies.size() == 128) break;

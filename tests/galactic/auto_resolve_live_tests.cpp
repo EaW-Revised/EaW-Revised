@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <thread>
+#include "eawr/campaign/auto_resolve_exchange.hpp"
 #include <cctype>
 #include <cstdint>
 #include <exception>
@@ -9,23 +11,34 @@
 #include <cstddef>
 #include <string_view>
 #include <string>
+#include <atomic>
 #include <optional>
 #include "../support/env.hpp"
+#include "../ui/ui_test_support.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "../support/result.hpp"
 #include "galactic_support.hpp"
 #include "eawr/assets/map.hpp"
 #include "eawr/campaign/auto_resolve_live.hpp"
+#include "eawr/campaign/auto_resolve_solver.hpp"
+#include "eawr/campaign/auto_resolve_profile_content.hpp"
+#include "eawr/campaign/auto_resolve_settings.hpp"
+#include "eawr/campaign/forecast_observation.hpp"
+#include "eawr/campaign/space_entry.hpp"
 #include "eawr/campaign/ai_selection_content.hpp"
 #include "eawr/campaign/shared_unit_tables.hpp"
+#include "eawr/core/beside.hpp"
 #include "eawr/core/gc_load_trace.hpp"
 #include "eawr/units/unit_tables.hpp"
 #include "../../src/script/foc/galactic_ai_selection_content.hpp"
 #include "eawr/campaign/starting_forces.hpp"
 #include "eawr/campaign/tactical_return_live.hpp"
 #include "eawr/platform/sim_workers.hpp"
+#include "eawr/platform/live_game_session.hpp"
+#include "eawr/platform/campaign_service_configuration.hpp"
 #include "eawr/checkpoint/game.hpp"
 #include "../../src/campaign/checkpoint_fields_internal.hpp"
+#include "../../src/campaign/battle_return_internal.hpp"
 #include <filesystem>
 #include <chrono>
 #include <fstream>
@@ -35,6 +48,8 @@
 #include <regex>
 #include "../support/temp_dir.hpp"
 #include <stdexcept>
+#include <system_error>
+#include <tuple>
 #include <utility>
 using eawr::testing::take;
 
@@ -45,6 +60,127 @@ namespace dg = eawr::data::galactic;
 using galactic_test::expect;
 using eawr::sim::math::Fixed;
 Fixed f(std::int64_t value) { return Fixed::from_integer(value).value(); }
+
+cp::ForecastTicket await_forecast(const cp::ForecastPoll& poll) {
+    if (!poll) throw std::runtime_error("missing forecast reader");
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    do {
+        if (auto view = poll()) return view;
+        std::this_thread::yield();
+    } while (std::chrono::steady_clock::now() < until);
+    throw std::runtime_error("forecast timed out");
+}
+
+void forecast_limits() {
+    using Status = cp::AutoResolveForecast::Status;
+    cp::PendingConflictView prompt;
+    prompt.conflict.layer = cp::BattleLayer::space;
+    const gc::AutoResolveSelection modern{gc::AutoResolveSolverId::modern};
+    expect(cp::forecast_status(prompt, {}) == Status::original, "original rules hide the forecast");
+    prompt.arbitration.forced_tactical = true;
+    expect(cp::forecast_status(prompt, modern) == Status::forced, "forced battle");
+    prompt.conflict.story_plot = "Mission";
+    expect(cp::forecast_status(prompt, modern) == Status::story, "scripted battle without a button");
+    prompt.arbitration.forced_tactical = false;
+    prompt.alert.emplace();
+    expect(cp::forecast_status(prompt, modern) == Status::unavailable, "queued encounter has no button");
+    prompt.alert->waiting_for_opponent = true;
+    expect(cp::forecast_status(prompt, modern) == Status::ready, "a side that voted keeps its card while it waits (#14121)");
+    prompt.alert->single_button = true;
+    expect(cp::forecast_status(prompt, modern) == Status::story, "a prompt with one button has none, voted or not");
+    prompt.alert.reset();
+    prompt.conflict.layer = cp::BattleLayer::land;
+    expect(cp::forecast_status(prompt, modern) == Status::land, "a land battle without a prompt");
+    prompt.land.active = true;
+    expect(cp::forecast_status(prompt, modern) == Status::ready && cp::forecast_status(prompt, {}) == Status::original,
+        "the prompt of an invasion shows a forecast under the modern rules");
+    prompt.land.active = false;
+    prompt.conflict.layer = cp::BattleLayer::space;
+    prompt.arbitration.overrun = cp::OverrunLoser::invader;
+    expect(cp::forecast_status(prompt, modern) == Status::fallback, "original retreat fallback");
+    const cp::AutoResolveTuning t;
+    using Loss = cp::ExchangeLoss;
+    const auto above = [](Fixed q) { return Fixed::from_raw(q.raw() + 1); };
+    expect(t.casualty_level(t.low) == Loss::low && t.casualty_level(above(t.low)) == Loss::medium
+        && t.casualty_level(t.medium) == Loss::medium && t.casualty_level(above(t.medium)) == Loss::high,
+        "loss bands include both upper limits");
+    expect(!t.even_share(Fixed::from_raw(t.even_low.raw() - 1)) && t.even_share(t.even_low)
+        && t.even_share(t.even_high) && !t.even_share(above(t.even_high)), "even includes both bar limits");
+}
+
+void space_context() {
+    cp::ConflictRecord record;
+    record.invader = 1; record.defender = 2;
+    record.forces = {{10, 1, 2}, {11, 1, 2}, {12, 2, 2}};
+    cp::SpaceEntryInputs input;
+    auto& ship = input.types.emplace_back();
+    ship.galactic = 1; ship.tactical = "Ship"; const auto fractional = Fixed::from_ratio(7, 2).value();
+    ship.population = fractional;
+    auto& transport = input.types.emplace_back();
+    transport.galactic = 2; transport.tactical = "Transport"; transport.population = f(5); transport.transport = true;
+    cp::SpaceEntrySide owner{2, "Side", fractional, false};
+    cp::PendingRetreatRules retreat;
+    retreat.sides.resize(2); retreat.sides[0].player = 1; retreat.sides[1].player = 2;
+    retreat.sides[1].forfeit_assets = true; retreat.sides[1].countdown_seconds = f(7);
+    retreat.actors.push_back({11, 2, true, true, true, true});
+    cp::AutoResolveBattleSide side;
+    side.owner = 2; side.computer = true;
+    for (const auto id : {10U, 11U, 12U, 13U}) side.roster.emplace_back().unit.id = id;
+    side.roster.back().unit.planet = true;
+    side.roster.back().population = f(9);
+    eawr::script::foc::AiDifficultyAdjustment adjustment;
+    adjustment.health = 2; adjustment.shield = 3; adjustment.damage = 4;
+    const std::vector<std::string> levels{"First", "Second"};
+    std::vector<std::string> notes;
+    cp::populate_space_solver_side(record, input, owner, &retreat, levels, &adjustment, side, notes);
+    expect(notes.empty() && side.capacity == fractional && side.roster[0].population == fractional && side.roster[0].waiting
+        && !side.roster[1].waiting && !side.roster[2].waiting && side.roster[2].population == Fixed{},
+        "the fought split reserves transport places separately");
+    expect(side.roster.back().population == Fixed{} && side.roster.back().station_levels == levels && side.countdown == f(7) && side.can_retreat
+        && !side.roster[0].can_leave && side.roster[1].can_leave && !side.roster.back().can_leave,
+        "only the hyperspace roster can leave");
+    expect(side.difficulty.health == f(2) && side.difficulty.shield == f(3) && side.difficulty.damage == f(4),
+        "computer uses all three fought scales");
+    retreat.sides[1].owns_superweapon = true;
+    side.can_retreat = side.roster[1].can_leave = false;
+    cp::populate_space_solver_side(record, input, owner, &retreat, levels, &adjustment, side, notes);
+    expect(side.can_retreat && !side.roster[0].can_leave && side.roster[1].can_leave,
+        "WGM-213: the superweapon ban of the fought battle does not hold back an auto-resolved withdrawal");
+    retreat.sides[1].owns_superweapon = false;
+    owner.cap = {}; retreat.actors.clear();
+    cp::populate_space_solver_side(record, input, owner, &retreat, levels, nullptr, side, notes);
+    expect(side.capacity == Fixed{} && side.roster[1].waiting && !side.can_retreat && !side.roster[1].can_leave,
+        "a zero cap and a forfeit-only prompt give neither deployment nor escape");
+    expect(!cp::populate_space_solver_side(record, input, owner, &retreat, {}, nullptr, side, notes)
+        && notes.front().find("station level") != std::string::npos, "an unknown base cannot be downgraded");
+    input.roster_order = {10, 10};
+    expect(!cp::populate_space_solver_side(record, input, owner, &retreat, levels, nullptr, side, notes)
+        && notes.front().find("roster order") != std::string::npos, "a failed deployment split refuses the exchange");
+    input.roster_order.clear();
+    record.forces.front().type = 99;
+    expect(!cp::populate_space_solver_side(record, input, owner, &retreat, levels, nullptr, side, notes),
+        "an unknown force cannot receive a guessed population");
+}
+
+// A real live dispatch must reach this solver, even when its round result is indistinguishable from original.
+struct ObservedSolver final : cp::AutoResolveSolver {
+    mutable unsigned calls{};
+    mutable const cp::AutoResolveBattleContext* first{};
+    gc::AutoResolveSolverId id() const noexcept override { return gc::AutoResolveSolverId::original; }
+    std::uint32_t version() const noexcept override { return gc::auto_resolve_original_version; }
+    eawr::core::Result<cp::AutoResolveSolverResult> solve(const cp::AutoResolveSolverRequest& request) const override {
+        ++calls;
+        const auto* battle = request.battle;
+        if (request.fresh) first = battle;
+        expect(battle && battle == first && !battle->sides[0].roster.empty() && !battle->sides[0].roster.front().profile,
+            "the battle retains its context and never invents a profile index");
+        expect(battle && battle->conflict && battle->difficulty_enabled == request.selection.difficulty_modifiers
+            && battle->sides[0].owner == request.strength.gathered.sides[0].owner
+            && battle->sides[1].roster.size() == request.strength.gathered.sides[1].combatants.size()
+            && !battle->sides[0].roster.empty(), "the live solver sees the gathered battle");
+        return cp::find_auto_resolve_solver(id())->solve(request);
+    }
+};
 
 void check(eawr::core::Result<void> value) { eawr::testing::must(std::move(value)); }
 void persist_progress(cp::GameSession& game, cp::AutoResolveProgress& progress) {
@@ -137,6 +273,10 @@ void journal_selection() {
     std::optional<std::string> hash;
     for (const std::size_t count : {1U, 2U, 4U, 8U}) {
         eawr::platform::ThreadWorkerAdapter executor(count); auto game = take(cp::GameSession::create(setup));
+        auto stale = conflict;
+        stale.forces.front().id = 99;
+        cp::refresh_battle_forces(stale, *game.galaxy().snapshot(), conflict.forces);
+        expect(stale.forces == conflict.forces, "a vanished member leaves and a late member enters the solver manifest");
         game.set_conflict_service([](const auto&, const auto&, auto) { return eawr::core::Result<std::optional<cp::RecordedAdmission>>::success({}); }, unused_tactical_content(), {}, eawr::campaign::ScriptRequirement::none);
         std::size_t calls{}, applications{}, legacy_calls{};
         game.set_result_applier([&](auto&, const auto&) { ++legacy_calls; return eawr::core::Result<void>::success(); });
@@ -423,6 +563,47 @@ void bounty_installed() {
         if (allied) for (auto& relation : fixture.setup.control->relations) if (relation.player != relation.other) relation.allied = true;
         auto adapters = take(cp::make_stock_auto_resolver(filesystem, catalog.catalog, local, types, plan, fixture.originals));
         if (company_total) {
+            // Give the defender a decisive opening shot. Keep the live force types and their authored bounties.
+            auto fleet = battle_fixture(plan, types, false);
+            const auto victim = eawr::assets::object_type_crc("Corellian_Corvette");
+            fleet.setup.movement->contents.clear();
+            fleet.setup.fleets.front().members.front().type = victim;
+            fleet.conflict.forces.front().type = victim;
+            fleet.conflict.tutorial = true; // the casualty must not escape in a fleet retreat
+            auto world = take(gc::GalacticSession::create(fleet.setup));
+            const auto space = take(cp::prepare_stock_space_entry(filesystem, catalog.catalog, local, types, plan));
+            cp::AutoResolveProfiles profiles;
+            profiles.types.resize(2);
+            // The exchange also looks up each combatant's bonus source by type.
+            profiles.types[0].type = "Corellian_Corvette";
+            profiles.types[1].type = "Calamari_Cruiser";
+            profiles.types[0].hull = f(1);
+            profiles.types[0].weapons.emplace_back().dps = f(1);
+            profiles.types[1].hull = f(100);
+            profiles.types[1].weapons.emplace_back().dps = f(100);
+            cp::AutoResolveBattleTables tables;
+            tables.profiles = &profiles;
+            Fixed now{};
+            auto live = take(cp::make_stock_auto_resolver(filesystem, catalog.catalog, local, types, plan, fleet.originals,
+                [&](const auto&) { return eawr::core::Result<Fixed>::success(now); }, nullptr, {}, space, tables));
+            cp::Arbitration choice{cp::ConflictRoute::instant_auto};
+            choice.solver_rule = gc::AutoResolveSelection{gc::AutoResolveSolverId::modern};
+            eawr::platform::ThreadWorkerAdapter workers(1);
+            auto result = take(live.resolve(fleet.conflict, *world.snapshot(), workers, choice));
+            if (!result) {
+                now = f(100);
+                result = take(live.resolve(fleet.conflict, *world.snapshot(), workers, choice));
+            }
+            if (result) for (const auto& note : result->solver_notes) std::cerr << "bounty " << note << '\n';
+            expect(result && result->solver_record && !result->deaths.empty() && result->deaths.front().final_blow_player == 2,
+                "a modern casualty credits its killer");
+            if (result) {
+                const auto before = credits(world, 2);
+                check(live.outcomes.bounty(world, *result));
+                const auto award = take(live.bounty_value("Corellian_Corvette")).raw();
+                expect(award > 0 && credits(world, 2) - before == award,
+                    "the modern final blow pays the qualifying planet owner once");
+            }
             // WAR-127: the company's carrier and each trooper are separate deaths with their own values.
             const auto* company = types.find("Rebel_Infantry_Squad");
             std::int64_t total = adapters.bounty_value(company->company_transport).value().raw();
@@ -988,6 +1169,243 @@ void passenger_heroes(const eawr::vfs::Vfs& filesystem, const eawr::data::Catalo
         std::cout << "hero respawn matrix: " << scene.group << " FIXTURE-ERROR " << error.what() << char(10);
     }
 }
+// #14131: an invasion under the modern rules, from its prompt to the planet's new owner, with installed companies.
+void modern_ground(const eawr::vfs::Vfs& filesystem, const eawr::data::Catalog& catalog, const dg::GalacticData& data,
+    const eawr::units::GalacticTypeTable& types, const cp::CampaignSetupPlan& plan) {
+    const auto inputs = take(cp::prepare_auto_resolver_inputs(filesystem, catalog, data, types, plan));
+    enum class Case { conquest, held, raid, empty, natives };
+    for (const auto scenario : {Case::conquest, Case::held, Case::raid, Case::empty, Case::natives}) {
+        const std::string label = "land case " + std::to_string(static_cast<int>(scenario)) + ": ";
+        auto fixture = battle_fixture(plan, types, true, scenario != Case::held);
+        fixture.setup.auto_resolve_selection.solver = gc::AutoResolveSolverId::modern;
+        if (scenario == Case::raid) fixture.conflict.raid = true;
+        if (scenario == Case::empty) {
+            remove_side_objects(fixture.setup, 2);
+            std::erase_if(fixture.conflict.forces, [](const auto& force) { return force.owner == 2; });
+            fixture.setup.control->planets[0].ground_base = {2, 1}; // still the defender's planet
+        }
+        if (scenario == Case::natives)
+            for (const auto& location : plan.locations()) if (location.planet && location.planet->id == fixture.conflict.planet)
+                if (const auto* planet = data.planet(location.original_type)) fixture.conflict.map_identity = planet->land_tactical_map;
+        std::optional<cp::AutoResolveOutcomeApplication> reference;
+        std::string reference_hash;
+        for (const std::size_t count : {1U, 2U, 4U, 8U}) {
+            const eawr::platform::ThreadWorkerAdapter workers(count);
+            // The clock follows the session tick, so a replay reads the times of the game it repeats.
+            const auto clock = [](const auto& snapshot) {
+                return eawr::core::Result<Fixed>::success(f(static_cast<std::int64_t>(snapshot.completed_tick()) * 100)); };
+            const auto configure = [&](cp::GameSession& game) {
+                std::pair<cp::GameSession::AutoResolveStateWriter, cp::GameSession::AutoResolveStateReader> checkpoint;
+                auto adapters = take(cp::make_stock_auto_resolver(filesystem, catalog, data, types, plan, fixture.originals,
+                    clock, &checkpoint, inputs, {}, {}, {},
+                    game.battle_ai_type_provider()));
+                cp::GameSession::ConflictLayerServices land;
+                land.admission = [](const auto&, const auto&, auto) { return eawr::core::Result<std::optional<cp::RecordedAdmission>>::success({}); };
+                land.tactical_refusal = "land tactical provider is unavailable";
+                if (auto installed = game.install_conflict_layer(cp::BattleLayer::land, std::move(land)); !installed) return installed;
+                game.set_auto_resolver(std::move(adapters.resolve));
+                game.set_forecast_service(std::move(adapters.forecast));
+                game.set_auto_resolve_progress_reader(std::move(adapters.progress));
+                game.set_auto_resolve_outcome_services(std::move(adapters.outcomes));
+                game.set_auto_resolve_checkpoint_services(std::move(checkpoint.first), std::move(checkpoint.second));
+                game.set_auto_resolver_inputs(std::move(adapters.inputs));
+                return eawr::core::Result<void>::success();
+            };
+            auto prompt = take(cp::GameSession::create(fixture.setup));
+            check(configure(prompt));
+            check(prompt.queue_conflict(fixture.conflict, {cp::ConflictRoute::pending_tactical}));
+            (void)take(prompt.step(workers));
+            (void)take(prompt.step(workers));
+            const auto identities = eawr::checkpoint::game_identities(fixture.setup);
+            eawr::checkpoint::GameLoadOptions load;
+            load.script_requirement = cp::ScriptRequirement::none;
+            load.content = unused_tactical_content();
+            load.configure_session = configure;
+            const auto saved = take(eawr::checkpoint::save_game_checkpoint(prompt, identities));
+            auto loaded = take(eawr::checkpoint::load_game_checkpoint(saved, identities, load, workers));
+            // The prompt's forecast, then the same battle for real: from the running game and from the save.
+            std::vector<std::string> notes;
+            const auto finish = [&](cp::GameSession& game) {
+                notes.clear();
+                const auto view = game.pending_conflict_view(gc::SeatId{1});
+                if (!view || !view->land.active || !view->forecast) throw std::runtime_error(label + "no land prompt");
+                const auto shown = await_forecast(view->forecast);
+                const bool solved = scenario != Case::empty;
+                expect((shown->status == cp::AutoResolveForecast::Status::ready) == solved, label + "the prompt has a forecast if the battle can be solved");
+                if (solved) {
+                    std::size_t own{};
+                    for (const auto& unit : shown->player.units) {
+                        own += unit.count;
+                        const auto bound = std::find_if(plan.type_bindings().begin(), plan.type_bindings().end(), [&](const auto& row) { return row.id == unit.type; });
+                        const auto* type = bound == plan.type_bindings().end() ? nullptr : types.find(bound->original_type);
+                        expect(unit.station || (type && !type->company_units.empty()), label + "each cell names a company by the campaign's own type number");
+                    }
+                    expect(own == (scenario == Case::held ? 1U : 4U) && shown->enemy.units.empty() && shown->observation,
+                        label + "the card has the player's companies and no count of the enemy");
+                    expect(shown->observation->forecast_opposition({}).cards.empty() && shown->observation->forecast_opposition({}).incomplete,
+                        label + "without intelligence the garrison stays unknown");
+                }
+                check(game.submit({{game.completed_tick(), gc::SeatId{1}, 1}, gc::BattleChoice{view->conflict.id, false}},
+                    solved ? shown : cp::ForecastTicket{}));
+                for (unsigned i = 0; i < 6 && !game.latest_auto_resolve_outcome(); ++i)
+                    for (const auto& note : take(game.step(workers)).diagnostics) notes.push_back(note.message);
+                const auto outcome = game.latest_auto_resolve_outcome();
+                if (!outcome) throw std::runtime_error(label + "no result");
+                expect(outcome->solver_record.has_value() == solved, label + "the modern rules settle every battle they can");
+                if (solved) expect((outcome->result.winner == 1) == shown->victory, label + "the result is the forecast");
+                return *outcome;
+            };
+            const auto outcome = finish(prompt);
+            const auto hash = prompt.state_sha256();
+            const auto resumed = finish(loaded.session);
+            expect(resumed == outcome && loaded.session.state_sha256() == hash, label + "a save at the prompt gives the same battle");
+            const auto after = take(eawr::checkpoint::save_game_checkpoint(prompt, identities));
+            const auto replayed = eawr::checkpoint::replay_game_checkpoint_for_testing(after, identities, load, workers);
+            expect(replayed && replayed.value().session.state_sha256() == hash,
+                label + "a replay ends in the same state" + (replayed ? std::string{} : ": " + replayed.error().message));
+            if (!reference) {
+                reference = outcome;
+                reference_hash = hash;
+            } else expect(*reference == outcome && reference_hash == hash, label + "equal on 1, 2, 4 and 8 workers");
+            const auto noted = [&](std::string_view text) {
+                return std::any_of(notes.begin(), notes.end(), [&](const auto& note) { return note.find(text) != std::string::npos; });
+            };
+            const auto lost = [&](eawr::sim::EntityId id) { return std::binary_search(outcome.destroyed.begin(), outcome.destroyed.end(), id); };
+            if (scenario == Case::held) expect(outcome.result.winner == 2 && lost(100), label + "a stronger garrison holds");
+            if (scenario == Case::conquest || scenario == Case::raid)
+                expect(outcome.result.winner == 1 && lost(500), label + "a stronger attacker beats the garrison");
+            if (scenario == Case::empty) expect(outcome.result.winner == 1 && noted("empty land roster"), label + "an empty planet falls by the original rules, with a note");
+            if (scenario == Case::natives) {
+                expect(!noted("Land map not used"), label + "the planet's map is read");
+                expect(outcome.solver_record && std::all_of(outcome.solver_record->units.begin(), outcome.solver_record->units.end(),
+                    [](const auto& unit) { return unit.id >> 63U == 0; }), label + "the record names no unit of the map");
+            }
+            if (scenario == Case::conquest) {
+                for (unsigned i = 0; i < 35; ++i) (void)take(prompt.step(workers));
+                expect(prompt.galaxy().snapshot()->planets()[0].owner == 1, label + "the winner takes the planet");
+            }
+        }
+    }
+}
+// #14131: what the campaign hands the solver for a real planet. The battle itself is left to the original rules.
+struct ContextSolver final : cp::AutoResolveSolver {
+    mutable std::optional<cp::AutoResolveBattleContext> seen;
+    gc::AutoResolveSolverId id() const noexcept override { return gc::AutoResolveSolverId::original; }
+    std::uint32_t version() const noexcept override { return gc::auto_resolve_original_version; }
+    eawr::core::Result<cp::AutoResolveSolverResult> solve(const cp::AutoResolveSolverRequest& request) const override {
+        if (request.fresh && request.battle) seen = *request.battle;
+        return cp::find_auto_resolve_solver(gc::AutoResolveSolverId::original)->solve(request);
+    }
+};
+void ground_context(const std::shared_ptr<const eawr::vfs::Vfs>& owner, const eawr::data::Catalog& catalog, dg::GalacticData data,
+    eawr::units::GalacticTypeTable types, cp::CampaignSetupOptions options) {
+    // Two planets whose maps have landing points and spawners.
+    dg::Campaign authored;
+    authored.name = "GroundFixture";
+    authored.locations = authored.planets = {"Tatooine", "Kashyyyk"};
+    authored.starting_active_player = "Rebel";
+    authored.starting_tech_levels = {{"Rebel", 0}, {"Empire", 0}};
+    authored.max_tech_levels = {{"Rebel", 5}, {"Empire", 5}};
+    data.campaigns.push_back(authored);
+    options.auto_resolve_selection.solver = gc::AutoResolveSolverId::modern;
+    // WAR-20: a member that fights in a vehicle of its own gives the company that vehicle's type.
+    for (auto& type : types.types) if (type.name == "Squad_Rebel_Trooper") type.unique_ground_unit = "T2B_Tank";
+    const auto plan = take(cp::plan_campaign_setup(data, types, authored.name, options));
+    std::optional<std::map<std::string, cp::AutoResolveGround>> reference;
+    std::shared_ptr<const cp::AutoResolverInputs> inputs;
+    for (const std::size_t count : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter workers(count);
+        inputs = take(cp::prepare_auto_resolver_inputs(*owner, catalog, data, types, plan, {}, owner));
+        const auto& ground = cp::auto_resolver_ground(*inputs, &workers);
+        if (!reference) reference = ground;
+        else expect(*reference == ground, "the land maps give the same facts on 1, 2, 4 and 8 workers");
+    }
+    const auto eager = take(cp::prepare_auto_resolver_inputs(*owner, catalog, data, types, plan));
+    expect(cp::auto_resolver_ground(*eager) == *reference, "a caller without an owner of the files reads the same facts at the start");
+    expect(reference->size() == 2 && std::all_of(reference->begin(), reference->end(), [](const auto& row) {
+        return row.second.note.empty() && !row.second.landing.empty() && !row.second.natives.empty()
+            && std::all_of(row.second.landing.begin(), row.second.landing.end(), [](const Fixed room) { return room > Fixed{}; });
+    }), "both installed maps give landing points and native units");
+
+    auto fixture = battle_fixture(plan, types, true, true);
+    const auto id = [&](std::string_view name) {
+        const auto at = std::find_if(plan.type_bindings().begin(), plan.type_bindings().end(), [&](const auto& row) { return row.original_type == name; });
+        if (at == plan.type_bindings().end()) throw std::runtime_error("ground fixture misses " + std::string(name));
+        return at->id;
+    };
+    // A turret on one of the defender's pads, and bombers over the planet.
+    gc::TacticalBuiltStructure turret;
+    turret.type = id("Empire_Anti_Infantry_Turret");
+    turret.owner = 2;
+    fixture.setup.control->planets[0].built_structures.push_back(turret);
+    const auto* wing = types.find("Y-Wing_Squadron");
+    if (!wing || wing->squadron_units.empty()) throw std::runtime_error("ground fixture misses its bombers");
+    fixture.setup.fleets[0].members.push_back({800, id(wing->name)});
+    gc::MovementContents craft;
+    craft.container = 800;
+    eawr::sim::EntityId child = 801;
+    for (const auto& name : wing->squadron_units) craft.children.push_back({child++, id(name)});
+    fixture.setup.movement->contents.push_back(craft);
+    std::sort(fixture.setup.movement->contents.begin(), fixture.setup.movement->contents.end(),
+        [](const auto& a, const auto& b) { return a.container < b.container; });
+    for (auto& type : fixture.setup.movement->types) if (type.type == id(wing->name)) type.squadron = true;
+    for (const auto& location : plan.locations()) if (location.planet && location.planet->id == fixture.conflict.planet)
+        if (const auto* planet = data.planet(location.original_type)) fixture.conflict.map_identity = planet->land_tactical_map;
+    const auto ground = reference->find([&] {
+        auto name = fixture.conflict.map_identity;
+        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        return name;
+    }());
+    expect(ground != reference->end(), "the conflict's map is one of the maps read");
+    if (ground == reference->end()) return;
+
+    const auto solver = std::make_shared<ContextSolver>();
+    cp::AutoResolveBattleTables tables;
+    const auto& profiles = cp::auto_resolver_land_profiles(*inputs);
+    tables.profiles = &profiles;
+    auto adapters = take(cp::make_stock_auto_resolver(*owner, catalog, data, types, plan, fixture.originals, {}, nullptr, inputs, {},
+        tables, solver));
+    auto game = take(cp::GameSession::create(fixture.setup));
+    game.set_conflict_service([](const auto&, const auto&, auto) {
+        return eawr::core::Result<std::optional<cp::RecordedAdmission>>::success({}); }, unused_tactical_content(), {}, cp::ScriptRequirement::none);
+    game.set_movement_access_provider(std::move(adapters.access));
+    game.set_auto_resolver(std::move(adapters.resolve));
+    game.set_auto_resolve_outcome_services(std::move(adapters.outcomes));
+    check(game.queue_conflict(fixture.conflict, {cp::ConflictRoute::instant_auto}));
+    const eawr::sim::InlineExecutor executor;
+    for (unsigned i = 0; i < 4 && !solver->seen; ++i) (void)take(game.step(executor));
+    if (!solver->seen) throw std::runtime_error("the ground battle never reached its solver");
+    const auto& battle = *solver->seen;
+    const auto& invader = battle.sides[battle.sides[0].owner == 1 ? 0 : 1];
+    const auto& defender = battle.sides[battle.sides[0].owner == 1 ? 1 : 0];
+    expect(!battle.unavailable && invader.landing == ground->second.landing && defender.landing.empty(),
+        "the invader lands by the points of the real map");
+    const auto stands = [&](const cp::AutoResolveBattleSide& side, std::string_view type) {
+        return std::any_of(side.local.begin(), side.local.end(), [&](const auto& row) {
+            return row.unit.type == type && row.count && row.profile && profiles.types[*row.profile].hull > Fixed{}; });
+    };
+    expect(stands(defender, "Empire_Anti_Infantry_Turret"), "a turret on a pad fights for its owner");
+    std::size_t natives{}, expected{};
+    for (const auto* side : {&invader, &defender}) for (const auto& row : side->local) if (row.unit.type != "Empire_Anti_Infantry_Turret") natives += row.count;
+    for (const auto& row : ground->second.natives) if (cp::find_auto_resolve_profile(profiles, row.type)) expected += row.count;
+    expect(expected > 0 && natives == expected, "the native units of the map take a side");
+    expect(invader.bomber && !defender.bomber && !profiles.types[*invader.bomber].weapons.empty(), "the bombers in orbit fly for the invader");
+    unsigned companies{};
+    for (const auto& row : invader.roster) if (row.unit.id == 100 || row.unit.id == 200 || row.unit.id == 300 || row.unit.id == 400) {
+        ++companies;
+        expect(row.unit.type == "T2B_Tank" && row.profile && profiles.types[*row.profile].type == "Rebel_Infantry_Squad",
+            "a company fights with its own profile, not with that of the type that lends it its strength");
+    }
+    expect(companies == 4, "all four companies are gathered");
+    const auto result = cp::modern_exchange(battle);
+    expect(result.record && result.step.state.outcome, "the modern rules can solve what the campaign hands over");
+    auto bare = battle;
+    for (auto& side : bare.sides) side.local.clear();
+    const auto less = cp::modern_exchange(bare);
+    const auto index = static_cast<std::size_t>(&defender - battle.sides.data());
+    expect(result.record && less.record && result.record->starting_strength[index].raw() > less.record->starting_strength[index].raw(),
+        "the turret adds to the defender's strength");
+}
 void story_battle_binding() {
     const std::vector<gc::Seat> seats{{gc::SeatId{1}, 1, gc::SeatKind::human, 0, true, 1},
         {gc::SeatId{2}, 2, gc::SeatKind::ai, 1, true, 0}};
@@ -1001,6 +1419,196 @@ void story_battle_binding() {
         "WST-120: a single player on neither side plays as their own faction; an outside AI does not");
     expect(bound(3, 4, false) == std::pair<gc::PlayerId, gc::PlayerId>{0, 0},
         "multiplayer keeps a seat on neither side out of the battle");
+}
+
+// #3148: the panel's numbers against a direct exchange. Five fleets from the panel captures (the player holds the
+// planet and defends) are solved as a campaign solves them, and the inputs a campaign adds to a bare exchange are then
+// switched on one at a time: the deployment cap with its waiting ships, the retreat countdown, the retreat gate and
+// the computer side's difficulty.
+using Picture = std::vector<std::pair<const char*, int>>;
+
+// Keeps the context the resolver built and solves it with the modern rules.
+class CaptureSolver final : public cp::AutoResolveSolver {
+public:
+    mutable std::optional<cp::AutoResolveBattleContext> seen;
+    mutable std::optional<cp::AutoResolveSolverRecord> record;
+    gc::AutoResolveSolverId id() const noexcept override { return gc::AutoResolveSolverId::modern; }
+    std::uint32_t version() const noexcept override { return gc::auto_resolve_modern_version; }
+    eawr::core::Result<cp::AutoResolveSolverResult> solve(const cp::AutoResolveSolverRequest& request) const override {
+        auto result = cp::find_auto_resolve_solver(id())->solve(request);
+        if (request.fresh && request.battle) {
+            seen = *request.battle;
+            if (result) record = result.value().record;
+        }
+        return result;
+    }
+};
+
+struct Inputs { bool cap{}, countdown{}, gate{}, difficulty{}; };
+
+// The exchange on the captured context. With nothing switched on it is what a bare calibration fight solves: every
+// ship on the field, no countdown, every ship free to leave, no difficulty.
+cp::ExchangeOutcome direct_exchange(const cp::AutoResolveBattleContext& context, const Inputs on) {
+    cp::ExchangeBattle battle;
+    battle.campaign_seed = context.campaign_seed;
+    battle.conflict = context.conflict;
+    battle.defender = context.defender;
+    battle.category_bits = context.category_bits;
+    cp::AutoResolveDifficulty difficulty;
+    difficulty.enabled = on.difficulty && context.difficulty_enabled;
+    for (std::size_t i = 0; i < 2; ++i) {
+        const auto& from = context.sides[i];
+        auto& side = battle.sides[i];
+        side.owner = from.owner;
+        if (on.cap) side.capacity = from.capacity;
+        side.tech = from.tech;
+        side.first_combatant = from.first_combatant;
+        side.can_retreat = on.gate ? from.can_retreat : true;
+        if (on.countdown) side.countdown = from.countdown;
+        side.computer = from.computer;
+        difficulty.sides[i] = {from.difficulty.health, from.difficulty.shield, from.difficulty.damage};
+        for (const auto& entry : from.roster) {
+            if (!entry.profile) continue;
+            side.roster.push_back({entry.unit, *entry.profile, entry.population, entry.learning_type,
+                on.gate ? entry.can_leave : !entry.unit.planet, on.cap && entry.waiting, entry.station_levels});
+        }
+    }
+    const cp::AutoResolveTuning defaults;
+    return cp::auto_resolve_exchange(battle, *context.tables.profiles, difficulty,
+        context.tables.tuning ? *context.tables.tuning : defaults);
+}
+
+std::int64_t permille(const Fixed value) { return value.raw() * 1000 / Fixed::scale; }
+
+void print_outcome(const std::string& label, const cp::ExchangeOutcome& out) {
+    std::cout << "  " << label << ": winner " << out.round.winner << " verdict " << static_cast<int>(out.verdict);
+    for (std::size_t i = 0; i < 2; ++i) {
+        std::size_t destroyed{};
+        for (const auto& unit : out.units[i]) destroyed += unit.destroyed ? 1U : 0U;
+        std::cout << " | side " << i << " share " << permille(out.share[i]) << " losses "
+                  << static_cast<int>(out.losses[i]) << " value " << permille(out.value_lost[i]) << " strength "
+                  << permille(out.strength_lost[i]) << " hull " << permille(out.hull_lost[i]) << " destroyed "
+                  << destroyed << '/' << out.units[i].size();
+    }
+    std::cout << '\n';
+}
+
+void live_against_direct() {
+    const auto root = game_root(); if (!root) { eawr::testing::skip_installed("SKIPPED: live against direct needs EAWR_EAW_GAME_ROOT\n", 0, std::cout); return; }
+    std::vector<eawr::vfs::MountSpec> mounts;
+    for (const auto& [layer, folder] : {std::pair{"expansion", "corruption"}, std::pair{"base", "GameData"}}) mounts.push_back(take(eawr::vfs::resolve_manifest_mount(layer, std::filesystem::path(*root) / folder / "Data")).mount);
+    auto filesystem = take(eawr::vfs::Vfs::mount(mounts)); const auto catalog = take(eawr::data::load_catalog(filesystem, eawr::data::Profile::foc));
+    auto data = take(dg::load_galactic_data(filesystem, catalog.catalog)); const auto types = eawr::units::galactic_type_table(catalog.catalog);
+    dg::Campaign authored; authored.name = "PictureFixture"; authored.locations = {"Shola", "Kamino"}; authored.planets = authored.locations; authored.starting_active_player = "Rebel";
+    authored.starting_tech_levels = {{"Rebel", 0}, {"Empire", 0}}; authored.max_tech_levels = {{"Rebel", 5}, {"Empire", 5}}; data.campaigns.push_back(authored);
+    cp::CampaignSetupOptions options; options.seed = 12345; options.solo_reference_human = 1;
+    options.players = {{{1, 1, 0}, "Rebel", true}, {{2, 2, 0}, "Empire", true}, {{3, 3, 0}, "Neutral", true}};
+    options.seats = {{gc::SeatId{1}, 1, gc::SeatKind::human, 0, true, 1}, {gc::SeatId{2}, 2, gc::SeatKind::ai, 1, true, 0}};
+    for (const auto& type : types.types) options.types.push_back({eawr::assets::object_type_crc(type.name), type.name});
+    std::sort(options.types.begin(), options.types.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+    const auto plan = take(cp::plan_campaign_setup(data, types, authored.name, options));
+    const auto space = take(cp::prepare_stock_space_entry(filesystem, catalog.catalog, data, types, plan, "Normal_Default"));
+    const auto prepared = take(cp::prepare_auto_resolver_inputs(filesystem, catalog.catalog, data, types, plan));
+    eawr::platform::ThreadWorkerAdapter workers(4);
+    cp::AutoResolveBattleTables tables;
+    tables.profiles = &cp::auto_resolver_profiles(*prepared, &workers);
+
+    const Picture three{{"Rebel_X-Wing_Squadron", 1}, {"Corellian_Corvette", 1}, {"Corellian_Gunboat", 1}};
+    const Picture many{{"Corellian_Corvette", 8}, {"Corellian_Gunboat", 7}, {"Rebel_X-Wing_Squadron", 6}};
+    const Picture thirteen{{"Corellian_Corvette", 4}, {"Corellian_Gunboat", 3}, {"Rebel_X-Wing_Squadron", 6}};
+    const auto rebels = [](const char* leader, const char* a_wing) {
+        return Picture{{leader, 1}, {"Corellian_Corvette", 4}, {"Corellian_Gunboat", 3}, {"Rebel_X-Wing_Squadron", 6},
+            {"Alliance_Assault_Frigate", 2}, {"Calamari_Cruiser", 1}, {"Nebulon_B_Frigate", 2}, {"Y-Wing_Squadron", 3},
+            {a_wing, 2}, {"Marauder_Missile_Cruiser", 2}, {"B-Wing_Squadron", 3}, {"Z95_Headhunter_Rebel_Squadron", 2}};
+    };
+    Picture enemy;
+    for (const auto* name : {"Victory_Destroyer", "Tartan_Patrol_Cruiser", "Acclamator_Assault_Ship", "Star_Destroyer",
+             "Broadside_Class_Cruiser", "Interdictor_Cruiser", "TIE_Fighter_Squadron", "TIE_Bomber_Squadron",
+             "TIE_Scout_Squadron", "TIE_Phantom_Squadron", "TIE_Interceptor_Squadron", "TIE_Defender_Squadron"})
+        enemy.push_back({name, 2});
+    const std::vector<std::tuple<std::string, Picture, Picture>> cases{
+        {"3 v 21", three, many},
+        {"31 v 20", rebels("VWing_Squadron_R", "A_Wing_Squadron"), Picture(enemy.begin(), enemy.begin() + 10)},
+        {"31 v 24", rebels("VWing_Squadron_R", "A_Wing_Squadron"), enemy},
+        {"28 v 8", rebels("Millennium_Falcon", "A-Wing"), Picture{{"Victory_Destroyer", 8}}},
+        {"13 v 13", thirteen, thirteen}};
+
+    for (const auto& [name, player, opponent] : cases) {
+        auto fixture = battle_fixture(plan, types, false);
+        auto& setup = fixture.setup;
+        auto& conflict = fixture.conflict;
+        setup.auto_resolve_selection.solver = gc::AutoResolveSolverId::modern;
+        setup.planets[0].owner = 1;
+        setup.control->planets[0].ground_base = {1, 1};
+        setup.movement->contents.clear();
+        conflict.invader = 2;
+        conflict.defender = 1;
+        conflict.forces.clear();
+        setup.fleets = {{10, 1, conflict.planet, {}}, {11, 2, conflict.planet, {}}};
+        const auto bound = [&](std::string_view type) -> std::optional<std::uint32_t> {
+            for (const auto& row : plan.type_bindings()) if (row.original_type == type) return row.id;
+            return std::nullopt;
+        };
+        eawr::sim::EntityId entity = 100, child = 2000;
+        std::string missing;
+        for (std::size_t side = 0; side < 2; ++side) for (const auto& [type_name, count] : side ? opponent : player) {
+            const auto id = bound(type_name);
+            const auto* type = types.find(type_name);
+            if (!id || !type) { missing += std::string(" ") + type_name; continue; }
+            for (int n = 0; n < count; ++n, ++entity) {
+                setup.fleets[side].members.push_back({entity, *id});
+                conflict.forces.push_back({entity, *id, static_cast<gc::PlayerId>(side + 1), side ? 11U : 10U});
+                if (type->squadron_units.empty()) continue;
+                gc::MovementContents contents;
+                contents.container = entity;
+                for (const auto& craft : type->squadron_units) contents.children.push_back({child++, *bound(craft)});
+                setup.movement->contents.push_back(contents);
+                for (auto& row : setup.movement->types) if (row.type == *id) row.squadron = true;
+            }
+        }
+        conflict.tactical.first_free_entity_id = child;
+        std::sort(setup.movement->contents.begin(), setup.movement->contents.end(),
+            [](const auto& a, const auto& b) { return a.container < b.container; });
+        auto world = take(gc::GalacticSession::create(setup));
+        const auto solver = std::make_shared<CaptureSolver>();
+        Fixed now{};
+        auto live = take(cp::make_stock_auto_resolver(filesystem, catalog.catalog, data, types, plan, fixture.originals,
+            [&](const auto&) { return eawr::core::Result<Fixed>::success(now); }, nullptr, prepared, space, tables, solver));
+        cp::Arbitration choice{cp::ConflictRoute::instant_auto};
+        choice.solver_rule = gc::AutoResolveSelection{gc::AutoResolveSolverId::modern};
+        for (int tries = 0; tries < 3 && !solver->seen; ++tries, now = f(100 * tries))
+            (void)take(live.resolve(conflict, *world.snapshot(), workers, choice));
+        std::cout << name << (missing.empty() ? "" : " (types not bound:" + missing + ")") << '\n';
+        expect(solver->seen.has_value(), name + ": the resolver reached the solver");
+        if (!solver->seen) continue;
+        const auto& context = *solver->seen;
+        for (std::size_t i = 0; i < 2; ++i) {
+            const auto& side = context.sides[i];
+            std::size_t waiting{}, leaving{};
+            for (const auto& entry : side.roster) {
+                waiting += entry.waiting ? 1U : 0U;
+                leaving += entry.can_leave ? 1U : 0U;
+            }
+            std::cout << "  inputs side " << i << " owner " << side.owner << " roster " << side.roster.size()
+                      << " capacity " << (side.capacity ? permille(*side.capacity) / 1000 : -1) << " waiting " << waiting
+                      << " countdown " << permille(side.countdown) / 1000 << " can_leave " << leaving << " difficulty "
+                      << permille(side.difficulty.health) << '/' << permille(side.difficulty.shield) << '/'
+                      << permille(side.difficulty.damage) << (context.difficulty_enabled ? "" : " (off)") << '\n';
+        }
+        const auto all = direct_exchange(context, {true, true, true, true});
+        print_outcome("all live inputs", all);
+        print_outcome("none (the tool)", direct_exchange(context, {}));
+        print_outcome("cap only", direct_exchange(context, {true, false, false, false}));
+        print_outcome("countdown only", direct_exchange(context, {false, true, false, false}));
+        print_outcome("retreat gate only", direct_exchange(context, {false, false, true, false}));
+        print_outcome("difficulty only", direct_exchange(context, {false, false, false, true}));
+        expect(solver->record.has_value(), name + ": the resolver solved it with the modern rules");
+        if (solver->record)
+            expect(solver->record->share == all.share && solver->record->verdict == static_cast<std::uint8_t>(all.verdict)
+                && solver->record->losses[0] == static_cast<std::uint8_t>(all.losses[0])
+                && solver->record->losses[1] == static_cast<std::uint8_t>(all.losses[1]),
+                name + ": the direct exchange with the same inputs gives the resolver's answer");
+    }
 }
 
 void installed() {
@@ -1017,6 +1625,787 @@ void installed() {
     for (const auto& type : types.types) options.types.push_back({eawr::assets::object_type_crc(type.name), type.name});
     std::sort(options.types.begin(), options.types.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
     auto plan = take(cp::plan_campaign_setup(data, types, authored.name, options));
+    {
+        // DEV-71: use a real session, a prepared space entry, and the same live checkpoint hooks as a campaign.
+        auto fixture = battle_fixture(plan, types, false);
+        fixture.setup.auto_resolve_selection.solver = gc::AutoResolveSolverId::modern;
+        const auto space = take(cp::prepare_stock_space_entry(filesystem, catalog.catalog, data, types, plan, "Hard_Default"));
+        std::shared_ptr<const cp::AutoResolverInputs> prepared;
+        // Read real mod layers through the same preparation and forecast path as a campaign.
+        const auto mod_inputs = [&](std::string_view xml) {
+            eawr::test::ui::TempTree mod("corrections");
+            eawr::test::ui::write_text(mod.root / "XML" / "RevisedAutoResolve.xml", xml);
+            auto stack = mounts;
+            stack.insert(stack.begin(), eawr::vfs::MountSpec{"corrections", mod.root, "data", {}});
+            auto mounted = take(eawr::vfs::Vfs::mount(stack));
+            auto inputs = take(cp::prepare_auto_resolver_inputs(mounted, catalog.catalog, data, types, plan));
+            if (xml != "<broken") {
+                const auto raw = cp::read_auto_resolve_settings(mounted);
+                expect(raw.notes.size() == 1 && raw.notes.front().tag == "Unit.Durability",
+                    "bad factors are diagnosed even before profiles can be built");
+            }
+            const auto& notes = cp::auto_resolver_settings_notes(*inputs);
+            if (xml == "<broken") {
+                expect(notes.size() == 1 && notes.front().tag == "XML", "broken file reaches the original solver");
+                return;
+            }
+            const auto file_notes = [](const auto& rows) {
+                return std::count_if(rows.begin(), rows.end(), [](const auto& note) {
+                    return note.file == "data/xml/revisedautoresolve.xml";
+                });
+            };
+            expect(file_notes(notes) == 1, "the original rules report only what reading the file found");
+            {
+                // #14030: corrections alone prepare nothing, and a switch then applies the file like a load does.
+                const auto owner = std::make_shared<const eawr::vfs::Vfs>(take(eawr::vfs::Vfs::mount(stack)));
+                auto setup = fixture.setup;
+                setup.auto_resolve_selection = {};
+                auto loading = take(cp::GameSession::create(setup));
+                eawr::core::gc_load::trace.begin("original_corrections", true);
+                const auto late = take(cp::prepare_auto_resolver_inputs(*owner, catalog.catalog, data, types, plan, {}, owner));
+                loading.set_auto_resolver_inputs(late);
+                const eawr::sim::InlineExecutor inline_workers;
+                const auto reported = loading.report_auto_resolver_notes(inline_workers);
+                const auto line = eawr::core::gc_load::trace.finish("test").value_or("");
+                expect(reported.size() == 1 && line.find("prep.resolver_inputs.profiles") == std::string::npos,
+                    "original rules with corrections show no profile scope");
+                expect(cp::auto_resolver_profiles(*late) == cp::auto_resolver_profiles(*inputs)
+                    && cp::auto_resolver_load_notes(*late) == cp::auto_resolver_load_notes(*inputs),
+                    "a build after the load applies the file's sizing and corrections like a preparation at load");
+            }
+            const auto& profiles = cp::auto_resolver_profiles(*inputs);
+            const auto* ship = cp::find_auto_resolve_profile(profiles, "Calamari_Cruiser");
+            expect(ship && ship->attack == f(2), "live preparation applies the unit correction");
+            expect(!profiles.half_widths.empty() && std::all_of(profiles.half_widths.begin(), profiles.half_widths.end(),
+                [](Fixed width) { return width == f(137); }), "live preparation passes sizing into profile construction");
+            expect(file_notes(cp::auto_resolver_load_notes(*inputs)) == 2, "the build diagnoses unknown categories too");
+            const auto fingerprint = cp::auto_resolver_file_fingerprint(*inputs);
+            auto setup = fixture.setup;
+            setup.auto_resolve_selection.fingerprint = fingerprint;
+            auto game = take(cp::GameSession::create(setup));
+            const auto recording = game.record();
+            const auto refused = cp::GameSession::from_replay(recording);
+            expect(fingerprint && !refused && refused.error().message.find("RevisedAutoResolve.xml") != std::string::npos
+                && cp::GameSession::from_replay(recording, fingerprint), "solo replay needs the same file");
+            const auto journal = game.recording();
+            const auto unmatched = cp::GameSession::from_recording(journal, unused_tactical_content());
+            expect(!unmatched && unmatched.error().message.find("RevisedAutoResolve.xml") != std::string::npos
+                && cp::GameSession::from_recording(journal, unused_tactical_content(), {}, cp::ScriptRequirement::none,
+                    [&](cp::GameSession& bound) {
+                        bound.set_auto_resolver_inputs(inputs);
+                        return eawr::core::Result<void>::success();
+                    }), "campaign recordings compare the installed rules after binding services");
+            setup.auto_resolve_selection = {};
+            auto switching = take(cp::GameSession::create(setup));
+            switching.set_auto_resolver_inputs(inputs);
+            gc::SetAutoResolve change;
+            change.selection.solver = gc::AutoResolveSolverId::modern;
+            check(switching.submit({{0, {1}, 1}, change}));
+            eawr::sim::InlineExecutor executor;
+            (void)take(switching.step(executor));
+            const auto late = switching.take_late_auto_resolver_notes();
+            expect(file_notes(late) == 1 && switching.take_late_auto_resolver_notes().empty(),
+                "what only the profiles can tell arrives once, after the switch");
+            const auto switched = switching.record();
+            expect(!cp::GameSession::from_replay(switched) && cp::GameSession::from_replay(switched, fingerprint),
+                "the recorded solver switch also checks the file");
+        };
+        mod_inputs("<broken");
+        mod_inputs(R"(<RevisedAutoResolve>
+            <Rules minimum_half_width="1000000" default_half_width="137"/>
+            <Unit Name="Calamari_Cruiser" Attack="2" Durability="bad"/>
+            <Class Attacker="MissingCategory" Target="MissingCategory" Factor="2"/>
+            </RevisedAutoResolve>)");
+        const auto mod_forecast = [&](std::string_view xml) {
+            eawr::test::ui::TempTree mod("forecast");
+            eawr::test::ui::write_text(mod.root / "XML" / "RevisedAutoResolve.xml", xml);
+            auto stack = mounts;
+            stack.insert(stack.begin(), eawr::vfs::MountSpec{"forecast", mod.root, "data", {}});
+            auto mounted = take(eawr::vfs::Vfs::mount(stack));
+            auto inputs = take(cp::prepare_auto_resolver_inputs(mounted, catalog.catalog, data, types, plan));
+            auto live = take(cp::make_stock_auto_resolver(mounted, catalog.catalog, data, types, plan,
+                fixture.originals, {}, nullptr, inputs, space));
+            auto world = take(gc::GalacticSession::create(fixture.setup));
+            const auto view = await_forecast(live.forecast(fixture.conflict, world.snapshot(),
+                fixture.setup.auto_resolve_selection, 1, {}));
+            expect(view->status == cp::AutoResolveForecast::Status::ready, "modded forecast ready");
+            return view;
+        };
+        {
+            // #14121: a networked battle is solved once for both sides, by the same path as the solo card.
+            Fixed now{};
+            auto live = take(cp::make_stock_auto_resolver(filesystem, catalog.catalog, data, types, plan,
+                fixture.originals, [&](const auto&) { return eawr::core::Result<Fixed>::success(now); }, nullptr, {}, space));
+            auto world = take(gc::GalacticSession::create(fixture.setup));
+            const auto snapshot = world.snapshot();
+            const auto& rule = fixture.setup.auto_resolve_selection;
+            const auto solve = live.room_forecast(fixture.conflict, snapshot, rule);
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (!solve->finished() && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+            if (!solve->finished()) throw std::runtime_error("room forecast timed out");
+            const auto rebel = solve->card(1, snapshot), empire = solve->card(2, snapshot);
+            expect(rebel->status == cp::AutoResolveForecast::Status::ready && empire->status == rebel->status
+                && *rebel == *await_forecast(live.forecast(fixture.conflict, snapshot, rule, 1, {})), "a room shows the card of the solo game");
+            expect(rebel->victory != empire->victory && rebel->even == empire->even && rebel->player.owner == 1 && empire->player.owner == 2
+                && rebel->player.strength_share == empire->enemy.strength_share && rebel->enemy.strength_share == empire->player.strength_share
+                && rebel->player.losses == empire->enemy.losses && rebel->enemy.losses == empire->player.losses,
+                "both sides read one battle, mirrored");
+            const auto verdict = [](const cp::AutoResolveForecast& view) {
+                const auto& row = view.victory ? cp::forecast_wins : cp::forecast_defeats;
+                return std::find(std::begin(row), std::end(row), view.verdict) - std::begin(row);
+            };
+            expect(verdict(*rebel) == verdict(*empire) && verdict(*rebel) < 4, "the same verdict from both ends");
+            // The map of player 1 tells player 2 nothing.
+            expect(snapshot->view_player() != 2 && empire->observation && empire->observation->observe({}).empty(),
+                "the enemy part reads the card owner's own map only");
+            eawr::platform::ThreadWorkerAdapter workers(2);
+            cp::Arbitration vote{cp::ConflictRoute::instant_auto};
+            vote.solver_rule = rule;
+            auto applied = take(live.resolve(fixture.conflict, *snapshot, workers, vote));
+            if (!applied) { now = f(100); applied = take(live.resolve(fixture.conflict, *snapshot, workers, vote)); }
+            if (!applied) throw std::runtime_error("missing shared result");
+            expect(applied->solver_record && solve->agrees(*applied), "the shared solve ends as the cards said, without a ticket");
+            applied->result.winner = 3 - applied->result.winner;
+            expect(!solve->agrees(*applied), "another winner is a difference");
+        }
+        // This pair can end without a loss, so the medium cutoff is left to the settings and word tests.
+        const auto wide = mod_forecast(R"(<RevisedAutoResolve>
+            <Rules low="1" medium="1" even_low="0" even_high="1" luck="0"
+                   heroic_strength="0" upset_strength="0" decisive_strength=".001" decisive_loss="1"/>
+            <Texts low="TEXT_MOD_LOW"/></RevisedAutoResolve>)");
+        const auto narrow = mod_forecast(R"(<RevisedAutoResolve>
+            <Rules low="0" medium="1" even_low=".5" even_high=".5" luck="0"
+                   heroic_strength="0" upset_strength="0" decisive_strength="100" pyrrhic_loss="1"/>
+            </RevisedAutoResolve>)");
+        const auto values = " (wide " + wide->player.losses.key + "/" + wide->enemy.losses.key + ", narrow " + narrow->player.losses.key
+            + "/" + narrow->enemy.losses.key + ", share " + std::to_string(narrow->player.strength_share.raw()) + ")";
+        expect(wide->even && !narrow->even, "the file sets the even bar" + values);
+        expect(wide->player.losses.key == "TEXT_MOD_LOW" && wide->enemy.losses.key == "TEXT_MOD_LOW",
+            "the file sets the low cutoff and its localized key" + values);
+        expect(wide->verdict == (wide->victory ? cp::forecast_wins : cp::forecast_defeats)[1] &&
+            narrow->verdict == (narrow->victory ? cp::forecast_wins : cp::forecast_defeats)[3],
+            "the file changes the same battle from decisive to close");
+        // This two-fleet world has no production authoring for tactical hero returns.
+        // Bind the live solver and its checkpoint services directly, retaining real space entry rules.
+        const eawr::vfs::Vfs* files = &filesystem;
+        const auto install_exchange = [&](cp::GameSession& game, cp::AutoResolveTimeProvider time) {
+            std::pair<cp::GameSession::AutoResolveStateWriter, cp::GameSession::AutoResolveStateReader> checkpoint;
+            auto adapters = take(cp::make_stock_auto_resolver(*files, catalog.catalog, data, types, plan,
+                fixture.originals, std::move(time), &checkpoint, prepared, space, {}, {}, game.battle_ai_type_provider()));
+            game.set_conflict_service(std::move(adapters.admission), unused_tactical_content(), {}, cp::ScriptRequirement::none);
+            game.set_auto_resolver(std::move(adapters.resolve));
+            game.set_forecast_service(std::move(adapters.forecast));
+            game.set_auto_resolve_progress_reader(std::move(adapters.progress));
+            game.set_auto_resolve_outcome_services(std::move(adapters.outcomes));
+            game.set_auto_resolve_checkpoint_services(std::move(checkpoint.first), std::move(checkpoint.second));
+            game.set_auto_resolver_inputs(std::move(adapters.inputs));
+            return eawr::core::Result<void>::success();
+        };
+        {
+            // #14111: the installed land side. A campaign with the original rules loads nothing of it.
+            auto modern_options = options;
+            modern_options.auto_resolve_selection.solver = gc::AutoResolveSolverId::modern;
+            const auto modern_plan = take(cp::plan_campaign_setup(data, types, authored.name, modern_options));
+            const auto modern_inputs = take(cp::prepare_auto_resolver_inputs(filesystem, catalog.catalog, data, types, modern_plan));
+            const auto& ground = cp::auto_resolver_land_profiles(*modern_inputs);
+            {
+                // The space side alone, as it is built without any land side.
+                const auto own = take(cp::prepare_shared_unit_tables(filesystem, catalog.catalog, modern_plan));
+                const auto& built = cp::auto_resolver_profiles(*modern_inputs);
+                const auto space_source = cp::prepare_auto_resolve_profiles(own->tables(), types, {},
+                    cp::read_auto_resolve_settings(filesystem).profile_rules);
+                cp::read_auto_resolve_sizes(*space_source, catalog.catalog);
+                auto alone = take(cp::build_auto_resolve_profiles(*space_source, eawr::sim::InlineExecutor{}));
+                expect(alone.types.size() == built.types.size(), "the land side adds no space profile");
+                for (std::size_t i = 0; i < alone.types.size() && i < built.types.size(); ++i) alone.types[i].immune = built.types[i].immune;
+                alone.player_factions = built.player_factions;
+                expect(alone == built, "the land profiles leave the space profiles bit for bit");
+            }
+            const auto has = [&](const auto& test) { return std::any_of(ground.types.begin(), ground.types.end(), test); };
+            expect(ground.land && has([](const auto& type) { return type.members > 1 && !type.fallback && !type.weapons.empty(); }),
+                "installed companies are measured as several members");
+            expect(has([](const auto& type) { return type.speed.raw() == 0 && type.hull.raw() > 0 && !type.weapons.empty(); }),
+                "installed turrets and armed buildings are measured");
+            expect(has([](const auto& type) { return type.speed.raw() == 0 && !type.craft.empty(); }), "an installed building has its garrison");
+            const auto picked = cp::auto_resolve_land_types(catalog.catalog, types);
+            const std::atomic<bool> stop{true};
+            expect(!cp::load_auto_resolve_land_source(filesystem, catalog.catalog, types, picked, {}, {}, &stop),
+                "the stop flag ends the land load");
+            const auto source = take(cp::load_auto_resolve_land_source(filesystem, catalog.catalog, types, picked, {}));
+            std::optional<cp::AutoResolveProfiles> first;
+            for (const std::size_t count : {1U, 2U, 4U, 8U}) {
+                const eawr::platform::ThreadWorkerAdapter workers(count);
+                expect(cp::auto_resolve_land_types(catalog.catalog, types, &workers) == picked,
+                    "the land types are picked alike on 1, 2, 4 and 8 workers");
+                auto built = take(cp::build_auto_resolve_profiles(*source, workers));
+                if (!first) first = std::move(built);
+                else expect(built == *first, "installed land profiles are equal on 1, 2, 4 and 8 workers");
+            }
+        }
+        std::optional<cp::AutoResolveSolverRecord> reference;
+        for (const std::size_t count : {1U, 2U, 4U, 8U}) {
+            eawr::platform::ThreadWorkerAdapter workers(count);
+            prepared = take(cp::prepare_auto_resolver_inputs(filesystem, catalog.catalog, data, types, plan));
+            eawr::core::gc_load::trace.begin("modern_setup", true);
+            const auto& profiles = cp::auto_resolver_profiles(*prepared, &workers);
+            expect(profiles.recharge_seconds > Fixed{}, "installed shields carry the authored recharge interval");
+            const auto startup = eawr::core::gc_load::trace.finish("test").value_or("");
+            expect(startup.find("prep.resolver_inputs.profiles.build") != std::string::npos,
+                "each worker count builds independent profiles during preparation");
+            Fixed now{};
+            const auto configure = [&](cp::GameSession& target) {
+                target.set_battle_ai_types([] { return cp::GameSession::BattleAiTypes{{2, "Human"}}; });
+                return install_exchange(target, [&](const auto&) { return eawr::core::Result<Fixed>::success(now); });
+            };
+            auto session = take(cp::GameSession::create(fixture.setup));
+            check(configure(session));
+            check(session.queue_conflict(fixture.conflict, {cp::ConflictRoute::instant_auto}));
+            (void)take(session.step(workers));
+            const auto identities = eawr::checkpoint::game_identities(fixture.setup);
+            eawr::checkpoint::GameLoadOptions load;
+            load.script_requirement = cp::ScriptRequirement::none;
+            load.content = unused_tactical_content();
+            load.configure_session = configure;
+            {
+                auto prompt = take(cp::GameSession::create(fixture.setup));
+                check(configure(prompt));
+                check(prompt.queue_conflict(fixture.conflict, {cp::ConflictRoute::pending_tactical}));
+                (void)take(prompt.step(workers));
+                (void)take(prompt.step(workers));
+                const auto hash = prompt.state_sha256();
+                const auto untouched = take(eawr::checkpoint::save_game_checkpoint(prompt, identities));
+                const auto shown = await_forecast(prompt.pending_conflict_view().value().forecast);
+                expect(shown->status == cp::AutoResolveForecast::Status::ready && shown->player.owner == 1
+                    && !shown->player.units.empty() && shown->enemy.units.size() == 1
+                    && !shown->enemy.units.front().type && !shown->enemy.units.front().hero,
+                    "the solo prompt identifies friendly icons and keeps enemy composition private");
+                expect(prompt.state_sha256() == hash && take(eawr::checkpoint::save_game_checkpoint(prompt, identities)) == untouched,
+                    "reading a forecast changes neither hash nor checkpoint bytes");
+                auto again = take(eawr::checkpoint::load_game_checkpoint(untouched, identities, load, workers));
+                const auto restored = await_forecast(again.session.pending_conflict_view().value().forecast);
+                expect(*shown == *restored && !again.session.validate_forecast(fixture.conflict.id, shown)
+                    && again.session.validate_forecast(fixture.conflict.id, restored), "load rebuilds the same forecast with a fresh ticket");
+            }
+            const auto before = take(eawr::checkpoint::save_game_checkpoint(session, identities));
+            auto unsolved = take(eawr::checkpoint::load_game_checkpoint(before, identities, load, workers));
+            for (auto* running : {&session, &unsolved.session}) {
+                check(running->submit({{running->completed_tick(), {1}, 1}, gc::SetAutoResolve{}}));
+                eawr::core::gc_load::trace.begin("modern_battle", true);
+                (void)take(running->step(workers));
+                const auto trace = eawr::core::gc_load::trace.finish("test").value_or("");
+                expect(trace.find("prep.resolver_inputs.profiles.build") == std::string::npos,
+                    "the first battle uses the profiles prepared at setup");
+            }
+            expect(unsolved.session.state_sha256() == session.state_sha256(), "load before the exchange reproduces the solve");
+            const auto progress = session.auto_resolve_progress();
+            expect(progress && progress->initiated && !progress->withdraw_admitted,
+                "the admitted exchange keeps its modern rule while the next selection changes");
+            const auto saved = take(eawr::checkpoint::save_game_checkpoint(session, identities));
+            auto resumed = take(eawr::checkpoint::load_game_checkpoint(saved, identities, load, workers));
+            expect(resumed.session.state_sha256() == session.state_sha256(), "pending context and pinned selection survive load");
+            now = f(100);
+            const auto tick = take(resumed.session.step(workers));
+            const auto outcome = resumed.session.latest_auto_resolve_outcome();
+            (void)take(unsolved.session.step(workers));
+            expect(unsolved.session.auto_resolve_history() == resumed.session.auto_resolve_history(),
+                "saving before or after the exchange returns the same casualties and result");
+            expect(tick.result && outcome && outcome->solver_record && outcome->solver_record->units.size() == 2
+                && resumed.session.auto_resolve_history().size() == 1, "the retained exchange reaches battle return and history");
+            if (outcome && outcome->solver_record) {
+                expect(outcome->learning.empty(), "a story controller switched to human produces no AI learning");
+                expect(tick.story_notices.size() >= 2 && tick.story_notices[0].player == outcome->result.winner
+                    && tick.story_notices[1].player != outcome->result.winner,
+                    "the exchange publishes the winner and loser to the ordinary story producers");
+                if (!reference) reference = outcome->solver_record;
+                expect(reference == outcome->solver_record, "identical modern verdict, damage and shares across worker counts");
+            }
+        }
+        {
+            // #14030: a campaign with the original rules prepares nothing for the modern ones. A switch during play does it on
+            // another thread, and the next modern battle has the result of a campaign that had prepared everything.
+            auto original = battle_fixture(plan, types, false);
+            const auto owner = std::make_shared<const eawr::vfs::Vfs>(take(eawr::vfs::Vfs::mount(mounts)));
+            const auto shared = take(cp::prepare_shared_unit_tables(*owner, catalog.catalog, plan));
+            const auto play = [&](const std::shared_ptr<const cp::AutoResolverInputs>& inputs, const eawr::vfs::Vfs& read,
+                const eawr::sim::PartitionExecutor& workers) {
+                files = &read;
+                prepared = inputs;
+                Fixed now{};
+                auto session = take(cp::GameSession::create(original.setup));
+                session.set_battle_ai_types([] { return cp::GameSession::BattleAiTypes{{2, "Human"}}; });
+                check(install_exchange(session, [&](const auto&) { return eawr::core::Result<Fixed>::success(now); }));
+                gc::SetAutoResolve change;
+                change.selection.solver = gc::AutoResolveSolverId::modern;
+                change.selection.version = gc::auto_resolve_modern_version;
+                check(session.submit({{session.completed_tick(), {1}, 1}, change}));
+                expect(take(session.step(workers)).diagnostics.empty(), "a solo player switches to the modern rules during play");
+                check(session.queue_conflict(original.conflict, {cp::ConflictRoute::instant_auto}));
+                (void)take(session.step(workers)); // admitted on one tick,
+                (void)take(session.step(workers)); // fought on the next
+                now = f(100);
+                (void)take(session.step(workers));
+                const auto outcome = session.latest_auto_resolve_outcome();
+                expect(outcome && outcome->solver_record, "the first battle after the switch is solved by the modern rules");
+                files = &filesystem;
+                prepared.reset();
+                return std::pair{outcome ? outcome->solver_record : std::nullopt, session.state_sha256()};
+            };
+            const eawr::platform::ThreadWorkerAdapter one(1);
+            const auto eager = take(cp::prepare_auto_resolver_inputs(*owner, catalog.catalog, data, types, plan, shared));
+            const auto expected = play(eager, *owner, one);
+            // The switch in that campaign also builds the land side on a thread. Wait for it: the trace below is process-wide.
+            static_cast<void>(cp::auto_resolver_land_profiles(*eager));
+            for (const std::size_t count : {1U, 2U, 4U, 8U}) {
+                const eawr::platform::ThreadWorkerAdapter workers(count);
+                eawr::core::gc_load::trace.begin("original_rules", true);
+                // One start reads the shared tables, the next loads its own: both are loaded again after the switch.
+                auto loading = count % 4 == 1 || count == 8 ? take(cp::prepare_shared_unit_tables(*owner, catalog.catalog, plan)) : nullptr;
+                const std::weak_ptr<const cp::SharedUnitTables> tables = loading;
+                const auto late = take(cp::prepare_auto_resolver_inputs(*owner, catalog.catalog, data, types, plan, loading, owner));
+                loading.reset();
+                const auto line = eawr::core::gc_load::trace.finish("test").value_or("");
+                expect(line.find("prep.resolver_inputs.type_loop") != std::string::npos
+                    && line.find("prep.resolver_inputs.profiles") == std::string::npos
+                    && line.find("prep.resolver_inputs.land_profiles") == std::string::npos
+                    && line.find("prep.resolver_inputs.difficulty") == std::string::npos,
+                    "the original rules prepare no profile source, selection sizes or difficulty table");
+                expect(tables.expired(), "the original rules keep no unit tables");
+                if (count == 2) eawr::core::beside_launch_hook = [] {
+                    throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again)); };
+                const auto played = play(late, *owner, workers);
+                eawr::core::beside_launch_hook = nullptr;
+                expect(played == expected, "the switched campaign equals one that prepared at load, with and without a thread");
+                expect(cp::auto_resolver_profiles(*late) == cp::auto_resolver_profiles(*eager)
+                    && cp::auto_resolver_load_notes(*late) == cp::auto_resolver_load_notes(*eager),
+                    "every raw profile field and note is equal after the switch");
+                expect(!cp::auto_resolver_land_profiles(*late).types.empty()
+                    && cp::auto_resolver_land_profiles(*late) == cp::auto_resolver_land_profiles(*eager),
+                    "#14111: a campaign that switches later has the land profiles of one that prepared at load");
+                // The same at the end of a load, where the land tables are read beside the space build.
+                const auto loaded = take(cp::prepare_auto_resolver_inputs(*owner, catalog.catalog, data, types, plan, shared, owner));
+                static_cast<void>(cp::auto_resolver_land_profiles(*loaded, &workers));
+                expect(cp::auto_resolver_profiles(*loaded) == cp::auto_resolver_profiles(*eager)
+                    && cp::auto_resolver_land_profiles(*loaded) == cp::auto_resolver_land_profiles(*eager)
+                    && cp::auto_resolver_load_notes(*loaded) == cp::auto_resolver_load_notes(*eager),
+                    "both sides and their notes are equal however many workers build them");
+                const std::array<cp::AutoResolveDifficultySeat, 2> seats{{{1, true}, {2, false}}};
+                const auto level = eawr::sim::tactical::AiLevel::hard;
+                const auto a = cp::auto_resolver_difficulty(*late, seats, level), b = cp::auto_resolver_difficulty(*eager, seats, level);
+                expect(a.sides[1].health == b.sides[1].health && a.sides[1].shield == b.sides[1].shield
+                    && a.sides[1].damage == b.sides[1].damage, "the difficulty table is read when it is asked for");
+            }
+            {
+                // A save may bring the modern rules: tables loaded for it are kept until the load tells.
+                const auto loads = [&](bool saved, bool release) {
+                    const auto inputs = take(cp::prepare_auto_resolver_inputs(*owner, catalog.catalog, data, types, plan, {}, owner, saved));
+                    if (release) cp::release_auto_resolver_tables(*inputs);
+                    eawr::core::gc_load::trace.begin("modern_save", true);
+                    static_cast<void>(cp::auto_resolver_profiles(*inputs));
+                    return eawr::core::gc_load::trace.finish("test").value_or("").find("prep.resolver_inputs.profiles.unit_tables")
+                        != std::string::npos;
+                };
+                expect(!loads(true, false), "a modern save over an original plan loads the unit tables once");
+                expect(loads(true, true) && loads(false, false), "the original rules keep none: a later switch loads them");
+            }
+            {
+                const auto unused = take(cp::prepare_auto_resolver_inputs(*owner, catalog.catalog, data, types, plan, shared, owner));
+                cp::begin_auto_resolver_profiles(*unused);
+                cp::begin_auto_resolver_profiles(*unused);
+            } // dropped at once: the inputs wait for the thread that reads them
+        }
+        {
+            auto world = take(gc::GalacticSession::create(fixture.setup));
+            const auto context = [&](bool enabled, std::string controller) {
+                cp::AutoResolveBattleContext battle;
+                battle.difficulty_enabled = enabled;
+                for (std::size_t i = 0; i < 2; ++i) {
+                    auto& side = battle.sides[i];
+                    const auto& force = fixture.conflict.forces[i];
+                    side.owner = force.owner;
+                    side.computer = side.owner == 2;
+                    auto& entry = side.roster.emplace_back();
+                    entry.unit.id = force.id;
+                    entry.unit.tech = 3;
+                    entry.learning_type = "Ship";
+                }
+                space->auto_resolve_context(fixture.conflict, *world.snapshot(), battle, {{2, controller}});
+                expect(!battle.unavailable && battle.sides[1].tech == 3, "the live side takes the combatant owner's tech");
+                return battle.sides[1];
+            };
+            const auto human = context(true, "Human");
+            const auto computer = context(true, "BasicEmpire");
+            const auto disabled = context(false, "BasicEmpire");
+            const auto scaled = [](const auto& side) {
+                return side.difficulty.health != f(1) || side.difficulty.shield != f(1) || side.difficulty.damage != f(1);
+            };
+            expect(!human.computer && !scaled(human) && human.roster.front().learning_type.empty()
+                && computer.computer && scaled(computer) && !computer.roster.front().learning_type.empty()
+                && disabled.computer && !scaled(disabled), "SWITCH_CONTROL and the difficulty toggle reach the fought entry rules");
+        }
+        // A debug arrival in the click tick changes the gathered roster after validation.
+        // The resolver must return to the same prompt and the next click must use the redraw.
+        {
+            namespace platform = eawr::platform;
+            using Live = platform::LiveGameSession;
+            using namespace std::chrono_literals;
+            auto setup = fixture.setup;
+            setup.debug_commands = true;
+            const auto type = fixture.conflict.forces.back().type;
+            setup.fleets.push_back({12, 1, setup.planets[1].id, {{300, type}}});
+            const auto id = fixture.conflict.id;
+            auto services = std::make_shared<platform::CampaignServiceConfiguration>();
+            services->configure = [&](cp::GameSession& game) {
+                auto installed = install_exchange(game, [](const auto& snapshot) {
+                    return eawr::core::Result<Fixed>::success(snapshot.completed_tick() > 4 ? f(100) : Fixed{});
+                });
+                if (!installed) return installed;
+                return game.queue_conflict(fixture.conflict, {cp::ConflictRoute::pending_tactical});
+            };
+            Live::Options config;
+            config.pacing = Live::Pacing::driven;
+            config.services = services;
+            auto live = take(Live::start(setup, std::move(config)));
+            const auto advance = [&](std::uint64_t tick) {
+                live->advance_to(tick);
+                if (!live->wait_for(tick, 10s)) throw std::runtime_error("forecast live session stalled");
+            };
+            advance(1);
+            live->submit(platform::LiveGameOrder{{1}, gc::SetSpeed{false, f(1)}, {}});
+            advance(2);
+            const auto frame = live->frame();
+            const auto drawn = platform::wait_for_battle_forecast(frame);
+            if (!drawn || drawn->status != cp::AutoResolveForecast::Status::ready)
+                throw std::runtime_error("missing live forecast");
+            const auto click = platform::battle_choice_order(frame, {1}, id, false, drawn).value();
+            expect(click.forecast == drawn && drawn->player.units.size() == 1, "click carries the drawn fleet");
+            live->submit_batch({platform::LiveGameOrder{{1}, gc::DebugSetFleetOrbit{12, fixture.conflict.planet}, {}}, click});
+            advance(3);
+            const auto refused = live->frame();
+            const auto updated = platform::wait_for_battle_forecast(refused);
+            if (!updated || updated == drawn || !refused.pending_conflict->choice_ready)
+                throw std::runtime_error("arrival must leave a refreshed prompt");
+            expect(updated->player.units.size() == 2 && updated->enemy.units.size() == 1
+                && updated->enemy.units.front().count == 1
+                && std::any_of(updated->player.units.begin(), updated->player.units.end(),
+                    [&](const auto& row) { return row.type == type && row.count == 1 && !row.hero; }),
+                "the solved friendly roster includes the arrival and the admitted enemy total stays private");
+            const auto stale = platform::battle_choice_order(refused, {1}, id, false, drawn).value();
+            expect(stale.forecast == drawn, "click before redraw cannot silently take the refreshed ticket");
+            live->submit(stale);
+            const auto deadline = std::chrono::steady_clock::now() + 10s;
+            auto responses = live->frame().battle_choice_responses;
+            while ((responses.empty() || responses.back().revision < 2) && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(1ms);
+                responses = live->frame().battle_choice_responses;
+            }
+            expect(!responses.empty() && responses.back().revision >= 2 && responses.back().refusal_key == cp::forecast_changed.key,
+                "the player can localize the changed-forces refusal");
+            live->submit(platform::battle_choice_order(refused, {1}, id, false, updated).value());
+            advance(6);
+            const auto outcome = live->frame().auto_resolve_outcome;
+            expect(outcome && (outcome->result.winner == 1) == updated->victory,
+                "the redraw resolves with the shown winner");
+            live->stop();
+        }
+        // Follow 10,000 random mission subsets with a normal orbit battle that adopts arrivals.
+        {
+            const auto expanded = [&](unsigned extra) {
+                auto copy = fixture;
+                for (std::size_t i = 0; i < 2; ++i) {
+                    for (unsigned n = 0; n < extra; ++n) {
+                        auto force = fixture.conflict.forces.back();
+                        force.owner = copy.setup.fleets[i].owner;
+                        force.parent = copy.conflict.forces[i].parent;
+                        force.id = static_cast<eawr::sim::EntityId>(300 + extra * i + n);
+                        copy.setup.fleets[i].members.push_back({force.id, force.type});
+                        copy.conflict.forces.push_back(force);
+                    }
+                }
+                return copy;
+            };
+            const auto fleet = expanded(8);
+            auto world = take(gc::GalacticSession::create(fleet.setup));
+            const auto snapshot = world.snapshot();
+            const auto rule = fleet.setup.auto_resolve_selection;
+            cp::Arbitration action{cp::ConflictRoute::instant_auto};
+            action.solver_rule = rule;
+            std::vector<cp::AutoResolveForecast> first;
+            for (const std::size_t count : {1U, 2U, 4U, 8U}) {
+                eawr::platform::ThreadWorkerAdapter pool(count);
+                const auto forecast_pool = std::make_shared<eawr::platform::ThreadWorkerAdapter>(count);
+                Fixed now{};
+                auto live = take(cp::make_stock_auto_resolver(filesystem, catalog.catalog, data, types, plan,
+                    fleet.originals, [&](const auto&) { return eawr::core::Result<Fixed>::success(now); },
+                    nullptr, prepared, space, {}, {}, {}, forecast_pool));
+                // The admitted enemy total stays private. A new combatant in orbit
+                // still invalidates the solved inputs even with the same conflict id.
+                auto reinforcement = fixture.conflict;
+                reinforcement.id += 20001; // keep the subset sweep's first cache key independent
+                auto before = take(gc::GalacticSession::create(fixture.setup));
+                auto arrived = fixture.setup;
+                arrived.fleets[1].members.push_back({300, fixture.conflict.forces.back().type});
+                auto after = take(gc::GalacticSession::create(arrived));
+                const auto drawn = await_forecast(live.forecast(reinforcement, before.snapshot(), rule, 1, {}));
+                expect(drawn->observation && !live.forecast(reinforcement, after.snapshot(), rule, 1, drawn),
+                    "enemy reinforcement rejects the drawn ticket");
+                const auto revised = await_forecast(live.forecast(reinforcement, after.snapshot(), rule, 1, {}));
+                expect(revised->observation && revised->observation != drawn->observation &&
+                    revised->player.units == drawn->player.units && revised->enemy.units == drawn->enemy.units &&
+                    live.forecast(reinforcement, after.snapshot(), rule, 1, revised),
+                    "refusal replaces the solved fleet projection without publishing hidden enemy types");
+                std::uint32_t random = 17;
+                for (unsigned n = 0; n <= 10000; ++n) {
+                    random = random * 1664525U + 1013904223U;
+                    auto record = fixture.conflict;
+                    if (n < 10000) record.story_plot = "AdmittedSubset";
+                    record.id += n;
+                    for (unsigned bit = 0; bit < 16; ++bit)
+                        if (random & (1U << bit)) record.forces.push_back(fleet.conflict.forces[2 + bit]);
+                    const auto shown = await_forecast(live.forecast(record, snapshot, rule, 1, {}));
+                    if (!n) {
+                        expect(forecast_pool->worker_count() == count
+                            && (count == 1 || forecast_pool->phase_counts().pool_phases > 0),
+                            "forecast builds both sides on the requested pool");
+                        auto changed = record;
+                        changed.forces.push_back(fleet.conflict.forces[2]);
+                        if (random & 1U) std::erase(changed.forces, fleet.conflict.forces[2]);
+                        expect(!live.forecast(changed, snapshot, rule, 1, shown), "a changed fleet refuses the old click");
+                        const auto updated = await_forecast(live.forecast(changed, snapshot, rule, 1, {}));
+                        expect(updated != shown && !live.forecast(record, snapshot, rule, 1, updated),
+                            "a refusal replaces the ticket");
+                    }
+                    const auto current = await_forecast(live.forecast(record, snapshot, rule, 1, {}));
+                    expect(*shown == *current && live.forecast(record, snapshot, rule, 1, current),
+                        "the unchanged click passes exact context validation");
+                    now = {};
+                    action.forecast = current;
+                    if (!n) eawr::core::gc_load::trace.begin("apply_ticket", true);
+                    auto applied = take(live.resolve(record, *snapshot, pool, action));
+                    if (!n) {
+                        const auto trace = eawr::core::gc_load::trace.finish("test").value_or("");
+                        expect(!trace.empty() && trace.find("battle.modern_exchange") == std::string::npos,
+                            "applying the ticket never runs another exchange");
+                    }
+                    if (!applied) {
+                        now = f(100);
+                        applied = take(live.resolve(record, *snapshot, pool, action));
+                    }
+                    if (!applied || !applied->solver_record) throw std::runtime_error("missing modern result");
+                    const auto& row = *applied->solver_record;
+                    const bool won = applied->result.winner == 1;
+                    expect(shown->victory == won && shown->verdict == (won ? cp::forecast_wins : cp::forecast_defeats)[row.verdict]
+                        && shown->player.strength_share == row.share[1] && shown->enemy.strength_share == row.share[0]
+                        && shown->player.losses == cp::forecast_losses[row.losses[1]]
+                        && shown->enemy.losses == cp::forecast_losses[row.losses[0]], "the applied outcome matches the prompt");
+                    if (count == 1) first.push_back(*shown);
+                    else expect(first[n] == *shown, "forecast independent of worker count");
+                }
+            }
+            // Report full latency including the worker dispatch. No timing threshold
+            // changes simulation or decides success on shared build hosts.
+            auto large = expanded(199);
+            auto full = take(gc::GalacticSession::create(large.setup));
+            cp::AutoResolveTuning tuning;
+            auto live = take(cp::make_stock_auto_resolver(filesystem, catalog.catalog, data, types, plan,
+                large.originals, {}, nullptr, prepared, space, {nullptr, &tuning, {}}));
+            auto& record = large.conflict;
+            auto shown = await_forecast(live.forecast(record, full.snapshot(), rule, 1, {}));
+            expect(shown->status == cp::AutoResolveForecast::Status::ready, "large fleet uses the exchange");
+            tuning.even_low = {};
+            expect(!live.forecast(record, full.snapshot(), rule, 1, shown), "a tuning change expires the ticket");
+            shown = await_forecast(live.forecast(record, full.snapshot(), rule, 1, {}));
+            auto other = rule;
+            other.difficulty_modifiers = !rule.difficulty_modifiers;
+            expect(!live.forecast(record, full.snapshot(), other, 1, shown), "a difficulty change expires the ticket");
+            (void)await_forecast(live.forecast(record, full.snapshot(), other, 1, {}));
+            std::vector<std::int64_t> micros;
+            for (unsigned n = 0; n < 100; ++n) {
+                ++record.id;
+                const auto started = std::chrono::steady_clock::now();
+                const auto view = await_forecast(live.forecast(record, full.snapshot(), rule, 1, {}));
+                const auto elapsed = std::chrono::steady_clock::now() - started;
+                micros.push_back(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count());
+                expect(view->status == cp::AutoResolveForecast::Status::ready, "timed forecast is modern");
+            }
+            std::sort(micros.begin(), micros.end());
+            std::cout << "forecast 200 vs 200 p99 us " << micros[98] << '\n';
+        }
+        {
+            // Three disjoint mission rosters arrive together. Only the first can enter immediately.
+            auto ai = fixture.setup;
+            for (auto& seat : ai.seats) { seat.kind = gc::SeatKind::ai; seat.human_side_id = 0; }
+            ai.movement->contents.clear();
+            ai.fleets[0].members.clear();
+            ai.fleets[1].members.clear();
+            std::vector<cp::ConflictRecord> battles;
+            const auto ship = fixture.conflict.forces.back().type;
+            for (unsigned i = 0; i < 3; ++i) {
+                auto battle = fixture.conflict;
+                battle.story_plot = "Mission";
+                // WAR-49 retreats an entire fleet, including ships reserved for later missions.
+                battle.tutorial = true;
+                battle.id += i;
+                battle.tactical.first_free_entity_id = battle.id + 1;
+                for (std::size_t j = 0; j < 2; ++j) {
+                    auto& force = battle.forces[j];
+                    force.type = ship;
+                    force.id += i;
+                    ai.fleets[j].members.push_back({force.id, ship});
+                }
+                battles.push_back(battle);
+            }
+            eawr::platform::ThreadWorkerAdapter pool(2);
+            Fixed elapsed{};
+            const auto install = [&](cp::GameSession& target) {
+                return install_exchange(target, [&](const auto&) { return eawr::core::Result<Fixed>::success(elapsed); });
+            };
+            auto campaign = take(cp::GameSession::create(ai));
+            std::set<eawr::sim::EntityId> inspected;
+            check(install_exchange(campaign, [&](const auto& snapshot) {
+                const auto* current = campaign.pending_conflict();
+                if (!current) throw std::runtime_error("missing current mission");
+                if (inspected.insert(current->id).second) {
+                    const auto& expected = battles.at(inspected.size() - 1);
+                    expect(current->id == expected.id && current->forces == expected.forces,
+                        "the next mission retains its admitted forces");
+                    cp::AutoResolveBattleContext context;
+                    for (std::size_t j = 0; j < 2; ++j) {
+                        auto& side = context.sides[j];
+                        side.owner = expected.forces[j].owner;
+                        side.roster.emplace_back().unit.id = expected.forces[j].id;
+                    }
+                    space->auto_resolve_context(*current, snapshot, context);
+                    expect(!context.unavailable && std::all_of(context.sides.begin(), context.sides.end(), [](const auto& side) {
+                        return side.roster.front().population > Fixed{};
+                    }), "both admitted ships retain their space population at the front of the queue");
+                }
+                return eawr::core::Result<Fixed>::success(elapsed);
+            }));
+            for (const auto& battle : battles) check(campaign.queue_conflict(battle, {cp::ConflictRoute::instant_auto}));
+            const auto identities = eawr::checkpoint::game_identities(ai);
+            eawr::checkpoint::GameLoadOptions load;
+            load.script_requirement = cp::ScriptRequirement::none;
+            load.content = unused_tactical_content();
+            load.configure_session = install;
+            std::optional<eawr::checkpoint::GameRestore> resumed_queue;
+            std::vector<std::string> hashes;
+            while (campaign.auto_resolve_history().size() < battles.size() && hashes.size() < 30) {
+                elapsed = f(100 * static_cast<int>(hashes.size()));
+                const auto tick = take(campaign.step(pool));
+                for (const auto& note : tick.diagnostics) std::cerr << note.message << '\n';
+                hashes.push_back(campaign.state_sha256());
+                if (resumed_queue) {
+                    (void)take(resumed_queue->session.step(pool));
+                    expect(resumed_queue->session.state_sha256() == hashes.back(), "loaded queue reproduces each battle tick");
+                } else if (tick.result) {
+                    const auto saved = take(eawr::checkpoint::save_game_checkpoint(campaign, identities));
+                    resumed_queue.emplace(take(eawr::checkpoint::load_game_checkpoint(saved, identities, load, pool)));
+                    expect(resumed_queue->session.state_sha256() == hashes.back(), "a completed return and two waiting admissions load together");
+                }
+            }
+            const auto history = campaign.auto_resolve_history();
+            std::cerr << "queued modern results " << history.size() << " ticks " << hashes.size() << '\n';
+            for (const auto& row : history)
+                std::cerr << "conflict " << row.result.conflict << " modern " << row.solver_record.has_value()
+                    << " units " << (row.solver_record ? row.solver_record->units.size() : 0) << '\n';
+            expect(inspected.size() == battles.size() && history.size() == battles.size()
+                && std::equal(history.begin(), history.end(), battles.begin(), [](const auto& row, const auto& battle) {
+                    return row.solver_record && row.result.conflict == battle.id && row.solver_record->units.size() == 2
+                        && row.solver_record->units[0].id == battle.forces[1].id
+                        && row.solver_record->units[1].id == battle.forces[0].id;
+                }), "the AI-only campaign resolves every queued battle in order with the admitted modern roster");
+            expect(resumed_queue && resumed_queue->session.auto_resolve_history() == history, "loaded queue reproduces modern battle records");
+            const auto recording = campaign.recording();
+            expect(recording.commands.setup.outcomes.size() == battles.size(), "one journal return per queued battle");
+            for (const bool bind_solver : {false, true}) {
+                auto replay = take(cp::GameSession::from_recording(recording, unused_tactical_content(), {},
+                    cp::ScriptRequirement::none, install));
+                if (!bind_solver) replay.set_auto_resolver({}); // retain the live outcome services
+                for (std::size_t i = 0; i < hashes.size(); ++i) {
+                    elapsed = f(100 * static_cast<int>(i));
+                    (void)take(replay.step(pool));
+                    expect(replay.state_sha256() == hashes[i], "modern campaign replay reproduces each battle tick");
+                }
+                expect(replay.auto_resolve_history() == history, "modern campaign replay reproduces battle records");
+            }
+        }
+        // WST-50: a third unit in orbit was never admitted by the mission.
+        fixture.setup.fleets.back().members.push_back({300, fixture.conflict.forces.back().type});
+        fixture.conflict.story_plot = "Scripted";
+        auto galaxy = take(gc::GalacticSession::create(fixture.setup));
+        eawr::platform::ThreadWorkerAdapter workers(1);
+        cp::Arbitration choice{cp::ConflictRoute::instant_auto};
+        choice.solver_rule = fixture.setup.auto_resolve_selection;
+        for (const bool mounted : {true, false}) {
+            Fixed now{};
+            auto live = take(cp::make_stock_auto_resolver(filesystem, catalog.catalog, data, types, plan,
+                fixture.originals, [&](const auto&) { return eawr::core::Result<Fixed>::success(now); },
+                nullptr, prepared, mounted ? space : nullptr));
+            const auto status = await_forecast(live.forecast(fixture.conflict, galaxy.snapshot(), *choice.solver_rule, 1, {}));
+            expect(status->status == (mounted ? cp::AutoResolveForecast::Status::ready : cp::AutoResolveForecast::Status::fallback),
+                "a missing space entry hides the forecast and preserves original resolution");
+            auto result = take(live.resolve(fixture.conflict, *galaxy.snapshot(), workers, choice));
+            if (!result) {
+                now = f(100);
+                result = take(live.resolve(fixture.conflict, *galaxy.snapshot(), workers, choice));
+            }
+            if (mounted) expect(result && result->solver_record && result->solver_record->units.size() == 2,
+                "a story battle does not adopt an extra orbit member");
+            else expect(result && !result->solver_record && result->solver_notes.size() == 1
+                && result->solver_notes.front().find("space entry rules unavailable") != std::string::npos,
+                "missing tactical rules finish on the original with one note");
+        }
+        // #13462 (WGM-213): the owner of a Death Star loses an auto-resolved space battle. The ship beside it withdraws exactly as it
+        // does without the Death Star. Only the unit strengths are synthetic, so the side loses with its ships standing.
+        for (const bool death_star : {false, true}) {
+            auto star = battle_fixture(plan, types, false);
+            star.setup.auto_resolve_selection.solver = gc::AutoResolveSolverId::modern;
+            const auto destroyer = eawr::assets::object_type_crc("Star_Destroyer");
+            const auto weapon = eawr::assets::object_type_crc("Death_Star");
+            star.setup.fleets[1].members = {{200, destroyer}};
+            star.conflict.forces[1].type = destroyer;
+            if (death_star) {
+                star.setup.fleets[1].members.push_back({201, weapon});
+                star.conflict.forces.push_back({201, weapon, 2, 11});
+            }
+            // The solver finds a unit's profile, and the source of its bonuses, by type name: every type has one.
+            cp::AutoResolveProfiles profiles;
+            for (const auto& type : types.types) {
+                const bool ours = type.name == "Star_Destroyer" || type.name == "Death_Star";
+                auto& profile = profiles.types.emplace_back();
+                profile.type = type.name;
+                profile.hull = f(ours ? 100 : 1000); profile.build_cost = f(100);
+                profile.weapons.emplace_back().dps = f(ours ? 1 : 20);
+                profile.superweapon = type.name == "Death_Star"; profile.counters_superweapon = !ours;
+            }
+            cp::AutoResolveTuning tuning; tuning.seconds = 1; tuning.luck = {};
+            cp::AutoResolveBattleTables tables;
+            tables.profiles = &profiles; tables.tuning = &tuning;
+            const auto world = take(gc::GalacticSession::create(star.setup));
+            cp::Arbitration route{cp::ConflictRoute::instant_auto};
+            route.solver_rule = star.setup.auto_resolve_selection;
+            Fixed now{};
+            const auto live = take(cp::make_stock_auto_resolver(filesystem, catalog.catalog, data, types, plan,
+                star.originals, [&](const auto&) { return eawr::core::Result<Fixed>::success(now); }, nullptr, prepared, space, tables));
+            auto result = take(live.resolve(star.conflict, *world.snapshot(), workers, route));
+            if (!result) {
+                now = f(100);
+                result = take(live.resolve(star.conflict, *world.snapshot(), workers, route));
+            }
+            const std::string label = death_star ? "with a Death Star: " : "without a Death Star: ";
+            expect(result && result->solver_record && result->solver_record->units.size() == (death_star ? 3U : 2U), label + "the exchange is fought");
+            if (!result) continue;
+            for (const auto& note : result->solver_notes) std::cout << "AUTO_RESOLVE_WITHDRAWAL note: " << note << '\n';
+            std::cout << "AUTO_RESOLVE_WITHDRAWAL death_star=" << death_star << " winner=" << result->result.winner
+                << " retreating=" << result->result.retreat_player.value_or(0) << " fleets=" << result->retreat_fleets.size()
+                << " destroyed=" << result->destroyed.size() << '\n';
+            expect(result->result.winner == 1 && result->result.retreat_player == std::optional<gc::PlayerId>{2}
+                    && std::count(result->retreat_fleets.begin(), result->retreat_fleets.end(), gc::FleetId{11}) == 1,
+                label + "the losing side withdraws");
+            expect(std::count(result->destroyed.begin(), result->destroyed.end(), eawr::sim::EntityId{200}) == 0,
+                label + "the Star Destroyer leaves instead of being lost");
+        }
+    }
     {
         // One shared unit-table load answers for the resolver inputs, the AI selection content and the object-query catalog.
         const auto shared = take(cp::prepare_shared_unit_tables(filesystem, catalog.catalog, plan));
@@ -1079,6 +2468,10 @@ void installed() {
         const auto hit_inputs = take(cp::prepare_auto_resolver_inputs(filesystem, catalog.catalog, data, types, plan, shared));
         const auto hit_content = take(cp::prepare_ai_selection_content(filesystem, catalog.catalog, data, types, plan, shared));
         const auto hit_line = eawr::core::gc_load::trace.finish("test").value_or(std::string{});
+        const auto early_notes = cp::auto_resolver_load_notes(*hit_inputs);
+        static_cast<void>(cp::auto_resolver_profiles(*hit_inputs));
+        expect(!early_notes.empty() && early_notes == cp::auto_resolver_load_notes(*hit_inputs),
+            "stock notes join the same build before the first profile read");
         expect(hit_line.find("prep.resolver_inputs.unit_tables.shared=hit") != std::string::npos,
             "stock: the auto-resolver inputs take the shared unit tables (unit_tables.shared=hit)");
         expect(hit_line.find("prep.ai_runtime.selection_content.shared=hit") != std::string::npos,
@@ -1296,6 +2689,62 @@ void installed() {
             expect(surface_gathered == land, "ordered gathering agrees with the layer-specific admission manifest");
         }
     }
+    // #14112: the whole path of a player's landing: the order, the stock admission service, the prompt, and each of its choices.
+    // Two companies are dragged out of a fleet of four, so calling off brings them back to it.
+    for (const bool always : {false, true}) for (const bool call_off : {true, false}) {
+        if (always && call_off) continue; // "Always" asks nothing
+        auto local_options = options;
+        if (always) local_options.custom = cp::CampaignCustomOptions{};
+        if (always) local_options.custom->auto_resolve = cp::CampaignCustomOptions::auto_resolve_always;
+        const auto local_plan = take(cp::plan_campaign_setup(data, types, authored.name, local_options));
+        auto fixture = battle_fixture(local_plan, types, true, true);
+        fixture.setup.auto_resolve_selection.solver = gc::AutoResolveSolverId::modern;
+        auto adapters = take(cp::make_stock_auto_resolver(filesystem, catalog.catalog, data, types, local_plan, fixture.originals));
+        auto game = take(cp::GameSession::create(fixture.setup));
+        cp::GameSession::ConflictLayerServices land;
+        land.admission = std::move(adapters.admission); land.tactical_refusal = "land tactical provider is unavailable";
+        land.auto_resolve_always = local_plan.auto_resolve() == cp::CampaignCustomOptions::auto_resolve_always;
+        check(game.install_conflict_layer(cp::BattleLayer::land, std::move(land)));
+        unsigned resolved{};
+        game.set_auto_resolver([&](const auto&, const auto&, const auto&, const auto&) {
+            ++resolved; return eawr::core::Result<std::optional<cp::AutoResolveOutcomeApplication>>::success({}); // still running
+        });
+        const auto planet = fixture.conflict.planet;
+        const auto companies = [&] {
+            std::vector<eawr::sim::EntityId> out;
+            for (const auto& fleet : game.galaxy().snapshot()->fleets()) if (fleet.id == 10 && fleet.orbit == planet)
+                for (const auto& member : fleet.members) out.push_back(member.id);
+            std::sort(out.begin(), out.end()); return out;
+        };
+        const auto before = companies();
+        const auto fleets = game.galaxy().snapshot()->fleets().size();
+        const eawr::sim::InlineExecutor executor;
+        check(game.submit({{0, gc::SeatId{1}, 1}, gc::LandUnits{planet, {100, 200}}}));
+        std::optional<cp::PendingConflictView> view;
+        for (unsigned i = 0; i < 6 && !resolved; ++i) {
+            (void)take(game.step(executor));
+            view = game.pending_conflict_view(gc::SeatId{1});
+            if (view && view->choice_ready) break;
+        }
+        if (always) {
+            expect(resolved == 1 && (!view || !view->land.active), "the campaign's Always asks nothing and starts the solver");
+            continue;
+        }
+        expect(view && view->choice_ready && resolved == 0 && view->conflict.layer == cp::BattleLayer::land
+                && view->conflict.invader == 1 && view->conflict.defender == 2 && view->land == cp::PendingLandChoices{true, true, true},
+            "the stock admission of a landing opens the land prompt");
+        if (!view || !view->choice_ready) continue;
+        for (const auto id : {eawr::sim::EntityId{100}, eawr::sim::EntityId{200}})
+            expect(std::any_of(view->conflict.forces.begin(), view->conflict.forces.end(),
+                [&](const auto& force) { return force.id == id && force.carrier == 10; }), "the stock record keeps the origin fleet of a dragged company");
+        const auto conflict = view->conflict.id;
+        if (call_off) check(game.submit({{game.completed_tick(), gc::SeatId{1}, 2}, gc::PendingBattleRetreat{conflict}}));
+        else check(game.submit({{game.completed_tick(), gc::SeatId{1}, 2}, gc::BattleChoice{conflict, false}}));
+        (void)take(game.step(executor));
+        if (call_off) expect(!game.pending_conflict() && resolved == 0 && companies() == before
+                && game.galaxy().snapshot()->fleets().size() == fleets, "calling off puts both companies back into their fleet");
+        else expect(resolved == 1, "Auto-Resolve starts the solver");
+    }
     // Presence facts are shared by observers, but hostility and station ownership
     // remain observer-specific. Rebuild after each live input change.
     for (const unsigned scenario : {0U, 1U, 2U, 3U, 4U, 5U}) {
@@ -1484,7 +2933,9 @@ void installed() {
         std::optional<cp::AutoResolveOutcomeApplication> reference; std::optional<std::string> hash;
         for (const std::size_t count : {1U, 2U, 4U, 8U}) {
             eawr::platform::ThreadWorkerAdapter executor(count); auto game = take(cp::GameSession::create(fixture.setup));
-            auto adapters = take(cp::make_stock_auto_resolver(resolver_fs, resolver_catalog, resolver_data, types, plan, fixture.originals));
+            auto observed = std::make_shared<ObservedSolver>();
+            auto adapters = take(cp::make_stock_auto_resolver(resolver_fs, resolver_catalog, resolver_data, types, plan,
+                fixture.originals, {}, nullptr, {}, {}, {}, observed));
             game.set_conflict_service([](const auto&, const auto&, auto) { return eawr::core::Result<std::optional<cp::RecordedAdmission>>::success({}); }, unused_tactical_content(), {}, eawr::campaign::ScriptRequirement::none);
             game.set_movement_access_provider(std::move(adapters.access));
             game.set_auto_resolver(std::move(adapters.resolve)); game.set_auto_resolve_progress_reader(std::move(adapters.progress)); game.set_auto_resolve_outcome_services(std::move(adapters.outcomes));
@@ -1590,6 +3041,7 @@ void installed() {
             (void)take(game.step(executor)); (void)take(game.step(executor));
             expect(game.auto_resolve_needs_service() && game.auto_resolve_progress().has_value(), "stock resolver retains progress at initiate");
             const auto tick = take(game.step(executor)); const auto outcome = game.latest_auto_resolve_outcome();
+            expect(observed->calls >= 2 && outcome && !outcome->solver_record, "initiation and completion use the live solver seam");
             expect(outcome && tick.result && outcome->result.winner == (conquest ? 1U : 2U), "stock space/land conflict chooses the expected winner"); if (!outcome) continue;
             if (scenario == 4) expect(!outcome->deaths.empty() && !outcome->destroyed.empty(),
                 "WGS-94 live auto-resolve with omitted faction flags completes its death and bounty services");
@@ -1624,10 +3076,337 @@ void installed() {
             std::cout << (land ? "land" : "space") << " workers=" << count << " winner=" << outcome->result.winner << " losses=" << outcome->destroyed.size() << '\n';
         }
     }
+    {
+        auto modern_options = options;
+        modern_options.auto_resolve_selection.solver = gc::AutoResolveSolverId::modern;
+        modern_ground(filesystem, catalog.catalog, data, types, take(cp::plan_campaign_setup(data, types, authored.name, modern_options)));
+        ground_context(std::make_shared<const eawr::vfs::Vfs>(take(eawr::vfs::Vfs::mount(mounts))), catalog.catalog, data, types, options);
+    }
     overrun_and_delay(filesystem, catalog.catalog, data, types, plan);
     vanished_force(filesystem, catalog.catalog, data, types, plan);
     for (const bool land : {false, true}) vanished_side(filesystem, catalog.catalog, data, types, plan, land);
     passenger_heroes(filesystem, catalog.catalog, data, types, plan);
+}
+// The retail captures WAR-95..98 on our solver. The original draws its random picks from a stream no capture lets us
+// reproduce, so each battle is resolved at many start ticks, each of which seeds another stream. That is a sample of the
+// picks, not an enumeration: "every sampled pick" and "a sampled pick" below mean just that.
+// WAR-99 is bounty_installed() and WAR-100 is checkpoint continuation; neither adds a solver claim.
+// `--captures-report` also prints the outcomes and resolves the battles proposed for the next captures.
+struct CaptureScene {
+    std::string label;
+    std::vector<std::string> invader, defender; // one stock type per ship, squadron or company, in order
+    std::size_t aboard{};                       // craft or passengers the first invader entry must have
+    bool land{};                                // companies stand under the planet; neither side has a fleet
+    std::string station{};                      // defender's space station type, empty for none
+    std::uint32_t station_level{};
+    std::int64_t tech{};                        // both sides' tech level; it selects the garrison row (WAR-77)
+};
+struct CaptureRun {
+    gc::PlayerId winner{}, retreat{};
+    std::set<std::string> lost; // "side:type#position", position counted from 1 over both sides, invader first
+    std::uint32_t station_level{};
+};
+struct CaptureRuns {
+    std::vector<CaptureRun> runs; // one per distinct outcome
+    std::string text;             // the sampled outcomes with their counts
+};
+std::string capture_text(const CaptureRun& run) {
+    std::string out = "winner=" + std::to_string(run.winner) + " retreat=" + std::to_string(run.retreat)
+        + " station=" + std::to_string(run.station_level) + " lost=[";
+    for (const auto& name : run.lost) out += name + ' ';
+    return out + ']';
+}
+void captures(const bool report) {
+    const auto root = game_root(); if (!root) { eawr::testing::skip_installed("SKIPPED: retail capture battles need EAWR_EAW_GAME_ROOT\n", 0, std::cout); return; }
+    std::vector<eawr::vfs::MountSpec> mounts;
+    for (const auto& [layer, folder] : {std::pair{"expansion", "corruption"}, std::pair{"base", "GameData"}}) mounts.push_back(take(eawr::vfs::resolve_manifest_mount(layer, std::filesystem::path(*root) / folder / "Data")).mount);
+    auto filesystem = take(eawr::vfs::Vfs::mount(mounts)); const auto catalog = take(eawr::data::load_catalog(filesystem, eawr::data::Profile::foc));
+    auto data = take(dg::load_galactic_data(filesystem, catalog.catalog)); const auto types = eawr::units::galactic_type_table(catalog.catalog);
+    // As captured: a human Consortium (Underworld) attacks an Empire played by the computer at Kamino, from Shola,
+    // with no Nal Hutta. battle_fixture fights at the first planet.
+    dg::Campaign authored; authored.name = "CaptureFixture"; authored.locations = {"Kamino", "Shola"}; authored.planets = authored.locations;
+    authored.starting_active_player = "Underworld";
+    authored.starting_tech_levels = {{"Underworld", 0}, {"Empire", 0}}; authored.max_tech_levels = {{"Underworld", 5}, {"Empire", 5}}; data.campaigns.push_back(authored);
+    cp::CampaignSetupOptions options; options.seed = 123; options.solo_reference_human = 1;
+    options.players = {{{1, 1, 0}, "Underworld", true}, {{2, 2, 0}, "Empire", true}, {{3, 3, 0}, "Neutral", true}};
+    options.seats = {{gc::SeatId{1}, 1, gc::SeatKind::human, 0, true, 1}, {gc::SeatId{2}, 2, gc::SeatKind::ai, 1, true, 0}};
+    for (const auto& type : types.types) options.types.push_back({eawr::assets::object_type_crc(type.name), type.name});
+    std::sort(options.types.begin(), options.types.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+    const auto plan = take(cp::plan_campaign_setup(data, types, authored.name, options));
+    const auto inputs = take(cp::prepare_auto_resolver_inputs(filesystem, catalog.catalog, data, types, plan));
+    // Resolves one battle at `samples` start ticks. `table` and `prepared` differ from the stock ones only in the report's
+    // what-if battles.
+    const auto resolve = [&](const CaptureScene& scene, const unsigned samples, const eawr::units::GalacticTypeTable& table,
+                             const std::shared_ptr<const cp::AutoResolverInputs>& prepared) {
+        const auto type_id = [&](std::string_view name) {
+            const auto at = std::find_if(plan.type_bindings().begin(), plan.type_bindings().end(), [&](const auto& row) { return row.original_type == name; });
+            if (at == plan.type_bindings().end()) throw std::runtime_error("capture fixture missing type " + std::string(name));
+            return at->id;
+        };
+        auto fixture = battle_fixture(plan, table, scene.land);
+        for (auto& row : fixture.setup.player_economy->players) row.current_tech = scene.tech;
+        const auto planet = fixture.conflict.planet;
+        expect(std::any_of(plan.locations().begin(), plan.locations().end(), [&](const auto& row) {
+            return row.planet && row.planet->id == planet && row.original_type == "Kamino"; }), scene.label + ": the battle is at Kamino");
+        auto& setup = fixture.setup; auto& movement = *setup.movement; auto& surface = setup.control->planets[0];
+        movement.contents.clear(); setup.fleets.clear(); surface.landed.clear(); fixture.originals.clear(); fixture.conflict.forces.clear();
+        if (scene.land) setup.control->max_ground_forces = 32; // room for both sides of the larger what-if
+        if (!scene.land) setup.fleets = {{10, 1, planet, {}}, {11, 2, planet, {}}};
+        fixture.conflict.id = 9000; fixture.conflict.tactical.first_free_entity_id = 9001;
+        std::map<eawr::sim::EntityId, std::string> labels;                          // every fighting entry
+        std::map<eawr::sim::EntityId, std::vector<eawr::sim::EntityId>> member_ids; // its squadron craft or passengers
+        std::size_t position = 0;
+        const auto add = [&](const std::size_t side, const std::string& name) {
+            const auto* type = table.find(name);
+            if (!type) throw std::runtime_error("capture fixture unknown type " + name);
+            const auto id = static_cast<eawr::sim::EntityId>(100 * ++position);
+            const auto owner = static_cast<gc::PlayerId>(side + 1);
+            const bool company = !type->company_units.empty(), squadron = !company && !type->squadron_units.empty();
+            const auto carrier = company ? type_id(type->company_transport) : type_id(type->name);
+            const auto container = scene.land ? planet : setup.fleets[side].id;
+            if (company || squadron) {
+                gc::MovementContents contents; contents.container = id; auto child = id + 1;
+                for (const auto& member : company ? type->company_units : type->squadron_units) {
+                    member_ids[id].push_back(child); contents.children.push_back({child++, type_id(member)});
+                }
+                movement.contents.push_back(std::move(contents));
+                for (auto& row : movement.types) if (row.type == carrier) { row.squadron = squadron; row.transport = company; }
+                fixture.originals.push_back({id, type_id(type->name), owner, planet, container, false, false});
+            }
+            if (scene.land) surface.landed.push_back({id, carrier, owner});
+            else setup.fleets[side].members.push_back({id, carrier});
+            fixture.conflict.forces.push_back({id, carrier, owner, container});
+            labels[id] = std::string(side == 0 ? "i:" : "d:") + name + "#" + std::to_string(position);
+        };
+        // On land the defenders were already there, so the arriving companies follow them in the planet's list.
+        if (scene.land) { position = scene.invader.size(); for (const auto& name : scene.defender) add(1, name); position = 0; }
+        for (const auto& name : scene.invader) add(0, name);
+        if (!scene.land) for (const auto& name : scene.defender) add(1, name);
+        std::sort(movement.contents.begin(), movement.contents.end(), [](const auto& a, const auto& b) { return a.container < b.container; });
+        std::sort(fixture.conflict.forces.begin(), fixture.conflict.forces.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+        if (!scene.station.empty()) { surface.starbase = {2, scene.station_level}; fixture.conflict.station_type = type_id(scene.station); }
+        // Before any battle: the roster the solver reads holds the captured craft and passengers, and who fights as what.
+        {
+            const auto galaxy = take(gc::GalacticSession::create(setup));
+            const auto roster = take(cp::collect_live_auto_resolve_roster(fixture.conflict, *galaxy.snapshot(), plan, table, fixture.originals));
+            const auto object = std::find_if(roster.objects.begin(), roster.objects.end(), [](const auto& row) { return row.id == 100; });
+            expect(object != roster.objects.end() && object->contents.size() + object->fleet_members.size() == scene.aboard,
+                scene.label + ": the first invader entry carries its captured craft or passengers");
+            if (scene.label == "WAR-98" && object != roster.objects.end()) {
+                const auto child = std::find_if(roster.objects.begin(), roster.objects.end(), [&](const auto& row) {
+                    return !object->contents.empty() && row.id == object->contents.front(); });
+                const auto* hero = child == roster.objects.end() ? nullptr : table.find(child->current_type);
+                expect(object->kind == cp::AutoResolveObjectKind::transport && hero && hero->named_hero.value_or(false),
+                    "WAR-98: the company is a transport with a named hero aboard");
+            }
+            if (scene.label == "WAR-98" || scene.label == "Hero on winning side") {
+                const bool wins = scene.label != "WAR-98";
+                const auto snapshot = galaxy.snapshot();
+                eawr::platform::ThreadWorkerAdapter worker(1);
+                Fixed now{};
+                using Checkpoint = std::pair<cp::GameSession::AutoResolveStateWriter, cp::GameSession::AutoResolveStateReader>;
+                const auto make = [&](Checkpoint& checkpoint) {
+                    return take(cp::make_stock_auto_resolver(filesystem, catalog.catalog, data, table, plan, fixture.originals,
+                        [&](const auto&) { return eawr::core::Result<Fixed>::success(now); }, &checkpoint, prepared));
+                };
+                const auto step = [&](const cp::LiveConflictAdapters& adapters) {
+                    return take(adapters.resolve(fixture.conflict, *snapshot, worker, {cp::ConflictRoute::instant_auto}));
+                };
+                Checkpoint original, loaded, retained;
+                const auto direct = make(original);
+                expect(!step(direct), "hero battle starts before allocation");
+                const auto before = take(original.first());
+                const auto resumed = make(loaded);
+                check(loaded.second(before, fixture.conflict, *snapshot));
+
+                // Stop between allocation and display completion. The checkpoint includes the stream tick and draw count.
+                const auto display = direct.progress().value().display_seconds;
+                now = Fixed::from_raw(display.raw() * 3 / 4);
+                expect(!step(direct) && !step(resumed), "both hero battles hold the allocated outcome");
+                const auto after = take(loaded.first());
+                expect(after == take(original.first()), "restored battle has identical allocations, queues and random cursor");
+
+                // The public progress rows omit combat flags. Inspect the same restored queues as the checkpoint reader.
+                gc::checkpoint_detail::Reader in(after);
+                eawr::sim::EntityId conflict{};
+                cp::AutoResolveRoundState round;
+                std::optional<cp::AutoResolveStrength> strength;
+                cp::AutoResolveRoster saved;
+                std::optional<cp::AutoResolveProgress> progress;
+                std::optional<std::pair<std::uint64_t, std::uint64_t>> random;
+                in(conflict, round, strength, saved, progress, random);
+                expect(random && random->second > 0, "hero checkpoint covers a stream that advanced");
+                cp::restore_auto_resolve_transport_flags(strength.value(), round, saved);
+                const auto hero_transport = [](const auto& queue) {
+                    return std::any_of(queue.begin(), queue.end(), [](const auto& unit) {
+                        return unit.id == 100 && unit.transport_object && !unit.transport;
+                    });
+                };
+                const auto& sides = strength->gathered.sides;
+                expect(hero_transport(sides[0].combatants) || hero_transport(sides[1].combatants),
+                    "restored company is a transport object with a non-transport combat type");
+                const auto& queues = round.outcome.value().retained_queues;
+                expect((hero_transport(queues[0]) || hero_transport(queues[1])) == wins,
+                    "only the winning hero remains marked as a transport in the restored retained queues");
+
+                const auto settled = make(retained);
+                check(retained.second(after, fixture.conflict, *snapshot));
+                now = display;
+                const auto expected = step(direct);
+                expect(expected && step(resumed) == expected && step(settled) == expected,
+                    "restoring before or after allocation gives identical hero battle losses");
+                const auto finished = take(original.first());
+                expect(finished == take(loaded.first()) && finished == take(retained.first()),
+                    "finishing either restored display matches the uninterrupted random cursor");
+            }
+            if (report) {
+                const auto gathered = take(cp::gather_auto_resolve_sides(fixture.conflict, roster, table));
+                for (const auto& side : gathered.sides) for (const auto& combatant : side.combatants) {
+                    const auto* type = table.find(combatant.type);
+                    std::cout << "capture combatant " << scene.label << ": owner=" << side.owner << ' ' << (labels.contains(combatant.id) ? labels.at(combatant.id) : std::string("base"))
+                        << " fights as " << combatant.type << " power=" << (type ? type->ai_combat_power.value_or(Fixed{}).trunc_to_integer() : 0)
+                        << " transport_object=" << combatant.transport_object << " transport_type=" << combatant.transport << " hero=" << combatant.named_hero << " planet=" << combatant.planet;
+                    if (type && !type->starting_spawned_units[0].empty()) {
+                        const auto& spawn = type->starting_spawned_units[0].front();
+                        const auto* spawned = table.find(spawn.type);
+                        std::cout << " attacks with " << spawn.type << " power=" << (spawned ? spawned->ai_combat_power.value_or(Fixed{}).trunc_to_integer() : 0);
+                    }
+                    std::cout << '\n';
+                }
+            }
+        }
+        std::map<std::string, std::pair<CaptureRun, unsigned>> seen;
+        eawr::platform::ThreadWorkerAdapter executor(1);
+        for (unsigned tick = 0; tick < samples; ++tick) {
+            auto game = take(cp::GameSession::create(setup));
+            auto adapters = take(cp::make_stock_auto_resolver(filesystem, catalog.catalog, data, table, plan, fixture.originals, {}, nullptr, prepared));
+            game.set_conflict_service([](const auto&, const auto&, auto) { return eawr::core::Result<std::optional<cp::RecordedAdmission>>::success({}); }, unused_tactical_content(), {}, eawr::campaign::ScriptRequirement::none);
+            game.set_movement_access_provider(std::move(adapters.access));
+            game.set_auto_resolver(std::move(adapters.resolve)); game.set_auto_resolve_progress_reader(std::move(adapters.progress)); game.set_auto_resolve_outcome_services(std::move(adapters.outcomes));
+            for (unsigned i = 0; i < tick; ++i) (void)take(game.step(executor));
+            check(game.queue_conflict(fixture.conflict, {cp::ConflictRoute::instant_auto}));
+            std::optional<cp::BattleResult> result;
+            for (unsigned i = 0; i < 16 && !result; ++i) result = take(game.step(executor)).result;
+            const auto outcome = game.latest_auto_resolve_outcome();
+            if (!result || !outcome) throw std::runtime_error(scene.label + ": the battle did not resolve");
+            CaptureRun run; run.winner = outcome->result.winner; run.retreat = outcome->result.retreat_player.value_or(0);
+            run.station_level = outcome->result.station_level;
+            const auto dead = [&](eawr::sim::EntityId id) { return std::binary_search(outcome->destroyed.begin(), outcome->destroyed.end(), id); };
+            // What the galaxy still holds after the outcome was applied must agree with the destroyed list.
+            std::set<eawr::sim::EntityId> retained;
+            const auto after = game.galaxy().snapshot();
+            for (const auto& fleet : after->fleets()) for (const auto& member : fleet.members) retained.insert(member.id);
+            for (const auto& row : after->movement()->contents) for (const auto& child : row.children) retained.insert(child.id);
+            for (const auto& row : after->control()->planets) for (const auto& force : row.landed) retained.insert(force.id);
+            for (const auto& [id, label] : labels) {
+                if (dead(id)) run.lost.insert(label);
+                expect(retained.contains(id) != dead(id), scene.label + ": " + label + " stays in the galaxy exactly when it survives");
+                for (const auto member : member_ids[id])
+                    expect(dead(member) == dead(id) && retained.contains(member) != dead(id),
+                        scene.label + ": " + label + "'s craft or passengers live, die and leave the galaxy with it");
+            }
+            ++seen.try_emplace(capture_text(run), run, 0U).first->second.second;
+        }
+        CaptureRuns out;
+        out.text = "capture scene " + scene.label + " (" + std::to_string(samples) + " sampled start ticks)\n";
+        for (const auto& [text, row] : seen) { out.runs.push_back(row.first); out.text += "  " + std::to_string(row.second) + "x " + text + '\n'; }
+        if (report) std::cout << out.text;
+        return out;
+    };
+    // A failed claim prints the sampled outcomes of its battle.
+    const auto verify = [&](const bool ok, const std::string& claim, const CaptureRuns& sampled) {
+        if (!ok && !report) std::cout << sampled.text;
+        expect(ok, claim);
+    };
+    const auto lost_of = [](const CaptureRun& run, std::string_view prefix) {
+        return std::count_if(run.lost.begin(), run.lost.end(), [&](const auto& name) { return name.starts_with(prefix); });
+    };
+    const auto every = [](const CaptureRuns& sampled, const auto& rule) { return std::all_of(sampled.runs.begin(), sampled.runs.end(), rule); };
+    const auto some = [](const CaptureRuns& sampled, const auto& rule) { return std::any_of(sampled.runs.begin(), sampled.runs.end(), rule); };
+    // How many different defender entries are lost across the sample. This tests our solver's variation only; it says
+    // nothing about which unit the original picks.
+    const auto defenders_hit = [](const CaptureRuns& sampled) {
+        std::set<std::string> out;
+        for (const auto& run : sampled.runs) for (const auto& name : run.lost) if (name.starts_with("d:")) out.insert(name);
+        return out.size();
+    };
+    const std::string corvette = "Corellian_Corvette", victory = "Victory_Destroyer", tie = "TIE_Fighter_Squadron",
+        rebels = "Rebel_Infantry_Squad", troopers = "Imperial_Stormtrooper_Squad", palpatine = "Emperor_Palpatine_Team";
+    const std::vector<std::string> four_victories(4, victory);
+    constexpr unsigned samples = 128;
+    {
+        const auto sampled = resolve({"WAR-95", {corvette}, four_victories}, samples, types, inputs);
+        verify(every(sampled, [&](const auto& run) { return run.winner == 2 && run.retreat == 1 && run.lost.size() == 1 && lost_of(run, "d:") == 1; }),
+            "WAR-95 every sampled pick: the Empire wins, the corvette escapes and one Victory Destroyer is lost", sampled);
+        verify(some(sampled, [&](const auto& run) { return run.lost.contains("d:" + victory + "#2"); }),
+            "WAR-95 a sampled pick loses the captured destroyer, the first", sampled);
+        verify(defenders_hit(sampled) == 4, "WAR-95 our sampled picks reach all four destroyers", sampled);
+    }
+    {
+        const auto sampled = resolve({"WAR-96", {tie, corvette}, four_victories, 7}, samples, types, inputs);
+        const auto tie_lost = [&](const auto& run) { return run.lost.contains("i:" + tie + "#1"); };
+        verify(every(sampled, [&](const auto& run) {
+            return run.winner == 2 && run.retreat == 1 && lost_of(run, "d:") == 1 && !run.lost.contains("i:" + corvette + "#2");
+        }), "WAR-96 every sampled pick: the Empire wins and loses one destroyer, the corvette escapes", sampled);
+        verify(some(sampled, [&](const auto& run) { return tie_lost(run) && run.lost.contains("d:" + victory + "#3"); }),
+            "WAR-96 a sampled pick loses the squadron and the first destroyer, as captured", sampled);
+        verify(some(sampled, [&](const auto& run) { return !tie_lost(run); }) && defenders_hit(sampled) == 4,
+            "WAR-96 our sampled picks also spare the squadron and reach all four destroyers", sampled);
+    }
+    {
+        const auto sampled = resolve({"WAR-97", {rebels}, std::vector<std::string>(4, troopers), 15, true}, 32, types, inputs);
+        verify(every(sampled, [&](const auto& run) { return run.winner == 2 && run.lost == std::set<std::string>{"i:" + rebels + "#1"}; }),
+            "WAR-97 every sampled pick: the attacking company and its members are lost, the defenders lose nothing", sampled);
+    }
+    {
+        const auto sampled = resolve({"WAR-98", {palpatine, corvette}, four_victories, 1}, samples, types, inputs);
+        verify(every(sampled, [&](const auto& run) { return run.winner == 2 && run.retreat == 1 && lost_of(run, "d:") == 1
+            && !run.lost.contains("i:" + corvette + "#2"); }),
+            "WAR-98 every sampled pick: the Empire wins and loses one destroyer, the corvette escapes", sampled);
+        verify(every(sampled, [&](const auto& run) { return run.lost.contains("i:" + palpatine + "#1"); }),
+            "WAR-98 every sampled pick loses the lone transport and its hero", sampled);
+        auto escort = four_victories;
+        escort.insert(escort.begin(), palpatine);
+        const auto winning = resolve({"Hero on winning side", escort, {corvette}, 1}, 1, types, inputs);
+        verify(every(winning, [&](const auto& run) { return run.winner == 1 && !run.lost.contains("i:" + palpatine + "#1"); }),
+            "WAR-45 the same hero company survives on the winning side", winning);
+    }
+    {
+        // WAR-130, captured 2026-12-29 at tech level 2: the Empire won, neither side lost anything, the corvette left.
+        const auto sampled = resolve({"1 corvette vs 1 destroyer", {corvette}, {victory}, 0, false, "", 0, 2}, samples, types, inputs);
+        verify(every(sampled, [](const auto& run) { return run.winner == 2 && run.retreat == 1 && run.lost.empty(); }),
+            "WAR-130 every sampled pick: the Empire wins, nothing is lost and the corvette escapes", sampled);
+    }
+    if (!report) return;
+    // Proposed captures. Nothing retail to compare with yet.
+    const std::vector<std::string> mixed_attack{"Calamari_Cruiser", "Nebulon_B_Frigate", "Nebulon_B_Frigate", corvette, corvette, corvette};
+    const std::vector<std::string> mixed_defence{victory, victory, "Acclamator_Assault_Ship", "Tartan_Patrol_Cruiser", "Tartan_Patrol_Cruiser", "Tartan_Patrol_Cruiser"};
+    (void)resolve({"N1 carrier against corvettes", std::vector<std::string>(6, corvette), {victory}, 0, false, "", 0, 2}, samples, types, inputs);
+    {
+        // What if the carrier fought with its own guns instead of its first squadron (WAR-31)?
+        auto own_guns = types;
+        for (auto& type : own_guns.types) if (type.name == victory) for (auto& level : type.starting_spawned_units) level.clear();
+        const auto prepared = take(cp::prepare_auto_resolver_inputs(filesystem, catalog.catalog, data, own_guns, plan));
+        (void)resolve({"N1 what-if own guns", std::vector<std::string>(6, corvette), {victory}, 0, false, "", 0, 2}, samples, own_guns, prepared);
+    }
+    (void)resolve({"N2 even mixed fleets", mixed_attack, mixed_defence, 0, false, "", 0, 2}, samples, types, inputs);
+    (void)resolve({"N3 defended station", std::vector<std::string>(6, corvette), {"Tartan_Patrol_Cruiser"}, 0, false, "Empire_Star_Base_2", 2, 2}, samples, types, inputs);
+    {
+        // Hero priority (WAR-41): on land, so no transport loss rule, and too little budget for the whole attacking side.
+        std::vector<std::string> attack{palpatine};
+        attack.insert(attack.end(), 6, rebels);
+        const CaptureScene scene{"N4 hero company among infantry", attack, std::vector<std::string>(8, troopers), 1, true, "", 0, 2};
+        const auto sampled = resolve(scene, samples, types, inputs);
+        const auto hero_lost = [&](const auto& run) { return run.lost.contains("i:" + palpatine + "#1"); };
+        verify(every(sampled, [&](const auto& run) { return run.winner == 1 && !hero_lost(run) && lost_of(run, "i:") == 6; }),
+            "N4 every sampled pick: the attacker wins, loses all its infantry and keeps the hero company", sampled);
+        auto no_priority = types;
+        for (auto& type : no_priority.types) if (type.name == types.find(palpatine)->company_units.front()) type.named_hero = false;
+        const auto prepared = take(cp::prepare_auto_resolver_inputs(filesystem, catalog.catalog, data, no_priority, plan));
+        auto control = scene; control.label = "N4 what-if no hero priority";
+        const auto unprotected = resolve(control, samples, no_priority, prepared);
+        verify(some(unprotected, hero_lost), "N4 without hero priority a sampled pick loses the company", unprotected);
+    }
 }
 void withdrawal_command() {
     const gc::CommandPayload payload = gc::AutoResolveWithdraw{100};
@@ -1717,8 +3496,9 @@ void withdrawal_command() {
 }
 
 }
-int case_galactic_auto_resolve_live_tests(int argc, char**) {
-    try { if (argc > 1) { installed(); bounty_installed(); } else { roster_publication(); learning_type_contracts(); withdrawal_command(); raid_manifest(); journal_selection(); hero_lost_in_auto_resolve(); hero_passenger_lost_in_auto_resolve(); retreat_return(); damage_handler_qualification(); story_battle_binding(); } }
+int case_galactic_auto_resolve_live_tests(int argc, char** argv) {
+    try { if (argc > 1 && std::string_view(argv[1]).starts_with("--captures")) captures(std::string_view(argv[1]) == "--captures-report");
+    else if (argc > 1) { installed(); bounty_installed(); live_against_direct(); } else { forecast_limits(); space_context(); roster_publication(); learning_type_contracts(); withdrawal_command(); raid_manifest(); journal_selection(); hero_lost_in_auto_resolve(); hero_passenger_lost_in_auto_resolve(); retreat_return(); damage_handler_qualification(); story_battle_binding(); } }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

@@ -6,7 +6,7 @@ tables alone (docs/replay-format.md, replay v3/v5: squadrons and optional GSPN/G
 with the frozen EAWRTST encoding. That independent hash must equal the pinned value and the
 census sim_headless writes from the replay, with 1, 2 and 4 workers. With
 EAWR_EAW_GAME_ROOT set, `sim_headless --skirmish m2` must also rebuild the same replay bytes
-from the installation, and its census must agree with the replay census. MTID recordings
+plus the fitted fog extension, and its census must agree with the replay census. MTID recordings
 require that installation for playback; legacy recordings still play without it.
 """
 
@@ -24,9 +24,9 @@ import sys
 import tempfile
 
 FIXTURE = "m2-start.eawr-replay"
-FIXTURE_SHA256 = "d255907d9f796dfd1badcdff7e449d11e5ad43873bce687687c370d5a6c3656d"
-TICK_ZERO_STATE = "a9c594f83dbed3a3415d683dabc339f29a2f995d704260a5203bb7ce4e112392"
-CONTENT_IDENTITY = "a14a3c7c6855b811a87f8492f4baafdfd249ea81ec236655dcb23650b26b909d"
+FIXTURE_SHA256 = "6166cf073c8a650ac407c053fc39a495bc81e4144427a3aabb78d456048f8c73"
+TICK_ZERO_STATE = "a25114ec0d1ea1ed777978676f3006c407bb4516286653a29861f04ec99c111a"
+CONTENT_IDENTITY = "876748a0ff3e4d16af4188fb7a21d5a91ffab9e25cd4a338c552fcacb5d5ec24"
 FINAL_TICKS = 30
 
 
@@ -65,8 +65,8 @@ def decode_setup(data: bytes) -> dict:
                 raise ValueError("truncated replay header extension")
             tag, length = struct.unpack_from("<HH", data, offset)
             offset += 4
-            # Frozen M2 supports SKSU, GSPN, GARR, MTID and BeaconRules.
-            if tag <= previous_tag or tag not in (2, 3, 5, 7, 9) or length == 0 or offset + length > header_size:
+            # New M2 recordings add fitted fog to the frozen setup.
+            if tag <= previous_tag or tag not in (2, 3, 5, 7, 9, 29) or length == 0 or offset + length > header_size:
                 raise ValueError("unexpected garrison header extension")
             if tag == 3:
                 if length % 8:
@@ -113,6 +113,9 @@ def decode_setup(data: bytes) -> dict:
                         for player, lifetime, kind in beacon_rules)
                         or any(left[0] >= right[0] for left, right in zip(beacon_rules, beacon_rules[1:]))):
                     raise ValueError("invalid BeaconRules row or player order")
+            elif tag == 29:
+                if length != 4 or struct.unpack_from("<I", data, offset)[0] != 1:
+                    raise ValueError("invalid fitted fog header")
             elif tag == 2:
                 # Opaque recording metadata; the C++ decoder validates its full body.
                 pass
@@ -471,8 +474,16 @@ def check_game(program: str, fixtures: pathlib.Path, work: pathlib.Path, replay_
                  "--hash-out", str(work / "recorded.hashes.csv"))
     if played.returncode != 0:
         errors.append(f"CLI recording cannot replay with its own match identity: {played.stdout}")
-    if replay_path.read_bytes() != (fixtures / FIXTURE).read_bytes():
-        errors.append("--skirmish m2 does not rebuild the committed replay")
+    # The committed v5 recording predates V-18. Require the exact new header and unchanged tables.
+    expected = bytearray((fixtures / FIXTURE).read_bytes())
+    header_size = struct.unpack_from("<H", expected, 10)[0]
+    count = struct.unpack_from("<I", expected, 104)[0]
+    fog = struct.pack("<HHI", 29, 4, 1)
+    expected[header_size:header_size] = fog
+    struct.pack_into("<H", expected, 10, header_size + len(fog))
+    struct.pack_into("<I", expected, 104, count + 1)
+    if replay_path.read_bytes() != expected:
+        errors.append("--skirmish m2 must reproduce the committed replay plus tag 29")
     census = json.loads(census_path.read_bytes())
     if replay_census is not None and sim_fields(census) != sim_fields(replay_census):
         errors.append("the fixture census and the replay census disagree")

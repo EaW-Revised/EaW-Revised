@@ -8,6 +8,7 @@ docs/tag-coverage/* text eol=lf
 prototypes/common/scene.json text eol=lf
 # The fog comparator consumes this fixture as canonical LF-only evidence.
 tests/fog/fixtures/fog-stub-v1.evidence.csv text eol=lf
+tests/ci/fixtures/RevisedFeatures-*.xml.txt text eol=lf
 # Preserve the documented bytes of vendored upstream files.
 third_party/entt/single_include/entt/entt.hpp text eol=lf
 third_party/entt/LICENSE text eol=lf

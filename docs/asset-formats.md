@@ -118,7 +118,10 @@ bind visibility. TED's editor player index is not the runtime capture owner.
 
 An object's `HardPoints` entries name `HardPoint` objects whose XML carries the
 art for each hardpoint state. `Model_To_Attach` is a separate ALO whose
-root is placed at the bind frame of the owner's `Attachment_Bone`. All 618 FoC
+root starts at the bind frame of the owner's `Attachment_Bone`. In live
+play it follows that bone's current model transform, including animation
+and procedural rotations of its ancestors. The attached model keeps its
+own skeleton for yaw and barrel pitch. All 618 FoC
 attachments (121 objects with `HardPoints`, including every capital ship and
 station) are authored about their own root. This also holds when the attached
 skeleton repeats owner bone names, as the Star Destroyer's and the stations'

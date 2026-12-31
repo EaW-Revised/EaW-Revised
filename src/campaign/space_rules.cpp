@@ -157,6 +157,19 @@ core::Result<void> apply_space_rules(ConflictEntry& entry, const skirmish::Start
         return fail<void>("reserve restrictions or campaign price multiplier is invalid");
     auto setup = entry.conflict.tactical;
     tactical::CampaignBattleSetup binding;
+    const auto& relations = entry.content.combat.campaign_relations;
+    // TL-24: a story can move a player to another team without changing its other stances.
+    // Only an ordinary battle can omit rows that agree with the initial teams.
+    const auto matches_teams = [&] {
+        if (relations.size() != setup.players.size()) return false;
+        for (std::size_t i = 0; i < relations.size(); ++i) for (std::size_t j = 0; j < relations.size(); ++j) {
+            const auto& row = relations[i];
+            const auto team_rule = setup.players[i].team_id == setup.players[j].team_id ? row.allies : row.enemies;
+            if (row.defined & relations[j].bit & ~team_rule) return false;
+        }
+        return true;
+    };
+    if (setup.story || !matches_teams()) binding.relations = relations;
     binding.corrupted = inputs.corrupted;
     binding.planet_destroyed = entry.conflict.planet_destroyed; // WSW-07: read from the galaxy at entry for every conflict
     binding.corruption_price_multiplier = inputs.corruption_price_multiplier;
@@ -391,6 +404,13 @@ std::vector<ReturnedCredits> collected_salvage(const std::span<const tactical::P
     std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.player < b.player; });
     return rows;
 }
+void record_network_conflict(ConflictRecord& record, const bool network) {
+    if (!record.tactical.campaign) return;
+    auto& marks = record.tactical.campaign->network_conflict;
+    marks.reset();
+    if (network) marks = tactical::CampaignNetworkConflict{record.invader, record.defender, record.corruption_mission || record.tutorial};
+}
+
 void configure_space_ai(script::foc::AiSetup& ai, const ConflictRecord& conflict) {
     ai.perception.campaign_game = true;
     ai.perception.campaign_defender = conflict.defender;

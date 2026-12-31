@@ -487,6 +487,18 @@ int case_galactic_story_hud_state_tests() {
         publish(300);
         assert(read(true) == eawr::platform::LiveStoryFeed::retention + 2 && hud.planet_selection_locked() && !hud.fleet_combine());
 
+        // WGUI-104: a script's advisor hint switches, each mode by itself; another player's switch is not this reader's.
+        const auto hints = [](const char* mode, const char* on) {
+            return st::ConsumerRequest{st::Consumer::control, std::string(st::advisor_hints_request), {mode, on}}; };
+        const auto before_hints = cursor;
+        batch = {{1, hints("Galactic", "0")}, {1, hints("Space", "0")}, {1, hints("Galactic", "1")}, {2, hints("Land", "0")}};
+        publish(300);
+        const auto switched = feed.after(before_hints, 1);
+        const auto hint_of = [&](const std::size_t at) { return std::get<st::ConsumerRequest>(switched.events[at].event.payload).parameters; };
+        assert(switched.incomplete && switched.events.size() == eawr::platform::LiveStoryFeed::retention + 2
+            && hint_of(0) == (std::vector<std::string>{"Space", "0"}) && hint_of(1) == (std::vector<std::string>{"Galactic", "1"}));
+        cursor = switched.through;
+
         // The music a script stopped, and the command-bar movie, whoever owns its plot: the latest request of each comes first.
         const auto bar = [](const char* name, std::vector<std::string> parameters) {
             return st::ConsumerRequest{st::Consumer::movie, name, std::move(parameters)}; };
@@ -717,13 +729,13 @@ int case_galactic_story_hud_state_tests() {
             const auto still = [](const auto&) {};
             for (const auto& event : scene.batch)
                 if (const auto* request = std::get_if<st::ConsumerRequest>(&event.payload); request && event.owner == 1)
-                    static_cast<void>(scene.rules.apply({*request, StoryFeedPass::Request::Kind::live}, is_button, still));
+                    static_cast<void>(scene.rules.apply({*request, StoryFeedPass::Request::Kind::live, battle}, is_button, still));
             if (battle) static_cast<void>(scene.rules.apply({{st::Consumer::control, std::string(eawr::platform::story_battle_request), {}},
                 StoryFeedPass::Request::Kind::live}, is_button, still));
             scene.feed.publish(scene.batch, none, Feed::Clock::time_point{}, battle ? std::set<st::Player>{1} : std::set<st::Player>{});
             read(scene, scene.steady);
             if (!battle) read(scene, scene.away);
-            assert(scene.steady.resyncs == 0 && scene.steady.arrows.arrows() == scene.rules.arrows());
+            assert(scene.steady.resyncs == 0 && scene.steady.arrows.places() == scene.rules.places());
         };
         const auto fill = [&](Scene& scene, const int rows, const bool battle = false) {
             for (int i = 0; i < rows; ++i) {
@@ -732,14 +744,21 @@ int case_galactic_story_hud_state_tests() {
             }
             tick(scene, battle);
         };
-        const auto labels = [](const Display& display) {
-            std::string all;
-            for (const auto& arrow : display.arrows.arrows()) all += (arrow.label.empty() ? "-" : arrow.label) + " ";
+        const auto labels = [](const Display& display) { // the places up to the last one taken; a free one is a dot
+            std::string all, free;
+            for (const auto& place : display.arrows.places()) {
+                if (!place) { free += ". "; continue; }
+                all += std::exchange(free, {}) + (place->label.empty() ? "-" : place->label) + " ";
+            }
             return all;
+        };
+        const auto taken = [](const Display& display) {
+            const auto& places = display.arrows.places();
+            return static_cast<std::size_t>(std::count_if(places.begin(), places.end(), [](const auto& place) { return place.has_value(); }));
         };
         const auto same = [&](Scene& scene) {
             read(scene, scene.late);
-            return scene.late.arrows.arrows() == scene.steady.arrows.arrows() && scene.away.arrows.arrows() == scene.steady.arrows.arrows();
+            return scene.late.arrows.places() == scene.steady.arrows.places() && scene.away.arrows.places() == scene.steady.arrows.places();
         };
 
         // Two arrows with one label, one without, a flashed picture and a planet without a valid slot; a lost hide of each, and one
@@ -752,25 +771,61 @@ int case_galactic_story_hud_state_tests() {
         scene.add(planet("FLASH_FLEET", "3", "F", "")); scene.add(planet("FLASH_PLANET", "", "N", ""));
         scene.add(gui("FLASH_PRODUCTION_CHOICE", {"Unit", "U"})); scene.add(button("b_d", "D")); scene.add(button("b_other", "O"), 2);
         fill(scene, 300);
-        assert(same(scene) && labels(scene.late) == "L N U D " && scene.late.arrows.arrows()[0].name == "b_c");
+        assert(same(scene) && labels(scene.late) == "N U L D " && scene.late.arrows.places()[2]->name == "b_c");
         assert(scene.late.resyncs == 1 && scene.late.moves == 0 && scene.steady.moves == 1 && scene.late.hud.flashes().empty());
 
         // A battle drops all but the kept planet arrow: the ones from before it, whose request the late display had read or lost, and
-        // the ones asked for while it ran. A hide after it cannot hit a dropped one. What comes when it is over stays.
+        // the ones asked for while it ran. A hide after it cannot hit a dropped one, and the places
+        // of those are free again. What comes when it is over stays.
         scene.add(planet("FLASH_PLANET", "", "L", "keep")); tick(scene);
         fill(scene, 10, true);
         scene.add(button("b_e", "L")); scene.add(planet("FLASH_TROOPS", "", "K", "1")); fill(scene, 10, true);
-        assert(labels(scene.steady) == "L K ");
+        assert(labels(scene.steady) == ". K . . L ");
         scene.add(button("b_f", "L")); scene.add(hide("L")); scene.add(button("b_g", "G")); tick(scene);
-        assert(labels(scene.steady) == "K L G " && scene.away.arrows.arrows() == scene.steady.arrows.arrows()); // without an overflow
+        assert(labels(scene.steady) == "G K . . L " && scene.away.arrows.places() == scene.steady.arrows.places()); // without an overflow
         fill(scene, 300);
-        assert(same(scene) && labels(scene.late) == "K L G " && scene.late.resyncs == 2);
+        assert(same(scene) && labels(scene.late) == "G K . . L " && scene.late.resyncs == 2);
         // A battle that is the only news, inside the window and lost.
         for (const int rows : {0, 300}) {
             Scene only;
             only.add(button("b_a", "")); tick(only); assert(same(only) && labels(only.late) == "- ");
             fill(only, 0, true); fill(only, rows);
-            assert(same(only) && only.late.arrows.arrows().empty() && only.late.resyncs == (rows ? 1U : 0U));
+            assert(same(only) && only.late.arrows.empty() && only.late.resyncs == (rows ? 1U : 0U));
+        }
+
+        // #13568: a freed place is used again, so a hide takes the newer of two arrows with one label when that one stands in front.
+        for (const int rows : {0, 300}) {
+            Scene places;
+            places.add(button("b_p", "P")); places.add(button("b_first", "L")); places.add(hide("P"));
+            places.add(button("b_second", "L")); places.add(hide("L")); fill(places, rows);
+            assert(same(places) && labels(places.late) == ". L " && places.late.arrows.places()[1]->name == "b_first");
+        }
+        // A kept planet arrow from a battle holds its place but is not for the galaxy, and it moves no camera there. With all ten
+        // places taken a new arrow is not added; a hide frees the place of the one that is not drawn.
+        for (const int rows : {0, 300}) {
+            Scene mode;
+            mode.add(planet("FLASH_PLANET", "", "MAP", "keep")); tick(mode); assert(same(mode));
+            mode.add(planet("FLASH_PLANET", "", "BATTLE", "keep")); tick(mode, true);
+            for (int i = 0; i < 9; ++i) mode.add(button("b_a", std::to_string(i)));
+            fill(mode, rows);
+            assert(same(mode) && labels(mode.late) == "MAP BATTLE 0 1 2 3 4 5 6 7 ");
+            assert(mode.late.arrows.places()[0]->shows_on_galaxy() && !mode.late.arrows.places()[1]->shows_on_galaxy());
+            assert(mode.steady.moves == 1 && mode.late.moves == 1 && mode.away.moves == 1);
+            mode.add(hide("BATTLE")); mode.add(button("b_a", "NEW")); fill(mode, rows);
+            assert(same(mode) && labels(mode.late) == "MAP NEW 0 1 2 3 4 5 6 7 " && mode.late.arrows.places()[1]->shows_on_galaxy());
+        }
+        // The feed leaves out a request that came ten times already. The mode does not count for that, because by then every place is
+        // taken: five from the map and five from the battle here, and one more after a hide.
+        {
+            Scene again;
+            const auto keep = planet("FLASH_PLANET", "", "K", "keep");
+            for (int i = 0; i < 5; ++i) again.add(keep);
+            tick(again);
+            for (int i = 0; i < 12; ++i) again.add(keep);
+            tick(again, true);
+            again.add(keep); again.add(hide("K")); again.add(keep); fill(again, 300);
+            assert(same(again) && taken(again.late) == Arrows::capacity && again.late.lost == Arrows::capacity + 2);
+            for (std::size_t i = 0; i < Arrows::capacity; ++i) assert(again.late.arrows.places()[i]->shows_on_galaxy() == (i < 5));
         }
 
         // Mixed requests, many times the window, on the map and across battles. The late display reads after every 300th to 900th row.
@@ -796,14 +851,14 @@ int case_galactic_story_hud_state_tests() {
                     }
                     if (pick(20) == 0) {
                         tick(mixed, battle);
-                        most = std::max(most, mixed.steady.arrows.arrows().size());
+                        most = std::max(most, taken(mixed.steady));
                         if (battles && pick(6) == 0) battle = !battle;
                     }
                 }
                 battle = false;
                 tick(mixed);
                 assert(same(mixed));
-                checks += !mixed.steady.arrows.arrows().empty();
+                checks += !mixed.steady.arrows.empty();
             }
             assert(mixed.late.resyncs == 40 && most == Arrows::capacity && checks > 10);
         }
@@ -815,9 +870,9 @@ int case_galactic_story_hud_state_tests() {
             for (int i = 0; i < 3000; ++i) { bound.add(request); if (i % 100 == 99) tick(bound); }
         };
         repeat(gui("FLASH_PRODUCTION_CHOICE", {"Unit", "U"})); repeat(button("picture", "U")); fill(bound, 300);
-        assert(same(bound) && bound.late.arrows.arrows().size() == Arrows::capacity && bound.late.lost == 2 * Arrows::capacity);
+        assert(same(bound) && taken(bound.late) == Arrows::capacity && bound.late.lost == 2 * Arrows::capacity);
         repeat(hide("U")); fill(bound, 300);
-        assert(same(bound) && bound.late.arrows.arrows().empty() && bound.late.lost == Arrows::capacity);
+        assert(same(bound) && bound.late.arrows.empty() && bound.late.lost == Arrows::capacity);
         bound.add(button("b_old", "OLD")); bound.add(button("b_stays", "STAYS")); tick(bound); assert(same(bound));
         bound.add(hide("OLD"));
         for (int i = 0; i < 1000; ++i) {
@@ -826,7 +881,7 @@ int case_galactic_story_hud_state_tests() {
         }
         bound.add(button("b_last", "LAST")); fill(bound, 300);
         read(bound, bound.late);
-        assert(bound.late.lost == Feed::arrow_retention && labels(bound.steady) == "STAYS LAST " && labels(bound.late) == "LAST ");
+        assert(bound.late.lost == Feed::arrow_retention && labels(bound.steady) == "LAST STAYS " && labels(bound.late) == "LAST ");
     }
     {
         // A disabled shell is hidden; re-enabling does not show it. A later

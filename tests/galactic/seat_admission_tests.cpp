@@ -1,11 +1,20 @@
 // #7869: humans joining a loaded multiplayer save (SeatAdmit, the load prologue), and leaving / rejoining afterwards.
 #include "../support/result.hpp"
 #include "galactic_support.hpp"
+#include "ability_fixture.hpp"
 #include "eawr/campaign/galactic_ai_services.hpp"
+#include "eawr/campaign/galactic_story_scripts.hpp"
+#include "eawr/campaign/galactic_world_immediate_host.hpp"
 #include "eawr/checkpoint/game.hpp"
+#include "eawr/sim/galactic/offer_pool.hpp"
+#include "../../src/checkpoint/game_session_internal.hpp"
 #include "eawr/platform/sim_workers.hpp"
+#include "eawr/script/authoritative/scheduler.hpp"
 #include "eawr/script/foc/tactical_ai.hpp"
+#include "eawr/sim/galactic/ability_host.hpp"
 #include "eawr/sim/galactic/observer.hpp"
+#include "eawr/sim/galactic/story_engine.hpp"
+#include "eawr/vfs/vfs.hpp"
 #include "galactic_ai_actions.hpp"
 #include "galactic_ai_economic_replay.hpp"
 #include "galactic_ai_intent_commit.hpp"
@@ -18,6 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -134,12 +144,22 @@ void shared_seat_and_takeover() {
 void refusals() {
     const eawr::sim::InlineExecutor executor;
     {
+        auto game = take(campaign::GameSession::create(saved_setup(true)));
+        galactic::SetAutoResolve change;
+        change.selection.difficulty_modifiers = false;
+        check(game.submit({{0, {1}, 1}, change}));
+        const auto tick = take(game.step(executor));
+        expect(std::any_of(tick.diagnostics.begin(), tick.diagnostics.end(), [](const auto& diagnostic) {
+            return diagnostic.message == "only a solo player may change auto-resolve";
+        }), "a network player cannot change the room rule");
+    }
+    {
         const auto config = saved_setup(true);
         const auto bytes = saved_bytes(config, executor);
         auto restored = take(cp::load_game_checkpoint(bytes, cp::game_identities(config), load_options(), executor));
-        expect(!restored.session.admit_human_seats(std::vector<galactic::PlayerId>{3}), "a third human side is refused");
         check(restored.session.admit_human_seats(std::vector<galactic::PlayerId>{1, 2}));
-        expect(humans(restored.session) == 5, "extras may still join either existing side");
+        expect(humans(restored.session) == 5 && restored.session.galaxy().seat_control()->control.teams.size() == 2,
+            "extras may join either existing side");
     }
     {
         const auto config = saved_setup();
@@ -214,6 +234,44 @@ void leave_rejoin_and_determinism() {
         auto twin = resume(bytes, config, {1, 2}, executor).session;
         (void)take(twin.step(executor));
         expect(twin.state_sha256() == reference.front(), "a second peer with the same bytes and extras reaches the same hash");
+    }
+}
+// #11147 (DEV-54): a save with two human sides takes a third and a fourth one before it starts. Each new side has its own lead, the
+// AI of each faction taken over stops and wakes again when its last human leaves, and the amended game hashes the same on
+// 1/2/4/8 workers, loads from a save made after it and replays from its recording.
+void third_and_fourth_side() {
+    const auto config = saved_setup(true);
+    std::vector<std::string> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        const auto bytes = saved_bytes(config, executor);
+        auto game = resume(bytes, config, {3, 4, 3}, executor).session; // seats 13 and 15 take faction 3, seat 14 faction 4
+        const auto& teams = game.galaxy().seat_control()->control.teams;
+        expect(teams.size() == 4 && teams[2].side == 3 && teams[2].lead.value == 13 && teams[3].side == 4 && teams[3].lead.value == 14,
+            "each taken-over faction opens its own side, led by its lowest seat");
+        expect(seat_of(game, 13)->human_side_id == 3 && seat_of(game, 14)->human_side_id == 4 && seat_of(game, 15)->human_side_id == 3,
+            "two humans on one new faction share its side");
+        for (const std::uint32_t player : {3U, 4U})
+            expect(controller(game, player).kind == galactic::FactionControl::human && !seat_of(game, ai_seat_of(player))->active,
+                "the AI of a faction taken over stops acting");
+        std::vector<std::string> hashes;
+        const auto step = [&] { (void)take(game.step(executor)); hashes.push_back(game.state_sha256()); };
+        step();
+        check(game.submit({{game.completed_tick(), {14}, 1}, galactic::SeatLeave{}})); step();
+        expect(controller(game, 4).kind == galactic::FactionControl::ai && seat_of(game, ai_seat_of(4))->active
+            && controller(game, 3).kind == galactic::FactionControl::human, "the fourth side's AI wakes when its only human leaves; the third side plays on");
+        check(game.submit({{game.completed_tick(), {14}, 2}, galactic::SeatRejoin{}})); step();
+        expect(controller(game, 4).kind == galactic::FactionControl::human && !seat_of(game, ai_seat_of(4))->active, "and stops again on the return");
+        const auto amended = take(cp::save_game_checkpoint(game, cp::game_identities(config)));
+        auto loaded = take(cp::load_game_checkpoint(amended, cp::game_identities(config), load_options(), executor));
+        expect(loaded.session.state_sha256() == game.state_sha256() && humans(loaded.session) == 6
+            && take(cp::save_game_checkpoint(loaded.session, cp::game_identities(config))) == amended,
+            "a save of the four-sided game loads with all its seats and is canonical");
+        const auto replayed = take(cp::replay_game_checkpoint_for_testing(amended, cp::game_identities(config), load_options(), executor, bytes));
+        expect(replayed.session.state_sha256() == game.state_sha256(), "replaying the recording reproduces the four-sided game");
+        step();
+        if (reference.empty()) reference = hashes;
+        expect(hashes == reference, "every worker count gives the same hashes");
     }
 }
 // #7876: a player drops and the game is saved right after; the save keeps that human's seat (inactive), a returning or new player
@@ -309,6 +367,173 @@ void command_before_admission() {
     expect(!after.append_recording_window(late), "a command before its seat's admission is refused");
 }
 
+// WGS-P12 (#11147): a new human joins the RUNNING game. Three peers on different worker counts run the campaign from its start; at
+// tick 5 a human joins the played faction 1, at tick 7 another takes AI faction 2 over while that AI has orders for the same and the
+// next tick. Checked: the refusals, that staging changes nothing before the tick, equal hashes after every tick (also against a game
+// restored from a save made right before the first join, which is what a returning player replays), and that later saves load, are
+// canonical and replay from the start and from that earlier save.
+void running_admission() {
+    const auto config = saved_setup();
+    std::vector<std::string> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers), other(workers == 8U ? 1U : 8U);
+        std::vector<campaign::GameSession> peers;
+        for (int index = 0; index < 2; ++index) peers.push_back(take(campaign::GameSession::create(config)));
+        std::vector<std::string> hashes;
+        std::vector<std::uint8_t> before;
+        const auto planet = config.planets.front().id, second = config.planets[1].id, third = config.planets[2].id;
+        const auto owner_of = [](const campaign::GameSession& game, const eawr::sim::EntityId id) {
+            const auto planets = game.galaxy().snapshot()->planets();
+            return std::find_if(planets.begin(), planets.end(), [&](const auto& row) { return row.id == id; })->owner;
+        };
+        const auto step_all = [&] {
+            for (std::size_t index = 0; index < peers.size(); ++index) (void)take(peers[index].step(index == 1 ? other : executor));
+            for (const auto& peer : peers) expect(peer.state_sha256() == peers.front().state_sha256(), "every peer hashes the same after every tick");
+            hashes.push_back(peers.front().state_sha256());
+        };
+        const auto submit_all = [&](const galactic::GameCommand& command) { for (auto& peer : peers) check(peer.submit(command)); };
+        while (peers.front().completed_tick() < 5) step_all();
+        before = take(cp::save_game_checkpoint(peers.front(), cp::game_identities(config)));
+        {   // A third peer joins the run from the save made at the tick the admission belongs to.
+            auto restored = take(cp::load_game_checkpoint(before, cp::game_identities(config), load_options(), executor));
+            peers.push_back(std::move(restored.session));
+        }
+        // Tick 5: a human joins a faction that humans play (co-op).
+        const auto join = take(peers.front().plan_seat_admission(1));
+        expect(join.key == galactic::CommandOrderKey{5, {13}, 0} && std::get<galactic::SeatAdmit>(join.payload).human_side == 1,
+            "the admission is one above the highest seat, on the side of its faction");
+        for (const auto& peer : peers) expect(take(peer.plan_seat_admission(1)) == join, "every peer builds the same admission");
+        const auto untouched = peers.front().state_sha256();
+        const auto refused = [&](galactic::GameCommand wrong, const char* why) {
+            expect(!peers.front().validate_seat_admission(wrong) && !peers.front().stage_seat_admission(wrong), why);
+        };
+        auto wrong = join; wrong.key.seat = {14};
+        expect(static_cast<bool>(peers.front().validate_seat_admission(wrong)) && take(peers.front().plan_seat_admission(1, {14})) == wrong, "a row whose person never came in can be passed over");
+        wrong.key.seat = {21}; refused(wrong, "but not further than a replay accepts a seat");
+        wrong = join; wrong.key.seat = {2}; refused(wrong, "an existing seat is refused");
+        wrong = join; wrong.key.tick = 6; refused(wrong, "another tick is refused");
+        wrong = join; wrong.key.sequence = 1; refused(wrong, "another sequence is refused");
+        wrong = join; std::get<galactic::SeatAdmit>(wrong.payload).human_side = 2; refused(wrong, "another side is refused");
+        wrong = join; ++std::get<galactic::SeatAdmit>(wrong.payload).lobby_slot; refused(wrong, "another lobby slot is refused");
+        wrong = join; wrong.payload = galactic::SeatRejoin{}; refused(wrong, "another command is refused");
+        expect(!peers.front().plan_seat_admission(9), "an unlisted faction is refused");
+        expect(!peers.front().submit(join), "a peer still cannot submit an admission as a command");
+        for (auto& peer : peers) check(peer.stage_seat_admission(join));
+        expect(!peers.front().stage_seat_admission(join) && !peers.front().plan_seat_admission(2), "one admission per tick");
+        expect(peers.front().state_sha256() == untouched && humans(peers.front()) == 2, "staging changes nothing before the tick runs");
+        step_all();
+        expect(humans(peers.front()) == 3 && seat_of(peers.front(), 13)->active && seat_of(peers.front(), 13)->human_side_id == 1
+            && peers.front().galaxy().seat_control()->control.teams.size() == 1 && seat_of(peers.front(), ai_seat_of(2))->active,
+            "the newcomer shares the faction and nothing else changes");
+        // Tick 6: the newcomer plays, and the AI of faction 2 acts for the last time. Its orders for ticks 7 and 8 already wait.
+        // (The galaxy is never paused here, so nothing but the inactive seat can refuse them.)
+        const auto speed = [](const std::int64_t factor) { return galactic::SetSpeed{false, eawr::sim::math::Fixed::from_integer(factor).value()}; };
+        const auto first_owner = owner_of(peers.front(), planet), second_owner = owner_of(peers.front(), second), third_owner = owner_of(peers.front(), third);
+        const auto another = [](const galactic::PlayerId owner) { return owner == 4 ? galactic::PlayerId{3} : galactic::PlayerId{4}; };
+        submit_all({{6, {13}, 1}, speed(2)});
+        submit_all({{6, {ai_seat_of(2)}, 1}, galactic::DebugSetPlanetOwner{planet, another(first_owner)}});
+        submit_all({{7, {ai_seat_of(2)}, 2}, galactic::DebugSetPlanetOwner{second, another(second_owner)}});
+        submit_all({{8, {ai_seat_of(2)}, 3}, galactic::DebugSetPlanetOwner{third, another(third_owner)}});
+        step_all();
+        expect(peers.front().galaxy().clock().strategic_speed == speed(2).factor && owner_of(peers.front(), planet) == another(first_owner),
+            "the newcomer's order and the AI's last order run");
+        // Tick 7: a human takes the AI faction over, a second human side.
+        const auto takeover = take(peers.front().plan_seat_admission(2));
+        expect(takeover.key == galactic::CommandOrderKey{7, {14}, 0} && std::get<galactic::SeatAdmit>(takeover.payload).human_side == 2,
+            "taking an AI faction opens the next side");
+        for (auto& peer : peers) check(peer.stage_seat_admission(takeover));
+        step_all();
+        expect(controller(peers.front(), 2).kind == galactic::FactionControl::human && !seat_of(peers.front(), ai_seat_of(2))->active
+            && controller(peers.front(), 2).state == std::vector<std::uint8_t>({3, 4, 5}), "the AI seat stops and keeps its state");
+        const auto at_join = take(cp::save_game_checkpoint(peers.front(), cp::game_identities(config)));
+        submit_all({{8, {14}, 1}, speed(1)});
+        step_all();
+        expect(owner_of(peers.front(), second) == second_owner && owner_of(peers.front(), third) == third_owner
+            && owner_of(peers.front(), planet) == another(first_owner) && peers.front().galaxy().clock().strategic_speed == speed(1).factor,
+            "the AI seat's waiting orders are refused, what it did before stays");
+        // The seats behave like any other: the only human of faction 2 leaves, its AI wakes, and the seat can come back.
+        submit_all({{9, {14}, 2}, galactic::SeatLeave{}}); step_all();
+        expect(controller(peers.front(), 2).kind == galactic::FactionControl::ai && seat_of(peers.front(), ai_seat_of(2))->active, "the AI wakes again");
+        submit_all({{10, {14}, 3}, galactic::SeatRejoin{}}); step_all();
+        const auto late = take(cp::save_game_checkpoint(peers.front(), cp::game_identities(config)));
+        for (const auto& [bytes, tick] : {std::pair{&at_join, std::size_t{8}}, std::pair{&late, std::size_t{11}}}) {
+            auto loaded = take(cp::load_game_checkpoint(*bytes, cp::game_identities(config), load_options(), executor));
+            expect(loaded.session.state_sha256() == hashes[tick - 1] && humans(loaded.session) == 4, "a save made after the joins loads with their seats");
+            expect(take(cp::save_game_checkpoint(loaded.session, cp::game_identities(config))) == *bytes, "and is canonical");
+            const auto replayed = take(cp::replay_game_checkpoint_for_testing(*bytes, cp::game_identities(config), load_options(), executor));
+            expect(replayed.session.state_sha256() == hashes[tick - 1], "replaying the recording from the start reproduces both joins");
+            while (loaded.session.completed_tick() < 11) {
+                const auto now = loaded.session.completed_tick();
+                if (now == 8) check(loaded.session.submit({{8, {14}, 1}, speed(1)}));
+                if (now == 9) check(loaded.session.submit({{9, {14}, 2}, galactic::SeatLeave{}}));
+                if (now == 10) check(loaded.session.submit({{10, {14}, 3}, galactic::SeatRejoin{}}));
+                (void)take(loaded.session.step(executor));
+                expect(loaded.session.state_sha256() == hashes[now], "a loaded game goes on like the running one");
+            }
+        }
+        // The peer that came from the save at tick 5 dropped the history before it; its own save replays from that save.
+        const auto window = take(cp::save_game_checkpoint(peers.back(), cp::game_identities(config)));
+        const auto from_save = take(cp::replay_game_checkpoint_for_testing(window, cp::game_identities(config), load_options(), executor, before));
+        expect(from_save.session.state_sha256() == hashes.back(), "replaying from the save before the join reproduces it");
+        if (reference.empty()) reference = hashes;
+        expect(hashes == reference, "every worker count gives the same hashes");
+    }
+    // The human cap counts departed seats, and a single-player game never admits anybody.
+    const eawr::sim::InlineExecutor executor;
+    auto full = take(campaign::GameSession::create(config));
+    check(full.submit({{0, {2}, 1}, galactic::SeatLeave{}}));
+    (void)take(full.step(executor));
+    for (int join = 0; join < 6; ++join) {
+        check(full.stage_seat_admission(take(full.plan_seat_admission(join % 2 == 0 ? 3 : 4))));
+        (void)take(full.step(executor));
+    }
+    expect(humans(full) == 8 && full.galaxy().seat_control()->control.teams.size() == 3, "eight human seats on three sides, the departed one included");
+    const auto ninth = full.plan_seat_admission(1);
+    expect(!ninth && ninth.error().message.find("too_many_human_seats") != std::string::npos, "a ninth human seat is refused by name");
+    // A row of the match's table that was passed over: it is never admitted afterwards, and a save made later loads and replays.
+    auto passed = take(campaign::GameSession::create(config));
+    check(passed.stage_seat_admission(take(passed.plan_seat_admission(1, {14}))));
+    (void)take(passed.step(executor));
+    expect(seat_of(passed, 14)->active && !passed.plan_seat_admission(1, {13}) && take(passed.plan_seat_admission(1)).key.seat == eawr::sim::SeatId{15}, "the next one comes after it");
+    check(passed.submit({{1, {14}, 1}, galactic::SetSpeed{false, eawr::sim::math::Fixed::from_integer(2).value()}}));
+    (void)take(passed.step(executor));
+    const auto kept = take(cp::save_game_checkpoint(passed, cp::game_identities(config)));
+    expect(take(cp::load_game_checkpoint(kept, cp::game_identities(config), load_options(), executor)).session.state_sha256() == passed.state_sha256()
+        && take(cp::replay_game_checkpoint_for_testing(kept, cp::game_identities(config), load_options(), executor)).session.state_sha256() == passed.state_sha256(),
+        "a save with a gap in the seats loads and replays");
+    // Passed-over rows use up seat ids: past the last one a replay takes (eight above the setup's seats), nobody is seated.
+    auto spent = take(campaign::GameSession::create(config));
+    check(spent.stage_seat_admission(take(spent.plan_seat_admission(1, {20}))));
+    (void)take(spent.step(executor));
+    const auto beyond = spent.plan_seat_admission(1);
+    expect(seat_of(spent, 20)->active && !beyond && beyond.error().message.find("no seat id is left") != std::string::npos
+        && !spent.admit_human_seats(std::vector<galactic::PlayerId>{1}) && humans(spent) == 3, "a seat that a replay would refuse is refused by name");
+    // The new person is lost again before the tick of its admission ran: admitted and left in one tick, and the AI plays on.
+    auto lost = take(campaign::GameSession::create(config));
+    for (int tick = 0; tick < 3; ++tick) (void)take(lost.step(executor));
+    const auto brief = take(lost.plan_seat_admission(2));
+    const galactic::GameCommand gone{{brief.key.tick, brief.key.seat, 1}, galactic::SeatLeave{}};
+    expect(!lost.submit(gone), "a seat nobody is admitted to cannot leave");
+    check(lost.stage_seat_admission(brief));
+    expect(!lost.submit({gone.key, galactic::SetSpeed{false, eawr::sim::math::Fixed::from_integer(2).value()}})
+        && !lost.submit({{brief.key.tick + 1, brief.key.seat, 1}, galactic::SeatLeave{}}), "before it is there a seat can only leave, in that tick");
+    check(lost.submit(gone));
+    (void)take(lost.step(executor));
+    expect(seat_of(lost, brief.key.seat.value) && !seat_of(lost, brief.key.seat.value)->active && seat_of(lost, ai_seat_of(2))->active
+        && controller(lost, 2).kind == galactic::FactionControl::ai, "the seat is there and empty, and the AI has its faction");
+    (void)take(lost.step(executor));
+    const auto after = take(cp::save_game_checkpoint(lost, cp::game_identities(config)));
+    expect(take(cp::load_game_checkpoint(after, cp::game_identities(config), load_options(), executor)).session.state_sha256() == lost.state_sha256()
+        && take(cp::replay_game_checkpoint_for_testing(after, cp::game_identities(config), load_options(), executor)).session.state_sha256() == lost.state_sha256(),
+        "a save made afterwards loads and replays");
+    auto named = take(campaign::GameSession::create(config));
+    check(named.admit_human_seats(std::vector<galactic::PlayerId>{1, 1}, std::vector<eawr::sim::SeatId>{{14}, {16}}));
+    expect(humans(named) == 4 && seat_of(named, 14) && seat_of(named, 16), "a base gets the seats by their number");
+    auto alone = config; alone.networked_transport = false; alone.seats.erase(alone.seats.begin() + 1);
+    const auto solo = take(campaign::GameSession::create(alone));
+    expect(!solo.plan_seat_admission(1), "a single-player game admits nobody");
+}
+
 // Three peers play the amended game in lockstep: two saved humans share faction 1, a joiner shares it too (seat 13) and one
 // takes over faction 2 (seat 14). Same-tick commands from the shared seats, a leave that leaves the faction to the others,
 // the last human leaving so the AI takes over, and a rejoin by seat: every peer hashes the same on 1/2/4/8 workers.
@@ -386,6 +611,7 @@ void joiner_has_a_view() {
         const auto view = host.galaxy().view_snapshot({2});
         expect(view && view->view_player() == 2, "the joiner's faction has a view before the first tick");
         if (!view) return;
+        expect(discovered(host, 2) == 0, "before the first tick the joiner has discovered nothing: the viewer waits with its start selection");
         const auto& table = *host.galaxy().snapshot()->observer();
         expect(table.human_observers == std::vector<std::uint32_t>({1, 2}) && !table.players[1].ai && table.players[2].ai,
             "the faction observes as a human once, the other AI factions stay as they were");
@@ -501,6 +727,317 @@ void taken_faction_buys() {
             if (reference.empty()) reference = hashes;
             expect(hashes == reference, "every worker count gives the same hashes");
         }
+    }
+}
+// Hot join A4: the same for a faction taken in the RUNNING game (WGS-P12): its admission is a prologue command of the tick, not of a load.
+void running_takeover_buys() {
+    for (const bool pay_as_you_go : {false, true}) {
+        const auto config = buying_setup(pay_as_you_go);
+        const auto home = home_of(config, 2);
+        const auto buy = order_at(home, galactic::ProductionAction::buy);
+        std::vector<std::string> reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            auto game = take(campaign::GameSession::create(config));
+            std::vector<std::string> hashes;
+            const auto step = [&] { (void)take(game.step(executor)); hashes.push_back(game.state_sha256()); };
+            const auto kept = [&](const char* what) {
+                const auto saved = take(cp::save_game_checkpoint(game, cp::game_identities(config)));
+                auto loaded = take(cp::load_game_checkpoint(saved, cp::game_identities(config), load_options(), executor));
+                expect(loaded.session.state_sha256() == game.state_sha256()
+                    && take(cp::save_game_checkpoint(loaded.session, cp::game_identities(config))) == saved, what);
+                const auto replayed = take(cp::replay_game_checkpoint_for_testing(saved, cp::game_identities(config), load_options(), executor));
+                expect(replayed.session.state_sha256() == game.state_sha256(), what);
+            };
+            step();
+            expect(!policy(game, 2).human && policy(game, 2).pay_as_you_go && !policy(game, 2).uses_population_cap, "running: the AI's rules at first");
+            check(game.stage_seat_admission(take(game.plan_seat_admission(2)))); step();
+            expect(policy(game, 2).human && policy(game, 2).pay_as_you_go == pay_as_you_go && policy(game, 2).uses_population_cap,
+                "running: a human's rules from the takeover on");
+            check(game.submit({{game.completed_tick(), {13}, 1}, buy})); step();
+            const auto ordered = queue_at(game, home);
+            expect(ordered.size() == 1 && ordered.front().builder == 2 && ordered.front().pay_as_you_go == pay_as_you_go,
+                "running: what the new person orders is built");
+            expect(pay_as_you_go ? credits_of(game, 2) > f(900) : credits_of(game, 2) == f(900), "running: and paid the way a human pays");
+            kept("running: a save of the taken faction loads and replays");
+            check(game.submit({{game.completed_tick(), {13}, 2}, galactic::SeatLeave{}})); step();
+            const auto left = queue_at(game, home);
+            expect(!policy(game, 2).human && policy(game, 2).pay_as_you_go, "running: the AI's rules again after the last human");
+            expect(left.size() == 1 && !left.front().pay_as_you_go && credits_of(game, 2) > f(899) && credits_of(game, 2) < f(901),
+                "running: the work goes on and is paid");
+            kept("running: a save after the last human has left loads and replays");
+            check(game.submit({{game.completed_tick(), {13}, 3}, galactic::SeatRejoin{}})); step();
+            expect(policy(game, 2).human && policy(game, 2).pay_as_you_go == pay_as_you_go, "running: and a human's when that person returns");
+            if (reference.empty()) reference = hashes;
+            expect(hashes == reference, "running: every worker count gives the same hashes");
+        }
+    }
+}
+// A market hero of faction 2 over a planet of faction 1 that sells one item of tech 3 for 100, three times as much when it is uncommon. By a
+// human's rule (WGEP-100) the highest tech of the others counts (3, the neutral player's): 100. By the AI's it is the seller's (2): 300.
+galactic::GalacticSetup market_setup(const bool second_human) {
+    auto config = ability_fixture::base_setup(false);
+    config.networked_transport = true;
+    config.seats.clear();
+    config.seats.push_back({{1}, 1, galactic::SeatKind::human, 0, true, 1});
+    if (second_human) config.seats.push_back({{3}, 2, galactic::SeatKind::human, 1, true, 2});
+    for (const std::uint32_t player : {1U, 2U})
+        config.seats.push_back({{ai_seat_of(player)}, player, galactic::SeatKind::ai, 0, player == 2 && !second_human, 0});
+    auto& control = config.seat_control.emplace();
+    control.teams.push_back({1, {1}, false});
+    if (second_human) control.teams.push_back({2, {3}, false});
+    for (const std::uint32_t player : {1U, 2U, 3U})
+        control.controllers.push_back({player, player == 1 || (player == 2 && second_human) ? galactic::FactionControl::human
+            : galactic::FactionControl::ai, galactic::FactionControl::ai, {1, 2}, {3, 4, 5}});
+    auto& buyer = config.production->players[1];
+    buyer.human = buyer.uses_population_cap = second_human; buyer.pay_as_you_go = !second_human;
+    config.player_economy->players[2].current_tech = 3;
+    auto& market = *config.economy_corruption;
+    market.multiplayer = true; market.players[1].human = second_human;
+    market.items.front().tech = 3; market.items.front().uncommon_multiplier = ability_fixture::whole(3);
+    auto& observer = ability_fixture::add_observer(config, 1, {1000});
+    observer.solo_reference_human = 0; observer.players[1].ai = !second_human;
+    if (second_human) observer.human_observers = {1, 2};
+    return config;
+}
+// Hot join: whoever takes a faction in the running game meets the black market as somebody who had it from the start: the same offers, price,
+// account and goods, on every peer and worker count. A menu the last controller prepared is gone, and its offer cannot be bought any more.
+void taken_faction_black_market() {
+    const auto config = market_setup(false), human_config = market_setup(true);
+    const auto hero = config.fleets[1].members[0].id, planet = config.planets[0].id;
+    const galactic::CommandPayload prepare = galactic::PrepareGalacticAbility{hero, planet, galactic::AbilityKind::black_market};
+    const auto offers = [](const campaign::GameSession& game) { return game.galaxy().ability_state()->preparations.size(); };
+    const auto offered = [](const campaign::GameSession& game) { return galactic::prepared_ability(game.galaxy().ability_state()->preparations.at(0), 0); };
+    const auto buyer = [](const campaign::GameSession& game) { return game.galaxy().economy_corruption()->players.at(1); };
+    const auto shown = [](const campaign::GameSession& game) {
+        const auto view = game.galaxy().view_snapshot({2});
+        if (!view) throw std::runtime_error("faction 2 has no view");
+        return std::vector<galactic::ObservedBlackMarketMenu>(view->black_market_menus().begin(), view->black_market_menus().end());
+    };
+    std::vector<std::string> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers), other(workers == 8U ? 1U : 8U);
+        auto from_start = take(campaign::GameSession::create(human_config));
+        check(from_start.submit({{0, {3}, 1}, prepare})); (void)take(from_start.step(executor));
+        expect(offers(from_start) == 1 && offered(from_start).price == f(100), "market: a human from the start is offered the item at a human's price");
+        check(from_start.submit({{1, {3}, 2}, galactic::ExecutePreparedAbility{offered(from_start)}})); (void)take(from_start.step(executor));
+        expect(credits_of(from_start, 2) == f(900) && buyer(from_start).unlocks.contains(91), "market: and buys it");
+
+        auto game = take(campaign::GameSession::create(config)), peer = take(campaign::GameSession::create(config));
+        std::vector<std::string> hashes;
+        const auto step = [&] {
+            (void)take(game.step(executor)); (void)take(peer.step(other));
+            hashes.push_back(game.state_sha256());
+            expect(peer.state_sha256() == hashes.back(), "market: every seat has the same state after every tick");
+        };
+        std::map<std::uint32_t, std::uint64_t> sequences;
+        const auto send = [&](const std::uint32_t seat, const galactic::CommandPayload& payload) {
+            const galactic::GameCommand command{{game.completed_tick(), {seat}, ++sequences[seat]}, payload};
+            check(game.submit(command)); check(peer.submit(command)); step();
+        };
+        const auto kept = [&](const char* what) {
+            const auto saved = take(cp::save_game_checkpoint(game, cp::game_identities(config)));
+            auto loaded = take(cp::load_game_checkpoint(saved, cp::game_identities(config), load_options(), executor));
+            expect(loaded.session.state_sha256() == game.state_sha256()
+                && take(cp::save_game_checkpoint(loaded.session, cp::game_identities(config))) == saved, what);
+            const auto replayed = take(cp::replay_game_checkpoint_for_testing(saved, cp::game_identities(config), load_options(), executor));
+            expect(replayed.session.state_sha256() == game.state_sha256(), what);
+        };
+        send(ai_seat_of(2), prepare);
+        expect(!buyer(game).human && offers(game) == 1 && offered(game).price == f(300), "market: the AI's menu has the AI's price");
+        const auto left_over = offered(game);
+        const auto admission = take(game.plan_seat_admission(2));
+        const auto newcomer = admission.key.seat.value;
+        check(game.stage_seat_admission(admission)); check(peer.stage_seat_admission(admission)); step();
+        expect(buyer(game).human && offers(game) == 0 && game.galaxy().economy_corruption()->menus.empty() && shown(game).empty(),
+            "market: the AI's menu does not reach the new person");
+        send(newcomer, galactic::ExecutePreparedAbility{left_over});
+        expect(credits_of(game, 2) == f(1000) && buyer(game).unlocks.empty(), "market: nothing can be bought at the AI's price");
+        send(newcomer, prepare);
+        expect(offers(game) == 1 && offered(game).price == f(100), "market: the new person is offered the item at a human's price");
+        const auto menu = shown(game);
+        expect(menu.size() == 1 && menu.front().buyer == hero && menu.front().offers.size() == 1 && menu.front().offers.front().price == f(100)
+            && menu.front().offers.front().affordable, "market: and sees that menu");
+        send(newcomer, galactic::ExecutePreparedAbility{offered(game)});
+        expect(credits_of(game, 2) == credits_of(from_start, 2) && buyer(game) == buyer(from_start),
+            "market: the purchase leaves the account and the goods of a human from the start");
+        kept("market: a save after the purchase loads and replays");
+        // The person leaves with a menu open: the AI gets the goods and no human's offer, and the person finds none of the AI's.
+        send(newcomer, prepare);
+        send(newcomer, galactic::SeatLeave{});
+        expect(!buyer(game).human && offers(game) == 0 && buyer(game).unlocks.contains(91), "market: the AI keeps the goods and gets no human's offer");
+        send(ai_seat_of(2), prepare);
+        expect(offers(game) == 1 && offered(game).price == f(300), "market: the AI has its own price again");
+        send(newcomer, galactic::SeatRejoin{});
+        expect(buyer(game).human && offers(game) == 0 && shown(game).empty(), "market: the returning person finds no menu of the AI");
+        send(newcomer, prepare);
+        expect(offers(game) == 1 && offered(game).price == f(100) && offered(game).owned && shown(game).size() == 1, "market: and is offered a human's price again");
+        kept("market: a save after the return loads and replays");
+        if (reference.empty()) reference = hashes;
+        expect(hashes == reference, "market: every worker count gives the same hashes");
+    }
+}
+// What Player.Is_Human answers in a plot's script: each entry of Log is a change, upper case for a faction that is human (A: 1, B: 2).
+constexpr const char* human_script = R"LUA(
+Log = ""
+function Base_Definitions() end
+function main()
+    local before = ""
+    while true do
+        local now = "a"
+        if Find_Player("Alpha").Is_Human() then now = "A" end
+        if Find_Player("Beta").Is_Human() then now = now .. "B" else now = now .. "b" end
+        if now ~= before then Log = Log .. now .. ";" end
+        before = now
+        coroutine.yield(true)
+    end
+end
+)LUA";
+// Hot join: the story scripts see a faction as human while a person controls it, whoever had it at the campaign's start: on every peer
+// and worker count, after a load as well.
+void taken_faction_is_human_to_story_scripts() {
+    namespace auth = eawr::script::authoritative;
+    namespace story = galactic::story;
+    const auto config = saved_setup();
+    const auto root = std::filesystem::temp_directory_path() / "eawr-takeover-is-human";
+    std::filesystem::create_directories(root / "scripts" / "story");
+    std::ofstream(root / "scripts" / "story" / "Human_Script.lua", std::ios::binary) << human_script;
+    eawr::vfs::MountSpec mount; mount.layer_id = "takeover-is-human"; mount.data_root = root;
+    const auto files = take(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
+    story::SubPlotDef plot; plot.name = "Human.xml"; plot.owner = 1; plot.script = "Human_Script";
+    const std::vector<story::SubPlotDef> plots{plot};
+    const auto content = take(campaign::GalacticStoryScripts::load(files, plots));
+    story::Config names; names.factions = {{"ALPHA", 1}, {"BETA", 2}};
+    campaign::GalacticStoryPlayers players;
+    players.factions = {"Alpha", "Beta"};
+    players.players = {{1, "Alpha", "Normal", true}, {2, "Beta", "Normal", false}};
+    auth::SessionConfig clock; clock.seed = config.seed; clock.galactic_clock = true; clock.tick_duration = {1, 30};
+
+    struct Machine { std::optional<campaign::GameSession> game; }; // the scripts read the world of the game they run in
+    const auto schedulers = [&](const Machine& machine, const std::shared_ptr<campaign::GalacticStoryLink>& link) {
+        return std::pair{take(auth::ScriptScheduler::create(clock, {})), take(campaign::create_galactic_story_scheduler(*content, clock, true, players,
+            [&machine]() -> std::shared_ptr<const galactic::GalacticSnapshot> { return machine.game ? machine.game->galaxy().snapshot() : nullptr; },
+            {}, link))};
+    };
+    const auto start = [&](Machine& machine, const campaign::GameRecording* recording = nullptr) {
+        const auto link = std::make_shared<campaign::GalacticStoryLink>();
+        auto [ai, scripts] = schedulers(machine, link);
+        std::vector<std::string> notes;
+        check(campaign::start_galactic_story_scripts(scripts, *content, notes));
+        expect(notes.empty(), "is human: the script starts");
+        machine.game.emplace(take(recording ? campaign::GameSession::from_recording(*recording, {}) : campaign::GameSession::create(config)));
+        check(machine.game->install_story(names, {{1, "plot.xml"}}, plots));
+        check(machine.game->install_galactic_scripts(std::move(ai), std::move(scripts)));
+        machine.game->bind_story_scripts(content);
+        check(machine.game->connect_story_link(link));
+    };
+    const auto log = [&](Machine& machine) {
+        const auto value = take(machine.game->galactic_scripts()->story_scheduler().read_global(content->find("Human.xml")->instance, "Log"));
+        const auto* text = value ? std::get_if<std::string>(&value->data) : nullptr;
+        return text ? *text : std::string("no log");
+    };
+    std::vector<std::string> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers), other(workers == 8U ? 1U : 8U);
+        Machine host, peer, loaded;
+        start(host); start(peer);
+        std::vector<std::string> hashes;
+        const auto step = [&] {
+            for (int tick = 0; tick < 2; ++tick) {
+                (void)take(host.game->step(executor)); (void)take(peer.game->step(other));
+                hashes.push_back(host.game->state_sha256());
+                expect(peer.game->state_sha256() == hashes.back(), "is human: every seat has the same state after every tick");
+                if (!loaded.game) continue;
+                (void)take(loaded.game->step(other));
+                expect(loaded.game->state_sha256() == hashes.back(), "is human: a loaded game runs on like the one that was saved");
+            }
+        };
+        std::map<std::uint32_t, std::uint64_t> sequences;
+        const auto send = [&](const std::uint32_t seat, const galactic::CommandPayload& payload) {
+            const galactic::GameCommand command{{host.game->completed_tick(), {seat}, ++sequences[seat]}, payload};
+            for (auto* machine : {&host, &peer, &loaded}) if (machine->game) check(machine->game->submit(command));
+            step();
+        };
+        const auto answers = [&](const std::string& expected, const char* what) {
+            for (auto* machine : {&host, &peer, &loaded}) if (machine->game)
+                expect(log(*machine) == expected, std::string("is human: ") + what + ": " + log(*machine));
+        };
+        step();
+        answers("Ab;", "the setup's seats at first");
+        const auto admission = take(host.game->plan_seat_admission(2));
+        const auto newcomer = admission.key.seat.value;
+        check(host.game->stage_seat_admission(admission)); check(peer.game->stage_seat_admission(admission)); step();
+        answers("Ab;AB;", "the faction a person took over");
+        // A game loaded from here knows it from the save: what its setup says about faction 2 has not changed.
+        const auto identities = cp::game_identities(config);
+        const auto saved = take(cp::save_game_checkpoint(*host.game, identities));
+        auto options = load_options();
+        const auto link = std::make_shared<campaign::GalacticStoryLink>();
+        options.configure_session = [&](campaign::GameSession& fresh) {
+            auto installed = fresh.install_story(names, {{1, "plot.xml"}}, plots);
+            if (installed) fresh.bind_story_scripts(content);
+            return installed;
+        };
+        options.galactic_scripts = [&] {
+            return eawr::core::Result<cp::GameLoadOptions::GalacticSchedulers>::success(schedulers(loaded, link));
+        };
+        options.configure_native_ai = [&](campaign::GameSession& fresh) { return fresh.connect_story_link(link); };
+        auto restored = take(cp::load_game_checkpoint(saved, identities, options, executor));
+        loaded.game.emplace(std::move(restored.session));
+        expect(loaded.game->state_sha256() == host.game->state_sha256(), "is human: the save loads");
+        step();
+        answers("Ab;AB;", "and nothing changes by loading");
+        send(newcomer, galactic::SeatLeave{});
+        answers("Ab;AB;Ab;", "the computer has the faction again");
+        send(newcomer, galactic::SeatRejoin{});
+        answers("Ab;AB;Ab;AB;", "the person is back");
+        send(1, galactic::SeatLeave{});
+        answers("Ab;AB;Ab;AB;", "a faction somebody still plays stays human");
+        send(2, galactic::SeatLeave{});
+        answers("Ab;AB;Ab;AB;aB;", "a faction that began human and that everybody left");
+        send(1, galactic::SeatRejoin{});
+        answers("Ab;AB;Ab;AB;aB;AB;", "until one of them returns");
+        // The recording holds the admission as the prologue of its tick, so the scripts of a replay get the same answers at the same ticks.
+        const auto recording = host.game->recording();
+        Machine replayed;
+        start(replayed, &recording);
+        for (std::size_t tick = 0; tick < hashes.size(); ++tick) {
+            (void)take(replayed.game->step(other));
+            expect(replayed.game->state_sha256() == hashes[tick], "is human: a replay has the same state after every tick");
+        }
+        expect(log(replayed) == log(host), "is human: a replay answers like the game: " + log(replayed));
+        if (reference.empty()) reference = hashes;
+        expect(hashes == reference, "is human: every worker count gives the same hashes");
+    }
+}
+// The object scripts ask their world host: who controls the faction counts, not what the script's player table was set up with. Without
+// the seat-control policy that table answers.
+void object_scripts_see_who_controls_a_faction() {
+    namespace auth = eawr::script::authoritative;
+    const eawr::sim::InlineExecutor executor;
+    const std::vector<std::pair<galactic::GalacticSetup, bool>> worlds{{market_setup(true), true}, {market_setup(false), false},
+        {ability_fixture::base_setup(false), false}};
+    for (const auto& [config, human] : worlds) {
+        auto world = take(galactic::GalacticSession::create(config));
+        campaign::GalacticStoryPlayers players;
+        const bool table = config.seat_control && !human; // the opposite of the controller, where there is one
+        players.players = {{1, "Alpha", "Normal", true}, {2, "Beta", "Normal", table}};
+        auth::SessionConfig clock; clock.galactic_clock = true;
+        auth::ModuleManifest modules;
+        check(modules.add("Owner.lua", "function main() if Beta().Is_Human() then Answer = 'human' else Answer = 'computer' end end\nCreate_Thread('main')\n"));
+        auto scripts = take(auth::ScriptScheduler::create(clock, std::move(modules)));
+        check(campaign::register_galactic_object_bindings(scripts, players));
+        check(scripts.register_binding("Beta", [](auth::BindingContext&, const auth::ValueList&) {
+            return eawr::core::Result<auth::ValueList>::success({auth::Value{auth::Handle{eawr::script::foc::handle_player, 2}}});
+        }));
+        check(scripts.set_immediate_effect_host(campaign::make_galactic_world_immediate_host(world, {}, 32), 1));
+        check(scripts.create_instance(7, "Owner.lua"));
+        auth::ServiceOptions options; options.time_tick = 1;
+        const auto report = take(scripts.service(executor, options));
+        const auto value = take(scripts.read_global(7, "Answer"));
+        const auto* answer = value ? std::get_if<std::string>(&value->data) : nullptr;
+        expect(report.diagnostics.empty() && answer && *answer == (human ? "human" : "computer"),
+            "is human: an object script sees who controls the faction: " + (answer ? *answer : std::string("no answer")));
     }
 }
 // The last human leaves with work still being paid for. An order the account covers is paid and goes on; one it cannot cover is cancelled
@@ -938,9 +1475,12 @@ void several_finishes_in_one_window() {
 // #13153: the AI orders a unit in a window; a human takes the faction for a moment and leaves it again before the order falls due. The AI
 // plays the faction then, and the old order is void all the same. The seat command itself tells the AI's owner, so a human who comes and
 // goes within one tick, or within a pause, is seen too. `saved`: the outbox and the takeovers go through a save while the human plays.
+// The human is the one who had the faction before, or a new person who joins the running game (hot join) and is lost again.
 void short_human_turn_voids_old_orders() {
-    for (const bool taken : {false, true}) for (const bool saved : {false, true}) {
-        const std::string what = std::string(taken ? "a short human turn" : "no human turn") + (saved ? ", saved in between: " : ": ");
+    enum class Turn { none, back, joins };
+    for (const auto turn : {Turn::none, Turn::back, Turn::joins}) for (const bool saved : {false, true}) {
+        const bool taken = turn != Turn::none;
+        const std::string what = std::string(turn == Turn::joins ? "a new person's short turn" : taken ? "a short human turn" : "no human turn") + (saved ? ", saved in between: " : ": ");
         std::string reference;
         for (const auto workers : {1U, 2U, 4U, 8U}) {
             const eawr::platform::ThreadWorkerAdapter executor(workers);
@@ -976,7 +1516,9 @@ void short_human_turn_voids_old_orders() {
             }
             outbox.end_batch();
             expect(outbox.pending_intents() > 0 && queue_at(game, home).empty(), what + "the order waits for its tick");
-            if (taken) { send(galactic::SeatRejoin{}); if (saved) (void)take(game.step(executor)); }
+            if (turn == Turn::back) send(galactic::SeatRejoin{});
+            if (turn == Turn::joins) check(game.stage_seat_admission(take(game.plan_seat_admission(2, {14}))));
+            if (taken && saved) (void)take(game.step(executor));
             if (saved) {
                 auto decoded = take(ga::decode_outbox_state(take(ga::encode_outbox_state(outbox, ai_tick))));
                 outbox.restore(decoded.frontier, decoded.floor, std::move(decoded.slices));
@@ -984,7 +1526,8 @@ void short_human_turn_voids_old_orders() {
                 takeovers = {};
                 expect(take(takeovers.restore_prefix(kept)) == kept.size() && takeovers.empty() != taken, what + "the save holds the takeover");
             }
-            if (taken) send(galactic::SeatLeave{}); // unsaved: in the tick of the return, so no tick ever ended with the human there
+            if (turn == Turn::back) send(galactic::SeatLeave{}); // unsaved: in the tick of the return, so no tick ever ended with the human there
+            if (turn == Turn::joins) check(game.submit({{game.completed_tick(), {14}, 1}, galactic::SeatLeave{}}));
             (void)take(game.step(executor));
             expect(controller(game, 2).kind == galactic::FactionControl::ai && !policy(game, 2).human, what + "the AI plays the faction when the order falls due");
             ga::IntentCommitOptions options; options.refuse_stale_identities = true; options.identity_floor = outbox.lane_floor();
@@ -1008,6 +1551,19 @@ void save_of_the_old_build(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
     const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     expect(!bytes.empty(), "the old build's save is there");
+    // Its v89 owner predates today's loader. Read the actual pooled replay in the unmodified save
+    // before the whole-save version check below, which may legitimately refuse the older owner.
+    const auto saved = take(cp::parse_checkpoint(bytes));
+    const auto* session = saved.find(cp::SectionId::session);
+    const auto* offers = saved.find(cp::SectionId::offer_pool);
+    if (!session || !offers) throw std::runtime_error("missing old setup sections");
+    cp::detail::Reader reader(session->bytes);
+    const auto prefix = cp::detail::read_session_prefix(reader);
+    const auto pool = galactic::OfferPool::decode(offers->bytes);
+    if (reader.failed() || !pool) throw std::runtime_error("malformed old setup");
+    const auto old = take(galactic::parse_replay(prefix.replay, {}, &*pool));
+    expect(old.setup.auto_resolve_selection == galactic::AutoResolveSelection{},
+        "pre-choice save uses original v1 with difficulty enabled");
     const auto home = home_of(config, 2);
     std::vector<std::string> reference;
     for (const auto workers : {1U, 2U, 4U, 8U}) {
@@ -1041,7 +1597,8 @@ void save_of_the_old_build(const std::string& path) {
 }
 } // namespace
 int case_galactic_seat_admission_tests(int argc, char** argv) {
-    try { shared_seat_and_takeover(); refusals(); leave_rejoin_and_determinism(); departed_seat_taken_back(); load_then_leave(); command_before_admission(); amended_lockstep(); joiner_has_a_view(); taken_faction_buys();
+    try { shared_seat_and_takeover(); refusals(); third_and_fourth_side(); leave_rejoin_and_determinism(); departed_seat_taken_back(); load_then_leave(); command_before_admission(); amended_lockstep(); joiner_has_a_view(); running_admission(); taken_faction_buys(); running_takeover_buys(); taken_faction_black_market();
+        taken_faction_is_human_to_story_scripts(); object_scripts_see_who_controls_a_faction();
         unpaid_orders_at_departure(); taken_faction_credits(); paid_orders_left_for_the_ai(); native_payments_to_a_taken_faction();
         native_payments_cross_a_seat_change(); finish_a_human_kept(); several_finishes_in_one_window(); short_human_turn_voids_old_orders();
         if (argc != 2) throw std::runtime_error("expected the old build's save");

@@ -42,6 +42,69 @@
 #include <vector>
 
 namespace skirmish_start_test_support {
+static void load_extractor_research(eawr::units::UnitTables& tables) {
+    const auto directory = std::filesystem::temp_directory_path()
+        / ("eawr-extractor-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    setup_map_golden::write_team_corpus(directory);
+    {
+        std::ofstream xml(directory / "xml/markers.xml");
+        xml << R"(<Objects><SpaceUnit Name="Extractor"><Abilities SubObjectList="Yes">
+            <Income_Stream_Ability Name="Yield"><Base_Income_Value>30</Base_Income_Value>
+            <Base_Interval_In_Secs>1</Base_Interval_In_Secs></Income_Stream_Ability></Abilities></SpaceUnit>)";
+        for (const int tier : {1, 2}) {
+            xml << R"(<UpgradeObject Name="Extractor_Upgrade)" << tier << R"(">
+                <Affiliation>Rebel, Empire</Affiliation>
+                <Tactical_Build_Cost_Multiplayer>100</Tactical_Build_Cost_Multiplayer>
+                <Tactical_Build_Time_Seconds>1</Tactical_Build_Time_Seconds>
+                <Abilities SubObjectList="Yes"><Income_Stream_Mod_Ability Name="Increase">
+                <Activation_Style>Skirmish_Automatic</Activation_Style>
+                <Applicable_Unit_Types>Extractor</Applicable_Unit_Types>
+                <Income_Multiplier>2</Income_Multiplier></Income_Stream_Mod_Ability></Abilities>)";
+            if (tier == 1) xml << "<Next_Upgrade_Level_Type>Extractor_Upgrade2</Next_Upgrade_Level_Type>";
+            else xml << "<Tactical_Build_Prerequisites>Extractor_Upgrade1</Tactical_Build_Prerequisites>"
+                "<Previous_Upgrade_Level_Type>Extractor_Upgrade1</Previous_Upgrade_Level_Type>";
+            xml << "</UpgradeObject>";
+        }
+        xml << R"(<UpgradeObject Name="Mixed_Extractor_Upgrade">
+            <Affiliation>Rebel, Empire</Affiliation>
+            <Tactical_Build_Cost_Multiplayer>100</Tactical_Build_Cost_Multiplayer>
+            <Tactical_Build_Cost_Campaign>100</Tactical_Build_Cost_Campaign>
+            <Tactical_Build_Time_Seconds>1</Tactical_Build_Time_Seconds>
+            <Abilities SubObjectList="Yes">
+            <Income_Stream_Mod_Ability Name="Empty">
+                <Activation_Style>Combat_Automatic</Activation_Style>
+                <Income_Multiplier>2</Income_Multiplier></Income_Stream_Mod_Ability>
+            <Income_Stream_Mod_Ability Name="Matching">
+                <Activation_Style>Combat_Automatic</Activation_Style>
+                <Target_Stream_Source>Extractor</Target_Stream_Source>
+                <Income_Multiplier>2</Income_Multiplier></Income_Stream_Mod_Ability>
+            </Abilities></UpgradeObject>)";
+        xml << "</Objects>";
+    }
+    const eawr::vfs::MountSpec mount{.layer_id="extractor", .data_root=directory, .loose_logical_prefix="data", .active_archives={}};
+    auto fs = eawr::vfs::Vfs::mount(std::span(&mount, 1));
+    expect(static_cast<bool>(fs), "WBP-25: extractor fixture mounts");
+    if (fs) {
+        auto catalog = eawr::data::load_catalog(fs.value(), eawr::data::Profile::foc);
+        expect(static_cast<bool>(catalog), "WBP-25: extractor catalog loads");
+        if (catalog) {
+            eawr::units::LoadInput input;
+            input.catalog = &catalog.value().catalog;
+            input.filesystem = &fs.value();
+            input.types = {"Extractor", "Extractor_Upgrade1", "Extractor_Upgrade2", "Mixed_Extractor_Upgrade"};
+            auto loaded = eawr::units::load_unit_tables(input);
+            expect(static_cast<bool>(loaded), "WBP-25: both tiers load");
+            if (loaded) for (const auto& id : input.types) {
+                const auto* row = loaded.value().find(id);
+                expect(row && (id == "Extractor" ? !row->production.income.empty() : !row->production.income_bonuses.empty()),
+                    "WBP-25: loaded stream or modifier");
+                if (row) tables.units.push_back(*row);
+            }
+        }
+    }
+    std::filesystem::remove_all(directory);
+}
+
 void setup_contract(const std::filesystem::path& fixtures) {
     {
         auto tables = synthetic_tables();
@@ -1966,6 +2029,30 @@ void setup_contract(const std::filesystem::path& fixtures) {
                 expect(hashes == reference, "PU-14: queue admission stays equal on 1/2/4/8 workers");
             }
         }
+        // PU-06 (legacy #11881): the losing-team bonus binds only with three teams that hold an account.
+        if (allowed) {
+            auto trio = policy_fixture;
+            trio.slots = synthetic_fixture().slots;
+            auto bonus_tables = policy_tables;
+            bonus_tables.constants.losing_team_bonus = Fixed::from_raw(Fixed::scale / 4);
+            auto teams = skirmish::build_start(trio, policy_inputs);
+            expect(static_cast<bool>(teams), "PU-06: three players start");
+            if (teams) {
+                const auto two = skirmish::economy_rules(teams.value(), policy_inputs, bonus_tables);
+                expect(two && two.value().players.size() == 3 && two.value().losing_team_bonus == Fixed{},
+                    "PU-06: two lobby teams bind no bonus, whatever other sides the map has");
+                for (auto& player : teams.value().players)
+                    if (player.player.player_id == 3) player.player.team_id = 40;
+                for (auto& player : teams.value().setup.players)
+                    if (player.player_id == 3) player.team_id = 40;
+                const auto three = skirmish::economy_rules(teams.value(), policy_inputs, bonus_tables);
+                expect(three && three.value().losing_team_bonus == bonus_tables.constants.losing_team_bonus,
+                    "PU-06: three lobby teams bind the authored bonus");
+                bonus_tables.constants.losing_team_bonus = whole(-1);
+                const auto negative = skirmish::economy_rules(teams.value(), policy_inputs, bonus_tables);
+                expect(negative && negative.value().losing_team_bonus == Fixed{}, "PU-06: a negative value pays nothing");
+            }
+        }
         // WR-04: the authored allowance binds; stock and an absent row leave every fraction rounding up.
         if (allowed) for (const auto& [authored, expected] : {std::pair{std::optional<Fixed>{}, Fixed{}},
                  std::pair{std::optional(Fixed::from_raw(Fixed::scale / 4)), Fixed::from_raw(Fixed::scale / 4)},
@@ -2033,6 +2120,20 @@ void setup_contract(const std::filesystem::path& fixtures) {
             listed.hull = whole(100);
             listed.production.build_cost_multiplayer = whole(100);
             listed.production.build_time_seconds = whole(1);
+            load_extractor_research(gate_tables);
+            auto extractor = listed;
+            extractor.production.income_bonuses.front().target_source.clear();
+            extractor.id = "Empty_Extractor_Upgrade";
+            extractor.production.build_cost_campaign = whole(100);
+            extractor.production.income_bonuses.front().activation_style = "Combat_Automatic";
+            gate_tables.units.push_back(extractor);
+            extractor.id = "Scripted_Extractor_Upgrade";
+            extractor.lua_script = "Another_Effect";
+            gate_tables.units.push_back(extractor);
+            extractor.lua_script.clear();
+            extractor.id = "Triggered_Extractor_Upgrade";
+            extractor.production.income_bonuses.front().activation_style = "Event_Triggered";
+            gate_tables.units.push_back(std::move(extractor));
             gate_tables.units.push_back(std::move(listed));
             for (auto& type : gate_tables.units) {
                 if (type.kind != UnitKind::station) continue;
@@ -2043,8 +2144,18 @@ void setup_contract(const std::filesystem::path& fixtures) {
                     group.types.push_back("Income_Two_Streams_Upgrade");
                     group.types.push_back("Join_Gate_Upgrade");
                     group.types.push_back("Income_List_Upgrade");
+                    group.types.push_back("Extractor_Upgrade1");
+                    group.types.push_back("Extractor_Upgrade2");
+                    group.types.push_back("Scripted_Extractor_Upgrade");
+                    group.types.push_back("Triggered_Extractor_Upgrade");
+                    group.types.push_back("Mixed_Extractor_Upgrade");
+                    group.types.push_back("Empty_Extractor_Upgrade");
                 }
+                type.production.buildable_campaign = type.production.buildable;
             }
+            const auto mixed = skirmish::type_id("Mixed_Extractor_Upgrade");
+            const auto campaign_rules = skirmish::economy_rules(policy_start.value(), policy_inputs, gate_tables, true);
+            expect(static_cast<bool>(campaign_rules), "WBP-25: campaign menus bind");
             const auto gate_rules = skirmish::economy_rules(policy_start.value(), policy_inputs, gate_tables);
             expect(static_cast<bool>(gate_rules), "WPR-22/33: the income-upgrade gate fixture binds");
             if (gate_rules) {
@@ -2053,6 +2164,20 @@ void setup_contract(const std::filesystem::path& fixtures) {
                     if (unit.role != skirmish::UnitRole::station) continue;
                     const auto* menu = gate_rules.value().menu(unit.state.type_id,
                         policy_start.value().setup.players[unit.state.owner - 1].faction_id);
+                    const auto check_mixed = [&](const auto& rules) {
+                        const auto* offers = rules.menu(unit.state.type_id,
+                            policy_start.value().setup.players[unit.state.owner - 1].faction_id);
+                        const auto* offer = offers ? offers->find(mixed) : nullptr;
+                        const auto* empty = offers ? offers->find(skirmish::type_id("Empty_Extractor_Upgrade")) : nullptr;
+                        expect(empty && empty->available == !rules.campaign,
+                            "WBP-25: only skirmish admits standalone empty-source research");
+                        const auto* upgrade = rules.upgrade(mixed);
+                        expect(offer && offer->available && upgrade && upgrade->income_modifiers.size() == 1
+                                && upgrade->income_modifiers.front().target_source == skirmish::type_id("Extractor"),
+                            "WBP-25: the matching modifier keeps mixed research available in both modes");
+                    };
+                    check_mixed(gate_rules.value());
+                    if (campaign_rules) check_mixed(campaign_rules.value());
                     const auto* gated = menu ? menu->find(skirmish::type_id("Income_Gate_Upgrade")) : nullptr;
                     const auto* income = menu ? menu->find(skirmish::type_id("Income_Open_Upgrade")) : nullptr;
                     const auto* income_two = menu ? menu->find(skirmish::type_id("Income_Open_Upgrade_2")) : nullptr;
@@ -2064,6 +2189,17 @@ void setup_contract(const std::filesystem::path& fixtures) {
                     expect(list && list->available && list->disabled_reason.empty()
                             && list_profile && list_profile->income_modifiers.empty(),
                         "WBP-25: a modifier naming a list of two sources is buyable and matches no stream");
+                    const auto extractor_id = skirmish::type_id("Extractor_Upgrade1");
+                    const auto* research = menu ? menu->find(extractor_id) : nullptr;
+                    const auto* profile = gate_rules.value().upgrade(extractor_id);
+                    expect(research && research->available && research->disabled_reason.empty()
+                            && profile && profile->income_modifiers.empty(),
+                        "Extractor research without a stream source is buyable and applies no income modifier");
+                    const auto* scripted = menu ? menu->find(skirmish::type_id("Scripted_Extractor_Upgrade")) : nullptr;
+                    expect(scripted && !scripted->available, "WBP-25: an unsupported script keeps the research disabled");
+                    const auto* triggered = menu ? menu->find(skirmish::type_id("Triggered_Extractor_Upgrade")) : nullptr;
+                    expect(triggered && !triggered->available && !triggered->disabled_reason.empty(),
+                        "A missing stream source does not bypass the activation style check");
                     expect(choice && choice->available && choice->disabled_reason.empty(),
                         "WPR-22: an upgrade whose only effect is replacing its previous upgrade is buyable");
                     expect(two && !two->available && !two->disabled_reason.empty(),
@@ -2079,6 +2215,71 @@ void setup_contract(const std::filesystem::path& fixtures) {
                     checked = checked || gated != nullptr;
                 }
                 expect(checked, "legacy #6809: the gate fixture is listed in a station menu");
+                // Compare against an idle extractor over the same periods, including payments during construction.
+                const auto station = std::find_if(policy_start.value().units.begin(), policy_start.value().units.end(),
+                    [](const auto& unit) { return unit.role == skirmish::UnitRole::station && unit.state.owner == 1; });
+                expect(station != policy_start.value().units.end(), "WBP-25: player one has a producer");
+                if (station == policy_start.value().units.end()) continue;
+                auto start = skirmish::recording_setup(policy_fixture, policy_start.value());
+                start.units.push_back({100000, skirmish::type_id("Extractor"), 1});
+                const auto create = [&] {
+                    return tactical::TacticalSession::create(start, {}, {}, {}, std::nullopt, {}, {}, {}, gate_rules.value());
+                };
+                auto live = create();
+                auto idle = create();
+                expect(live && idle, "WBP-25: extractor sessions bind");
+                if (!live || !idle) continue;
+                const auto producer = station->state.entity_id;
+                const auto* seller = gate_rules.value().menu(station->state.type_id, start.players.front().faction_id);
+                const auto next = skirmish::type_id("Extractor_Upgrade2");
+                expect(!live.value().build_allowed(1, producer, next), "WBP-25: tier two requires tier one");
+                const eawr::sim::InlineExecutor executor;
+                // Build the pre-change purchase order independently of today's availability checks.
+                const auto* previous = seller ? seller->find(mixed) : nullptr;
+                expect(previous && previous->available, "WBP-25: old order has a seller");
+                if (previous) {
+                    tactical::TacticalReplay old_order{start, previous->build_frames + 2U,
+                        {{{0, 1, 1}, {producer}, tactical::BuyPayload{mixed}}}, {}};
+                    const auto bytes = tactical::write_replay(old_order);
+                    const auto parsed = bytes ? tactical::parse_replay(bytes.value())
+                        : eawr::core::Result<tactical::TacticalReplay>::failure(bytes.error());
+                    expect(static_cast<bool>(parsed), "WBP-25: old mixed purchase parses");
+                    if (parsed) {
+                        auto playback = tactical::TacticalSession::from_replay(parsed.value(), {}, {}, {}, std::nullopt,
+                            {}, {}, {}, gate_rules.value());
+                        expect(static_cast<bool>(playback), "WBP-25: old mixed purchase loads");
+                        if (playback) {
+                            for (std::uint64_t frame = 0; frame < old_order.final_tick_count; ++frame)
+                                expect(static_cast<bool>(playback.value().step(executor)), "WBP-25: purchase playback steps");
+                            const auto& owned = playback.value().snapshot()->economy().front().completed;
+                            expect(owned.size() == 1 && owned.front().type == mixed,
+                                "WBP-25: the old mixed purchase still completes");
+                        }
+                    }
+                }
+                std::uint64_t tick = 0;
+                std::int64_t spent = 0;
+                for (const auto id : {skirmish::type_id("Extractor_Upgrade1"), next}) {
+                    const auto* offer = seller ? seller->find(id) : nullptr;
+                    expect(offer && offer->available && live.value().build_allowed(1, producer, id),
+                        "WBP-25: the next extractor tier can be bought");
+                    if (!offer) break;
+                    expect(static_cast<bool>(live.value().submit({{tick, 1, tick + 1}, {producer}, tactical::BuyPayload{id}})),
+                        "WBP-25: submit extractor purchase");
+                    spent += offer->price.raw();
+                    for (unsigned frame = 0; frame < offer->build_frames + 180; ++frame, ++tick) {
+                        if (!live.value().step(executor) || !idle.value().step(executor)) {
+                            expect(false, "WBP-25: extractor sessions step");
+                            break;
+                        }
+                    }
+                    const auto& paid = live.value().snapshot()->economy().front();
+                    const auto& baseline = idle.value().snapshot()->economy().front();
+                    expect(paid.player == 1 && paid.completed.size() == 1 && paid.completed.front().type == id,
+                        "WBP-25: the purchased level replaces its predecessor");
+                    expect(spent > 0 && baseline.credits.raw() - paid.credits.raw() == spent,
+                        "WBP-25: both tiers charge their cost and leave stream payments unchanged");
+                }
             }
         }
         auto missing_difficulty = policy_tables;

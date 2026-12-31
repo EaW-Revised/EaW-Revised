@@ -216,6 +216,15 @@ void test_the_window() {
     left.update(snapshot_of({{0, 2, false, false, true, ""}}), 0, 80, width, words);
     left.update(snapshot_of({{0, 2, false, false, true, ""}}), 100, 80, width, words);
     expect(left.rows().size() == 1 && left.rows()[0].text == "Cy has left the game", "the left-the-game line shows once");
+    // Hot join: another person took the seat. Old lines keep the old name and colour, and the new person's departure shows as well.
+    chat::Window taken(style);
+    const chat::SeatIn former{"Dee", 5};
+    taken.update(snapshot_of({{1, 2, false, false, false, "old", false, 0, former}, {0, 2, false, false, true, "", false, 1, former},
+        {0, 2, false, false, true, "money", true, 1, former}, {2, 2, false, false, false, "new"}, {0, 2, false, false, true, "", false, 2}}), 0, 80, width, words);
+    expect(taken.rows().size() == 5 && taken.rows()[0].text == "Dee (All): old" && taken.rows()[1].text == "Dee has left the game"
+        && taken.rows()[2].text == "Dee used money" && taken.rows()[3].text == "Cy (All): new" && taken.rows()[4].text == "Cy has left the game",
+        "each line names the person it is from");
+    expect(taken.rows()[0].colour_index == 5 && taken.rows()[3].colour_index == 2, "and has their colour");
     // DC-7 #8374: a cheat announcement shows once per identity, and two cheats of one seat both show.
     chat::Window cheats(style);
     cheats.update(snapshot_of({{0, 1, false, false, true, "money", true, 1}}), 0, 80, width, words);

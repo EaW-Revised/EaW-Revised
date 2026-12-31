@@ -89,7 +89,7 @@ ai::ConverterFunction make_converter(const LifecycleSetup& setup, std::shared_pt
             if (entry == "HARD") return Number(2);
         }
         // Space equation files (OffensiveSpaceEquations in stock FoC and RaW, the Remake space files) carry this converter;
-        // without it the whole file would be skipped. PE-38: the same values as the tactical loader.
+        // without it the equations that use it would be skipped. PE-38: the same values as the tactical loader.
         if (name == "HARDPOINTTYPE") {
             const auto found = hard_point_type_value(entry);
             return found ? std::optional<Number>{Number(static_cast<std::int64_t>(*found))} : std::nullopt;
@@ -117,19 +117,21 @@ std::vector<std::string> loadable_extra_xml(const LifecycleSetup& setup, const s
     const auto converter = make_converter(setup, std::move(words).value());
     std::erase_if(accepted, [](const std::string& path) { return path.find("/enum/") != std::string::npos; });
     if (extras.empty()) return {};
-    auto initial = ai::load_ai_data_files(setup.xml, converter, accepted);
+    auto initial = ai::load_ai_data_files(setup.xml, converter, accepted, ai::BadRecord::skip);
     if (!initial) { for (const auto& path : extras) skipped.push_back(path + ": " + initial.error().message); return {}; }
     std::vector<std::string> kept;
+    std::vector<std::string> bad_records;
     for (const auto& path : extras) {
         // Record parsing has no cross-file dependencies. Equations need only prior names to retain
-        // first-wins shadowing; transactional append prevents a rejected file leaking partial names.
+        // first-wins shadowing. AI-16: a record that does not parse costs only itself (load_data leaves it out again and
+        // names it); transactional append prevents a file that fails as a whole leaking partial names.
         const auto checked = [&]() -> core::Result<void> {
             const auto at = setup.xml.find(path);
             if (at != setup.xml.end() && path.find("/perceptualequations/") != std::string::npos)
-                return initial.value().equations.append({{path, at->second}}, converter);
+                return initial.value().equations.append({{path, at->second}}, converter, &bad_records);
             const std::map<std::string, std::string, std::less<>> single = at == setup.xml.end()
                 ? std::map<std::string, std::string, std::less<>>{} : std::map<std::string, std::string, std::less<>>{{path, at->second}};
-            auto loaded = ai::load_ai_data_files(single, converter, {path});
+            auto loaded = ai::load_ai_data_files(single, converter, {path}, ai::BadRecord::skip);
             return loaded ? core::Result<void>::success() : core::Result<void>::failure(loaded.error());
         }();
         if (checked) kept.push_back(path);
@@ -165,7 +167,7 @@ core::Result<ai::EquationSet> load_perception_equations(const std::map<std::stri
     using Result = core::Result<ai::EquationSet>;
     LifecycleSetup setup;
     setup.xml = xml;
-    // An enum file that does not parse is skipped by name too: the equation files that need its names then skip themselves below.
+    // An enum file that does not parse is skipped by name too: the equations that need its names are then left out below.
     for (const auto* path : {"data/xml/enum/aigoalcategorytype.xml", "data/xml/enum/gameobjectcategorytype.xml", "data/xml/enum/gameobjectpropertiestype.xml"}) {
         const auto at = setup.xml.find(path);
         if (at == setup.xml.end()) continue;
@@ -180,7 +182,7 @@ core::Result<ai::EquationSet> load_perception_equations(const std::map<std::stri
     if (!words) return Result::failure(words.error());
     const auto converter = make_converter(setup, std::move(words).value());
     // The galaxy's own closure first, then the rest of the mounted directory in path order: the first definition of a
-    // name wins, as for the galactic AI (AI-16). A file that does not parse is skipped by name, never fatal.
+    // name wins, as for the galactic AI (AI-16). An equation or a whole file that does not parse is skipped by name, never fatal.
     std::vector<std::string> order;
     for (const auto& path : required_xml())
         if (path.find("/perceptualequations/") != std::string::npos && xml.contains(path)) order.push_back(path);
@@ -191,12 +193,14 @@ core::Result<ai::EquationSet> load_perception_equations(const std::map<std::stri
     }
     ai::EquationSet equations;
     for (const auto& path : order)
-        if (auto added = equations.append({{path, xml.at(path)}}, converter); !added) skipped.push_back(path + ": " + added.error().message);
+        if (auto added = equations.append({{path, xml.at(path)}}, converter, &skipped); !added) skipped.push_back(path + ": " + added.error().message);
     return Result::success(std::move(equations));
 }
 
 std::vector<std::string> unresolved_goal_equations(const ai::AiData& data, std::span<const PlayerSelection> selected) {
-    std::vector<std::string> lines = data.rejected_templates;
+    std::vector<std::string> lines;
+    for (const auto& record : data.rejected_records) lines.push_back("galactic AI record skipped: " + record);
+    lines.insert(lines.end(), data.rejected_templates.begin(), data.rejected_templates.end());
     for (const auto& selection : selected) {
         const auto type = data.players.find(ai::upper_case(selection.player_type));
         if (type == data.players.end()) continue;
@@ -224,7 +228,7 @@ core::Result<ai::AiData> load_data(const LifecycleSetup& setup) {
     auto paths = setup.xml_paths.empty() ? required_xml() : setup.xml_paths;
     // Enum records use the validated enum loader, rather than masquerading as AI records.
     std::erase_if(paths, [](const std::string& path) { return path.find("/enum/") != std::string::npos; });
-    auto loaded = ai::load_ai_data_files(setup.xml, converter, paths);
+    auto loaded = ai::load_ai_data_files(setup.xml, converter, paths, ai::BadRecord::skip);
     if (!loaded) return loaded;
     auto& data = loaded.value();
     data.goal_categories = std::move(categories);

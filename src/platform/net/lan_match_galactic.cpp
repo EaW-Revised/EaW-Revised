@@ -102,9 +102,7 @@ std::shared_ptr<GalacticLaunch> TcpLanMatch::take_galactic_launch() {
     core::gc_load::trace.mark("launch_handover");
     auto launch = std::make_shared<GalacticLaunch>();
     launch->options = galactic_start_->options;
-    if (const auto* found = campaign::find_mp_lobby_campaign(galactic_->campaigns(), launch->options.campaign))
-        if (const auto level = sim::galactic::lobby_difficulty_level(*found, launch->options.difficulty))
-            launch->difficulty_level = *level == 0 ? "easy" : *level == 2 ? "hard" : "normal";
+    launch->difficulty_level = galactic_->difficulty_level(launch->options);
     launch->roster = lobby_result_->snapshot();
     launch->plan = agreement->plan;
     launch->owner = std::make_shared<platform::PreparedLiveAgreement>(); launch->owner->session = agreement->session;
@@ -117,9 +115,11 @@ std::shared_ptr<GalacticLaunch> TcpLanMatch::take_galactic_launch() {
     options.recovery_offer = offer;
     // A separate immutable private factory; no live agreement enters its worker.
     launch->recovery_factory = [backend = galactic_, offer](std::size_t workers) { return backend->recovery_factory(offer, workers); };
+    std::shared_ptr<net::TcpRejoinAuth> repair_auth;
     if (mesh_repair_auth_) {
-        auto auth = *mesh_repair_auth_; auth.epoch = 1;
-        options.repair_recovery_links = [this, auth = std::move(auth)] { return io_->transport.tcp->repair_closed_links(auth); };
+        // The keys change when a seat is handed to a new person (below), on the thread that arms them.
+        repair_auth = std::make_shared<net::TcpRejoinAuth>(*mesh_repair_auth_); repair_auth->epoch = net::galactic_pair_epoch;
+        options.repair_recovery_links = [this, repair_auth] { return io_->transport.tcp->repair_closed_links(*repair_auth); };
         // Hot join PR E: over the relay each drop and each Rejoin press is a new repair attempt (the epoch stays the match's).
         options.restart_recovery_repair = [this] { return io_->transport.tcp->begin_repair_attempt(); };
         options.recovery_repair_refusal = [this] { return io_->transport.tcp->repair_refusal(); };
@@ -152,30 +152,62 @@ std::shared_ptr<GalacticLaunch> TcpLanMatch::take_galactic_launch() {
     // Online (relayed) co-op: the host proposes the delay from measured RTT; recovery frontiers carry the delay in force.
     // TCP LAN keeps the offered delay. The campaign driver logs the mode and every agreed change.
     options.adaptive_timing = online_options_.has_value();
-    std::vector<net::PeerIndex> native_peers;
-    for (const auto& seat : launch->roster.seats) native_peers.push_back(seat.peer);
+    const auto native_peers = std::make_shared<std::vector<net::PeerIndex>>(); // a newcomer's row is added in the running match
+    for (const auto& seat : launch->roster.seats) native_peers->push_back(seat.peer);
     if (mesh_repair_auth_) {
         options.recovery_peer_released = [this, native_peers](net::PeerIndex peer) {
-            return peer < native_peers.size() && io_->transport.tcp->seat_released(native_peers[peer]);
+            return peer < native_peers->size() && io_->transport.tcp->seat_released((*native_peers)[peer]);
         };
         options.recovery_peer_attached = [this, native_peers](net::PeerIndex peer) {
-            return peer < native_peers.size() && io_->transport.tcp->seat_attached(native_peers[peer]);
+            return peer < native_peers->size() && io_->transport.tcp->seat_attached((*native_peers)[peer]);
         };
-        // #11147: only a relay room can deny an identity, and only its host; three or more seats share the mesh that
-        // gives a seated player up. A refused send is made again when that player shows up in the room.
-        if (online_options_ && native_peers.size() >= 3 && lobby_stream_->self() == 0)
+        // Hot join C3 and C7: a relay room can give a seat to a new identity, and so can a LAN host whose listener stays open.
+        if (online_options_ || io_->transport.tcp->staging_capacity()) {
+            auto& room = options.room.emplace();
+            room.slots = *native_peers; room.size = io_->transport.peer_count();
+            for (const auto& campaign : galactic_->campaigns()) if (campaign.name == launch->options.campaign)
+                for (const auto& faction : campaign.factions) if (faction.playable && !faction.neutral) options.playable_factions.push_back(faction.player);
+            room.identity = [this, native_peers](net::PeerIndex peer) {
+                return peer < native_peers->size() ? io_->transport.tcp->seat_identity((*native_peers)[peer]) : std::string{};
+            };
+            room.occupant = [this, native_peers](net::PeerIndex peer) {
+                return peer < native_peers->size() ? io_->transport.tcp->roster_identity((*native_peers)[peer]) : std::string{};
+            };
+            room.hand_over = [this, native_peers, repair_auth](const net::GalacticSeatHandover& row) -> core::Result<void> {
+                if (row.peer >= native_peers->size()) return core::Result<void>::failure(diagnostic("EAWR-NET-1790", "The handed-over seat is not in this match."));
+                const auto slot = (*native_peers)[row.peer];
+                auto handed = io_->transport.tcp->hand_over_seat({slot, row.identity, row.key, row.epoch});
+                if (!handed) return handed;
+                repair_auth->seat_tokens[slot] = row.key;
+                if (mesh_repair_auth_) mesh_repair_auth_->seat_tokens[slot] = row.key; // the seal of a removal notice reads it there
+                return handed;
+            };
+        }
+        // #11147: only a relay room can deny an identity, and only its host; the match offers it while three or
+        // more players have a seat. A refused send is made again when that player shows up in the room.
+        if (online_options_ && lobby_stream_->self() == 0)
             options.kick_seat = [this, native_peers](net::PeerIndex peer) {
-                if (peer < native_peers.size()) static_cast<void>(io_->transport.tcp->kick_seat(native_peers[peer]));
+                if (peer < native_peers->size()) static_cast<void>(io_->transport.tcp->kick_seat((*native_peers)[peer]));
             };
     }
     options.quarantine_recovery_peer = [this, native_peers](net::PeerIndex peer) {
-        if (peer < native_peers.size()) static_cast<void>(io_->transport.tcp->close_peer(native_peers[peer]));
+        if (peer < native_peers->size()) static_cast<void>(io_->transport.tcp->close_peer((*native_peers)[peer]));
     };
     // Qualification only (the rejoin acceptance run asks for it by environment): this peer's links close at once.
     options.acceptance_drop_links = [this, native_peers] {
-        for (const auto native : native_peers)
+        for (const auto native : *native_peers)
             if (native != io_->transport.tcp->self()) static_cast<void>(io_->transport.tcp->drop_peer(native));
     };
+    // Hot join (#11147): the seat table of a running match may grow, up to the slots the room was opened with.
+    if (options.room)
+        options.open_seat_row = [this, native_peers, mesh_slots = mesh_slots_](const net::PeerIndex row, const std::uint32_t slot) -> core::Result<void> {
+            auto added = lobby_result_->add_peer(slot);
+            if (!added) return core::Result<void>::failure(added.error());
+            if (added.value() != row) return core::Result<void>::failure(diagnostic(std::string(net::session_errors::options), "the room's roster differs from the match's"));
+            native_peers->push_back(slot);
+            if (mesh_slots) mesh_slots->push_back(slot);
+            return core::Result<void>::success();
+        };
     options.final_output_drained = [this] { return !io_->transport.tcp->has_pending_output(); };
     for (const auto& seat : offer.seats) options.seats.push_back({seat.seat, true});
     // Chat (#9181): the staged roster's names and lobby colours, by peer position.
@@ -186,6 +218,19 @@ std::shared_ptr<GalacticLaunch> TcpLanMatch::take_galactic_launch() {
     launch->seat = offer.seats[lobby_stream_->self()].seat.value;
     launch->match = std::make_shared<GalacticLanMatch>(*lobby_stream_, std::move(options), lobby_result_, *io_->monitor,
         [this](bool allowed) { gate_.advance_allowed = allowed; }, shared_from_this());
+    if ((online_options_ || io_->transport.tcp->staging_capacity()) && lobby_stream_->self() == 0) {
+        GalacticDoorMatch door;
+        door.accept = [match = launch->match](GalacticLanNewcomer person) { return match->accept_newcomer(std::move(person)); };
+        door.cancel = [match = launch->match](const sim::SeatId seat) { match->cancel_newcomer(seat); };
+        door.open_row = [match = launch->match](const std::uint32_t slot) { return match->open_seat(slot); };
+        door.campaign = running_presence_.map.empty() ? launch->options.campaign : running_presence_.map;
+        door.build = offer.identity.build; door.content = net::galactic_content_id(offer.identity.content);
+        for (const auto& row : launch->roster.seats) door.colours.emplace_back(row.seat, row.selection.colour);
+        for (const auto& row : launch->options.rows) door.factions.emplace_back(row.player, row.faction);
+        launch->door = std::make_shared<GalacticSeatDoor>(online_options_ ? make_door_relay(online_options_->service, online_endpoint_)
+            : make_lan_door(io_->transport.tcp, running_presence_), std::move(door));
+        launch->door->set_open(joining_after_start_);
+    }
     handed_over_ = true;
     { const std::lock_guard lock(mutex_); view_.phase = LanPhase::running; }
     launch->finish_load_transport = [self = shared_from_this()]() -> core::Result<void> {

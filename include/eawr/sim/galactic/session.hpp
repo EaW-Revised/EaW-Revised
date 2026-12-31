@@ -38,6 +38,8 @@
 namespace eawr::sim::galactic {
 namespace session_detail { struct NativeProductionAdmission; }
 
+[[nodiscard]] bool same_planet_faction(std::span<const GalacticPlayer> players, PlayerId current, PlayerId requested);
+
 // The state hash's sections, in their fixed order (encoding `eawr-galactic-state-v1`). A section
 // re-encodes and re-hashes only in a tick whose commit changed it; a clean section reuses its
 // digest, and the result always equals a from-scratch hash. Later sections (production,
@@ -166,6 +168,13 @@ public:
     // conflict. An order whose AI lost the faction meanwhile ends instead (true as well: it is settled). No effect is recorded: it is decided by the session's own agreed tail, which a replay runs again.
     [[nodiscard]] core::Result<bool> reopen_native_invasion(EntityId conflict);
     [[nodiscard]] core::Result<void> finish_native_invasion(EntityId conflict, PlayerId actual_winner);
+    // #14112: the landing that asked for this conflict is cancelled before its battle. Its request ends without success, a raid ends as
+    // one whose landing is refused, and each listed company goes back from the landing fleet to the fleet it was taken out of. A
+    // company whose old fleet is gone or has left the orbit stays in its landing fleet, in orbit. The session command that calls
+    // the attack off is recorded, so nothing is journaled.
+    struct CalledOffForce { EntityId member{}; FleetId landing{}, origin{}; };
+    [[nodiscard]] core::Result<void> call_off_invasion(EntityId conflict, PlanetId planet, PlayerId invader,
+        std::span<const CalledOffForce> returning);
     [[nodiscard]] core::Result<void> retire_native_invasion(std::uint64_t request);
     // Inside a native action phase only: release the reader of an invasion an earlier lane window decided (its slice not applied
     // yet) that this phase's overlay refused, so no row exists to update. Records the ordered release intent alone; when the slice
@@ -274,6 +283,8 @@ public:
     // is being rebuilt. Not state.
     void set_state_hash_policy(StateHashPolicy policy) noexcept;
     [[nodiscard]] StateHashPolicy state_hash_policy() const noexcept;
+    // Why the new human seat a SeatAdmit names cannot join this galaxy now, or nothing (WGS-P10/P12). Pure over the agreed state.
+    [[nodiscard]] std::optional<std::string> seat_admission_refusal(SeatId seat, const SeatAdmit& admit) const;
     // Campaign boundary commits, without galaxy service or advancing its local tick (WGT-01).
     // Session controls execute before the active child; galactic actions stay in the game queue.
     // WGUI-102: campaign restore supplies the active child frame/logical FPS for
@@ -304,6 +315,12 @@ public:
     // company that lost one of them is no scoring death (#12362).
     [[nodiscard]] core::Result<void> apply_battle_return_losses(std::span<const EntityId> destroyed,
         std::span<const BattleKiller> killers, std::span<const EntityId> despawned = {});
+    // Ordered transfers and free replacements at the land return barrier, before departure.
+    struct CompanyArrival {
+        EntityId transport{}, passenger{}; // zero passenger creates a fresh member
+        TypeId type{};
+    };
+    [[nodiscard]] core::Result<void> regroup_companies(std::span<const CompanyArrival>);
     // #8670: a battle return removes identities a battle script despawned (ascending): the same cleanup as
     // apply_battle_losses, but no scoring death and no loss story notice. A transport they leave empty goes with them, as silently
     // (WGM-56, #12362).
@@ -376,12 +393,20 @@ public:
     enum class NativeTransportLandingGate { admitted, capacity, surface, mixed_allied_owner_unavailable };
     [[nodiscard]] core::Result<NativeTransportLandingGate> native_transport_landing_available(PlayerId, PlanetId,
         std::optional<std::uint32_t> live_landed = {}) const;
+    // WGM-154: the owner's fleet tests its orbit again. The conflict it raises goes to the next conflict tail, as below. The access rows
+    // stay as they are, so that a staged layer and its commit decide alike.
     [[nodiscard]] core::Result<void> recheck_native_orbit(PlayerId, FleetId);
+    // Include the active AI layer. A repeating script can ask for the state after the last
+    // journal entry its service found, before the service's own effects were applied.
+    [[nodiscard]] bool has_carried_conflict(std::optional<std::uint64_t> after = {}) const;
+    // Read-only prediction for a story orbit test deferred to publication.
+    [[nodiscard]] core::Result<bool> story_orbit_conflict(const GalacticSnapshot&, const Fleet&) const;
     // The same journaled recheck, for a caller outside the step's own services (the debug console's spawn before it, a story
-    // reward after its conflict tail): the conflict it raises is carried into the next step's events, where the conflict
-    // tail reads it like an arrival's. `invader` starts the battle; the rechecked fleet may be anybody's (WST-40). The access
-    // rows are brought up to date first: the caller has just placed a unit there. The conflict waits while another battle is
-    // pending, and a save keeps it.
+    // reward or a script's finished Move_To after its conflict tail): the conflict it raises is carried into the next step's
+    // events, where the conflict tail reads it like an arrival's. `invader` starts the battle; the rechecked fleet may be
+    // anybody's (WST-40). The access rows are brought up to date first: the caller may have just placed a unit there. The
+    // conflict waits while another battle is pending, and a save keeps it. A resident script asks inside the step, before its
+    // conflict tail, and that tail reads it.
     [[nodiscard]] core::Result<void> recheck_native_orbit_for_next_step(PlayerId invader, FleetId, const PartitionExecutor& executor);
     // Ordered movement notifications retain native listener flags independently
     // of how often an authored block polls. Runtime dependency, rebound on load.
@@ -529,11 +554,36 @@ public:
     // Typed owners retain validation and consume world-service notices in place.
     [[nodiscard]] core::Result<void> append_native_effect(NativeEffectKind, std::vector<std::uint8_t>,
         NativeEffectPhase = NativeEffectPhase::barrier);
+    // #13296: who writes the entries that are appended from now on; answers the previous author. Never saved. The owner of a phase holds
+    // a NativeAuthorScope around it: the scripted bridge around the AI's service and a script service's ordered commit, the world host
+    // around a script batch's publication, the campaign around the story's service. What is written outside them has no author.
+    NativeAuthor set_native_author(NativeAuthor) noexcept;
+    class NativeAuthorScope {
+    public:
+        NativeAuthorScope(GalacticSession& world, NativeAuthor by) noexcept : world_(world), before_(world.set_native_author(by)) {}
+        ~NativeAuthorScope() { world_.set_native_author(before_); }
+        NativeAuthorScope(const NativeAuthorScope&) = delete;
+        NativeAuthorScope& operator=(const NativeAuthorScope&) = delete;
+    private:
+        GalacticSession& world_;
+        NativeAuthor before_;
+    };
+    // The script services of the completed frontier are numbered as their batches publish, in a replay as in the live game: the one that a
+    // batch publishes next, the last one that did (number 0: none yet), and the count of a publication, which answers the service it is.
+    [[nodiscard]] NativeAuthor next_script_service() const noexcept;
+    [[nodiscard]] NativeAuthor last_script_service() const noexcept;
+    NativeAuthor count_script_service() noexcept;
+    // The author of the scope that is open now; outside one, the script service that runs next.
+    [[nodiscard]] NativeAuthor running_author() const noexcept;
+    [[nodiscard]] NativeAuthor native_author(std::uint64_t sequence) const noexcept; // of an entry of native_effects()
+    [[nodiscard]] std::vector<NativeAuthorRun> native_authors() const; // the runs, numbered from 1 as a recording's
     using NativeEffectReplayer = std::function<core::Result<void>(GalacticSession&, const NativeEffect&, const PartitionExecutor&)>;
     void set_native_effect_replayer(NativeEffectKind, NativeEffectReplayer);
     [[nodiscard]] core::Result<void> stage_native_replay(std::span<const NativeEffect>, std::uint64_t final_tick);
     // #4058: the effects are a recording window numbered from 1; the journal before it (sequence_base entries) was dropped.
-    [[nodiscard]] core::Result<void> stage_native_replay(std::span<const NativeEffect>, std::uint64_t final_tick, std::uint64_t sequence_base);
+    // `authors`: their recorded writers (#13296), numbered as they are; none for an older recording.
+    [[nodiscard]] core::Result<void> stage_native_replay(std::span<const NativeEffect>, std::uint64_t final_tick, std::uint64_t sequence_base,
+        std::span<const NativeAuthorRun> authors = {});
     // #4058 save/load boundary: forget the executed commands and the applied native journal (their counts stay in
     // executed_dropped/native_dropped so command limits and native sequences are unchanged). Pending input is kept.
     void rebase_history() noexcept;
@@ -566,15 +616,19 @@ public:
     [[nodiscard]] std::span<const RepeatedRow> repeated_rows(EntityId) const noexcept;
     [[nodiscard]] std::vector<EntityId> repeated_losses(std::uint64_t sequence) const; // what that entry took out of the galaxy
     [[nodiscard]] std::vector<EntityId> repeated_births(std::uint64_t sequence) const; // what it brought in, ascending
+    [[nodiscard]] math::Fixed repeated_credit_change(std::uint64_t sequence, PlayerId) const; // what it did to that player's account (#13601)
     // #13295: the completed world as the running script service of a replay found it: without what the entries after `reached()` changed in
-    // the objects, the fleets, the planets, the accounts, the production and the political control. It is built once and kept until a
-    // script or the story passes another entry, so `reached` runs once for each service too. Safe for concurrent readers.
+    // the objects, the fleets, the planets, the accounts, the production, the political control, the observers' records of the
+    // planets, which say what a player has discovered (#13600), the planet access and the movement access table (#13531). It is built once
+    // and kept until a script or the story passes another entry, so `reached` runs once for each service too. Safe for concurrent readers.
     [[nodiscard]] std::shared_ptr<const GalacticSnapshot> repeated_snapshot(const std::function<std::uint64_t()>& reached) const;
     [[nodiscard]] std::shared_ptr<const GalacticSnapshot> repeated_snapshot_before(std::uint64_t sequence) const; // the same before one entry, not kept
     // The entries of the completed frontier that a script call has repeated, each by itself: passing one says nothing about those
     // before it. Never saved.
     void pass_repeated_entry(std::uint64_t sequence);
     [[nodiscard]] bool repeated_entry_passed(std::uint64_t sequence) const noexcept;
+    // Read-only lookahead through the coming step's barrier, before the replay applies those entries.
+    [[nodiscard]] std::span<const NativeEffect> pending_step_effects() const noexcept;
     // The journaled effect that a replay is repeating at a barrier now, with those that follow it; empty otherwise.
     [[nodiscard]] std::span<const NativeEffect> repeated_native_effects() const noexcept;
     // WST-20: how many notices the session's owner has told its story, so a reward can see whether it raised one. Never saved.
@@ -586,6 +640,28 @@ public:
     // A handler is a runtime dependency; it does not enter a replay or a checkpoint.
     using ControlEffectsHandler = std::function<core::Result<void>(std::span<const PoliticalControlEffect>, std::span<const Planet>)>;
     void set_control_effects_handler(ControlEffectsHandler handler);
+    // Forced transfers bypass the periodic control service. Only a new transfer
+    // or a recorded award may claim the type in the shared capture history.
+    void record_story_capture(PoliticalControlEffect&);
+    struct ScriptConquest {
+        PoliticalControlEffect effect;
+        PlayerId lost_base{};
+        std::optional<math::Fixed> balance{};
+        // A replay applies the journal before the script service calls its listeners.
+        std::shared_ptr<const GalacticSnapshot> at_count{}, at_balance{};
+    };
+    core::Result<void> with_conquest_view(std::shared_ptr<const GalacticSnapshot>, const std::function<core::Result<void>()>&);
+    using ScriptConquestHandler = std::function<core::Result<void>(const ScriptConquest&, bool replay)>;
+    void set_script_conquest_handler(ScriptConquestHandler);
+    using ScriptConquestReplay = std::function<core::Result<void>(GalacticSession&, std::optional<NativeAuthor>,
+        const ScriptConquestHandler&)>;
+    void set_script_conquest_replay(ScriptConquestReplay, std::function<bool()> pending);
+    [[nodiscard]] bool script_conquests_pending() const;
+    [[nodiscard]] core::Result<void> deliver_script_conquests(std::optional<NativeAuthor> service = {});
+    void consume_story_credit(PlayerId);
+    static constexpr std::uint8_t script_conquest_marker = 1;
+    // Control listeners run before the tick publishes its snapshot.
+    [[nodiscard]] bool has_starbase(PlanetId planet, PlayerId owner) const;
     // GFS-A18/GFD-A13: completed object tech before fiscal/AI; support phase is a named seam.
     // Every admitted shared-mode invocation, including mode pause.
     using TimelineService = std::function<core::Result<void>(const std::optional<PlayerEconomySetup>&)>;
@@ -605,6 +681,8 @@ public:
     void set_technology_notice_handler(TechnologyNoticeHandler);
     using FeedbackNoticeHandler = std::function<void(const GalacticFeedbackNotice&)>;
     void set_feedback_notice_handler(FeedbackNoticeHandler);
+    // WGP-53: after the conquest count and credit, including a recorded first capture.
+    void note_capture_reward(const PoliticalControlEffect&, std::size_t preceding_events);
     // WGM-136: runtime-only notice for a due hero placed at `planet`; delivered to a human observer owner only.
     void note_hero_respawned(PlayerId owner, PlanetId planet, TypeId scheduled_type);
     // WST-41: how a story write moves the account's maximum. `raise_to_target` is SET_TECH_LEVEL (the maximum
@@ -725,10 +803,10 @@ public:
     // the galaxy has no political-control model, or a native barrier is open (its staged view has no owner change). The
     // caller journals a request that returned true (native effect story_reward); this call is the shared apply and replay path.
     [[nodiscard]] core::Result<bool> set_planet_faction(PlanetId planet, PlayerId new_owner);
-    // The two halves of that change as a script batch journals them: the site and the owner, then the departure of
-    // `previous`'s forces. A replay calls them; false when the galaxy cannot take the change.
+    // A script departs before changing owner. Older recordings depart afterwards and
+    // therefore obtain the incoming player from the already changed planet.
     [[nodiscard]] core::Result<bool> set_planet_site_owner(PlanetId planet, PlayerId new_owner);
-    [[nodiscard]] core::Result<bool> send_planet_forces_away(PlanetId planet, PlayerId previous);
+    [[nodiscard]] core::Result<bool> send_planet_forces_away(PlanetId planet, PlayerId previous, PlayerId incoming = {});
     // WST-40: the owner of one world object changes where it is (its fleet, transport or surface slot keep it). A squadron
     // and its craft change together, whichever of them is named. Returns false with nothing changed when the object or
     // player is unknown, the object is a planet or a route, it already has that owner, or a native barrier is open. The
@@ -743,7 +821,10 @@ public:
     [[nodiscard]] core::Result<bool> grant_black_market_item(PlayerId player, std::uint32_t item);
     // WGA-23/24/99: trusted AI admission at an ordered native barrier. The
     // build identity lives in the ordinary queue; handlers are rebound on load.
-    struct NativeProductionRequest { PlayerId player{}; PlanetId planet{}; TypeId type{}; std::optional<math::Fixed> mark_cost; };
+    struct NativeProductionRequest {
+        PlayerId player{}; PlanetId planet{}; TypeId type{}; std::optional<math::Fixed> mark_cost;
+        bool plan_creation{}; // WGA-158: recovered from the magic journal row for a queued force after load
+    };
     struct NativeProductionReceipt {
         ProductionAdmission admission{ProductionAdmission::unavailable};
         EntityId build{};
@@ -933,6 +1014,8 @@ public:
             std::vector<std::uint8_t> payload, std::vector<std::uint8_t> departure);
         // The owner the batch's last staged change gave the planet; empty when it staged none.
         [[nodiscard]] std::optional<PlayerId> script_planet_owner(PlanetId) const;
+        // GOL-24: the level a later creation in this story batch would see. No staged site means use the completed world.
+        [[nodiscard]] std::optional<std::int64_t> script_starbase_level(PlanetId) const;
         [[nodiscard]] bool script_removed(EntityId) const noexcept;
         [[nodiscard]] bool has_script_removals() const noexcept;
         // What a story batch still takes after its earlier calls: a removal, a lift or fleet order, a creation at that planet.
@@ -946,7 +1029,9 @@ public:
         void repeat_script_fleet_order();
         void repeat_script_removal(std::span<const EntityId>);
         void repeat_script_planet_owner(PlanetId, PlayerId, std::span<const EntityId> destroyed);
-        void stage_script_journal(NativeEffectKind, std::vector<std::uint8_t>);
+        [[nodiscard]] bool has_script_conquests() const noexcept;
+        using CashReceipt = std::function<std::vector<std::uint8_t>(math::Fixed)>;
+        void stage_script_journal(NativeEffectKind, std::vector<std::uint8_t>, CashReceipt = {});
         // The command-journal entries this batch will add when published (journal steps and removals).
         [[nodiscard]] std::size_t script_journal_entries() const noexcept;
         // AI-usage entries before filtering actors removed by a script.
@@ -1206,7 +1291,9 @@ public:
 
     // WGA-99: direct placement, no paid/population admission. The pure builder
     // resolves original types and recursively expands additional creations.
-    // Paid queues remain intact; separate scheduled-spawn-list cleanup requires its owner.
+    // The campaign owns pending hero returns. Only committed free creations notify it.
+    using FreeCreationHandler = std::function<void(TypeId)>;
+    void set_free_creation_handler(FreeCreationHandler);
     [[nodiscard]] core::Result<std::vector<EntityId>> create_native_force(const NativeProductionRequest&, const NativeForceBuilder&);
     struct DueHeroPlacement {
         EntityId primary{};
@@ -1381,6 +1468,15 @@ private:
     friend struct GalacticCheckpointTestAccess;
     [[nodiscard]] std::vector<std::uint8_t> canonical_bytes_with(OfferPool* pool) const;
     class Impl;
+    struct ControlCallbacks {
+        ControlEffectsHandler ordinary;
+        ScriptConquestHandler script;
+        ScriptConquestReplay replay;
+        std::shared_ptr<const GalacticSnapshot> notice_view;
+        std::function<bool()> pending;
+    };
+    FreeCreationHandler free_creation_handler_;
+    [[nodiscard]] core::Result<void> apply_free_force(const NativeProductionRequest&, const NativeForcePlacement&, MovementSetup&);
     [[nodiscard]] std::vector<EntityId> script_removal_family(EntityId, bool emptied_transports) const;
     [[nodiscard]] core::Result<void> remove_actors(std::span<const EntityId>, std::span<const BattleKiller>, bool score, bool deliver = true,
         bool with_emptied_transports = false, std::span<const EntityId> still_aboard = {});
@@ -1395,6 +1491,8 @@ private:
     [[nodiscard]] core::Result<NativeProductionReceipt> readmit_native_production_unscoped(
         const NativeActionShadow::IntentRecord&, const PartitionExecutor&, const NativeProductionPreflight&);
     [[nodiscard]] bool native_lane_identity_in_use(EntityId first_id) const;
+    [[nodiscard]] core::Result<void> replay_barrier_with_history(const PartitionExecutor&,
+        std::uint64_t history_after_sequence, std::uint64_t history_tick);
     [[nodiscard]] core::Result<bool> rewind_native_lane_identity(EntityId first_id, EntityId allocated);
     [[nodiscard]] core::Result<NativeInvasionReceipt> readmit_native_invasion_unscoped(const NativeActionShadow::IntentRecord&);
     // reserve_native_frontiers() for the owners that may rewind (the lane readmission and the replay of its journal).

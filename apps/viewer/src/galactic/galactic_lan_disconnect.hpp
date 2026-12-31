@@ -151,7 +151,7 @@ template <class Snapshot>
     std::vector<std::string> lines;
     for (auto line = snapshot.lines.rbegin(); line != snapshot.lines.rend() && lines.size() < limit; ++line) {
         if (line->system || line->cheat) continue;
-        const auto name = line->sender < snapshot.seats.size() ? snapshot.seats[line->sender].name : unnamed;
+        const auto name = line->former ? line->former->name : line->sender < snapshot.seats.size() ? snapshot.seats[line->sender].name : unnamed;
         lines.push_back(name + ": " + line->text);
     }
     std::string text;

@@ -49,10 +49,27 @@ std::optional<std::size_t> plan_directory_index(std::string_view path) {
             return index;
     return {};
 }
+std::vector<std::string> plan_paths(const ScriptModules& modules, bool allow_bytecode) {
+    // Key by directory and canonical source path. A source and its bytecode are one definition.
+    std::map<std::pair<std::size_t, std::string>, std::string> ordered;
+    for (const auto& [path, bytes] : modules) {
+        auto key = upper_case(path);
+        const bool bytecode = key.ends_with(".LC");
+        if (bytecode && allow_bytecode) key.replace(key.size() - 3, 3, ".LUA");
+        const auto directory = plan_directory_index(key);
+        if (!directory) continue;
+        const auto entry = std::pair{*directory, key};
+        if (bytecode) ordered.try_emplace(entry, path);
+        else ordered.insert_or_assign(entry, path);
+    }
+    std::vector<std::string> paths;
+    for (const auto& [key, path] : ordered) paths.push_back(path);
+    return paths;
+}
 namespace {
 std::string stem(std::string_view path) {
     const auto start = path.find_last_of('/') + 1;
-    return upper_case(path.substr(start, path.size() - start - 4));
+    return upper_case(path.substr(start, path.rfind('.') - start));
 }
 std::string lua_string(std::string_view text) {
     std::string out{"\""};
@@ -74,9 +91,10 @@ template<class T> std::optional<T> field(const auth::ValueList& values, std::siz
 template<class T> bool index_is(const auth::ValueList& values, std::size_t index) {
     return index < values.size() && std::holds_alternative<T>(values[index].data);
 }
+} // namespace
 // RGC-162: the plan reader skips what it cannot use and keeps the plan. A file is refused only when no task force, no goal
 // type or no usable task force is left (gates 1, 4, 6); every other malformed item is dropped and noted once in `notes`.
-core::Result<PlanDefinitionData> definition(std::string module, const auth::ValueList& values, std::vector<std::string>& notes) {
+core::Result<PlanDefinitionData> parse_plan_definition(std::string module, const auth::ValueList& values, std::vector<std::string>& notes) {
     using Result = core::Result<PlanDefinitionData>;
     const auto categories = field<std::string>(values, 0);
     const auto teams = field<std::vector<auth::Value>>(values, 1);
@@ -141,9 +159,14 @@ core::Result<PlanDefinitionData> definition(std::string module, const auth::Valu
     out.allow_special_weapons = field<bool>(values, 14);
     return Result::success(std::move(out));
 }
+
+bool has_known_goal(const PlanDefinitionData& plan, const AiData& data) {
+    return std::any_of(plan.goals.begin(), plan.goals.end(), [&](const auto& name) { return data.goals.contains(name); });
 }
 
-CatalogResult load_plan_catalog(const AiSetup& setup, const ScriptModules& modules, const PlanAdmission& admits) {
+namespace {
+CatalogResult load_plan_catalog_impl(const AiSetup& setup, const ScriptModules& modules, const PlanAdmission& admits,
+    const AiData* data) {
     auto host = std::make_shared<detail::Host>();
     host->setup = setup;
     host->view = std::make_shared<detail::WorldView>();
@@ -152,16 +175,10 @@ CatalogResult load_plan_catalog(const AiSetup& setup, const ScriptModules& modul
     }
     for (const auto& player : host->setup.players) host->players.emplace(player.player, &player);
     auth::ModuleManifest manifest;
-    std::vector<std::string> paths;
     for (const auto& [path, bytes] : modules) {
         if (const auto added = manifest.add(path, bytes); !added) return CatalogResult::failure(added.error());
-        if (plan_directory_index(path)) paths.push_back(path);
     }
-    // Directory order first, as the debug build enumerates, then name within each directory.
-    std::sort(paths.begin(), paths.end(), [](const auto& a, const auto& b) {
-        const auto left = *plan_directory_index(a), right = *plan_directory_index(b);
-        return left != right ? left < right : upper_case(a) < upper_case(b);
-    });
+    const auto paths = plan_paths(modules, false);
     // The definition scripts are chunks named by plan name; a repeated name in a later directory gets a distinct chunk.
     std::map<std::string, unsigned> stem_uses;
     std::vector<std::string> chunks;
@@ -265,9 +282,13 @@ CatalogResult load_plan_catalog(const AiSetup& setup, const ScriptModules& modul
             skip(unloadable("no definition output"));
             continue;
         }
-        auto plan = definition(path, found->second, out.item_diagnostics);
+        auto plan = parse_plan_definition(path, found->second, out.item_diagnostics);
         if (!plan) {
             skip(plan.error());
+            continue;
+        }
+        if (data && !has_known_goal(plan.value(), *data)) {
+            skip(unloadable(no_known_goal_note));
             continue;
         }
         // RGC-162 gate 2: the earlier definition of a name is kept and the later file is refused.
@@ -275,6 +296,7 @@ CatalogResult load_plan_catalog(const AiSetup& setup, const ScriptModules& modul
             out.item_diagnostics.push_back(path + ": plan " + plan.value().name + " is already defined by an earlier directory entry; the earlier definition is kept (RGC-162)");
             continue;
         }
+        out.registered_names.push_back(plan.value().name);
         if (admits && *plan_directory_index(path) != 0 && !admits(plan.value())) {
             ++out.unused_plans;
             continue;
@@ -313,6 +335,20 @@ CatalogResult load_plan_catalog(const AiSetup& setup, const ScriptModules& modul
         + std::to_string(out.skipped_plans.size()) + " skipped); the AI starts with no plans and proposes no goals (RGC-164)"
         + (out.skipped_plans.empty() ? std::string{} : "; first skipped: " + out.skipped_plans.front()));
     return CatalogResult::success(std::move(out));
+}
+} // namespace
+
+CatalogResult load_plan_catalog(const AiSetup& setup, const ScriptModules& modules, const PlanAdmission& admits) {
+    return load_plan_catalog_impl(setup, modules, admits, nullptr);
+}
+
+CatalogResult load_campaign_plan_catalog(const AiSetup& setup, const ScriptModules& modules, const AiData& data) {
+    return load_plan_catalog_impl(setup, modules, [&](const auto& definition) {
+        return std::any_of(definition.goals.begin(), definition.goals.end(), [&](const auto& name) {
+            const auto goal = data.goals.find(name);
+            return goal != data.goals.end() && goal->second.mode == "GALACTIC";
+        });
+    }, &data);
 }
 
 bool activation_allowed(const PlanDefinitionData& plan, const GoalType& goal,

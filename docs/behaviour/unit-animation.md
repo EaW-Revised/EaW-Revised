@@ -17,6 +17,21 @@ Input: the tactical snapshot the live session publishes (instance transforms, th
 the clip position on the presentation clock. Nothing is written back to the simulation, so the
 headless replay hashes do not change.
 
+## Upload checks for hidden geometry
+
+GM-03 uploads each model surface once. The viewer also checks whether its
+triangles can collapse under a hidden skin palette (UA-C6). During play, for a resident
+single surface with 128 KiB to 8 MiB of vertex and index data and at most
+4,096 bones, the existing identity worker can do that check and calculate
+the mesh ledger key. The rendering thread uses a finished result or runs
+the same checks locally at submission. Battle loading, dormant surfaces
+and whole-model uploads keep the local path. The worker has no access to
+rendering resources.
+
+This is a scheduling choice of our viewer. The renderer resource
+contracts hold a worker back, release it and compare the result against
+an independent ledger calculation, including the billboard exception.
+
 ## Rules
 
 - **UA-01 Clip names.** FoC names a model's clips by rule, not in XML. When it loads a model it
@@ -41,16 +56,23 @@ headless replay hashes do not change.
   attack clip or a finished one and over a global attack blend time otherwise; an `Attack_Animation_Is_Overlay` type
   plays it as an overlay instead. A unit whose model has `ATTACKIDLE` frames does not fire while its clip is idle,
   move or walk: the targeting service first puts it into `ATTACKIDLE` (looped, blend drawn from 0.2 to 0.75 s) and
-  the weapon fires from there. How the stance ends is not read here.
+  the weapon fires from there. The debug build's land targeting, weapon and idle services (2026-12-30)
+  give the following rules for an ordinary standing gun. Targeting can request the stance before the
+  first shot. The weapon waits during the blend from a non-attack clip. While a target is held,
+  every idle service refreshes a countdown to 90 frames plus a synchronized whole draw from zero
+  through the logical frame rate. A finished shot returns directly to the stance. After target loss
+  the countdown decreases once per service. At a clip end with the countdown exhausted, the return
+  to idle blends over 0.4 seconds (12 frames). See also WLAN-16 and WLAN-18.
+  WDP-09 saves this countdown alongside the pose. It reads the previous committed combat target
+  with current visibility and uses the keyed attack animation stream for the draws.
   **On land (viewer):** the view reads each member's `weapon_fired` events and, for a member that stands
   still, plays `ATTACK` (the variant UA-16 draws; once per shot, started over by the next shot). The clip blends in over
   0.1 s out of a settled `ATTACKIDLE` or a finished `ATTACK`, and over 0.4 s (retail's initial value) out of anything
   else, a still running `ATTACK` included. A type with `Attack_Animation_Is_Overlay` follows UA-15 instead. Ordinary infantry body weapons use the visible target for `ATTACKIDLE` between shots and
   while waiting to fire (land combat Q5). Losing the target lets the current attack finish and
-  releases the stance. Other units retain the unverified 90-tick hold after the last shot.
+  releases the stance. Other units retain a viewer-only 90-tick hold after the last shot.
   Models without `ATTACKIDLE` play `ATTACK` then idle. A moving member keeps its movement clip.
-  Unverified differences include first-shot timing (the simulation can fire immediately)
-  and the stance blend drawn from the synchronized generator (a fixed spread by entity here). Presentation only.
+  The viewer's fixed spread by entity and release timing can differ from the simulation.
 
 - **UA-15 Firing as a layer.** `Attack_Animation_Is_Overlay` changes how a shot shows. The unit keeps the clip it is
   playing (a stride, a turn, a stop, its idle or a deployed pose) and that clip's clock. The shot's `ATTACK` clip runs on
@@ -210,13 +232,10 @@ headless replay hashes do not change.
   clone drawn empty for as long as it persists. (UC-E10)
 - **UA-12 Hardpoint art on a clone.** Two Star Destroyer mods give their death-clone type a `HardPoints`
   entry of type `HARD_POINT_DUMMY_ART` whose `Model_To_Attach` is a whole hull on a bone of the clone's
-  skeleton (the stock clones have none). The remake draws that art at the bone's bind frame and, like
-  every mesh of the clone, only while the bone it hangs on is visible in the clone's pose: the DIE clip
-  hides the bone at its last frame, so the attached hull goes with the clone's own pieces instead of
-  staying on the map for the rest of the battle (UA-11 applied to attached art). The art does not yet
-  follow the bone's motion during the clip, and whether the original attaches hardpoint art to a clone at
-  all is unverified (no stock clone has any); until it is, the visible-while-the-bone-is-visible reading is
-  the least visible one that still shows the clone's own pieces.
+  skeleton. The debug build gives child models the current transform and visibility of the parent
+  socket after sampling or blending its pose (HPT-07). This applies to live units and death clones.
+  When the DIE clip hides the socket at its last frame, the attached hull leaves with the clone's
+  own pieces (UA-11). Whether the original creates every modded clone attachment remains unverified.
 - **UA-09 Station death.** A clone type with `Should_Death_Clone_Play_Idle` starts on its idle clip
   when the dying station had no clip running; the death behaviour then blends to `DIE` as in UA-08.
   Not read by the remake: its clone blends in from the bind pose. The tag is set on 17 shipped clone
@@ -237,8 +256,14 @@ headless replay hashes do not change.
 
 ### Project policy
 
-- **UA-P7** UA-17 and UA-18 are applied to land battles. Space battles still start the unit's own `Death_Explosions`
-  and play no end effects; no stock space wreck lists any. A space wreck keeps its fade. The end explosion
+- **UA-P7** UA-17 applies in space and on land. In space the selected wreck also supplies
+  `Death_SFXEvent_Start_Die`, even when it names no sound (BA-16). In the original Coruscant
+  skirmish, normal weapons killed a Star Destroyer and a Rebel level 1 station. Neither showed
+  a separate hull fireball. Both wrecks lack `Death_Explosions`. Giving the Star Destroyer
+  and its wreck distinct effects produced only the wreck's fireball alongside the hardpoint
+  bursts. A corvette with no death clone showed its own effect. See BP-14 for the controls
+  and the limits of script counts.
+  UA-18 applies on land. The end explosion
   needs authored hard extents: without them it stands at the wreck. The first entry of an explosion list is shown. The end
   explosion and its sound are left out where fog covers the wreck (project rule, not compared with the original).
 
@@ -294,6 +319,25 @@ headless replay hashes do not change.
   bone i (from 1) takes clip track i-1, by position. Neither step compares bone names, and bone 0 takes no
   track. (debug build, set-animation and posing steps, read 2026-12-10)
 
+### Rigid surface uploads
+
+The viewer validates a rigid model's bind pose before choosing eager or
+dormant upload (GM-05). Adjacent surfaces of the same immutable model
+can reuse that pose. The renderer remembers one model weakly and keeps
+at most 4,096 bones in this cache. A different snapshot, a reloaded or
+derived model, or a larger hierarchy still runs the normal validation.
+
+All vertices of a rigid surface share the same bind transform and
+cofactor matrix. Positions include translation, directions use the
+linear part and mirrored normals keep the existing determinant sign.
+The stored normal remains available to materials that read it directly.
+
+A single rigid surface uses its complete batch bounds as its one moving
+texture box. Its triangles share a bone origin when hidden (UA-C6).
+Only referenced vertices affect the collapse test, even if an unused
+position is non-finite. These are project optimizations.
+Renderer resource contracts exercise the reuse and refusal paths.
+
 ## The M2 roster
 
 The FoC archives hold these clips for the pinned types (UA-01; the live-session report's
@@ -314,6 +358,19 @@ So an M2 unit plays no clip while it lives: no pinned model has an idle, move, a
 turret clip, and the X-wing's S-foil clips need the `SPOILER_LOCK` ability, which the tactical
 snapshot does not carry. The capital ships and stations play their clone's `DIE`
 clip when they die.
+
+## Surface bounds and initial poses
+
+The viewer uploads a model's surfaces separately (GM-03). Adjacent
+surfaces of the same loaded model can share one immutable, unanimated
+pose. Each surface still measures its own vertices in model space,
+including rejected surfaces that contribute to unit selection. An
+invalid hierarchy still uses the original unposed bounds. The cache
+holds both the model and the pose weakly and belongs to one compose batch.
+
+This is a project choice. The population index contracts check
+replacement, failure and lifetime. The space-map source cases verify that
+rejected geometry uses the same measurement path as drawn surfaces.
 
 ## Cases
 

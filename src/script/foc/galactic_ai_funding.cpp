@@ -33,11 +33,45 @@ std::uint64_t GalacticFunding::state_revision() const noexcept {
 std::uint64_t GalacticFunding::state_revision(sim::galactic::PlayerId player) const {
     return bound().revision_ + bound().player_records_.at(player).revision;
 }
+core::Result<std::vector<funding::Amount>> funding_equation_weights(const funding::Ledger* current,
+    std::span<const FundingEquationOutput> outputs) {
+    using Weights = core::Result<std::vector<funding::Amount>>;
+    struct Row { galactic_ai::Number single; std::optional<funding::Amount> retained; };
+    std::vector<Row> rows;
+    galactic_ai::Number total{};
+    for (const auto& output : outputs) {
+        Row row{};
+        if (output.evaluated) {
+            row.single = to_single(*output.evaluated);
+            if (row.single < galactic_ai::Number{}) row.single = {};
+        } else {
+            row.retained = current && current->categories.contains(output.category)
+                ? current->categories.at(output.category).share : funding::Amount{};
+            row.single = to_single(numeric::from_fixed(*row.retained));
+        }
+        total = to_single(total + row.single);
+        rows.push_back(row);
+    }
+    // WGA-421: the original keeps single-precision weights through its normalization. A pass
+    // whose weights total 2^32 or more is divided by that total before the Q24 conversion,
+    // which keeps those ratios; a smaller pass converts unchanged.
+    const bool scaled = !(total < real(std::int64_t{1} << 32));
+    std::vector<funding::Amount> weights;
+    weights.reserve(rows.size());
+    for (const auto& row : rows) {
+        if (row.retained && !scaled) { weights.push_back(*row.retained); continue; }
+        auto fixed = numeric::to_fixed(scaled ? to_single(row.single / total) : row.single);
+        if (!fixed) return Weights::failure(fixed.error());
+        weights.push_back(fixed.value());
+    }
+    return Weights::success(std::move(weights));
+}
 core::Result<funding::Amount> funding_equation_weight(const funding::Ledger* current,
     funding::CategoryId category, std::optional<galactic_ai::Number> evaluated) {
-    if (evaluated) return numeric::to_fixed(to_single(*evaluated));
-    return core::Result<funding::Amount>::success(current && current->categories.contains(category)
-        ? current->categories.at(category).share : funding::Amount{});
+    const FundingEquationOutput output{category, std::move(evaluated)};
+    auto weights = funding_equation_weights(current, std::span{&output, 1});
+    if (!weights) return core::Result<funding::Amount>::failure(weights.error());
+    return core::Result<funding::Amount>::success(weights.value().front());
 }
 namespace {
 template<class T> core::Result<T> invalid(const char* message) {
@@ -516,6 +550,27 @@ core::Result<void> GalacticFunding::allocate_resources_impl(sim::galactic::Playe
     const auto* value = find_ledger(player);
     if (!value) return invalid<void>("funding player is not initialized");
     return commit(player, funding::allocate_resources(*value, goal, amount));
+}
+core::Result<void> GalacticFunding::withhold_resources(sim::galactic::PlayerId player, funding::GoalId goal, funding::Amount amount) {
+    return mutate([&] { return withhold_resources_impl(player, goal, amount); }, [&] {
+        return [=](GalacticFunding& target) {
+            auto result = target.withhold_resources(player, goal, amount);
+            return result ? core::Result<void>::success() : core::Result<void>::failure(result.error());
+        };
+    });
+}
+core::Result<void> GalacticFunding::withhold_resources_impl(sim::galactic::PlayerId player, funding::GoalId goal, funding::Amount amount) {
+    const auto* value = find_ledger(player);
+    if (!value) return invalid<void>("funding player is not initialized");
+    if (amount < funding::Amount{} || !value->goals.contains(goal)) return invalid<void>("withholding requires a retained goal and an amount that is not negative");
+    auto next = *value;
+    auto& row = next.goals.at(goal);
+    const auto moved = std::min(amount, row.cost);
+    const auto cost = sim::math::subtract(row.cost, moved), unallocated = sim::math::add(row.unallocated, moved);
+    if (!cost) return core::Result<void>::failure(cost.error());
+    if (!unallocated) return core::Result<void>::failure(unallocated.error());
+    row.cost = cost.value(); row.unallocated = unallocated.value();
+    return commit(player, core::Result<funding::Ledger>::success(std::move(next)));
 }
 core::Result<void> GalacticFunding::release_resources(sim::galactic::PlayerId player, funding::GoalId goal, funding::Amount amount) {
     return mutate([&] { return release_resources_impl(player, goal, amount); }, [&] {

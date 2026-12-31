@@ -14,6 +14,7 @@
 #include "eawr/sim/tactical/session.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdlib>
 #include <optional>
 #include <set>
@@ -59,7 +60,12 @@ struct StoryBattleRuntime::State {
     std::vector<auth::ScriptCommand> commands;
     std::uint64_t issuer{foc::story_battle_instance};
     std::uint64_t place{};
-    std::vector<std::pair<tt::PlayerId, std::string>> switching; // WGS-136: SWITCH_CONTROL rewards not handed to the AI yet
+    struct PendingSwitch {
+        tt::PlayerId player;
+        std::string type;
+        std::uint64_t issuer, sequence;
+    };
+    std::vector<PendingSwitch> switching;
     std::vector<std::pair<tt::PlayerId, std::string>> switched;  // and the ones it took (saved)
     std::vector<std::string> notes;
     std::set<std::string> noted;
@@ -167,7 +173,7 @@ core::Result<void> apply_rewards(RuntimeState& state, const unsigned depth) {
         } else if (type == "SWITCH_CONTROL") { // WGS-136
             const auto player = state.player_of(token(record, 0));
             if (!player || token(record, 1).empty()) { state.note("SWITCH_CONTROL needs a faction of this battle and an AI player type"); continue; }
-            state.switching.emplace_back(*player, token(record, 1));
+            state.switching.push_back({*player, token(record, 1), state.issuer, ++state.place});
         } else if (type == "CHANGE_OWNER") {
             state.change_owner(record);
         } else if (type == "DISABLE_RETREAT") {
@@ -263,11 +269,13 @@ public:
             if (in.remaining()) in(escape);
             if (in.remaining()) return core::Result<void>::failure(problem("trailing bytes in the saved story battle"));
         } catch (const std::exception& error) { return core::Result<void>::failure(problem(error.what())); }
+        // Recreate the side configuration before the native record checks its players. The scheduler already
+        // holds the exact instances, pending first calls and timers, so this must not restart any scripts.
+        for (const auto& [player, type] : switched)
+            if (!inner_->admit_battle_ai(player, type)) return core::Result<void>::failure(problem("the saved AI control switch cannot be applied"));
         if (inner) if (auto restored = inner_->restore_native(*inner, world, scripts); !restored) return restored;
         if (auto restored = state_->engine->restore(std::move(story)); !restored) return restored;
         state_->victory_noticed = noticed;
-        for (const auto& [player, type] : switched)
-            if (!inner_->admit_battle_ai(player, type)) return core::Result<void>::failure(problem("the saved AI control switch cannot be applied"));
         state_->switched = std::move(switched);
         state_->clicks = std::move(clicks);
         state_->escape_pending = escape;
@@ -336,7 +344,7 @@ public:
         report.commands = std::move(kept);
         std::uint64_t sequence = std::exchange(first_tick_calls_, 0);
         if (scripts_ != nullptr) if (auto delivered = deliver_calls(*scripts_, sequence); !delivered) return delivered;
-        admit_switches();
+        admit_switches(&report);
         state_->battle = nullptr;
         scripts_ = nullptr;
         if (auto done = inner_->after_service(report); !done) return done;
@@ -363,11 +371,29 @@ private:
     };
 
     // WGS-136: hands the sides the plot switched to their AI players.
-    void admit_switches() {
-        for (auto& [player, type] : std::exchange(state_->switching, {})) {
-            if (inner_->admit_battle_ai(player, type)) state_->switched.emplace_back(player, std::move(type));
-            // "Human", a runtime-filled type, and a side that already runs another AI player are not built.
-            else state_->note("SWITCH_CONTROL to " + type + " is not applied in this battle: no AI player of that type was prepared");
+    void admit_switches(auth::ServiceReport* report = nullptr) {
+        for (auto& [player, type, issuer, sequence] : std::exchange(state_->switching, {})) {
+            std::optional<tt::StoryDifficulty> change;
+            if (!inner_->admit_battle_ai(player, type, report, &change)) {
+                state_->note("SWITCH_CONTROL to " + type + " is not applied in this battle: unknown or unavailable AI player type");
+                continue;
+            }
+            // The recording has no type names. Only the live host can distinguish a repeat from
+            // two different AI types with equal multipliers.
+            if (!change) continue;
+            const auto& d = *change;
+            // Keep the reward's position even though the engine admits the controller at the service barrier.
+            auth::ScriptCommand out;
+            out.issuer = issuer;
+            out.sequence = sequence;
+            out.verb = foc::verb_story_world;
+            out.arguments = {number(state_->spec.owner), number(static_cast<std::int64_t>(tt::StoryCommand::switch_control)),
+                number(player), number(st::upper(type) != "HUMAN")};
+            // Raw economy factors can exceed the exact integer range of Lua numbers.
+            for (const auto value : {d.hull, d.shields, d.damage, d.credits, d.build_time})
+                out.arguments.push_back(auth::Value::text(std::to_string(value.raw())));
+            state_->commands.push_back(std::move(out));
+            state_->switched.emplace_back(player, std::move(type));
         }
     }
 
@@ -540,17 +566,18 @@ core::Result<std::shared_ptr<StoryBattleRuntime>> StoryBattleRuntime::create(Spe
 std::shared_ptr<const foc::StoryPlotLink> StoryBattleRuntime::link() const { return state_->link; }
 const st::Engine& StoryBattleRuntime::engine() const { return *state_->engine; }
 const std::string& StoryBattleRuntime::plot() const { return state_->spec.plot; }
-std::vector<std::pair<std::string, std::string>> StoryBattleRuntime::control_switches() const {
-    std::vector<std::pair<std::string, std::string>> out;
+std::map<tt::PlayerId, std::string> StoryBattleRuntime::final_controllers() const {
+    // Only admitted rewards enter this history, including those restored from a battle save.
+    std::map<tt::PlayerId, std::string> controllers;
+    for (const auto& [player, type] : state_->switched) controllers.insert_or_assign(player, st::upper(type));
+    return controllers;
+}
+
+bool StoryBattleRuntime::switches_control() const {
     for (const auto& subplot : state_->spec.subplots)
-        for (const auto& event : subplot.events) {
-            if (event.reward_type != "SWITCH_CONTROL") continue;
-            const auto slot = [&](std::size_t at) {
-                return event.reward_params[at].empty() ? std::string{} : std::string(trimmed(event.reward_params[at].front()));
-            };
-            if (const auto faction = slot(0), type = slot(1); !faction.empty() && !type.empty()) out.emplace_back(faction, type);
-        }
-    return out;
+        for (const auto& event : subplot.events)
+            if (event.reward_type == "SWITCH_CONTROL") return true;
+    return false;
 }
 void StoryBattleRuntime::set_types(std::shared_ptr<const std::vector<std::pair<std::string, tt::TypeId>>> types) { state_->types = std::move(types); }
 std::vector<std::string> StoryBattleRuntime::take_notes() { return std::exchange(state_->notes, {}); }
@@ -580,7 +607,7 @@ core::Result<std::shared_ptr<auth::ScriptEngine>> StoryBattleRuntime::wrap(auth:
             return exact ? std::optional<std::int64_t>(exact.value()) : std::nullopt;
         };
         const auto issuer = value(0), action = value(1), player = value(2), flag = value(3);
-        if (!issuer || !action || !player || !flag || *issuer <= 0 || *action < 1 || *action > static_cast<std::int64_t>(tt::StoryCommand::change_owner) || *player < 0)
+        if (!issuer || !action || !player || !flag || *issuer <= 0 || *action < 1 || *action > static_cast<std::int64_t>(tt::StoryCommand::switch_control) || *player < 0)
             return core::Result<auth::TacticalOrder>::failure(problem("invalid story world command"));
         tt::ScriptStoryPayload story{static_cast<tt::StoryCommand>(*action), static_cast<tt::PlayerId>(*player), *flag != 0, 0, {}};
         story.placed = true; // WST-55: after everything the scripts did before it, whoever owns the units
@@ -601,6 +628,21 @@ core::Result<std::shared_ptr<auth::ScriptEngine>> StoryBattleRuntime::wrap(auth:
                 return core::Result<auth::TacticalOrder>::failure(problem("invalid story owner change command"));
             story.type = type->id;
             story.count = static_cast<std::uint32_t>(*count);
+        } else if (story.action == tt::StoryCommand::switch_control) {
+            if (command.arguments.size() != 9 || (*flag != 0 && *flag != 1))
+                return core::Result<auth::TacticalOrder>::failure(problem("invalid control switch arguments"));
+            auto& d = story.difficulty;
+            std::size_t index = 4;
+            for (auto* field : {&d.hull, &d.shields, &d.damage, &d.credits, &d.build_time}) {
+                const auto* raw = std::get_if<std::string>(&command.arguments[index++].data);
+                std::int64_t fixed{};
+                if (!raw) return core::Result<auth::TacticalOrder>::failure(problem("missing control switch multiplier"));
+                const auto end = raw->data() + raw->size();
+                const auto parsed = std::from_chars(raw->data(), end, fixed);
+                if (parsed.ec != std::errc{} || parsed.ptr != end)
+                    return core::Result<auth::TacticalOrder>::failure(problem("invalid control switch multiplier"));
+                *field = Fixed::from_raw(fixed);
+            }
         }
         return core::Result<auth::TacticalOrder>::success({static_cast<tt::PlayerId>(*issuer), {}, std::move(story)});
     };

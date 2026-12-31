@@ -330,6 +330,8 @@ inline net::GalacticLobbyOptions checkpoint_room_options(net::GalacticLobbyOptio
     options.pending_retreat = roster.pending_retreat; // DEV-43: and the save's retreat rule
     options.untagged_story_events = roster.untagged_story_events; // WST-D1
     options.space_fleet_grouping = roster.space_fleet_grouping;
+    options.auto_resolve = roster.auto_resolve_always ? net::galactic_lobby_auto_resolve_always : net::galactic_lobby_default_auto_resolve; // WAR-01
+    options.auto_resolve_selection = roster.auto_resolve_selection; // #3148
     for (const auto& player : roster.players) {
         net::GalacticLobbyRow row{}; row.player = player.player; row.faction_id = player.faction_id;
         row.flags = player.flags; row.faction = player.faction; row.dropout = player.dropout;
@@ -341,20 +343,15 @@ inline net::GalacticLobbyOptions checkpoint_room_options(net::GalacticLobbyOptio
 }
 // #7869: a faction a human can join in a loaded save, instead of holding a saved seat. `shared` is a faction that has humans in
 // the save (the newcomer plays beside them, as in a new campaign); the others are AI factions a human takes over. `playable` is the
-// campaign's own rule for which factions a player may take; the caller (the screen) reads it from the loaded campaign. A faction
-// with no human in the save is offered only while the saved humans hold fewer than two sides (the lobby never has a third).
+// campaign's own rule for which factions a player may take; the caller (the screen) reads it from the loaded campaign. It is
+// offered however many human sides the save has (DEV-54): only the human seat cap limits the sides, as in a new campaign.
 template<class Playable>
 inline std::vector<sim::galactic::MpRosterPlayer> checkpoint_join_choices(const sim::galactic::MpRoster& roster, const Playable& playable) {
-    std::set<sim::galactic::HumanSideId> sides;
     std::set<sim::galactic::PlayerId> held;
-    for (const auto& seat : roster.seats)
-        if (seat.kind == sim::SeatKind::human) { sides.insert(seat.human_side_id); held.insert(seat.player); }
+    for (const auto& seat : roster.seats) if (seat.kind == sim::SeatKind::human) held.insert(seat.player);
     std::vector<sim::galactic::MpRosterPlayer> result;
-    for (const auto& player : roster.players) {
-        if (!player.active) continue;
-        if (held.contains(player.player)) { result.push_back(player); continue; }
-        if (sides.size() < 2 && playable(player)) result.push_back(player);
-    }
+    for (const auto& player : roster.players)
+        if (player.active && (held.contains(player.player) || playable(player))) result.push_back(player);
     return result;
 }
 // #6121: the host's saved-seat assignment, one entry per seat now in the room (peer index = position in the room's roster).
@@ -596,13 +593,22 @@ inline std::string checkpoint_transfer_megabytes(std::uint64_t bytes) {
     const auto tenths = bytes / 100000 + (bytes % 100000 >= 50000 ? 1 : 0);
     return std::to_string(tenths / 10) + "." + std::to_string(tenths % 10);
 }
-template<class FactionName = IdentityFactionName>
+// #14110: the room's auto-resolve rules as read-only lines, for a joiner and for a loaded save: the rules, and with Modern whether the
+// battle difficulty counts. `caption` words the text keys, which are those of the Tweaks page.
+template<class Caption>
+inline std::vector<std::string> auto_resolve_rule_lines(const sim::galactic::AutoResolveSelection& rules, const Caption& caption) {
+    const bool modern = rules.solver == sim::galactic::AutoResolveSolverId::modern;
+    std::vector<std::string> lines{caption("TEXT_AR_RULE") + ": " + caption(modern ? "TEXT_AR_MODERN" : "TEXT_AR_ORIGINAL")};
+    if (modern) lines.push_back(caption("TEXT_AR_DIFFICULTY") + ": " + (rules.difficulty_modifiers ? "On" : "Off"));
+    return lines;
+}
+template<class FactionName = IdentityFactionName, class Caption = IdentityFactionName>
 inline CheckpointLobbyModel checkpoint_lobby_model(bool host, bool staging,
     const sim::galactic::MpRoster& roster, std::uint64_t tick,
     const std::vector<net::SetupSeat>& bindings, const std::vector<net::PeerIndex>& peers,
     net::PeerIndex local, const net::SaveTransferView& transfer,
     const std::string& description, const std::string& date, const std::string& problem,
-    const FactionName& faction_name = {}, const std::string& status = {}) {
+    const FactionName& faction_name = {}, const std::string& status = {}, const Caption& caption = {}) {
     // The model has no catalog: the screen passes the display-name lookup in (#6086). Without one the identity stays.
     CheckpointLobbyModel result;
     result.can_assign = host && staging;
@@ -673,6 +679,7 @@ inline CheckpointLobbyModel checkpoint_lobby_model(bool host, bool staging,
     }
     result.rows.push_back("Difficulty: " + roster.difficulty);
     if (roster.vote_timeout_seconds) result.rows.push_back("Battle vote timeout: " + std::to_string(roster.vote_timeout_seconds) + " s");
+    for (auto& line : auto_resolve_rule_lines(roster.auto_resolve_selection, caption)) result.rows.push_back(std::move(line));
     if (roster.custom) {
         result.rows.push_back("Credits: " + std::to_string(roster.credits));
         result.rows.push_back("Technology: " + std::to_string(roster.starting_tech) + " / " + std::to_string(roster.maximum_tech));

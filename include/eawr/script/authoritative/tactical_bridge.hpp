@@ -97,8 +97,10 @@ class ScriptEngine {
 public:
     virtual ~ScriptEngine() = default;
     [[nodiscard]] virtual bool supports_battle_ai(sim::tactical::PlayerId) const noexcept { return false; }
-    // WGS-136: starts the AI player of this type that was prepared for the side; false when none was.
-    [[nodiscard]] virtual bool admit_battle_ai(sim::tactical::PlayerId, std::string_view) { return false; }
+    // WGS-136: switch to a named controller or Human. Before native restore, rebuild only the side configuration.
+    // A repeated type is accepted without a new difficulty command.
+    [[nodiscard]] virtual bool admit_battle_ai(sim::tactical::PlayerId, std::string_view, ServiceReport* = nullptr,
+        std::optional<sim::tactical::StoryDifficulty>* = nullptr) { return false; }
     // Installed at the same boundary as the engine, including checkpoint rebuilds.
     // A failed step poisons the scripted session: callers discard both owners.
     [[nodiscard]] virtual core::Result<std::shared_ptr<sim::tactical::ObjectTurnService>> object_turn_service(
@@ -210,8 +212,10 @@ public:
     // is terminal: the session refuses further steps.
     [[nodiscard]] core::Result<ScriptedTick> step(
         const sim::PartitionExecutor& executor, std::span<const sim::tactical::PlayerCommand> player_input = {});
-    // #10201: the world's TacticalSession::reinforce_in_paused_frame between two steps; an accepted call-in counts as the issuer's
+    // #10201: the world's TacticalSession::execute_in_paused_frame between two steps; an accepted command counts as the issuer's
     // latest key, as an input of step() does. Success(false): nothing ran, submit it with the next step.
+    [[nodiscard]] core::Result<bool> execute_in_paused_frame(const sim::tactical::PlayerCommand& command);
+    // The same for a campaign battle, which services only call-ins there (TacticalSession::reinforce_in_paused_frame).
     [[nodiscard]] core::Result<bool> reinforce_in_paused_frame(const sim::tactical::PlayerCommand& command);
 
     // Diagnostic const query at a completed tick; caller excludes concurrent stepping.

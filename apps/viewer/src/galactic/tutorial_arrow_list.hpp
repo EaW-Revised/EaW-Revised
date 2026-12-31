@@ -5,6 +5,8 @@
 #include "eawr/core/text.hpp"
 #include "eawr/platform/live_story_feed.hpp"
 
+#include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -12,11 +14,11 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 namespace eawr::viewer::galactic {
 
-// WST-124: which tutorial arrows are up, oldest first. No engine types: the HUD draws them, the tests run the same rules.
+// WST-124: which tutorial arrows are up, in ten fixed places. A new arrow takes the first free place; while none is free it is not
+// added. No engine types: the HUD draws them, the tests run the same rules.
 class TutorialArrowList final {
 public:
     enum class Target : std::uint8_t { button, planet, build };
@@ -29,9 +31,13 @@ public:
         std::uint8_t fleet{}; // the orbit slot for Region::fleet
         std::string label;  // the name HIDE_TUTORIAL_CURSOR removes it by; empty when the story gave none
         bool keep{};        // a planet arrow the story asked to keep through a battle
+        bool in_battle{};   // asked for while this seat was in a battle
+        // A kept arrow from a battle is not for the galaxy: it is not drawn there, but it holds its place.
+        [[nodiscard]] bool shows_on_galaxy() const noexcept { return !in_battle; }
         friend bool operator==(const Arrow&, const Arrow&) = default;
     };
     static constexpr std::size_t capacity = platform::story_arrow_limit;
+    using Places = std::array<std::optional<Arrow>, capacity>;
 
     // The arrow a request asks for, if any. is_button(name): whether the HUD has a button of that name. A flashed button gets an
     // arrow, a flashed picture or text does not.
@@ -63,12 +69,12 @@ public:
     }
 
     // One request of the feed pass. True when it is wholly handled here; FLASH_GUI also goes on to the button flash. moved(arrow)
-    // hears of a planet arrow that was asked for just now, before it is added: the HUD may move the camera to that planet. A
-    // request the display had lost changes the arrows only, so neither its flash nor its camera move comes late.
+    // hears of a planet arrow that was asked for just now on the galaxy, before it is added: the HUD may move the camera to that
+    // planet. A request the display had lost changes the arrows only, so neither its flash nor its camera move comes late.
     template <class IsButton, class Moved>
     bool apply(const StoryFeedPass::Request& request, IsButton&& is_button, Moved&& moved) {
         using Kind = StoryFeedPass::Request::Kind;
-        if (request.kind == Kind::arrows_restart) { arrows_.clear(); return true; }
+        if (request.kind == Kind::arrows_restart) { clear(); return true; }
         const bool lost = request.kind == Kind::lost_arrow;
         if (platform::is_story_battle(request)) { leave_galaxy(); return true; }
         if (request.consumer != sim::galactic::story::Consumer::gui) return lost;
@@ -77,25 +83,33 @@ public:
             return true;
         }
         if (auto arrow = arrow_of(request, is_button)) {
-            if (!lost && arrow->target == Target::planet) moved(std::as_const(*arrow));
-            if (arrows_.size() < capacity) arrows_.push_back(std::move(*arrow));
+            arrow->in_battle = request.in_battle;
+            if (!lost && !arrow->in_battle && arrow->target == Target::planet) moved(std::as_const(*arrow));
+            const auto free = std::find(places_.begin(), places_.end(), std::nullopt);
+            if (free != places_.end()) *free = std::move(arrow);
         }
         return lost || request.reward_name == "FLASH_PLANET_GUI" || request.reward_name == "FLASH_PRODUCTION_CHOICE";
     }
 
-    [[nodiscard]] const std::vector<Arrow>& arrows() const noexcept { return arrows_; }
-    void clear() noexcept { arrows_.clear(); }
+    [[nodiscard]] const Places& places() const noexcept { return places_; }
+    [[nodiscard]] bool empty() const noexcept {
+        return std::none_of(places_.begin(), places_.end(), [](const auto& place) { return place.has_value(); });
+    }
+    void clear() noexcept { places_.fill(std::nullopt); }
 
 private:
-    // The first arrow whose label matches (an empty label matches an arrow the story gave no label).
+    // The first place whose arrow has the label (an empty label matches an arrow the story gave no label). The others stay where
+    // they are.
     void remove(const std::string& label) {
-        for (auto at = arrows_.begin(); at != arrows_.end(); ++at)
-            if (at->label == label) { arrows_.erase(at); return; }
+        for (auto& place : places_)
+            if (place && place->label == label) { place.reset(); return; }
     }
     // A battle drops every arrow but a kept one.
-    void leave_galaxy() { std::erase_if(arrows_, [](const Arrow& arrow) { return !arrow.keep; }); }
+    void leave_galaxy() {
+        for (auto& place : places_) if (place && !place->keep) place.reset();
+    }
 
-    std::vector<Arrow> arrows_;
+    Places places_;
 };
 
 } // namespace eawr::viewer::galactic

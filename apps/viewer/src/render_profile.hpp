@@ -263,8 +263,8 @@ struct AaViewportState final {
         && state.steady.limit_bytes == steady.limit_bytes && state.steady.viewport_count == steady.viewport_count
         && state.steady.settings == steady.settings) return state.decision;
     state.steady = steady;
-    const bool replacing = state.initialized
-        && (state.width != width || state.height != height || state.steady.settings != current);
+    const bool same_size = state.initialized && state.width == width && state.height == height;
+    const bool replacing = state.initialized && (!same_size || state.steady.settings != current);
     const auto previous = replacing ? aa_target_bytes(current, state.width, state.height) : 0;
     auto decision = budgeted_render_settings(requested, width, height, device_bytes, viewports,
         process_budget, previous);
@@ -280,6 +280,15 @@ struct AaViewportState final {
                 process_budget, previous);
             decision.clamped = decision.settings != requested;
             state.recover = decision.settings != state.steady.settings;
+        } else if (same_size && previous <= state.steady.estimated_bytes && previous > decision.estimated_bytes
+            && current.supersampling <= requested.supersampling && current.msaa_samples <= requested.msaa_samples
+            && (requested.smaa || !current.smaa)) {
+            // A higher level is allowed now, but no way leads there past the old targets: what is there stays.
+            // Fewer targets than now would take edges away for good.
+            auto kept = current;
+            kept.anisotropy = requested.anisotropy;
+            decision = budgeted_render_settings(kept, width, height, device_bytes, viewports, process_budget);
+            decision.clamped = decision.settings != requested;
         }
     }
     state.applied_frame = frame;

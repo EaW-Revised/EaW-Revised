@@ -261,6 +261,12 @@ Section "un.${APP}" UnSecGame
   ${If} $Upgrading != 1
     ; The versions the launcher downloaded are program files too.
     RMDir /r "$INSTDIR\updates"
+    ; The engine copy that every version starts the game from (apps/launcher/src/engine_home.hpp). A portable copy on this
+    ; PC makes it again at its next start; one that is in use stays.
+    Delete "$LOCALAPPDATA\EaW Revised\engine\EAWR Engine.exe"
+    Delete "$LOCALAPPDATA\EaW Revised\engine\engine-*.tmp"
+    RMDir "$LOCALAPPDATA\EaW Revised\engine"
+    RMDir "$LOCALAPPDATA\EaW Revised"
     Delete "$SMPROGRAMS\${APP}.lnk"
     Delete "$DESKTOP\${APP}.lnk"
     DeleteRegKey HKCU "${UNINSTALL_KEY}"

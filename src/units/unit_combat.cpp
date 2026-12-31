@@ -1,7 +1,9 @@
 #include "eawr/units/content_selection.hpp"
+#include "eawr/units/domain_tags.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/assets/map.hpp"
 #include "eawr/units/unit_tables.hpp"
+#include "eawr/sim/world.hpp"
 #include "unit_internal.hpp"
 #include "unit_turret_frame.hpp"
 
@@ -10,6 +12,7 @@
 #include <limits>
 #include "eawr/core/ascii.hpp"
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -60,10 +63,14 @@ void degrade_note(std::vector<core::Diagnostic>* const notes, std::string messag
         || type == HardpointType::weapon_mass_driver || type == HardpointType::weapon_special;
 }
 
-// trunc(value x factor) as a whole number, clamped at zero. The authored decimal is the value:
-// its Q24 rounding (at most half a raw unit, times the factor) must not truncate a whole product
-// one lower, as 0.2 x 30 would (retail's binary32 0.2 x 30 gives 6; S-15 fires 6 frames apart).
+// Object weapon hundredths retain the Q24 tolerance.
 [[nodiscard]] core::Result<std::uint32_t> whole(const Fixed value, const std::int64_t factor, const std::string& what) {
+    if (factor == tactical::logical_frames_per_second && value.raw() >= 0) {
+        const auto frames = tactical::truncated_frames(value);
+        if (frames > std::numeric_limits<std::uint32_t>::max())
+            return core::Result<std::uint32_t>::failure(failure(what + " is out of range"));
+        return core::Result<std::uint32_t>::success(static_cast<std::uint32_t>(frames));
+    }
     auto product = sim::math::multiply(value, Fixed::from_raw(factor * Fixed::scale));
     if (!product) return core::Result<std::uint32_t>::failure(failure(what + ": " + product.error().message));
     const auto tolerance = factor / 2 + 1;
@@ -281,6 +288,8 @@ struct ShotProfileBuilder final {
     const CategoryBits& category_bits;
     std::vector<core::Diagnostic>* notes{}; // lenient loads: warnings about values a rule bounds (#4589)
     core::LoadNoteBuffer* dropped{}; // every load: entries retail skips and the table drops, and values kept at a table edge
+    // Weapons repeat few category lists; one builder serves one thread.
+    mutable std::map<std::string, std::optional<std::uint64_t>> row_bits{};
 
     core::Result<std::optional<tactical::ShotProfile>> operator()(const Weapon& weapon, const bool hardpoint,
         const std::optional<Fixed> unit_reach = std::nullopt) const {
@@ -408,12 +417,13 @@ struct ShotProfileBuilder final {
             {"MPTL_ROCKET", ShotCategory::mptl_rocket}, {"GRENADE", ShotCategory::grenade}, {"BOMB", ShotCategory::bomb},
             {"STATIC_BOMB", ShotCategory::static_bomb}, {"LIGHT_SABER", ShotCategory::light_saber}}};
         for (const auto& [name, category] : categories) if (same_name(projectile.category, name)) shot.category = category;
-        // WRB-06: Apply_Effect refuses missiles, grenades, rockets, light-saber shots, bombs and cluster bombs.
+        shot.default_category = same_name(projectile.category, "DEFAULT"); // LR2-14
+        // WRB-06: the ability's effect refuses missiles, grenades, rockets, light-saber shots, bombs and cluster bombs.
         shot.redirect_blockable = !(same_name(projectile.category, "MISSILE") || same_name(projectile.category, "GRENADE")
             || same_name(projectile.category, "ROCKET") || same_name(projectile.category, "MPTL_ROCKET")
             || same_name(projectile.category, "LIGHT_SABER") || same_name(projectile.category, "BOMB")
             || same_name(projectile.category, "CLUSTER_BOMB"));
-        // WABS-03, WABS-04: Apply_Effect refuses missiles and grenades only, and reads the type's damage.
+        // WABS-03, WABS-04: the ability's effect refuses missiles and grenades only, and reads the type's damage.
         shot.absorbable = !(same_name(projectile.category, "MISSILE") || same_name(projectile.category, "GRENADE"));
         shot.absorb_damage = std::max(projectile.damage.value_or(Fixed{}), Fixed{});
         shot.turn_rate = projectile.max_rate_of_turn.value_or(Fixed{}); // WPJ-09/17: direct deflection turns too
@@ -421,13 +431,16 @@ struct ShotProfileBuilder final {
             return ShotResult::failure(std::move(*flight_error));
         shot.appearance_delay_frames = weapon.appearance_delay_frames.value_or(0);
         for (const auto& row : weapon.inaccuracy) {
-            auto names = row.category;
-            std::replace(names.begin(), names.end(), '|', ' ');
-            auto bits = category_bits(detail::tokens(names));
+            auto [known, added] = row_bits.try_emplace(row.category);
+            if (added) {
+                auto names = row.category;
+                std::replace(names.begin(), names.end(), '|', ' ');
+                if (const auto bits = category_bits(detail::tokens(names))) known->second = bits.value();
+            }
             // ML-51: loading reports unknown category/distance rows; synthetic tables may
             // also supply them directly. Neither path rejects the weapon or its owner.
-            if (!bits) continue;
-            shot.inaccuracy.push_back({bits.value(), row.distance});
+            if (!known->second) continue;
+            shot.inaccuracy.push_back({*known->second, row.distance});
         }
         return ShotResult::success(std::move(shot));
     }
@@ -463,8 +476,24 @@ struct WeaponProfileBuilder final {
         const auto read = [&](const std::optional<Fixed>& seconds, const std::int64_t factor, const std::string_view tag) {
             return unsaturated(seconds, factor, load_notes, what, tag).value_or(Fixed{});
         };
-        auto minimum = whole(read(weapon.min_recharge_seconds, hundredths, "Fire_Min_Recharge_Seconds"), hundredths, what + " recharge");
-        auto maximum = whole(read(weapon.max_recharge_seconds, hundredths, "Fire_Max_Recharge_Seconds"), hundredths, what + " recharge");
+        const auto min_seconds = read(weapon.min_recharge_seconds, hundredths, "Fire_Min_Recharge_Seconds");
+        const auto max_seconds = read(weapon.max_recharge_seconds, hundredths, "Fire_Max_Recharge_Seconds");
+        const auto recharge = [&](Fixed seconds) {
+            // Hardpoints round the seconds and the product to binary32 before truncating.
+            // Leave out-of-range values to the usual clamp.
+            constexpr auto max_raw = tactical::max_recharge_hundredths * Fixed::scale / hundredths;
+            if (hardpoint == tactical::object_weapon || seconds.raw() < 0 || seconds.raw() > max_raw)
+                return whole(seconds, hundredths, what + " recharge");
+            using tactical::frame_time_detail::single;
+            constexpr auto scale = static_cast<std::uint64_t>(Fixed::scale);
+            constexpr auto factor = static_cast<std::uint64_t>(hundredths);
+            const auto raw = static_cast<std::uint64_t>(seconds.raw());
+            // Below half a second restore half a Q24 step to the exact product, as TC-05 does: 0.4 s is 40.
+            const auto product = raw < scale / 2 ? raw * factor + factor / 2 : single(single(raw) * factor);
+            return core::Result<std::uint32_t>::success(static_cast<std::uint32_t>(product / scale));
+        };
+        auto minimum = recharge(min_seconds);
+        auto maximum = recharge(max_seconds);
         auto delay = whole(read(weapon.pulse_delay_seconds, tactical::logical_frames_per_second, "Fire_Pulse_Delay_Seconds"),
             tactical::logical_frames_per_second, what + " pulse delay");
         const auto restrictions = category_bits.known_bits(weapon.category_restrictions);
@@ -489,6 +518,8 @@ struct WeaponProfileBuilder final {
         if (!delay) return WeaponResult::failure(delay.error());
         entry.min_recharge_hundredths = minimum.value();
         entry.max_recharge_hundredths = std::max(minimum.value(), maximum.value());
+        entry.spawn_limit_frames = tactical::truncated_frames(std::max(min_seconds, max_seconds),
+            tactical::max_recharge_hundredths * tactical::logical_frames_per_second / hundredths);
         entry.pulse_count = std::max<std::uint32_t>(1, weapon.pulse_count.value_or(1));
         entry.pulse_delay_frames = delay.value();
         if (weapon.full_salvo_delay_multiplier) entry.full_salvo_delay = *weapon.full_salvo_delay_multiplier;
@@ -1186,7 +1217,7 @@ std::optional<core::Diagnostic> append_combat_collision_geometry(const UnitType&
 }
 
 std::optional<core::Diagnostic> bind_combat_profile_identity(const UnitType& unit, tactical::CombatProfile& profile,
-    const ShotProfileBuilder& shot_profile, std::map<std::uint32_t, std::uint32_t>& set_index) {
+    const ShotProfileBuilder& shot_profile, std::map<std::uint32_t, std::uint32_t>& set_index, bool weapons_only) {
     profile.type_id = assets::object_type_crc(unit.id);
     profile.living_projectile_collision = unit.living_projectile_collision;
     profile.valid_target = unit.valid_target;
@@ -1200,22 +1231,18 @@ std::optional<core::Diagnostic> bind_combat_profile_identity(const UnitType& uni
         // TSW-01..05: seconds become whole frames by truncation (the debris delay and post wait are authored as frames);
         // Max_Speed and Max_Thrust are the object's own tags, read as authored (the approach is not a locomotor move).
         const auto& weapon = *unit.tactical_super_weapon;
-        constexpr std::int64_t frame_cap = 3600 * static_cast<std::int64_t>(tactical::logical_frames_per_second);
-        const auto frames = [&](const Fixed value, const bool seconds) -> std::uint32_t {
-            if (value.raw() <= 0) return 0;
-            const auto whole = seconds ? (value.raw() > 3600 * Fixed::scale ? frame_cap
-                    : value.raw() * static_cast<std::int64_t>(tactical::logical_frames_per_second) / Fixed::scale)
-                : value.raw() / Fixed::scale;
-            return static_cast<std::uint32_t>(whole > frame_cap ? frame_cap : whole);
+        constexpr auto frame_cap = 3600U * tactical::logical_frames_per_second;
+        const auto authored_frames = [](const Fixed value) {
+            return static_cast<std::uint32_t>(std::clamp<std::int64_t>(value.raw() / Fixed::scale, 0, frame_cap));
         };
         tactical::TswProfile tsw;
         tsw.attack_distance = weapon.attack_distance;
         tsw.max_speed = unit.movement.max_speed.value_or(Fixed{});
         tsw.max_thrust = unit.movement.max_thrust.value_or(Fixed{});
-        tsw.power_up_frames = frames(weapon.power_up_countdown_seconds, true);
-        tsw.attack_anim_frames = frames(weapon.attack_clip_seconds, true);
-        tsw.debris_delay_frames = frames(weapon.explosion_debris_creation_frame_delay, false);
-        tsw.post_destruction_wait_frames = frames(weapon.post_destruction_wait_frames, false);
+        tsw.power_up_frames = detail::truncated_frames(weapon.power_up_countdown_seconds, frame_cap);
+        tsw.attack_anim_frames = detail::truncated_frames(weapon.attack_clip_seconds, frame_cap);
+        tsw.debris_delay_frames = authored_frames(weapon.explosion_debris_creation_frame_delay);
+        tsw.post_destruction_wait_frames = authored_frames(weapon.post_destruction_wait_frames);
         profile.tactical_super_weapon = tsw;
     }
     profile.redirect_damage_to_teammates = unit.redirect_damage_to_teammates;
@@ -1317,7 +1344,7 @@ std::optional<core::Diagnostic> bind_combat_profile_identity(const UnitType& uni
     }
     profile.stickiness = unit.targeting_stickiness_seconds.value_or(Fixed{}); // WCC-15
     profile.min_attack_distance = unit.targeting_min_attack_distance.value_or(Fixed{});
-    if (unit.targeting_priority_set_index != no_index) {
+    if (!weapons_only && unit.targeting_priority_set_index != no_index) {
         const auto [entry, inserted] =
             set_index.emplace(unit.targeting_priority_set_index, static_cast<std::uint32_t>(set_index.size()));
         static_cast<void>(inserted);
@@ -1516,7 +1543,8 @@ std::optional<Vec3> unit_frame_point(const Vec3& point, const std::optional<Fixe
 } // namespace detail
 
 core::Result<tactical::CombatTable> combat_table(const UnitTables& tables, const ContentErrors policy,
-    std::vector<core::Diagnostic>* const skipped, core::LoadNoteBuffer* load_notes) {
+    std::vector<core::Diagnostic>* const skipped, core::LoadNoteBuffer* load_notes, const bool weapons_only,
+    CombatPhase* const phase) {
     core::LoadNoteBuffer ignored_notes;
     auto& load = load_notes ? *load_notes : ignored_notes;
     using Result = core::Result<tactical::CombatTable>;
@@ -1525,12 +1553,6 @@ core::Result<tactical::CombatTable> combat_table(const UnitTables& tables, const
     const CategoryBits category_bits{tables};
 
     const auto types = damage_type_index(tables);
-    // The projectile a weapon fires (#74, DG-21 to DG-25): its damage (a hardpoint's own positive
-    // damage before the projectile's), speed and flags; the weapon's own Damage_Type before the
-    // projectile's; a hardpoint's range limits its travel.
-    const ShotProfileBuilder shot_profile{tables, types, category_bits,
-        lenient_notes(policy, skipped), &load};
-
     // AB-66 (#561): the craft of a squadron whose team container has ION_CANNON_SHOT fire its
     // override projectile from their hardpoints while it is on; craft unit index -> projectile.
     std::map<std::size_t, std::uint32_t> ion_override;
@@ -1585,8 +1607,9 @@ core::Result<tactical::CombatTable> combat_table(const UnitTables& tables, const
     std::map<std::uint32_t, std::uint32_t> set_index; // unit tables' set index -> combat table's
     // WTA-21: every loaded set is in the combat table at its unit-tables index, so Lua Set_Targeting_Priorities can name any
     // of them and the script host reads the same index from the tables.
-    for (std::uint32_t source = 0; source < tables.priority_sets.size(); ++source) set_index.emplace(source, source);
-    const auto clear_oversized_geometry = [&](tactical::CombatProfile& profile, const std::string& id) {
+    for (std::uint32_t source = 0; !weapons_only && source < tables.priority_sets.size(); ++source) set_index.emplace(source, source);
+    const auto clear_oversized_geometry = [&](tactical::CombatProfile& profile, const std::string& id,
+                                              std::vector<core::Diagnostic>* const notes) {
         if (policy != ContentErrors::skip_object) return;
         // #5704: oversized scaled props keep their type and lose unsupported collision geometry.
         const auto limit = tactical::max_combat_distance * Fixed::scale;
@@ -1605,18 +1628,27 @@ core::Result<tactical::CombatTable> combat_table(const UnitTables& tables, const
         profile.mesh_bounds.reset();
         profile.dome.reset();
         profile.dome_bounds.reset();
-        if (shot_profile.notes != nullptr) {
+        if (notes != nullptr) {
             auto note = failure("unit type '" + id + "' collision box exceeds the supported combat domain: "
                 "the type keeps no collision box (retail has no such limit)");
             note.severity = core::Severity::warning;
-            shot_profile.notes->push_back(std::move(note));
+            notes->push_back(std::move(note));
         }
     };
-    PlacedShapes shapes;
+    PlacedShapes shapes; // touched only with collision geometry, which the parallel build never has
+    // The rows of the unit types [begin, end). Everything it writes is a parameter, so ranges may run side by side.
+    const auto build_range = [&](const std::size_t begin, const std::size_t end, tactical::CombatTable& out,
+        std::vector<core::Diagnostic>* const noted, core::LoadNoteBuffer& load_out,
+        std::map<std::uint32_t, std::uint32_t>& sets) -> std::optional<core::Diagnostic> {
+    // The projectile a weapon fires (#74, DG-21 to DG-25): its damage (a hardpoint's own positive
+    // damage before the projectile's), speed and flags; the weapon's own Damage_Type before the
+    // projectile's; a hardpoint's range limits its travel.
+    const ShotProfileBuilder shot_profile{tables, types, category_bits,
+        lenient_notes(policy, noted), &load_out};
     // One unit type's rows, built whole before any is added: a type that fails adds nothing.
     const auto build_unit = [&](const std::size_t unit_index) -> std::optional<core::Diagnostic> {
         const auto& unit = tables.units[unit_index];
-        const auto footprint = detail::space_footprint(unit.id, unit.scale_factor, unit.footprint, load,
+        const auto footprint = detail::space_footprint(unit.id, unit.scale_factor, unit.footprint, load_out,
             unit.kind != UnitKind::craft && unit.kind != UnitKind::squadron);
         if (!footprint) return footprint.error();
         if (unit.kind == UnitKind::squadron) {
@@ -1624,9 +1656,9 @@ core::Result<tactical::CombatTable> combat_table(const UnitTables& tables, const
             company.type_id = assets::object_type_crc(unit.id);
             company.category_bits = unit.category_bits;
             company.special_weapon = unit.special_weapon;
-            table.footprints.push_back(target_footprint(footprint.value()));
-            if (unit.unit_ai) table.unit_ai_types.push_back(assets::object_type_crc(unit.id));
-            table.retaliation_team_types.push_back(std::move(company));
+            out.footprints.push_back(target_footprint(footprint.value()));
+            if (unit.unit_ai) out.unit_ai_types.push_back(assets::object_type_crc(unit.id));
+            out.retaliation_team_types.push_back(std::move(company));
             return std::nullopt; // squadrons act through their craft (#75)
         }
         const auto override_projectile = ion_override.find(unit_index);
@@ -1643,8 +1675,25 @@ core::Result<tactical::CombatTable> combat_table(const UnitTables& tables, const
         // so (x, y, z) becomes (-y, x, z).
         const PointPlacement place{unit, scale};
         tactical::CombatProfile profile;
-        auto unit_set_index = set_index; // committed only when the whole type builds
-        if (auto phase_error = bind_combat_profile_identity(unit, profile, shot_profile, unit_set_index))
+        profile.land_rig = unit.land_rig;
+        profile.projectile_selects_muzzle = tables.domain == tactical::BattleDomain::land && unit.projectile_type_count > 1;
+        if (profile.land_rig.data) {
+            const auto speed = domain_tag(tables.domain, DomainTag::speed_multiplier);
+            for (const auto& constant : tables.constants.scalars)
+                if (core::iequals(constant.tag, speed) && constant.value && *constant.value > Fixed{})
+                    profile.land_speed_factor = *constant.value;
+            for (const auto& constant : tables.land_animation_constants) {
+                if (!constant.value) continue;
+                if (constant.tag == "WalkAnimationCutoff") profile.land_walk_cutoff = *constant.value;
+                if (constant.tag != "IdleWalkBlendTime" && constant.tag != "MoveBlendTime") continue;
+                auto ticks = sim::math::multiply(*constant.value, Fixed::from_integer(tactical::logical_frames_per_second).value());
+                if (!ticks) continue;
+                if (constant.tag == "MoveBlendTime") profile.land_move_blend_ticks = ticks.value();
+                else profile.land_blend_ticks = ticks.value();
+            }
+        }
+        auto unit_set_index = sets; // committed only when the whole type builds
+        if (auto phase_error = bind_combat_profile_identity(unit, profile, shot_profile, unit_set_index, weapons_only))
             return phase_error;
         if (!unit.destruction_survivors.empty()) {
             auto& survivors = profile.destruction_survivors.emplace();
@@ -1685,10 +1734,10 @@ core::Result<tactical::CombatTable> combat_table(const UnitTables& tables, const
                 survivors.choices.push_back(std::move(choice));
             }
         }
-        auto* const degraded = lenient_notes(policy, skipped);
+        auto* const degraded = lenient_notes(policy, noted);
         const bool lenient = degraded != nullptr;
         const WeaponProfileBuilder weapon_profile{category_bits, opportunity_cutoff, degraded, load_notes};
-        // Compute_AI_Combat_Power (A-06, research AT-09): a weapon hardpoint's share of the type's
+        // The AI's combat power figure (A-06, research AT-09): a weapon hardpoint's share of the type's
         // AI_Combat_Power is its projectile's AI_Combat_Power over the sum of all its weapon
         // hardpoints' projectiles'.
         const ProjectilePower projectile_power{tables};
@@ -1698,17 +1747,17 @@ core::Result<tactical::CombatTable> combat_table(const UnitTables& tables, const
                 unit.id + " AI combat power: ", diagnostic_codes::combat, load_notes);
         }
         if (auto phase_error = append_hardpoint_combat_profiles(unit, profile, place, weapon_profile, shot_profile,
-                projectile_power, power_sum, modes, override_projectile, ion_override, skipped, load_notes,
+                projectile_power, power_sum, modes, override_projectile, ion_override, noted, load_notes,
                 lenient))
             return phase_error;
         if (auto phase_error = append_object_combat_weapon(unit, profile, place, weapon_profile, shot_profile, modes,
-                skipped, lenient))
+                noted, lenient))
             return phase_error;
         if (auto phase_error = append_deploy_pose_table(unit, profile, place)) {
             if (!lenient) return phase_error;
             // SKP-10 (WDP-01): deploy poses this build cannot place leave the weapons at their bind points.
             profile.deploy_poses.reset();
-            degrade_note(skipped, "unit type '" + unit.id + "': " + phase_error->message
+            degrade_note(noted, "unit type '" + unit.id + "': " + phase_error->message
                 + ": the deploy pose table is dropped (SKP-10)");
         }
         if (const auto lucky = lucky_override.find(unit_index); lucky != lucky_override.end()
@@ -1727,24 +1776,76 @@ core::Result<tactical::CombatTable> combat_table(const UnitTables& tables, const
                 }
             }
         }
-        if (auto phase_error = append_combat_collision_geometry(unit, profile, place, shapes, skipped, lenient))
-            return phase_error;
-        clear_oversized_geometry(profile, unit.id);
-        table.footprints.push_back(target_footprint(footprint.value()));
-        if (unit.unit_ai) table.unit_ai_types.push_back(assets::object_type_crc(unit.id));
-        set_index = std::move(unit_set_index);
-        table.profiles.push_back(std::move(profile));
+        if (weapons_only) {
+            profile.priority_set.reset();
+        } else {
+            if (auto phase_error = append_combat_collision_geometry(unit, profile, place, shapes, noted, lenient))
+                return phase_error;
+            clear_oversized_geometry(profile, unit.id, shot_profile.notes);
+        }
+        out.footprints.push_back(target_footprint(footprint.value()));
+        if (unit.unit_ai) out.unit_ai_types.push_back(assets::object_type_crc(unit.id));
+        sets = std::move(unit_set_index);
+        out.profiles.push_back(std::move(profile));
         return std::nullopt;
     };
-    for (std::size_t unit_index = 0; unit_index < tables.units.size(); ++unit_index) {
+    for (std::size_t unit_index = begin; unit_index < end; ++unit_index) {
         if (!type_selection.keeps(tables.units[unit_index])) continue;
         auto error = build_unit(unit_index);
         if (!error) continue;
         // Content-error policy (#4589): FoC loads a game with a bad object in it. A lenient load skips that
         // type and reports it; AG-11 omits its placements and launches. Strict refuses the table.
-        if (policy == ContentErrors::strict) return Result::failure(std::move(*error));
+        if (policy == ContentErrors::strict) return error;
         error->message = "skipped unit type '" + tables.units[unit_index].id + "': " + error->message;
-        if (skipped != nullptr) skipped->push_back(std::move(*error));
+        if (skipped != nullptr) noted->push_back(std::move(*error));
+    }
+    return std::nullopt;
+    };
+    if (phase != nullptr && weapons_only && policy == ContentErrors::skip_object && load_notes == nullptr) {
+        struct Part {
+            tactical::CombatTable table;
+            std::vector<core::Diagnostic> skipped;
+        };
+        std::vector<Part> parts(sim::tick_partition_count);
+        const auto ran = phase->executor.execute_phase("auto-resolve-tables", sim::tick_partition_count + 1,
+            [&](const std::size_t job) {
+                if (job == 0) {
+                    if (phase->beside) phase->beside();
+                    return;
+                }
+                auto& part = parts[job - 1];
+                const auto range = sim::partition_range(job - 1, tables.units.size());
+                core::LoadNoteBuffer unused;
+                auto sets = set_index;
+                static_cast<void>(build_range(range.begin, range.end, part.table, skipped ? &part.skipped : nullptr, unused, sets));
+            });
+        if (!ran) {
+            phase->failed = ran.error();
+            return Result::failure(ran.error());
+        }
+        phase->damage_names = types;
+        // In range order, which is unit order. A warning names a thing once, also across ranges.
+        std::set<std::string> said;
+        if (skipped != nullptr) for (const auto& note : *skipped) said.insert(note.message);
+        const auto append = [](auto& into, auto& from) {
+            into.insert(into.end(), std::make_move_iterator(from.begin()), std::make_move_iterator(from.end()));
+        };
+        for (auto& part : parts) {
+            append(table.profiles, part.table.profiles);
+            append(table.footprints, part.table.footprints);
+            append(table.unit_ai_types, part.table.unit_ai_types);
+            append(table.retaliation_team_types, part.table.retaliation_team_types);
+            if (skipped == nullptr) continue;
+            std::vector<std::string> added;
+            for (auto& note : part.skipped) {
+                if (said.contains(note.message)) continue;
+                added.push_back(note.message);
+                skipped->push_back(std::move(note));
+            }
+            said.insert(std::make_move_iterator(added.begin()), std::make_move_iterator(added.end()));
+        }
+    } else if (auto refused = build_range(0, tables.units.size(), table, skipped, load, set_index)) {
+        return Result::failure(std::move(*refused));
     }
     std::sort(table.profiles.begin(), table.profiles.end(),
         [](const auto& left, const auto& right) { return left.type_id < right.type_id; });
@@ -1752,6 +1853,11 @@ core::Result<tactical::CombatTable> combat_table(const UnitTables& tables, const
         if (table.profiles[index].type_id == table.profiles[index - 1].type_id) {
             return Result::failure(failure("two unit types share type ID " + std::to_string(table.profiles[index].type_id)));
         }
+    }
+    if (weapons_only) {
+        std::sort(table.footprints.begin(), table.footprints.end(),
+            [](const auto& left, const auto& right) { return left.type_id < right.type_id; });
+        return Result::success(std::move(table));
     }
     // WHZ-08 / FD-10: solid map props borrow the same placed model geometry without becoming combat targets.
     const FootprintTypeSelection obstacle_selection(tables);
@@ -1774,7 +1880,7 @@ core::Result<tactical::CombatTable> combat_table(const UnitTables& tables, const
         const PointPlacement place{shape, scale};
         const auto bind_geometry = [&]() -> std::optional<core::Diagnostic> {
             if (const auto error = append_combat_collision_geometry(shape, profile, place, shapes)) return error;
-            clear_oversized_geometry(profile, obstacle.id);
+            clear_oversized_geometry(profile, obstacle.id, lenient_notes(policy, skipped));
             tactical::CombatTable checked;
             checked.avoidance_obstacles.push_back(std::move(profile));
             if (const auto valid = tactical::validate_combat(checked); !valid) return valid.error();

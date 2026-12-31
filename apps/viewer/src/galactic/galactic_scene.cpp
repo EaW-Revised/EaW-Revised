@@ -146,13 +146,17 @@ struct SurfaceMaterial final {
     std::string skip;                                          // not empty: the surface cannot be drawn, and why
 };
 
+// Whether no layer ships a file for this effect (ALDEFAULT-01).
+[[nodiscard]] bool missing_effect(const vfs::Vfs& filesystem, const std::string_view shader) {
+    scene::AssetAccess access{};
+    access.exists = [&](const std::string_view path) { return static_cast<bool>(filesystem.stat(path)); };
+    return scene::missing_material_effect(access, shader);
+}
+
 // ALDEFAULT-01: a surface no adapter draws, whose effect is in no mounted file (source or compiled), draws the built-in
 // opaque green placeholder instead of nothing. A mounted effect without an adapter stays skipped.
 [[nodiscard]] std::optional<SurfaceMaterial> missing_effect_plan(const vfs::Vfs& filesystem, const space::SceneSurface& surface) {
-    if (surface.route != space::SceneRoute::unsupported) return std::nullopt;
-    scene::AssetAccess access{};
-    access.exists = [&](const std::string_view path) { return static_cast<bool>(filesystem.stat(path)); };
-    if (!scene::missing_material_effect(access, surface.shader)) return std::nullopt;
+    if (surface.route != space::SceneRoute::unsupported || !missing_effect(filesystem, surface.shader)) return std::nullopt;
     const auto& selector = scene::missing_effect_selector();
     SurfaceMaterial result;
     result.material.schema_version = MaterialDescription::current_schema_version;
@@ -225,9 +229,10 @@ struct SurfaceMaterial final {
     const scene::LegacySelector* selector = scene::find_legacy_selector(
         assets::same_effect(surface.shader, "MeshAdditiveEmissive.fx") ? std::string_view("MeshAdditive.fx")
             : alias.empty() ? std::string_view(surface.shader) : std::string_view(alias));
-    // CEM-30: alDefault has an adapter for unit and prop models of a mod that ships the file. This plan does not know what is
-    // mounted, and without the file the name is a missing effect (missing_effect_plan), so the galaxy map leaves it out here.
-    if (selector != nullptr && selector->program == legacy::al_default::family.program) selector = nullptr;
+    // CEM-30: alDefault has an adapter for a mod that ships the file. Without the file the name is a missing effect, which gets
+    // the placeholder (missing_effect_plan).
+    if (selector != nullptr && selector->program == legacy::al_default::family.program
+        && (defaults.mounted == nullptr || missing_effect(*defaults.mounted, surface.shader))) selector = nullptr;
     result.legacy_selector = selector;
     if (selector == nullptr) {
         result.skip = "no legacy selector for " + surface.shader;
@@ -1042,7 +1047,10 @@ bool GalacticMode::State::refresh_model_instances() {
     fleet_model_colours.clear();
     galaxy_planet_ids.clear();
     for (const auto& planet : galaxy->planets) galaxy_planet_ids.insert(planet.id);
-    for (auto& scene : scenes) scene.instances.clear();
+    for (auto& scene : scenes) {
+        scene.instances.clear();
+        scene.applied_surfaces.reset();
+    }
     const auto objects = render_objects();
     // Explicit before/after GPU control: reproduce the former planet matrix
     // in a synthetic overview only, never in an authored campaign.

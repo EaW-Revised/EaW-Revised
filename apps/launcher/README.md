@@ -34,6 +34,20 @@ whose hash matches wins; if none matches, the first existing candidate still sta
 The check never stops play. The viewer reads `--eawr-engine-unverified`: it shows a red UNPATCHED ENGINE warning, and
 test/gate runs exit with code 7.
 
+### One engine path per user (Windows)
+
+Windows remembers a firewall answer per executable path, and every version has its engine in its own folder. So the game is
+started from one copy per Windows user, `%LOCALAPPDATA%\EaW Revised\engine\EAWR Engine.exe` (`src/engine_home.hpp`), and a
+player who plays on a LAN or online is asked once instead of after every update. Before each game start the launcher compares
+the copy's SHA-256 with `runtime.json` (cached like the engine check). When it differs, the packaged engine is copied beside it,
+hashed, and moved over it in one step; it is the same file byte for byte. If anything fails, for example while a game of another
+version still runs from the old copy, the version's own engine starts the game, with one line in `launcher.log`:
+`game engine: this version's own, not the shared copy: <reason>`. The same happens when Windows refuses to start the copy, for
+example because security software blocks programs in that folder; the copy is then not tried again until the launcher is
+started anew. An unverified engine and one named with `--godot` are never copied, and a start with `--project` uses the
+version's own engine. Revised Launcher itself runs from the version's folder. The viewer finds `Revised\` and `shader-runtime\` through
+its project folder then. The uninstaller removes the copy. Linux and macOS are unchanged.
+
 ## What it does
 
 1. **Finds Forces of Corruption**, in this order: `--game-root` / `EAWR_EAW_GAME_ROOT` (an explicit folder is
@@ -167,6 +181,11 @@ Run `"Revised Launcher.exe" --create-shortcut` to create an **Revised Launcher**
 at the stub. It checks for an incomplete kit and asks before replacing an existing shortcut,
 with **No** selected by default. The start executable keeps working when the kit moves;
 recreate the desktop shortcut after moving the kit. No script host is required.
+
+The optional `"arguments":["--eawr-audio","off"]` field on `launch-profile` adds individual game arguments
+after `--` for this player start only. Omit it or send `[]` for the usual launch. The supervisor never saves
+the list and ignores it on non-player starts. It rejects evidence switches, control characters, non-string
+entries and lists exceeding 64 strings, 2048 UTF-8 bytes per string or 8192 bytes in total.
 
 A `launch-profile` request may carry `"debug_console":true` or `false`, the manager's own "Debug console" switch
 (not a profile option). EAWR passes it to the game as `--eawr-debug-console=on` or `=off`; without the member

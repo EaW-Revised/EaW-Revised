@@ -962,7 +962,7 @@ lower case, so a mod with `data` gets no second folder `Data`. The next step is 
 The load check (`loadcheck.start`) reports each unfit feature as error `EAWR-VFS-0014` and is then not clean, and each skipped line of a
 text list (`EAWR-UI-0106`) and each skipped icon (`EAWR-ASSET-0015`) as a warning. A text that a stronger
 submod's list replaces is allowed: it is information with a code of its own (`EAWR-UI-0107`), so it is not in `warning_count` and does
-not hide a skipped line.
+not hide a skipped line. An append already in the mod is also information (`EAWR-VFS-0016`), once per feature.
 
 ## 7. Process lifetime
 

@@ -15,6 +15,12 @@ target_link_libraries(eawr_battle_colorization_contracts PRIVATE eawr::presentat
 target_compile_features(eawr_battle_colorization_contracts PRIVATE cxx_std_20)
 eawr_target_project_warnings(eawr_battle_colorization_contracts)
 add_test(NAME battle_colorization_contracts COMMAND eawr_battle_colorization_contracts)
+add_executable(eawr_land_layer_files_contracts land_layer_files_tests.cpp)
+target_include_directories(eawr_land_layer_files_contracts PRIVATE "${PROJECT_SOURCE_DIR}/apps/viewer/src")
+target_link_libraries(eawr_land_layer_files_contracts PRIVATE eawr::assets eawr::presentation Threads::Threads)
+target_compile_features(eawr_land_layer_files_contracts PRIVATE cxx_std_20)
+eawr_target_project_warnings(eawr_land_layer_files_contracts)
+add_test(NAME land_layer_files_contracts COMMAND eawr_land_layer_files_contracts)
 add_executable(eawr_shader_material_contracts shader_material_tests.cpp)
 target_link_libraries(eawr_shader_material_contracts PRIVATE eawr::presentation)
 target_compile_features(eawr_shader_material_contracts PRIVATE cxx_std_20)
@@ -81,6 +87,13 @@ target_link_libraries(eawr_space_texture_release_contracts PRIVATE eawr::assets 
 target_compile_features(eawr_space_texture_release_contracts PRIVATE cxx_std_20)
 eawr_target_project_warnings(eawr_space_texture_release_contracts)
 add_test(NAME space_texture_release_contracts COMMAND eawr_space_texture_release_contracts)
+add_executable(eawr_texture_second_upload_contracts texture_second_upload_tests.cpp)
+target_include_directories(eawr_texture_second_upload_contracts PRIVATE
+    "${PROJECT_SOURCE_DIR}/src/presentation/godot" "${PROJECT_SOURCE_DIR}/apps/viewer/src")
+target_link_libraries(eawr_texture_second_upload_contracts PRIVATE eawr::assets eawr::presentation eawr::scene eawr::vfs Threads::Threads)
+target_compile_features(eawr_texture_second_upload_contracts PRIVATE cxx_std_20)
+eawr_target_project_warnings(eawr_texture_second_upload_contracts)
+add_test(NAME texture_second_upload_contracts COMMAND eawr_texture_second_upload_contracts)
 
 add_executable(eawr_texture_census_contracts texture_census_tests.cpp)
 target_include_directories(eawr_texture_census_contracts PRIVATE
@@ -217,6 +230,12 @@ target_include_directories(eawr_undrawn_live_log_contracts PRIVATE "${PROJECT_SO
 target_compile_features(eawr_undrawn_live_log_contracts PRIVATE cxx_std_20)
 eawr_target_project_warnings(eawr_undrawn_live_log_contracts)
 add_test(NAME undrawn_live_log_contracts COMMAND eawr_undrawn_live_log_contracts)
+add_executable(eawr_undrawn_live_scope_contracts undrawn_live_scope_tests.cpp)
+target_include_directories(eawr_undrawn_live_scope_contracts PRIVATE "${PROJECT_SOURCE_DIR}/apps/viewer/src")
+target_link_libraries(eawr_undrawn_live_scope_contracts PRIVATE eawr::battle)
+target_compile_features(eawr_undrawn_live_scope_contracts PRIVATE cxx_std_20)
+eawr_target_project_warnings(eawr_undrawn_live_scope_contracts)
+add_test(NAME undrawn_live_scope_contracts COMMAND eawr_undrawn_live_scope_contracts)
 if(WIN32)
     add_executable(eawr_crash_handler_probe crash_handler_probe.cpp
         "${PROJECT_SOURCE_DIR}/apps/viewer/src/crash_handler.cpp")
@@ -287,7 +306,7 @@ eawr_target_project_warnings(eawr_map_fog_contracts)
 add_test(NAME map_fog_contracts COMMAND eawr_map_fog_contracts)
 
 add_executable(eawr_render_profile_contracts render_profile_tests.cpp)
-target_include_directories(eawr_render_profile_contracts PRIVATE "${PROJECT_SOURCE_DIR}/apps/viewer/src")
+target_include_directories(eawr_render_profile_contracts PRIVATE "${PROJECT_SOURCE_DIR}/apps/viewer/src" "${PROJECT_SOURCE_DIR}/include")
 target_compile_features(eawr_render_profile_contracts PRIVATE cxx_std_20)
 eawr_target_project_warnings(eawr_render_profile_contracts)
 add_test(NAME render_profile_contracts COMMAND eawr_render_profile_contracts)
@@ -609,6 +628,7 @@ eawr_add_python_contract(python_presentation_renderer_live_purchase_slots tests.
 eawr_add_python_contract(python_presentation_renderer_reserve_warm_plan tests.presentation.renderer.test_reserve_warm_plan)
 eawr_add_python_contract(python_presentation_renderer_destruction_survivor_warm tests.presentation.renderer.test_destruction_survivor_warm)
 eawr_add_python_contract(python_presentation_renderer_live_slot_identity tests.presentation.renderer.test_live_slot_identity)
+eawr_add_python_contract(python_presentation_renderer_live_undrawn_scope tests.presentation.renderer.test_live_undrawn_scope)
 
 eawr_add_python_contract(python_presentation_renderer_terminal_wrecks tests.presentation.renderer.test_terminal_wrecks)
 eawr_add_python_contract(python_presentation_renderer_land_presence_owner tests.presentation.renderer.test_land_presence_owner)
@@ -643,6 +663,7 @@ set_property(TEST
     python_presentation_renderer_reserve_warm_plan
     python_presentation_renderer_destruction_survivor_warm
     python_presentation_renderer_live_slot_identity
+    python_presentation_renderer_live_undrawn_scope
     python_presentation_renderer_terminal_wrecks
     python_presentation_renderer_land_presence_owner
     python_presentation_renderer_retire_after_effects

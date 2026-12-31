@@ -14,6 +14,8 @@ namespace eawr::core::host {
 
 // Physical memory in bytes; 0 when the host cannot say.
 [[nodiscard]] std::uint64_t physical_memory_bytes() noexcept;
+// What a program can still take without the system swapping, now; 0 when unknown.
+[[nodiscard]] std::uint64_t available_memory_bytes() noexcept;
 
 // This process's resident bytes (Windows: working set; Linux: resident set) and private bytes (Windows: committed private usage;
 // Linux: anonymous resident pages, RssAnon); each 0 when the host cannot say. For diagnostics that bracket a

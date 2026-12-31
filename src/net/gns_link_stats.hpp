@@ -111,9 +111,11 @@ public:
     bool due(Clock::time_point now) const {
         return !attempted_ || now - *attempted_ >= std::chrono::seconds(1);
     }
-    void observe(Clock::time_point now, std::optional<int> ping_ms, std::optional<double> loss_pct = std::nullopt) {
+    void observe(Clock::time_point now, std::optional<int> ping_ms, std::optional<double> loss_pct = std::nullopt,
+        bool fast_local = false) {
         if (!due(now)) return;
         attempted_ = now;
+        stats_.fast_local = fast_local && ping_ms && *ping_ms >= 0;
         if (!ping_ms || *ping_ms < 0) return;
         const auto sample = std::chrono::microseconds(static_cast<std::int64_t>(*ping_ms) * 1000);
         if (stats_.sample_count == 0) stats_.smoothed_rtt = sample;

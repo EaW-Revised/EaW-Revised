@@ -729,6 +729,71 @@ void test_captured_producer() {
         }) == 2, "merchant units land at the buyer's chosen points");
     }
 }
+// #12263 (LC-92, WBP-01): a build pad that is no capture point is a pad however it enters the battle: launched by a hangar, or
+// bought and brought in. A script's start then builds on it, free of charge, and its owner keeps it.
+void test_created_pads() {
+    for (const bool launched : {true, false}) {
+        std::vector<std::string> hashes;
+        for (const unsigned workers : {1U, 2U, 4U, 8U}) {
+            auto start = setup();
+            auto content = rules();
+            t::MotionTable motion;
+            const t::TypeId pad_type = launched ? 20 : 10;
+            if (launched) {
+                start.units.pop_back(); // no placed pad: ship 1 launches one
+                content.pads.capture.front().captures = false;
+                content.pads.capture.front().affiliation.clear();
+                t::SpawnEntryProfile entry;
+                entry.squadron = pad_type; entry.starting = 1; entry.ship = true;
+                t::SpawnerProfile hangar;
+                hangar.type_id = 10; hangar.delay_frames = 1; hangar.entries = {entry};
+                hangar.bays = {{t::no_hardpoint, at(0), at(200)}};
+                motion.squadrons.spawners = {hangar};
+            } else {
+                // A captured dock sells a ship that is itself a build pad.
+                content.pads.capture.front().build_pad = false;
+                content.pads.capture.front().ownership_sticks = true;
+                t::CaptureProfile ship;
+                ship.type = pad_type; ship.radius = q(200); ship.transition_seconds = q(2); ship.build_pad = true; ship.captures = false;
+                content.pads.capture.insert(content.pads.capture.begin(), ship);
+                for (auto& player : content.players) player.population_cap = 4;
+                t::StationMenu offers = content.menus.front();
+                offers.station = pad_type;
+                for (auto& menu : content.menus) {
+                    menu.station_producer = true;
+                    menu.options = {{pad_type, t::BuildKind::unit, t::BuildQueue::units, q(100), 30, 30, 2, true}};
+                }
+                content.menus.insert(content.menus.begin(), offers);
+            }
+            auto made = t::TacticalSession::create(start, {}, durability(), motion, {}, {}, {}, {}, content);
+            expect(made.has_value(), "created-pad content binds");
+            if (!made) { std::cerr << made.error().message << '\n'; return; }
+            auto value = std::move(made).value();
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            if (!launched) {
+                expect(value.submit({{40, 1, 0}, {3}, t::BuyPayload{pad_type}}).has_value()
+                    && value.submit({{75, 1, 1}, {}, t::ReinforcePayload{pad_type, at(200, 200)}}).has_value(), "the pad ship's purchase submits");
+            }
+            steps(value, 80, executor);
+            eawr::sim::EntityId pad{};
+            for (const auto& unit : value.units())
+                if (unit.type_id == pad_type && unit.owner == 1 && unit.entity_id > 3) pad = unit.entity_id;
+            if (launched) for (const auto& unit : value.units()) if (unit.type_id == pad_type && unit.owner == 1) pad = unit.entity_id;
+            expect(pad != 0, launched ? "WSL-16 the hangar launches the pad" : "LC-92 a station may sell a ship that is a build pad");
+            expect(value.pads().contains(pad), "WBP-01 a pad created during the battle has pad state");
+            if (!value.pads().contains(pad)) return;
+            const auto credits = value.ledgers().front().credits;
+            expect(value.submit({{value.completed_tick(), 1, 2}, {pad}, t::PadBuildPayload{30, true}}).has_value(), "the script's start submits");
+            steps(value, 125, executor);
+            expect(value.pads().at(pad).constructed != 0 && value.ledgers().front().credits == credits,
+                "EX-60 the created pad's structure completes, free of charge");
+            for (const auto& unit : value.units())
+                if (unit.entity_id == pad) expect(unit.owner == 1, "LC-92 the created pad keeps its owner");
+            hashes.push_back(value.state_sha256());
+            expect(hashes.back() == hashes.front(), "created pads agree on 1/2/4/8 workers");
+        }
+    }
+}
 // #9996: the console's `complete` makes a structure its target player is building on a pad due now; the same tick's pad service
 // finishes it whole. The command names a player: another player's construction is left alone. Every worker count agrees.
 void test_complete_structure() {
@@ -1836,6 +1901,9 @@ void test_respawn() {
     expect(neutral && neutral->owner == 4 && ordinary && ordinary->owner == 1,
         "WHZ-52 capture replacements neutralize, ordinary replacements retain the live owner");
     expect(!t::respawn_after_death(start.units.back(), content.pads, true), "WHZ-52 death clones never schedule");
+    auto uncaptured = content.pads; uncaptured.capture.front().captures = false;
+    const auto kept = t::respawn_after_death(start.units.back(), uncaptured);
+    expect(kept && kept->owner == 1, "WHZ-52 a build pad that is no capture point comes back with its owner");
     auto direct = session(start, content);
     expect(direct.submit({{0, 1, 0}, {3}, t::DamagePayload{q(1000), t::attack_hull}}).has_value(), "direct capture-point death");
     steps(direct, 2, executor); expect(direct.pads().empty(), "direct death waits its rounded deadline");
@@ -2008,6 +2076,7 @@ int main() {
     test_capture_allocations();
     test_legacy_queue();
     test_captured_producer();
+    test_created_pads();
     test_construction();
     test_complete_structure();
     test_instant_build_structure();

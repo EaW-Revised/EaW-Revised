@@ -218,7 +218,7 @@ void registry_contracts() {
         check(legacy::authored_binormals(translated) && legacy::carries_custom0(translated)
             && legacy::authored_normal(translated) == legacy::AuthoredNormal::unread, "a translated program that reads the binormal carries CUSTOM0");
     }
-    constexpr std::size_t expected_families = 44;
+    constexpr std::size_t expected_families = 45;
     const auto registry = legacy::registry();
     check(registry.size() == expected_families,
         "the registry includes skinned families and the missing-effect placeholder");
@@ -267,6 +267,7 @@ void registry_contracts() {
         {"MeshBumpLobesColorize.fx", "sph_t2", "p0", true, false, true},
         {"MeshAlphaScrollLit.fx", "sph_t0", "sph_t0_p0", false, true, false},
         {"MeshGlowBrightness.fx", "sph_t0", "sph_t0_p0", true, false, false},
+        {"MeshAlphaLit.fx", "sph_t0", "sph_t0_p0", false, true, false},
     };
     check(expected.size() == expected_families, "every registry row is written down here");
     for (std::size_t index = 0; index < expected.size() && index < registry.size(); ++index) {
@@ -383,6 +384,19 @@ void shield_strength_contracts() {
               && !godot_backend::cloak_shell_surface("shield", "MeshShield.fx"),
           "only a cloak with a shield effect is drawn as a shell");
     eawr::assets::Submesh surface;
+    {
+        // LBS-12: a dome takes its object's colour in place of the material's own, whatever the case of the name.
+        const auto colour_of = [](const MaterialDescription& material) {
+            return godot_backend::legacy::bindings::vector_or(material, "Color", {});
+        };
+        MaterialDescription dome{};
+        dome.bindings = {{"EdgeBrightness", 0.5F}, {"Color", eawr::assets::Vec4f{1.0F, 1.0F, 1.0F, 1.0F}}};
+        godot_backend::tint_shield(dome, {0.25F, 0.5F, 0.75F, 1.0F});
+        check(dome.bindings.size() == 2 && colour_of(dome) == std::array{0.25F, 0.5F, 0.75F, 1.0F}, "a dome has its object's colour");
+        dome.bindings.pop_back();
+        godot_backend::tint_shield(dome, {0.5F, 0.5F, 0.5F, 1.0F});
+        check(dome.bindings.size() == 2 && colour_of(dome) == std::array{0.5F, 0.5F, 0.5F, 1.0F}, "also without a colour in the material");
+    }
     surface.shader = "MeshShield.fx";
     surface.parameters.push_back({"Color", eawr::assets::ParameterKind::vector4, eawr::assets::Vec4f{1.0F, 1.0F, 1.0F, 1.0F}});
     for (const bool cloak : {false, true}) {
@@ -713,6 +727,16 @@ void source_contracts() {
     auto lit_scroll = selector(legacy::mesh_alpha_scroll::lit_family, RenderPass::transparent);
     lit_scroll.bindings = alpha_scroll.bindings;
     check(rejection(lit_scroll).empty() && legacy::reads_effect_time(lit_scroll), "the form with a highlight scrolls by the same clock");
+    // CEM-33: the same shared program without a scroll, and with the normal of the placed object, not of a merged one.
+    auto lit_alpha = selector(legacy::dx8_mesh::mesh_alpha_lit_family, RenderPass::transparent);
+    lit_alpha.bindings = {{"Diffuse", eawr::assets::Vec4f{0.25F, 0.5F, 0.75F, 0.375F}}};
+    const auto lit_alpha_source = legacy::shader_source(lit_alpha);
+    check(rejection(lit_alpha).empty() && !legacy::reads_effect_time(lit_alpha) && lit_alpha_source
+            && lit_alpha_source->find("2.0 * eawr_vertex_diffuse.rgb * base.rgb + eawr_vertex_specular, 0.0, 1.0)") != std::string_view::npos
+            && lit_alpha_source->find("ALPHA = base.a * eawr_vertex_diffuse.a;") != std::string_view::npos
+            && lit_alpha_source->find("CUSTOM0") == std::string_view::npos
+            && value_of<std::array<float, 4>>(legacy::uniforms(lit_alpha), "eawr_diffuse")[3] == 0.375F,
+        "the MeshAlpha version with a highlight adds it to the shared alpha program");
     alpha_scroll.bindings = {};
     check(!legacy::reads_effect_time(alpha_scroll), "a zero scroll rate needs no per-tick clock write");
     auto skin_alpha_gloss = selector(legacy::rskin::alpha_gloss_family, RenderPass::transparent);

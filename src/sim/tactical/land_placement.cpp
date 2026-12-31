@@ -226,10 +226,11 @@ LandPlacement land_find_open_position(const LandOccupancy& occupancy, const Land
         }
         const auto places = ring_places(ring, query.radius, attempt == 0);
         for (std::int64_t place = 0; place < places; ++place) {
-            if (query.sweep && place * Fixed::scale > query.sweep->raw() * places) break;
+            const bool outside = query.sweep && place * Fixed::scale > query.sweep->raw() * places;
+            if (outside && query.outside_radius <= Fixed{}) break;
             Fixed angle;
             if (!math::try_add(base_angle, Fixed::from_raw(place * Fixed::scale / places), angle)) continue;
-            if (const auto at = at_ring(Fixed::from_raw(ring), math::wrap_turn(angle))) {
+            if (const auto at = at_ring(outside ? query.outside_radius : Fixed::from_raw(ring), math::wrap_turn(angle))) {
                 placement.status = LandPlacementStatus::adjusted;
                 placement.position = *at;
                 return placement;

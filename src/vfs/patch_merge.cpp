@@ -550,6 +550,7 @@ struct Context {
     std::string inserted; // everything this change put in, for the encoding check
     std::vector<PatchEdit>& edits;
     std::vector<Mark>& marks; // who wrote what in the text as it is now
+    bool identical_append{};
     void note(const std::string& text) {
         if (notes.size() < most_notes) notes.push_back(path.substr(5) + ": " + text);
         else if (notes.size() == most_notes) notes.push_back("more than " + std::to_string(most_notes) + " notes, the others are left out");
@@ -1017,12 +1018,16 @@ std::string edit_text(const std::string& text, const Change& change, Context& co
 
 // ---- Lua
 
-struct Token { std::string text; bool quoted{}; };
+struct Token {
+    std::string text;
+    char quoted{}; // opening delimiter, including '[' for a long string
+    bool operator==(const Token&) const = default;
+};
 
 // Lua 5.0 words and signs, without comments; a string is one token.
 std::vector<Token> lua_tokens(const std::string_view text) {
     std::vector<Token> out;
-    const auto put = [&](const std::string_view token, const bool quoted) {
+    const auto put = [&](const std::string_view token, const char quoted) {
         one_more(out.size(), "words and signs in a script");
         out.push_back({std::string(token), quoted});
     };
@@ -1042,48 +1047,90 @@ std::vector<Token> lua_tokens(const std::string_view text) {
             at = text.substr(at + 2).starts_with("[[") ? past_long(at + 2) : std::min(text.find('\n', at), text.size());
         } else if (text.substr(at).starts_with("[[")) {
             const auto end = past_long(at);
-            put(text.substr(at + 2, end - at >= 4 ? end - at - 4 : 0), true);
+            put(text.substr(at + 2, end - at >= 4 ? end - at - 4 : 0), '[');
             at = end;
         } else if (text[at] == '"' || text[at] == '\'') {
             const auto begin = at + 1;
             for (at = begin; at < text.size() && text[at] != text[begin - 1]; ++at) if (text[at] == '\\') ++at;
             at = std::min(at, text.size());
-            put(text.substr(begin, at - begin), true);
+            put(text.substr(begin, at - begin), text[begin - 1]);
             ++at;
         } else if (word(text[at])) {
             const auto begin = at;
             while (at < text.size() && word(text[at])) ++at;
-            put(text.substr(begin, at - begin), false);
+            put(text.substr(begin, at - begin), 0);
         } else {
-            put(text.substr(at++, 1), false);
+            const auto pair = text.substr(at, 2);
+            const std::size_t length = text.substr(at).starts_with("...") ? 3 :
+                (pair == ".." || pair == "==" || pair == "~=" || pair == "<=" || pair == ">=") ? 2 : 1;
+            put(text.substr(at, length), 0);
+            at += length;
         }
     }
     return out;
 }
 
+struct Definition { std::size_t begin, end; };
+
 struct Script {
+    std::vector<Token> tokens;
+    std::map<std::string, Definition> definitions; // last unconditional, file-level definition
+    std::set<std::string> locals;
+    bool definitions_only{true};
     std::set<std::string> functions; // global functions it defines
     std::set<std::string> requires_; // lower case, no extension
     bool balanced{true};
     bool returns{}; // a return outside every function
 };
 
-Script read_script(const std::string_view text) {
-    const auto tokens = lua_tokens(text);
+Script read_script(const std::string_view text, const bool compare = false) {
     Script script;
+    auto tokens = lua_tokens(text);
+    std::size_t begin = none, covered = 0, definitions = 0;
+    std::string defining;
     int blocks = 0, round = 0, square = 0, curly = 0;
     const auto is = [&](const std::size_t at, const std::string_view sign) { return at < tokens.size() && !tokens[at].quoted && tokens[at].text == sign; };
     for (std::size_t at = 0; at < tokens.size(); ++at) {
         if (tokens[at].quoted) continue;
         const auto& token = tokens[at].text;
         const bool named = at + 1 < tokens.size() && !tokens[at + 1].quoted;
+        if (compare && blocks == 0 && token == "local") {
+            if (is(at + 1, "function") && at + 2 < tokens.size()) script.locals.insert(tokens[at + 2].text);
+            else for (auto i = at + 1; i < tokens.size(); i += 2) {
+                script.locals.insert(tokens[i].text);
+                if (!is(i + 1, ",")) break;
+            }
+        }
+        if (compare && token == "=" && at > 0) script.definitions.erase(tokens[at - 1].text);
         if (token == "function") {
+            if (compare) {
+                const bool declaration = named && is(at + 2, "(");
+                const bool assignment = at >= 2 && is(at - 1, "=") && is(at + 1, "(");
+                if (declaration || assignment) {
+                    const auto& name = tokens[declaration ? at + 1 : at - 2].text;
+                    script.definitions.erase(name);
+                    if (blocks == 0 && round == 0 && square == 0 && curly == 0 &&
+                        (declaration || at == 2 || (!is(at - 3, ".") && !is(at - 3, ",")))) {
+                        begin = declaration ? at : at - 2;
+                        defining = name;
+                    }
+                }
+            }
             ++blocks;
             if (named && is(at + 2, "(") && !(at > 0 && is(at - 1, "local"))) script.functions.insert(tokens[at + 1].text);
             if (at >= 2 && is(at - 1, "=") && !tokens[at - 2].quoted && !(at >= 3 && (is(at - 3, "local") || is(at - 3, ".") || is(at - 3, "]"))))
                 script.functions.insert(tokens[at - 2].text);
         } else if (token == "do" || token == "then" || token == "repeat") ++blocks;
-        else if (token == "elseif" || token == "end" || token == "until") { if (--blocks < 0) script.balanced = false; }
+        else if (token == "elseif" || token == "end" || token == "until") {
+            if (--blocks < 0) script.balanced = false;
+            if (blocks == 0 && begin != none && token == "end") {
+                ++definitions;
+                if (begin != covered) script.definitions_only = false;
+                covered = at + 1;
+                script.definitions[defining] = {begin, covered};
+                begin = none;
+            }
+        }
         else if (token == "return") { if (blocks == 0) script.returns = true; }
         else if (token == "(") ++round;
         else if (token == ")") { if (--round < 0) script.balanced = false; }
@@ -1102,6 +1149,8 @@ Script read_script(const std::string_view text) {
         }
     }
     if (blocks != 0 || round != 0 || square != 0 || curly != 0) script.balanced = false;
+    if (covered != tokens.size() || definitions != script.definitions.size()) script.definitions_only = false;
+    if (compare) script.tokens = std::move(tokens);
     return script;
 }
 
@@ -1111,20 +1160,56 @@ std::string joined(const std::set<std::string>& names) {
     return out;
 }
 
+// Compare complete definitions, including parameter names and the spelling of string literals.
+// A reference to a file local could bind differently in the appended block.
+bool same_definition(const Script& existing, const Script& fresh, const std::string& name) {
+    const auto found = existing.definitions.find(name);
+    if (!existing.balanced || found == existing.definitions.end()) return false;
+    const auto old = found->second, added = fresh.definitions.at(name);
+    if (old.end - old.begin != added.end - added.begin) return false;
+    for (std::size_t i = 0; i < old.end - old.begin; ++i) {
+        const auto& token = existing.tokens[old.begin + i];
+        if (token != fresh.tokens[added.begin + i] || (!token.quoted && existing.locals.contains(token.text))) return false;
+    }
+    return true;
+}
+
 // The script's own functions and those of every script it requires.
-std::set<std::string> known_functions(const Script& script, Sources& sources) {
-    std::set<std::string> known = script.functions, seen = script.requires_;
+struct Functions {
+    std::set<std::string> names, different;
+};
+
+Functions known_functions(const Script& script, Sources& sources, const Script* fresh = nullptr) {
+    Functions result;
+    auto& [known, different] = result;
+    const auto compare = [&](const Script& candidate, std::map<std::string, std::size_t>& counts) {
+        if (!fresh) return;
+        for (const auto& name : candidate.functions) {
+            if (!fresh->definitions.contains(name)) continue;
+            ++counts[name];
+            if (!same_definition(candidate, *fresh, name)) different.insert(name);
+        }
+    };
+    std::map<std::string, std::size_t> own;
+    compare(script, own);
+    known = script.functions;
+    std::set<std::string> seen = script.requires_;
     std::vector<std::string> open(seen.begin(), seen.end());
     while (!open.empty()) {
         const auto name = std::move(open.back());
         open.pop_back();
-        for (const auto& library : sources.scripts(name)) {
-            const auto read = read_script(library);
+        const auto libraries = sources.scripts(name, fresh != nullptr);
+        std::map<std::string, std::size_t> counts;
+        for (const auto& library : libraries) {
+            const auto read = read_script(library, fresh != nullptr);
+            compare(read, counts);
             known.insert(read.functions.begin(), read.functions.end());
             for (const auto& next : read.requires_) if (seen.insert(next).second) open.push_back(next);
         }
+        // A missing definition in even one possible resolution is ambiguous.
+        for (const auto& [function, count] : counts) if (count != libraries.size()) different.insert(function);
     }
-    return known;
+    return result;
 }
 
 std::string append_code(const std::string& text, const Change& change, Context& context) {
@@ -1144,17 +1229,29 @@ std::string append_code(const std::string& text, const Change& change, Context& 
         return out;
     };
     const auto replaces = names("replaces"), adds = names("adds");
-    const auto script = read_script(text), fresh = read_script(code);
+    const bool may_skip = !adds.empty() && !change.get("replaces");
+    const auto fresh = read_script(code, may_skip);
+    const bool only_adds = may_skip && fresh.definitions_only && fresh.functions == adds && fresh.definitions.size() == adds.size();
+    const auto script = read_script(text, only_adds);
     if (!fresh.balanced) throw Misfit("the added code has a block or bracket that is not closed");
     if (fresh.returns) throw Misfit("the added code has a return outside a function");
     if (script.returns) throw Misfit("the script ends with a return, so nothing can be added after it; use <edit>");
-    const auto known = known_functions(script, context.sources);
+    const auto [known, different] = known_functions(script, context.sources, only_adds ? &fresh : nullptr);
     std::set<std::string> gone, silent, taken, absent;
     for (const auto& name : replaces) if (!known.contains(name)) gone.insert(name);
     for (const auto& name : adds) if (known.contains(name)) taken.insert(name);
     for (const auto& name : fresh.functions) if (known.contains(name) && !replaces.contains(name) && !adds.contains(name)) silent.insert(name);
     for (const auto* list : {&replaces, &adds}) for (const auto& name : *list) if (!fresh.functions.contains(name)) absent.insert(name);
     if (!gone.empty()) throw Misfit("the function to replace is gone: " + joined(gone));
+    if (only_adds && !different.empty()) throw Misfit("the function to add exists with different code: " + joined(different));
+    if (only_adds && taken == adds) {
+        // Even a definition in a library would capture the target's locals if appended here.
+        for (const auto& token : fresh.tokens) if (!token.quoted && script.locals.contains(token.text))
+            throw Misfit("the function to add already exists and uses a file local: " + token.text);
+        context.identical_append = true;
+        context.note("already in the mod: " + shortened(joined(adds)));
+        return text;
+    }
     if (!taken.empty()) throw Misfit("the function to add already exists: " + joined(taken));
     if (!silent.empty()) throw Misfit("replaces a function without listing it: " + joined(silent));
     if (!absent.empty()) throw Misfit("listed but not in the added code: " + joined(absent));
@@ -1223,6 +1320,7 @@ void change_file(const Document& patch, const Element& block, const std::string_
         try {
             Context context{sources, path, outcome.notes, {}, outcome.edits, marks};
             known->second = change_text(known->second, Change{patch, element}, context);
+            if (context.identical_append) outcome.identical_append = true;
             if (legacy && !ascii(context.inserted)) throw Misfit("the file is not UTF-8, so only plain ASCII text can be put in");
         } catch (const Misfit& misfit) {
             throw Misfit(shown + ", change " + std::to_string(number) + " (" + element.tag + "): " + misfit.what());
@@ -1606,7 +1704,7 @@ std::vector<std::string> text_changes(const std::string& path, const std::string
             const auto code = part(edited, wanted, hunk.wanted_begin, hunk.wanted_end);
             const auto script = read_script(text), fresh = read_script(code);
             if (script.balanced && !script.returns && fresh.balanced && !fresh.returns) {
-                const auto known = known_functions(script, sources);
+                const auto known = known_functions(script, sources).names;
                 std::string replaces, adds;
                 for (const auto& name : fresh.functions) { auto& list = known.contains(name) ? replaces : adds; list += (list.empty() ? "" : " ") + name; }
                 out.push_back("<append" + (replaces.empty() ? std::string() : " replaces=\"" + replaces + "\"")
@@ -1750,6 +1848,7 @@ Outcome apply(const std::string_view patch, Sources& sources) {
         }
     } catch (const Misfit& misfit) {
         outcome.problem = misfit.what();
+        outcome.identical_append = false;
         outcome.files.clear();
         outcome.notes.clear();
         outcome.edits.clear();

@@ -3,13 +3,36 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <list>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 
 namespace eawr::presentation::godot_backend::detail {
+
+// Worker preparations can be superseded before the caller commits. Keep packing into
+// the opposite slot until that commit, so a discarded build cannot suppress an upload.
+class ParticleRegionCache final {
+public:
+    [[nodiscard]] std::size_t pending() const noexcept { return committed_ ^ 1U; }
+    template<class Buffers>
+    [[nodiscard]] bool changed(const Buffers& buffers, const std::uint8_t* data,
+                               const std::size_t vertices, const std::size_t stride) const {
+        return vertices_ != vertices || vertices == 0
+            || std::memcmp(buffers[committed_].ptr(), data, vertices * stride) != 0;
+    }
+    void commit(const std::size_t vertices) noexcept {
+        committed_ = pending();
+        vertices_ = vertices;
+    }
+    void reset() noexcept { vertices_ = 0; }
+private:
+    std::size_t committed_{};
+    std::size_t vertices_{};
+};
 
 struct ParticleResidencyPolicy final {
     // An emitter whose draw order never depends on resource identity gets its material, mesh and instance with
@@ -93,12 +116,25 @@ private:
     return bytes;
 }
 
+struct ParticleReusePolicyHash final {
+    [[nodiscard]] std::size_t operator()(const ParticleReusePolicy& p) const noexcept {
+        std::size_t h = std::hash<std::string>{}(p.texture);
+        const auto mix = [&](const std::size_t v) noexcept {
+            h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6U) + (h >> 2U);
+        };
+        mix(std::hash<std::string>{}(p.normal));
+        mix(std::hash<std::string>{}(p.program));
+        mix(static_cast<std::size_t>(p.priority));
+        return h;
+    }
+};
+
 // Retired resources only. Refusal leaves ownership with the caller, which
 // uses the ordinary destruction path; there are no deferred-free queues.
 template<class Value>
 class ParticleReuseCache final {
 public:
-    static constexpr std::size_t max_emitters = 128;
+    static constexpr std::size_t max_emitters = 8192;
     static constexpr std::uint64_t max_bytes = 32U * 1024U * 1024U;
 
     [[nodiscard]] bool retain(ParticleReusePolicy policy, const std::uint64_t bytes, Value& value,
@@ -107,7 +143,11 @@ public:
             ++refusals_;
             return false;
         }
-        entries_.push_back({std::move(policy), bytes, std::move(value), frame});
+        auto& bucket = by_policy_[policy];
+        entries_.push_back({std::move(policy), bytes, std::move(value), frame, {}});
+        auto entry_it = std::prev(entries_.end());
+        bucket.push_back(entry_it);
+        entry_it->bucket_it = std::prev(bucket.end());
         bytes_ += bytes;
         peak_bytes_ = std::max(peak_bytes_, bytes_);
         peak_emitters_ = std::max(peak_emitters_, entries_.size());
@@ -121,16 +161,25 @@ public:
     // The oldest match whose surface fits the new stream, otherwise the oldest match.
     template<class Fits>
     [[nodiscard]] std::optional<Value> take(const ParticleReusePolicy& policy, const Fits& fits) {
-        auto found = entries_.end();
-        for (auto entry = entries_.begin(); entry != entries_.end(); ++entry) {
-            if (!(entry->policy == policy)) continue;
-            if (found == entries_.end()) found = entry;
-            if (fits(entry->value)) { found = entry; break; }
+        const auto map_it = by_policy_.find(policy);
+        if (map_it == by_policy_.end() || map_it->second.empty()) {
+            ++misses_;
+            return std::nullopt;
         }
-        if (found == entries_.end()) { ++misses_; return std::nullopt; }
-        std::optional<Value> result(std::move(found->value));
-        bytes_ -= found->bytes;
-        entries_.erase(found);
+        auto& bucket = map_it->second;
+        auto chosen = bucket.begin();
+        for (auto it = bucket.begin(); it != bucket.end(); ++it) {
+            if (fits((*it)->value)) {
+                chosen = it;
+                break;
+            }
+        }
+        const auto entry_it = *chosen;
+        std::optional<Value> result(std::move(entry_it->value));
+        bytes_ -= entry_it->bytes;
+        bucket.erase(chosen);
+        if (bucket.empty()) by_policy_.erase(map_it);
+        entries_.erase(entry_it);
         ++hits_;
         return result;
     }
@@ -144,6 +193,10 @@ public:
         for (std::size_t retired = 0; retired < retirement_budget && !entries_.empty(); ++retired) {
             auto& entry = entries_.front();
             if (frame < entry.frame || frame - entry.frame < cold_frames) break;
+            if (const auto map_it = by_policy_.find(entry.policy); map_it != by_policy_.end()) {
+                map_it->second.erase(entry.bucket_it);
+                if (map_it->second.empty()) by_policy_.erase(map_it);
+            }
             release(entry.value);
             bytes_ -= entry.bytes;
             entries_.pop_front();
@@ -157,6 +210,7 @@ public:
 
     template<class Release>
     void drain(Release&& release) {
+        by_policy_.clear();
         for (auto& entry : entries_) release(entry.value);
         entries_.clear();
         bytes_ = 0;
@@ -171,8 +225,18 @@ public:
     [[nodiscard]] std::uint64_t refusals() const noexcept { return refusals_; }
 
 private:
-    struct Entry final { ParticleReusePolicy policy; std::uint64_t bytes; Value value; std::uint64_t frame; };
-    std::list<Entry> entries_;
+    struct Entry;
+    using EntryList = std::list<Entry>;
+    using BucketList = std::list<typename EntryList::iterator>;
+    struct Entry final {
+        ParticleReusePolicy policy;
+        std::uint64_t bytes;
+        Value value;
+        std::uint64_t frame;
+        typename BucketList::iterator bucket_it;
+    };
+    EntryList entries_;
+    std::unordered_map<ParticleReusePolicy, BucketList, ParticleReusePolicyHash> by_policy_;
     std::uint64_t bytes_{}, peak_bytes_{}, hits_{}, misses_{}, refusals_{};
     std::size_t peak_emitters_{};
 };

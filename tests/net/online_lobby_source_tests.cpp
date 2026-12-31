@@ -85,6 +85,21 @@ public:
         return eawr::core::Result<OnlineChatPage>::success(std::move(page));
     }
     eawr::core::Result<void> kick(const OnlineRoomPublication&, std::uint32_t) override { return eawr::core::Result<void>::success(); }
+    // Running games. Unsupported by default, as on a relay that predates seat claims.
+    std::atomic<bool> running_supported{}, running_fail{}, running_empty{};
+    std::atomic<unsigned> running_asked{};
+    eawr::core::Result<RunningGamePage> running(std::string after) override {
+        if (running_fail.exchange(false)) {
+            ++running_asked;
+            return eawr::core::Result<RunningGamePage>::failure(eawr::net::relay::error(1519, "Connection refused"));
+        }
+        ++running_asked;
+        if (running_empty) return eawr::core::Result<RunningGamePage>::success({});
+        if (!running_supported) return OnlineLobbyService::running(std::move(after));
+        auto value = metadata(); value.name = after.empty() ? "First" : "Second"; value.starting = true; value.occupancy = value.capacity;
+        const std::string id(32, after.empty() ? 'b' : 'c');
+        return eawr::core::Result<RunningGamePage>::success({{{id, value, true, 2}}, after.empty() ? id : std::string{}});
+    }
     // Menu channel (#3758). Unsupported by default: it then answers like a relay that predates the channel.
     std::atomic<bool> menu_supported{};
     std::atomic<unsigned> menu_enters{}, menu_leaves{}, menu_says{}, menu_polls{}, menu_fail_enters{};
@@ -202,6 +217,33 @@ void live_source() {
     presence.locked = true; source.announce(presence); until([&] { return fake->heartbeats == 1; });
     { std::lock_guard lock(fake->mutex); expect(fake->published.starting && fake->published.map == "custom-map", "Presence updates keep data-driven map and hide starting room"); }
     presence.place = LobbyPlace::lobby; source.announce(presence); until([&] { return fake->leaves == 1; });
+}
+// Hot join C6: started matches with a free seat stand in the same list, and only while the player looks for a game.
+void running_games() {
+    auto service = std::make_unique<FakeService>(); auto* fake = service.get(); fake->running_supported = true;
+    OnlineLobbyGameSource source(std::move(service), metadata());
+    until([&] { return source.games().size() == 3; });
+    const auto games = source.games();
+    expect(!games[0].running && games[1].running && games[2].running && games[1].name == "First" && games[2].name == "Second", "All pages, after the open rooms");
+    expect(games[1].free_seats == 2 && games[1].passworded && games[1].version_matches && games[1].player_names.empty(), "Seats, lock and version; nobody's name");
+    fake->running_fail = true;
+    source.refresh();
+    until([&] { return fake->running_asked >= 3; });
+    fake->running_empty = true;
+    source.refresh();
+    until([&] { return source.games().size() == 1; });
+    expect(fake->running_asked == 4, "A failed refresh keeps the rows until the next complete, empty reply");
+    LobbyPresence presence; presence.place = LobbyPlace::hosting; presence.name = "Host"; presence.game = "Mine"; presence.max_players = 2;
+    source.announce(presence); until([&] { return source.hosting_state() == OnlineHostingState::hosted; });
+    const auto asked = fake->running_asked.load(); source.refresh(); std::this_thread::sleep_for(1200ms);
+    expect(fake->running_asked == asked, "A host does not ask for other games");
+    auto old = std::make_unique<FakeService>(); auto* relay = old.get();
+    OnlineLobbyGameSource before(std::move(old), metadata());
+    until([&] { return relay->running_asked == 1 && before.games().size() == 1; });
+    before.refresh(); std::this_thread::sleep_for(1200ms);
+    expect(relay->running_asked == 1 && !before.last_error(), "An older relay is asked once, and its rooms still show");
+    FixedOnlineLobbySource fixed; fixed.set_running({{std::string(32, 'd'), metadata(), false, 1}});
+    expect(fixed.pump() && fixed.games().size() == 1 && fixed.games()[0].running, "The fixture lists them too");
 }
 void different_build_refused_at_join() {
     for (const bool matching : {false, true}) {
@@ -433,6 +475,6 @@ void menu_transient_failure() {
 }
 }
 int main() {
-    try { fixtures(); fixed_password_rooms(); live_source(); different_build_refused_at_join(); destruction_drains_off_frame(); bridge_publication_waits(); cancellation(); recovery_and_validation(); menu_old_relay(); menu_channel(); menu_poll_policy(); menu_transient_failure(); std::cout << "Online lobby source and cancellation contracts passed\n"; return 0; }
+    try { fixtures(); fixed_password_rooms(); live_source(); running_games(); different_build_refused_at_join(); destruction_drains_off_frame(); bridge_publication_waits(); cancellation(); recovery_and_validation(); menu_old_relay(); menu_channel(); menu_poll_policy(); menu_transient_failure(); std::cout << "Online lobby source and cancellation contracts passed\n"; return 0; }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

@@ -109,6 +109,7 @@ class Package:
         (self.game / "corruption" / "StarWarsG.exe").write_bytes(FAKE_EXE)
         self.user_data = self.root / "user data ü"
         self.appdata = self.root / "Godot profile ü"
+        self.local = self.root / "Local ü"
         self.viewer_data = self.appdata / "Godot" / "app_userdata" / "EAWR Viewer"
         self.record = self.root / "record.json"
 
@@ -117,7 +118,7 @@ class Package:
         for name in ("EAWR_EAW_GAME_ROOT", "EAWR_GODOT_EXECUTABLE"):
             environment.pop(name, None)
         environment["EAWR_FAKE_GODOT_RECORD"] = str(self.record)
-        environment["APPDATA"] = str(self.appdata)
+        environment["APPDATA"], environment["LOCALAPPDATA"] = str(self.appdata), str(self.local)
         environment.update(env or {})
         self.record.unlink(missing_ok=True)
         return subprocess.run([str(self.package / "EAWR.exe"), "--user-data", str(self.user_data), "--no-dialogs", *arguments],
@@ -163,7 +164,10 @@ class LauncherSmoke(unittest.TestCase):
         self.assertFalse(record["console_window"], "Godot was started with a console window")
         self.assertEqual(pathlib.Path(record["cwd"]).resolve(), p.package)
         argv = record["argv"]
-        self.assertEqual(pathlib.Path(argv[0]), p.package / "godot" / GODOT_NAME)
+        # The game runs from the one engine copy per user: the same bytes, at a path that no update changes.
+        engine = p.local / "EaW Revised" / "engine" / "EAWR Engine.exe"
+        self.assertEqual(pathlib.Path(argv[0]), engine)
+        self.assertEqual(engine.read_bytes(), (p.package / "godot" / GODOT_NAME).read_bytes())
         self.assertEqual(pathlib.Path(argv[argv.index("--path") + 1]), p.package / "project")
         self.assertEqual(argv[argv.index("--quit-after") + 1], "7")
         separator = argv.index("--")
@@ -293,7 +297,7 @@ class LauncherSmoke(unittest.TestCase):
     def start(self, *arguments: str, record: str, sleep_ms: int) -> subprocess.Popen:
         p = self.package
         environment = os.environ.copy()
-        environment.update({"EAWR_FAKE_GODOT_RECORD": str(p.root / record), "APPDATA": str(p.appdata),
+        environment.update({"EAWR_FAKE_GODOT_RECORD": str(p.root / record), "APPDATA": str(p.appdata), "LOCALAPPDATA": str(p.local),
                             "EAWR_FAKE_GODOT_SLEEP_MS": str(sleep_ms)})
         return subprocess.Popen([str(p.package / "EAWR.exe"), "--user-data", str(p.user_data), "--no-dialogs",
                                  "--game-root", str(p.game), *arguments], stdin=subprocess.DEVNULL,

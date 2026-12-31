@@ -419,6 +419,54 @@ void extract_placements(Map& map, const Chunk& main, const ObjectTypeCatalog& ca
 
 // The terrain semantic view.  Any failure leaves the view absent with a
 // notice; the raw chunks stay in Map::chunks and the load still succeeds.
+// WLAI-05: the land group 1/267 holds the map's AI hint zones, one group 0 per
+// zone in the order the land mode appends them.  A malformed record keeps the
+// zone with what did decode and names the path once per kind.
+void extract_ai_zones(Map& map, const Chunk& main) {
+    const auto* group = direct(main, 267);
+    if (!group || !group->group) return;
+    std::set<std::string> reported;
+    const auto report = [&](const std::string& path, const Chunk& chunk, const char* message) {
+        if (reported.insert(path).second)
+            issue(map, MapIssue::ai_zone_invalid, path, chunk.header_offset, chunk.payload.size(), message);
+    };
+    for (const auto* record : directs(*group, 0)) {
+        MapAiZone zone;
+        if (!record->group) {
+            report("1/267/0", *record, "hint zone record is not a group");
+            continue;
+        }
+        for (const auto& part : record->children) {
+            if (part.type == 0 && !part.group) {
+                auto minis = detail::parse_minis(part, map.source);
+                if (!minis) { report("1/267/0/0", part, "hint zone data is not a mini-record stream"); continue; }
+                for (const auto& mini : minis.value()) {
+                    if (mini.type == 1 && !read_string(mini, zone.name))
+                        report("1/267/0/0", part, "hint zone name is not a terminated narrow string");
+                    if (mini.type == 5) {
+                        Vec3f position{};
+                        if (read_vec3(mini, position) && finite(position)) zone.position = position;
+                        else report("1/267/0/0", part, "hint zone centre is not three finite floats");
+                    }
+                }
+            } else if (part.type == 7 && part.group) {
+                for (const auto& entry : part.children) {
+                    auto minis = detail::parse_minis(entry, map.source);
+                    if (entry.group || !minis) { report("1/267/0/7", entry, "hint zone cell is not a mini-record stream"); continue; }
+                    // The table reader starts each entry's key at 0 and inserts it whatever its value.
+                    std::uint32_t key = 0;
+                    for (const auto& mini : minis.value())
+                        if (mini.type == 1 && !read_u32(mini, key)) report("1/267/0/7", entry, "hint zone cell key is not a u32");
+                    zone.cells.push_back(key);
+                }
+            }
+        }
+        std::sort(zone.cells.begin(), zone.cells.end());
+        zone.cells.erase(std::unique(zone.cells.begin(), zone.cells.end()), zone.cells.end());
+        map.ai_zones.push_back(std::move(zone));
+    }
+}
+
 std::optional<Terrain> extract_terrain(Map& map, const Chunk& bundle) {
     const auto* header = direct(bundle, 0);
     const auto* plane = direct(bundle, 5);
@@ -675,6 +723,7 @@ core::Result<Map> load_map(const std::span<const std::byte> bytes, Source source
             map.terrain = extract_terrain(map, *terrain_bundle);
             extract_water(map, *terrain_bundle);
         }
+        extract_ai_zones(map, *main);
         if (const auto* passability = direct(*main, 266)) {
             if (map.terrain && passability->payload.size() == map.terrain->samples.size() * 4U) {
                 map.raw_passability.assign(passability->payload.begin(), passability->payload.end());

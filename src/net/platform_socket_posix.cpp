@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <cerrno>
+#include <cstdlib>
 #include <fcntl.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -74,7 +75,12 @@ bool numeric_ip(std::string_view text, bool ipv6) {
     std::array<std::uint8_t, 16> buffer{};
     return inet_pton(ipv6 ? AF_INET6 : AF_INET, std::string(text).c_str(), buffer.data()) == 1;
 }
+bool loopback_only() {
+    const char* value = std::getenv("EAWR_NET_LOOPBACK");
+    return value && std::string_view(value) == "1";
+}
 Open listen(std::string_view address, std::uint16_t port) {
+    address = bind_address(address);
     // Wildcard hosts prefer one dual-stack socket, falling back to IPv4.
     for (const int family : {AF_INET6, AF_INET}) {
         sockaddr_storage target{};
@@ -148,7 +154,7 @@ void close(Handle handle) { if (handle != invalid) ::close(native(handle)); }
 bool shutdown_write(Handle handle) { return ::shutdown(native(handle), SHUT_WR) == 0; }
 Open udp_open(std::string_view address, std::uint16_t port, bool reuse) {
     sockaddr_in target{};
-    if (!endpoint(address, port, target)) return {};
+    if (!endpoint(bind_address(address), port, target)) return {};
     const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) return {};
     const int flags = fcntl(fd, F_GETFL, 0);

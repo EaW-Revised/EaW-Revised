@@ -263,6 +263,8 @@ core::Result<void> validate_setup(const TacticalSetup& setup) {
         return fail<void>(diagnostic_codes::invalid_setup,
             "selected-force campaign origin requires its shared allocator boundary", {});
     }
+    if (setup.fitted_space_fog && setup.domain != BattleDomain::space)
+        return fail<void>(diagnostic_codes::invalid_setup, "fitted space fog requires a space battle", {});
     if (setup.domain != BattleDomain::space && setup.domain != BattleDomain::land) {
         return fail<void>(diagnostic_codes::invalid_setup, "unknown tactical battle domain", {});
     }
@@ -335,6 +337,29 @@ core::Result<void> validate_setup(const TacticalSetup& setup) {
         };
         if (!setup.first_free_entity_id || setup.campaign->players.empty() || !setup.free_garrisons.empty())
             return invalid("requires a shared allocator, accounts and no free starting templates");
+        const auto& relations = setup.campaign->relations;
+        if (!relations.empty()) {
+            if (relations.size() != setup.players.size() || relations.size() > max_players)
+                return invalid("relation rows must follow the roster");
+            bool differs = false;
+            for (std::size_t i = 0; i < relations.size(); ++i) {
+                const auto& row = relations[i];
+                std::uint64_t allowed{};
+                for (std::size_t j = 0; j < relations.size(); ++j) {
+                    const auto& from = setup.players[i];
+                    const auto& to = setup.players[j];
+                    if (i == j || (from.commandable() && to.commandable())) continue;
+                    const auto bit = std::uint64_t{1} << j;
+                    allowed |= bit;
+                    const auto team_rule = from.team_id == to.team_id ? row.allies : row.enemies;
+                    if ((row.defined & bit) && !(team_rule & bit)) differs = true;
+                }
+                if (row.bit != (std::uint64_t{1} << i) || (row.defined & ~allowed)
+                    || (row.allies & row.enemies) || ((row.allies | row.enemies) & ~row.defined))
+                    return invalid("invalid directed relation masks");
+            }
+            if (!setup.story && !differs) return invalid("redundant campaign relation table");
+        }
         EconomyRules accounts; accounts.campaign = true; accounts.players = setup.campaign->players;
         // Admission uses the same safe account values as session construction. The
         // session seam records these notes; replay validation has no diagnostic sink.
@@ -399,6 +424,13 @@ core::Result<void> validate_setup(const TacticalSetup& setup) {
         }
         if (setup.campaign->corruption_price_multiplier.raw() <= 0)
             return invalid("campaign price multiplier must be positive");
+        if (const auto& network = setup.campaign->network_conflict) {
+            const auto known = [&](const PlayerId id) {
+                return std::any_of(setup.players.begin(), setup.players.end(), [id](const Player& player) { return player.player_id == id; });
+            };
+            if (network->invader == network->defender || !known(network->invader) || !known(network->defender))
+                return invalid("network marks must name two different scene players");
+        }
         PlayerId previous_scaled{};
         for (const auto& scale : setup.campaign->difficulty) {
             constexpr auto limit = max_damage_multiplier * math::Fixed::scale;
@@ -652,7 +684,7 @@ core::Result<void> validate_replay(const TacticalReplay& replay) {
             return fail<void>(diagnostic_codes::invalid_command, label + ": cancel entry requires QIDS extension", path);
         }
     }
-    // #10201: a paused-frame key names a reinforcement call-in of the replay (a space battle's, never a debug command).
+    // #10201: a paused-frame key names a player purchase, cancellation or space call-in.
     for (std::size_t index = 0; index < replay.paused_frame.size(); ++index) {
         const auto& key = replay.paused_frame[index];
         const auto label = "paused-frame key " + std::to_string(index);
@@ -661,8 +693,10 @@ core::Result<void> validate_replay(const TacticalReplay& replay) {
         const auto named = std::lower_bound(replay.commands.begin(), replay.commands.end(), key,
             [](const PlayerCommand& command, const CommandKey& value) { return command.key < value; });
         if (replay.setup.domain != BattleDomain::space || named == replay.commands.end() || named->key != key
-            || named->debug || !std::holds_alternative<ReinforcePayload>(named->payload))
-            return fail<void>(diagnostic_codes::invalid_command, label + " names no reinforcement call-in of a space battle", path);
+            || named->debug || !paused_economy_payload(named->payload)
+            || (!std::holds_alternative<ReinforcePayload>(named->payload)
+                && (replay.setup.campaign || replay.setup.controllers || named->origin != CommandOrigin::ordinary)))
+            return fail<void>(diagnostic_codes::invalid_command, label + (replay.setup.campaign ? " names no reinforcement call-in of a space battle" : " names no eligible paused economy command"), path);
     }
     // SAE-10 (#11456): one record per tick, of a space battle, with at most the four dynamic layers.
     for (std::size_t index = 0; index < replay.searched_ticks.size(); ++index) {

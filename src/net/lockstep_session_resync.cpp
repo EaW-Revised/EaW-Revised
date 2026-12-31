@@ -343,6 +343,7 @@ std::string_view galactic_recovery_reason(GalacticRecoveryRefusal reason) noexce
     case GalacticRecoveryRefusal::busy: return "catchup_in_progress";
     case GalacticRecoveryRefusal::cancelled: return "catchup_cancelled";
     case GalacticRecoveryRefusal::source_lost: return "recovery_source_lost";
+    case GalacticRecoveryRefusal::battle_running: return "battle_running";
     }
     return "malformed_catchup";
 }
@@ -413,6 +414,9 @@ GalacticRecoveryRefusal GalacticRecoveryLog::package(PeerIndex peer,
     }
     result = {checkpoint_, frontier_, digest_, bytes_, seats_, {ticks_.begin(), ticks_.end()}, {}, rebases_history_, {}, {}};
     return GalacticRecoveryRefusal::none;
+}
+void GalacticRecoveryLog::add_seat(const PeerSeat seat) {
+    if (bytes_ && seats_.size() < max_match_seats) seats_.push_back(seat);
 }
 void GalacticRecoveryLog::invalidate() noexcept {
     bytes_.reset(); ticks_.clear(); seats_.clear(); retained_ = 0; expired_ = true;
@@ -745,6 +749,24 @@ core::Result<GalacticRecoveryRequest> decode_galactic_recovery_request(std::span
     request.seat = sim::SeatId{static_cast<std::uint32_t>(seat)};
     return core::Result<GalacticRecoveryRequest>::success(request);
 }
+RecoveryBytes encode_galactic_table_row(const GalacticTableRowFrame& frame) {
+    RecoveryBytes bytes{gc_table_row_kind, static_cast<std::uint8_t>(frame.answer)};
+    lockstep_detail::append(bytes, frame.row.row, 4); lockstep_detail::append(bytes, frame.row.slot, 4);
+    lockstep_detail::append(bytes, frame.row.seat.value, 4); lockstep_detail::append(bytes, frame.row.since, 8);
+    return bytes;
+}
+core::Result<GalacticTableRowFrame> decode_galactic_table_row(std::span<const std::uint8_t> bytes) {
+    if (bytes.size() != 22 || bytes.front() != gc_table_row_kind || bytes[1] > 1)
+        return recovery_bad<GalacticTableRowFrame>(GalacticRecoveryRefusal::malformed);
+    GalacticTableRowFrame frame; frame.answer = bytes[1] != 0; bytes = bytes.subspan(2);
+    std::uint64_t row{}, slot{}, seat{};
+    if (!lockstep_detail::read(bytes, row, 4) || !lockstep_detail::read(bytes, slot, 4) || !lockstep_detail::read(bytes, seat, 4)
+        || !lockstep_detail::read(bytes, frame.row.since, 8) || row < 2 || row >= sim::galactic::galactic_max_human_seats || slot >= max_match_seats || !seat
+        || frame.row.since > sim::galactic::galactic_max_ticks) return recovery_bad<GalacticTableRowFrame>(GalacticRecoveryRefusal::malformed);
+    frame.row.row = static_cast<PeerIndex>(row); frame.row.slot = static_cast<std::uint32_t>(slot);
+    frame.row.seat = sim::SeatId{static_cast<std::uint32_t>(seat)};
+    return core::Result<GalacticTableRowFrame>::success(frame);
+}
 core::Result<RecoveryBytes> encode_galactic_recovery_control(const GalacticRecoveryControl& control) {
     if (!control.transfer_epoch || control.source == control.target || control.source >= max_match_seats
         || control.target >= max_match_seats || control.barrier > sim::galactic::galactic_max_ticks
@@ -944,12 +966,14 @@ core::Result<void> LockstepSession::restore_recovery_frontier(const RecoverySess
     if (frontier.split) return bad("divergent_epoch");
     if (static_cast<bool>(mesh_) != (frontier.mesh_incident != 0)) return bad("recovery_mesh_policy_mismatch");
     std::optional<PeerIndex> returning;
+    const bool admission = rejoin && adapter_->is_admission(*rejoin); // a new person on a row nobody has played in
     if (rejoin) {
-        if (!adapter_->is_rejoin(*rejoin) || rejoin->key.tick != tick || tick >= options_.final_tick_count) return bad("invalid_recorded_rejoin_tick");
+        if ((!admission && !adapter_->is_rejoin(*rejoin)) || rejoin->key.tick != tick || tick >= options_.final_tick_count) return bad("invalid_recorded_rejoin_tick");
         for (PeerIndex peer = 0; peer < seats_.size(); ++peer)
             if (seats_[peer].seat == rejoin->key.seat) returning = peer;
         if (!returning || !seats_[*returning].may_submit || !frontier.peers[*returning].departed
             || (frontier.peers[*returning].producer_sequence && rejoin->key.sequence <= *frontier.peers[*returning].producer_sequence)
+            || (admission && (frontier.peers[*returning].producer_sequence || rejoin->key.sequence != 0))
             || rejoin->key.sequence == std::numeric_limits<std::uint64_t>::max()) return bad("invalid_recorded_rejoin_seat");
     }
     if (frontier.peers[self_].departed && returning != self_) return bad("inactive_recovery_owner");
@@ -1007,7 +1031,8 @@ core::Result<void> LockstepSession::restore_recovery_frontier(const RecoverySess
         accepted_[peer].restart(tick, received_through_[peer]);
         if (departed_[peer]) inactive.push_back(peer);
     }
-    if (returning) command_cursors_[*returning] = rejoin->key.sequence;
+    // The simulation keeps no command cursor for an admission (a load prologue): the seat's own commands start from none here too.
+    if (returning && !admission) command_cursors_[*returning] = rejoin->key.sequence;
     for (const auto& [at, batches] : ready_) for (const auto& [peer, batch] : batches) {
         const auto encoded = encode_batch(batch);
         accepted_[peer].set(at, core::sha256(encoded.value()));

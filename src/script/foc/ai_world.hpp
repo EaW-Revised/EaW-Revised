@@ -59,8 +59,8 @@ struct ViewUnit {
     bool container{};                    // a squadron's team container
     bool craft{};                        // a squadron member
     // #449 perception inputs.
-    LuaNumber health{LuaNumber(1)};      // Get_Health_Percent: hull over maximum, 1 without durability
-    LuaNumber shield{};                  // Get_Shield_Percent: shield over maximum, 0 without shields
+    LuaNumber health{LuaNumber(1)};      // hull over maximum, 1 without durability
+    LuaNumber shield{};                  // shield over maximum, 0 without shields
     bool engines_online{true};
     bool in_tractor_beam{};              // WHE-27: a tractor beam holds the object
     bool ion_stunned{};                  // IS-03: an ion stun is running on the object
@@ -215,6 +215,8 @@ public:
     [[nodiscard]] virtual std::vector<Target> new_targets(const Engine&) const = 0;
     [[nodiscard]] virtual bool target_alive(const Target&) const = 0;
     [[nodiscard]] virtual std::string_view goal_mode() const noexcept = 0;
+    // WGS-P10: whether a human controls the faction now; nothing where the setup decides.
+    [[nodiscard]] virtual std::optional<bool> human_controls(sim::tactical::PlayerId) const { return std::nullopt; }
     // The type Lua's Get_Type wraps for a live object whose view row has type `shown`. A battle shows an object as what it is; the
     // galaxy shows a company as its transport, and the script still gets the company (WGA-312).
     [[nodiscard]] virtual sim::tactical::TypeId script_type(sim::EntityId, sim::tactical::TypeId shown) const { return shown; }

@@ -5,6 +5,10 @@
 
 #include <array>
 #include <cmath>
+#include <cstdint>
+#include <optional>
+#include <string_view>
+#include <vector>
 
 namespace {
 using namespace eawr::presentation::godot_backend;
@@ -61,13 +65,56 @@ void impacts() {
 
 void engine_proxies() {
     using namespace eawr::presentation::godot_backend::unit_emitters_detail;
-    require(engine_emitter("Pe_drive") && !suppress_engine("Pe_drive", true, false),
+    require(engine_emitter("Pe_drive") && !engine_refusal("Pe_drive", true, false),
             "BP-C7: admit the online engine proxy");
-    require(suppress_engine("Pe_drive", false, false) && !suppress_engine("damage", false, false),
+    require(engine_refusal("Pe_drive", false, false) && !engine_refusal("damage", false, false),
             "BP-C9: offline engines stop without suppressing damage emitters");
     require(!hidden_at_creation("pe_small") && !hidden_at_creation("PE_large")
             && hidden_at_creation("Pte_drive") && !engine_emitter("Pte_drive"),
             "BP-C10: admit both normal engines and keep turbo hidden at creation");
+}
+
+// #13535: an effect that does not run leaves a reason in the report, for a hardpoint's state and the engines too.
+void named_refusals() {
+    using namespace eawr::presentation::godot_backend::unit_emitters_detail;
+    namespace particles = eawr::presentation::particles;
+    require(std::string_view(engine_refusal("pe_drive", false, false)) == "engines off-line"
+            && std::string_view(engine_refusal("pe_drive", false, true)) == "engines off-line"
+            && std::string_view(engine_refusal("pe_drive", true, true)) == "turbo engines stand in"
+            && !engine_refusal("pte_drive", true, true), "BP-42: a stopped engine emitter names its reason");
+
+    eawr::assets::Model model;
+    model.source.logical_path = "data/art/models/refusals.alo";
+    auto& bone = model.bones.emplace_back();
+    bone.name = "Root";
+    bone.parent = -1;
+    bone.relative_transform = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    eawr::scene::Placement placement;
+    placement.model_path = model.source.logical_path;
+    placement.transform = eawr::scene::Transform{};
+    placement.transform->matrix = eawr::sim::math::identity_matrix();
+    placement.scale_raw = eawr::sim::math::Fixed::scale;
+    for (const char* name : {"p_burning", "p_light"}) {
+        auto& proxy = model.proxies.emplace_back();
+        proxy.name = name;
+        proxy.bone = 0;
+        auto& effect = placement.effects.emplace_back();
+        effect.proxy_name = name;
+        effect.bone = 0;
+        effect.resolved = "data/art/models/effect.alo";
+    }
+    const std::vector<std::optional<eawr::sim::math::Mat3x4>> frames{eawr::sim::math::identity_matrix()};
+    const std::vector<particles::EffectEvidence> effects(2, {particles::EffectKind::particle, 8});
+    const std::vector<std::uint8_t> hidden{1U, 0U};
+    particles::MapEffectPlacementInput input{&model, &placement, frames, effects,
+        particles::VisibilityEvidence::bind_pose, std::nullopt, std::nullopt, hidden};
+    const auto plan = particles::plan_map_effects({&input, 1}, 1, 1024);
+    require(plan.records.size() == 2 && plan.records[0].cause == particles::MapEffectCause::hardpoint_state,
+            "the hardpoint hides its damage emitter");
+    const auto refusal = plan_refusal(plan.records[0]);
+    require(refusal && *refusal == "p_burning: " + plan.records[0].detail && !plan.records[0].detail.empty(),
+            "BP-41: an effect hidden by its hardpoint's state names its reason");
+    require(!plan_refusal(plan.records[1]), "the effect beside it runs and is not listed");
 }
 
 void space_shadows() {
@@ -96,5 +143,6 @@ int main() {
     particle_lifetime();
     impacts();
     engine_proxies();
+    named_refusals();
     space_shadows();
 }

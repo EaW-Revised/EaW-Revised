@@ -17,9 +17,21 @@
 
 namespace eawr::campaign {
 
+void prune_departed_forces(ConflictRecord&, const sim::galactic::GalacticSnapshot&);
+void refresh_battle_forces(ConflictRecord&, const sim::galactic::GalacticSnapshot&, std::vector<ConflictForce>);
+
 // WGM-211/212: shared tiered closest-planet selection for both battle return paths.
 [[nodiscard]] core::Result<sim::galactic::PlanetId> retreat_destination(
-    const sim::galactic::GalacticSnapshot&, sim::galactic::PlanetId, sim::galactic::PlayerId, bool surface);
+    const sim::galactic::GalacticSnapshot&, sim::galactic::PlanetId, sim::galactic::PlayerId, bool surface,
+    std::optional<sim::galactic::PlayerId> source_orbit = {}, bool base_first = false);
+// #7983: who holds the planet's orbit when a surface retreat of `owner` chooses, its lifted transports included: what is `gone` (ascending) no longer counts, nor
+// does a station of the player named by `station_lost_by`.
+[[nodiscard]] core::Result<sim::galactic::PlayerId> surface_retreat_orbit(const sim::galactic::GalacticSnapshot&,
+    sim::galactic::PlanetId, sim::galactic::PlayerId owner, std::span<const sim::EntityId> gone, std::optional<sim::galactic::PlayerId> station_lost_by);
+// The same choice before the battle's losses left the galaxy (auto-resolve): a ground base whose last structure is among the
+// losses is no base any more.
+[[nodiscard]] core::Result<sim::galactic::PlanetId> surface_retreat_destination(const sim::galactic::GalacticSnapshot&,
+    sim::galactic::PlanetId, sim::galactic::PlayerId, std::span<const sim::EntityId> destroyed);
 
 // WGM-56: what the galaxy no longer holds after a battle's return, ascending: `destroyed`, `despawned` (both ascending) and the
 // transports they leave with nobody aboard. The return's commits remove those too, so a fleet with nothing else is no fleet that can
@@ -55,6 +67,19 @@ namespace eawr::campaign {
     });
 }
 
+// Keep an exact binding when possible, otherwise use the lowest matching campaign ID.
+template<class Eligible>
+inline sim::galactic::PlayerId campaign_owner(const sim::tactical::Player& side,
+    const std::map<sim::galactic::PlayerId, std::string>& names, Eligible eligible) {
+    sim::galactic::PlayerId first{};
+    for (const auto& [id, name] : names) {
+        if (battle::faction_id(name) != side.faction_id || !eligible(id)) continue;
+        if (id == side.player_id) return id;
+        if (!first) first = id;
+    }
+    return first;
+}
+
 // A battle may hold players the galaxy does not: the battle map makes one for a faction that is no side of the conflict,
 // and a story plot's reward can name it (a VICTORY for that faction). The galaxy knows only its own players, so before it
 // takes the return each such id becomes the lowest galactic player of the same faction (`names` is every player's faction),
@@ -62,7 +87,8 @@ namespace eawr::campaign {
 // after the highest side id, so such an id can equal a galactic player of another faction: a battle player is that
 // galactic player only when their factions agree. This is our own id contract.
 inline void to_galactic_players(const sim::galactic::GalacticSnapshot& snapshot, const ConflictRecord& conflict,
-    const std::map<sim::galactic::PlayerId, std::string>& names, TacticalReturnPlan& plan) {
+    const std::map<sim::galactic::PlayerId, std::string>& names, TacticalReturnPlan& plan,
+    std::map<sim::galactic::PlayerId, std::string>* controllers = nullptr) {
     if (!snapshot.control()) return;
     const auto& players = snapshot.control()->players;
     const auto galactic = [&](const sim::galactic::PlayerId id) {
@@ -80,12 +106,21 @@ inline void to_galactic_players(const sim::galactic::GalacticSnapshot& snapshot,
             || battle::faction_id(name->second) == side->faction_id;
     };
     const auto map = [&](sim::galactic::PlayerId& id) {
-        if (!id || own(id)) return;
+        if (!id || own(id)) return id != 0;
         const auto side = side_of(id);
-        if (side == conflict.tactical.players.end()) return;
-        for (const auto& [player, faction] : names) // ascending: the lowest one
-            if (galactic(player) && battle::faction_id(faction) == side->faction_id) { id = player; return; }
+        if (side == conflict.tactical.players.end()) return false;
+        const auto owner = campaign_owner(*side, names, galactic);
+        if (owner) id = owner;
+        return owner != 0;
     };
+    if (controllers) {
+        // A battle-only faction with no campaign player cannot hand its controller to a namesake id.
+        auto battle = std::exchange(*controllers, {});
+        for (auto& [side, type] : battle) {
+            auto player = side;
+            if (map(player)) controllers->insert_or_assign(player, std::move(type));
+        }
+    }
     auto& result = plan.result;
     map(result.winner);
     if (result.retreat_player) map(*result.retreat_player);
@@ -109,6 +144,7 @@ inline void to_galactic_players(const sim::galactic::GalacticSnapshot& snapshot,
     returned.winner = result.winner;
     returned.land = conflict.layer == BattleLayer::land;
     if (!returned.land) returned.station_killer = parties.invader;
+    else if (result.retreat_player) returned.surface_retreat = *result.retreat_player;
     // WGM-58 / WGM-188 (#9990, #10023): a departing space-side owner of the planet's starbase takes the starbase and the
     // planet's space specials (the yards) with it, at any station level and whether or not the battle placed each as a
     // stand-in. It acts through the owner's fleet (`retreating_fleet`, holds_live_fleet): a side with only its station keeps

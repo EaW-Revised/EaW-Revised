@@ -19,7 +19,7 @@ namespace eawr::presentation::ui {
 // Battle-neutral snapshot seam. The caller owns the snapshot for the duration of refresh().
 struct TeamResearchView {
     std::span<const sim::tactical::EconomyView> ledgers;
-    std::span<const sim::tactical::SnapshotPlayer> players;
+    sim::tactical::SnapshotRelations players;
     sim::tactical::PlayerId local{};
     std::uint64_t completed_tick{};
 
@@ -28,7 +28,7 @@ struct TeamResearchView {
     template<class SameFaction>
     [[nodiscard]] std::uint32_t land_displayed_tech(std::uint32_t local_level, SameFaction same_faction) const {
         for (const auto& ledger : ledgers) {
-            if (ledger.player != local && sim::tactical::players_allied(players, local, ledger.player)
+            if (ledger.player != local && players.allied(local, ledger.player)
                 && ledger.tech_level > local_level && same_faction(ledger.player))
                 local_level = ledger.tech_level;
         }

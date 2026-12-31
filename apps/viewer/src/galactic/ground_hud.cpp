@@ -185,7 +185,7 @@ bool GalacticMode::State::build_ground_hud() {
         else button->set_action([] {});
     }
     // The focused shell's "Base Layout" text: TEXT_BASE_LAYOUT as the first text, TEXT_UNKNOWN as the second (debug
-    // build Update_Organization_Display). Retail shows no landed-force count here.
+    // build). Retail shows no landed-force count here.
     {
         const auto database = data::ui::shared_language_text_database(*filesystem, "english");
         const auto get = [&](const char* key) {

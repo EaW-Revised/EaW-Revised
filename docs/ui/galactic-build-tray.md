@@ -725,7 +725,7 @@ the queue strip, as GBT-18 does, left an open hole in the frame.
 
 - The row is every shown control above the slot box, with its centre inside the tray's width, that reaches down past the
   top of the bar's queue slots. The rule holds when all of it lies between the bar's space queue and its ground queue
-  (read from the mod's own bar), and when each of the strip's fourteen places keeps at least 24 reference units (a project
+  (read from the mod's own bar), and when each of the strip's ten or fourteen places keeps at least 24 reference units (a project
   value). A bar with a status row under its queues, or with controls outside them, keeps GBT-18 as it is; so does a tray
   narrower than the slot box.
 - The queue strip (GBT-19) then leaves the row and the ends of its plate (GBT-18) free in its middle: its space half stands left of the row and its ground
@@ -761,16 +761,19 @@ up, the plate's ends and the button beside the tray stayed.
 ## GBT-19 The replacing tray's queue strip
 
 Owner decision of 2026-12-10 (legacy EAWR-10033): where the tray replaces the bar, the production queue stands on the tray's
-top edge, seven space slots on the left and seven ground slots on the right, with room for the handle (or the row of
-GBT-28) between them. The
-overlay tray above the bar is not affected: there the bar keeps its queue strips (GBT-14).
+top edge, space on the left and ground on the right, with room for the handle or the row of GBT-28 between them.
+The overlay tray keeps the bar's queue strips (GBT-14).
+
+Owner decision of 2026-12-29. With `Max_Build_Queue` at five or less (five when absent), each side has five places.
+Every entry has its own icon, hover and cancel target, including repeats. Above five each side has seven places
+and uses the stacks and overflow of GBT-20 to GBT-22. The loaded limit selects the layout even on an empty queue.
 
 - The strip is drawn by `apps/viewer/src/galactic/galactic_queue_strip.cpp`; the tray gives it its span, its top edge
   and the handle's gap on every update. While it stands, the bar's own queue slots are hidden. An update that does not
   place it brings them back.
 - A slot is a copy of the bar's queue slot: the same component art, build dial, percentage, sounds and story click (the
   slot at the same place; a place the bar does not have raises none). It is drawn at the bar's size, or smaller when
-  fourteen places do not fit the tray. The bar's size of an entry is its build dial: a mod's unit icon larger than the
+  the places do not fit the tray. The bar's size of an entry is its build dial: a mod's unit icon larger than the
   dial is drawn within it. A story flash on a bar queue slot shows on the strip's slot at the same place. A story arrow on
   a bar queue slot points at the stack holding that entry, and a forced click presses the bar's slot as before.
 - The strip's art is redrawn only when the layout changes and its slots only when the shown queue changes; the bar's art
@@ -791,18 +794,17 @@ With more stacks than seven, six are shown and the seventh slot is `+N`, N being
 stacks it stands for. `+N` is not an entry and no run of the queue, but it takes the pointer:
 
 - The pointer over `+N` opens a card headed `+N` that lists the queued entries behind it, one line per type as
-  `count x name`, in the order each type first appears behind the shown stacks.
-- A right-click on `+N` removes the **last** entry of the queue as it is now, one per click, as a stack's cancel does
-  (GBT-22: the newest publication decides, the order is the bar's own cancel for one entry). It does nothing once `+N` is
-  gone, and nothing when the last entry belongs to another player. Left-click removes nothing and raises no story click.
+  `count x name`, in the order each type first appears behind the shown stacks. For a cancellable tail it also
+  names that purchase and shows its paid price. A changed tail refreshes the card even when the totals match.
+- A right-click on `+N` takes the **last** entry at press time. The same identity rule applies if the slot becomes
+  a normal place before release. Left-click removes nothing and raises no story click.
 
 ## GBT-22 Cancel and hover
 
 - A right-click on a stack removes the **last** entry of that run, one per click. The entry being built is removed only
   when its stack is that one entry. Left-click removes nothing.
-- The target is taken from the newest publication on each click and sent as the bar's own cancel order for one entry
-  (its place, type and build id). The sim refuses a target that has moved, so a second click before the next publication
-  does nothing. A stack that is no longer queued gives no order.
+- Right press captures the displayed target and planet. Release looks up that build id in the newest publication
+  and sends its current place, type and build id. A changed planet or a vanished target gives no order.
 - Another player's entry is never removed. Their entries stack apart from the local player's.
 - The pointer over a stack opens the queue card of the entry a right-click would remove, with that entry's stored cost,
   which is what the sim refunds. The interface computes no refund: a partly paid entry (`Pay_As_You_Go`) is the sim's
@@ -812,9 +814,9 @@ stacks it stands for. `+N` is not an entry and no run of the queue, but it takes
 
 - **A mod's own queue panel.** Some bars paint a framed panel behind their queue slots into the faceplate texture. The
   layout file names those faceplates (`Queue_Panels`, below). The panel is kept: each end keeps its width, only the
-  middle is stretched to hold seven slots, and the icons keep their authored height inside it.
+  middle is stretched to hold five or seven slots, and the icons keep their authored height inside it.
 - **The bar's queue lights.** Otherwise, what the bar paints directly under each queue place is copied under the strip's
-  slots (the end pieces stay at the ends; a bar with five lights gets seven cells, 0 .. k, k flipped left to right, k, k+1 .. 4, so
+  slots (the end pieces stay at the ends; a bar with five lights keeps them in order at five places. At seven places it gets seven cells, 0 .. k, k flipped left to right, k, k+1 .. 4, so
   every join is an authored edge or two copies of one edge meeting. k is the middle light that best matches its own mirror image; it is
   flipped only if its lamp window, against the flipped cell at the best small shift, differs by at most 0.30 of its brightness at a
   shift of at most 12% of the slot spacing, else it repeats plain). On a bar with a border line (GBT-26), art too low

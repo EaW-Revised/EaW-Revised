@@ -20,6 +20,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -290,6 +291,37 @@ class LegacyFamilyReport(unittest.TestCase):
         for name, change in controls.items():
             with self.subTest(name):
                 self.assertNotEqual(mutated(change), [])
+
+    def test_no_constexpr_code_calls_cmath(self):
+        # #11484: the functions of <cmath> are not constant expressions in C++20. GCC and Clang accept a constexpr function that
+        # calls one, MSVC refuses it, and only the Windows build would show that.
+        calls = re.compile(r"\bstd::(?:a?(?:sin|cos|tan)h?|atan2|sqrt|cbrt|hypot|pow|exp2?|expm1|log(?:2|10|1p)?|floor|ceil|trunc|"
+                           r"l?l?round|l?l?rint|nearbyint|fmod|remainder|fabs|fma|fmin|fmax|copysign|ldexp|frexp|modf|"
+                           r"nextafter|isfinite|isnan|isinf|signbit)[fl]?\s*\(")
+        literals = re.compile(r'R"(\w*)\(.*?\)\1"|"(?:\\.|[^"\\\n])*"|//[^\n]*|/\*.*?\*/', re.DOTALL)
+
+        def offenders(source):
+            source = literals.sub('""', source)
+            for match in re.finditer(r"(?<!if )\bconst(?:expr|eval)\b", source):
+                # To the end of the declaration: its first ";" outside brackets, or the end of a function's body.
+                depth, end = 0, match.end()
+                while end < len(source):
+                    letter = source[end]
+                    depth += (letter in "({[") - (letter in ")}]")
+                    end += 1
+                    if depth <= 0 and letter in ";}":
+                        break
+                if calls.search(source, match.end(), end):
+                    yield " ".join(source[match.start():match.start() + 90].split())
+
+        self.assertEqual(len(list(offenders("constexpr float f(float x) { return x < 0 ? 0 : std::sqrt(x); }"))), 1)
+        self.assertEqual(list(offenders('constexpr int a = 1; inline float f(float x) { return std::sqrt(x); } // constexpr')), [])
+        found = {}
+        for path in sorted((ROOT / "src/presentation").rglob("*.[ch]pp")):
+            names = list(offenders(path.read_text(encoding="utf-8")))
+            if names:
+                found[path.relative_to(ROOT).as_posix()] = names
+        self.assertEqual(found, {})
 
     def test_probe_is_standalone_and_synthetic(self):
         source = (ROOT / "tests/presentation/renderer/legacy/legacy_family_probe.cpp").read_text(encoding="utf-8")

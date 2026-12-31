@@ -493,7 +493,8 @@ bool matches_point(Vec2 actual, land_path_battery::Point recorded) {
 
 // One line per step of a single order, with the answer of the terrain test that uses the body radius (no authored grid width).
 // Two builds that travel a different distance on the same route part at the first line that differs.
-void print_walk(const Prepared& prepared, const EntityId id, const Vec2 goal, const std::uint64_t ticks) {
+void print_walk(const Prepared& prepared, const EntityId id, const Vec2 goal, const std::uint64_t ticks,
+    bool include_holds = false) {
     auto session = take(TacticalSession::create(prepared.land.start.setup, prepared.land.content));
     const auto* movement = session.land_movement();
     const sim::InlineExecutor serial;
@@ -506,12 +507,28 @@ void print_walk(const Prepared& prepared, const EntityId id, const Vec2 goal, co
         if (tick == 5) must(session.submit(PlayerCommand{{tick, 1, 1}, {id}, MovePayload{{goal.x, goal.y, {}}}}));
         static_cast<void>(take(session.step(serial)));
         const auto& member = body();
-        if (member.position == last) continue;
+        if (!include_holds && member.position == last) continue;
         const auto& squad = movement->squads()[member.squad];
         std::string rows;
-        for (const auto& row : movement->contacts()) if (row.first == id || row.second == id)
+        for (const auto& row : movement->contacts()) if (row.first == id || row.second == id) {
             rows += ' ' + contact_kind_name(row.kind) + '/' + contact_state_name(row.state) + '/' + std::to_string(row.first) + '-'
                 + std::to_string(row.second) + "/s" + std::to_string(row.first_stopped ? 1 : 0) + std::to_string(row.second_stopped ? 1 : 0);
+            if (include_holds) rows += "/retry=" + std::to_string(row.retry_remaining) + "/failed=" + std::to_string(row.retry_failed)
+                + "/charged=" + std::to_string(row.charged_nodes);
+        }
+        if (include_holds && !squad.path.nodes.empty()) {
+            const auto end = squad.path.nodes.back();
+            if (end != goal) {
+                for (const auto& peer : movement->members()) {
+                    const auto& other = movement->squads()[peer.squad];
+                    if (other.object == id || planar(other.position, goal) > real(member.profile.radius) + real(peer.profile.radius)) continue;
+                    rows += " peer=" + std::to_string(other.object) + "/gap=" + std::to_string(planar(other.position, end))
+                        + "/reach=" + std::to_string(real(member.profile.radius) + real(peer.profile.radius));
+                }
+            }
+            rows += " end=" + std::to_string(real(end.x)) + "/" + std::to_string(real(end.y));
+            if (squad.temporary_first) rows += " next=" + std::to_string(squad.temporary_next);
+        }
         const bool radius_admits = land_segment_admitted(*session.land_occupancy(), last, member.position, member.profile.radius, member.mask);
         std::cout << "WALK," << tick << ',' << std::setprecision(9) << real(member.position.x) << ',' << real(member.position.y) << ','
             << real(member.facing) << ',' << real(member.speed) << ',' << radius_admits << ',' << real(squad.position.x) << ','
@@ -589,6 +606,11 @@ void run_path_battery(Prepared& prepared, const land_path_battery::MapCases& fie
                 << ", nodes " << r.path_nodes << ", stopped " << r.stopped;
         expect(core::iequals(r.type, row->member) && matches_point(r.start, field.start)
             && route_matches && r.cause == expected.cause && r.d_goal_final <= expected.max_distance, message.str());
+        // A short move can end on a parked vehicle after more than one detour.
+        // Include the remaining route end so a cut can be distinguished from a hold.
+        if (field.name == "naboo" && company == "Imperial_Armor_Group"
+            && (matches_point(goal, {1500, 3600}) || (category == "long" && r.cause != expected.cause)))
+            print_walk(prepared, id, goal, r.tick_settled, true);
         if (field.name == "naboo" && company == "Imperial_Heavy_Assault_Company" && matches_point(goal, {1440, 3640})) {
             // #12441: 182.3986 before walkers kept their positions on the coarse grid measured in the
             // original's braking (#11841). The settle tick did not move.

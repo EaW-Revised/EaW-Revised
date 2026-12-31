@@ -138,6 +138,9 @@ public:
         std::string_view full_state_hash = {});
     [[nodiscard]] core::Result<void> on_link_repair(PeerIndex peer, std::function<bool(PeerIndex)> ownership = {}) override;
     [[nodiscard]] core::Result<void> on_departure(PeerIndex peer, std::uint64_t tick) override;
+    [[nodiscard]] core::Result<void> on_vacant_peer(PeerIndex peer, std::uint64_t since) override;
+    // The peers that still take part in the comparison, this one included.
+    [[nodiscard]] std::size_t active_peers() const noexcept;
     [[nodiscard]] core::Result<void> on_input_delay(std::uint64_t delay, std::uint64_t retained_delay) override;
     [[nodiscard]] core::Result<void> on_activated_input_delay(std::uint64_t delay, std::uint64_t retained_delay) override;
     [[nodiscard]] core::Result<void> on_reconnect(std::uint64_t tick, std::string_view hash,

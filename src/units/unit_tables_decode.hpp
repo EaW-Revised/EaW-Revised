@@ -257,6 +257,7 @@ private:
     void read_object_weapon(Object& object, UnitType& unit, const Frames* model, bool object_damage);
     // WDP-01: the weapon bones' places at each frame of a SPOILER_LOCK type's DEPLOY and UNDEPLOY clips.
     void load_deploy_poses(Object& object, UnitType& unit);
+    void load_weapon_animation(Object& object, UnitType& unit, const Frames& model);
     void load_standing_weapon(Object& object, UnitType& unit, const Frames& model);
     void load_deployed_weapon(Object& object, UnitType& unit, const Frames& model);
     // LS shoot PR 1: a ground object's body in a land table (Land_Model_Name, health, armor, weapon, targeting,
@@ -279,6 +280,7 @@ private:
     LandGarrisonData land_garrison(Object& object);
     LandLocomotionData land_locomotion(Object& object);
     void load_land_duels();
+    void load_lightning_bodies(); // WLAB-42, after every unit of the tables is loaded
     bool load_land_duel_side(const UnitType& unit, std::size_t side, sim::tactical::LandDuelRule& rule);
     void load_land_movement_classes();
     void load_land_static(Object& object);
@@ -287,6 +289,8 @@ private:
     // the same tags as the space path. The space decode is deliberately not shared: its enqueue order is the type-table order
     // that the space content identity and the replay pins rest on, so it stays byte-identical.
     void load_land_pad(Object& object, UnitType& unit);
+    // LC-92: the radius and transition time of a build pad that is not a capture point, on land and in space.
+    void load_pad_proximity(Object& object, UnitType& unit);
     void load_damage_stages(Object& object, UnitType& unit);
     void load_fog_memory(Object& object, UnitType& unit);
     // LC-86 (#6183): the fog inputs shared by a land body and a placed static row.

@@ -33,9 +33,16 @@ struct EvaluatedFundingTemplate {
     std::vector<EvaluatedFundingWeight> equations;
     std::vector<FundingAllowance> allowances;
 };
+struct FundingEquationOutput {
+    funding::CategoryId category{};
+    std::optional<galactic_ai::Number> evaluated;
+};
 // WGA-421: only a present equation uses this consumer's output convention.
 // A null startup ledger or a fresh category has constructor share zero;
 // maintenance requires its initialized ledger before invoking this adapter.
+// One evaluation pass converts together; its weights come back in input order.
+[[nodiscard]] core::Result<std::vector<funding::Amount>> funding_equation_weights(
+    const funding::Ledger*, std::span<const FundingEquationOutput>);
 [[nodiscard]] core::Result<funding::Amount> funding_equation_weight(
     const funding::Ledger*, funding::CategoryId, std::optional<galactic_ai::Number> evaluated);
 
@@ -169,6 +176,9 @@ public:
     [[nodiscard]] core::Result<void> spend(sim::galactic::PlayerId, funding::GoalId, funding::Amount);
     [[nodiscard]] core::Result<void> remove_goal(sim::galactic::PlayerId, funding::GoalId);
     [[nodiscard]] core::Result<void> allocate_resources(sim::galactic::PlayerId, funding::GoalId, funding::Amount);
+    // WGA-345: takes the price of a planned purchase that still waits for a ship out of the completion cost, back to the resources that
+    // are not given out. allocate_resources gives it out again.
+    [[nodiscard]] core::Result<void> withhold_resources(sim::galactic::PlayerId, funding::GoalId, funding::Amount);
     [[nodiscard]] core::Result<void> release_resources(sim::galactic::PlayerId, funding::GoalId, funding::Amount);
     [[nodiscard]] core::Result<void> remove_goal_salvage(sim::galactic::PlayerId, funding::GoalId, funding::Amount);
     [[nodiscard]] core::Result<funding::Amount> purchase_wait(sim::galactic::PlayerId, funding::GoalId, funding::Amount) const;
@@ -193,6 +203,7 @@ private:
     [[nodiscard]] core::Result<void> spend_impl(sim::galactic::PlayerId player, funding::GoalId goal, funding::Amount amount);
     [[nodiscard]] core::Result<void> remove_goal_impl(sim::galactic::PlayerId player, funding::GoalId goal);
     [[nodiscard]] core::Result<void> allocate_resources_impl(sim::galactic::PlayerId player, funding::GoalId goal, funding::Amount amount);
+    [[nodiscard]] core::Result<void> withhold_resources_impl(sim::galactic::PlayerId player, funding::GoalId goal, funding::Amount amount);
     [[nodiscard]] core::Result<void> release_resources_impl(sim::galactic::PlayerId player, funding::GoalId goal, funding::Amount amount);
     [[nodiscard]] core::Result<void> remove_goal_salvage_impl(sim::galactic::PlayerId player, funding::GoalId goal, funding::Amount selected);
     [[nodiscard]] core::Result<void> flush_category_impl(sim::galactic::PlayerId player, funding::CategoryId category);

@@ -1319,8 +1319,32 @@ itself a squadron object (`Rogue_Squadron_Space`) follows the rule.
 The remake counts the craft of all its battle teams and reads which types are squadron objects
 from the galaxy's movement types. The campaign stores no craft, so a
 surviving squadron is full. Auto-resolve keeps or loses a whole squadron, so it has no
-partial squadron to treat (gap). The ground counterpart `Transport_Refill_Threshold` is
-not built: the land return keeps no soldier count (gap).
+partial squadron to treat (gap).
+
+After a land battle the original considers every company on the surface, on both sides
+(legacy EAWR-13879). The MPTL company has its own regrouping rule (legacy EAWR-13880).
+
+Played returns regroup both sides before retreat, including the first landing, raid transports
+and reinforcements that entered the battle. Unused reserves in orbit stay unchanged.
+Auto-resolve regroups only the transports still on the ground after retreat and control changes.
+The remake skips companies carrying a known hero. `Is_Homogeneous` defaults to yes.
+An explicit no keeps survivors together without regrouping only when the company has no
+`Ignore_For_Reoptimization` value.
+
+When `Ignore_For_Reoptimization` names a unit type, the last transport comes first.
+Discard those units before counting either survivors or capacity. Regroup the others,
+then create one fresh unit of the named type per remaining member, including replacements.
+Even an undamaged company gets fresh support after a played or auto-resolved land battle.
+A transport with only the named units left is lost. The original groups these companies
+by type without checking the owner. The remake keeps owners separate so that neither
+side receives enemy units (DEV-72).
+An unbound name leaves the company out of regrouping.
+
+For other companies the remake uses landed transport order. It moves living passengers between damaged companies of
+the same owner and original type. At or above `Transport_Refill_Threshold` (default 0.5),
+it fills missing types in the order of the company's list. That order is the remake's own choice.
+This requires a land provider that preserves passenger identities (see
+[land tactical provider](land-tactical-provider.md)).
 
 ## FL-22: Repeated starting-type counts
 

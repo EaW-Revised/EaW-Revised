@@ -274,6 +274,63 @@ void orders_while_waiting(const eawr::sim::PartitionExecutor& executor) {
     expect(autosave == std::vector<std::string>{"save event " + std::to_string(static_cast<int>(galactic::GalacticEventKind::save_rejected))},
         "the autosave before a prompted battle is not made for an unprompted one");
 }
+// WGM-174/185: a solo story link can require Begin even though the battle must be fought.
+void interactive_story_link(const eawr::sim::PartitionExecutor& executor) {
+    namespace story = galactic::story;
+    const auto config = setup();
+    enum class Link { normal, skip_dialog, unavailable };
+    for (const auto link : {Link::normal, Link::skip_dialog, Link::unavailable}) {
+        auto game = take(Game::create(config));
+        take(game.set_interactive_seat({1}));
+        take(conflicts(game));
+        story::Config names; names.factions = {{"ALPHA", 1}, {"BETA", 2}}; names.planets = {{"HOME", config.planets.front().id}};
+        story::EventDef event; event.name = "CLICK"; event.type = "STORY_CLICK_GUI"; event.params[0] = {"probe"};
+        event.reward_type = "LINK_TACTICAL";
+        event.reward_params[0] = {"HOME"}; event.reward_params[1] = {"SPACE"}; event.reward_params[2] = {"ALPHA"};
+        event.reward_params[3] = {"map.ted"}; event.reward_params[4] = {"BETA"};
+        if (link == Link::skip_dialog) event.reward_params[12] = {"0"};
+        story::SubPlotDef plot; plot.name = "PROBE.xml"; plot.owner = 1; plot.active = true; plot.events = {event};
+        take(game.install_story(names, {{1, "PROBE.xml"}}, {plot}));
+        game.set_story_battle_service([&](const auto&, const auto& request, const eawr::sim::EntityId next) {
+            using Result = core::Result<std::optional<campaign::RecordedAdmission>>;
+            if (link == Link::unavailable) return Result::success(std::nullopt);
+            auto record = battle(config, next, true);
+            record.linked_mission_options = request.options;
+            return Result::success(campaign::RecordedAdmission{0, std::move(record), {Route::tactical, true}});
+        });
+        take(game.submit({{game.completed_tick(), {1}, 1}, galactic::GuiClick{"probe"}}));
+        bool reported = false;
+        for (int i = 0; i < 10 && !game.battle(); ++i) {
+            const auto tick = take(game.step(executor));
+            for (const auto& line : tick.diagnostics)
+                if (line.message.find("cannot be prepared") != std::string::npos) reported = true;
+        }
+        if (link == Link::unavailable) {
+            expect(reported && !game.pending_conflict() && !game.battle(), "an unavailable story battle reports why it did not open");
+            continue;
+        }
+        if (link == Link::skip_dialog) {
+            expect(game.battle() && !game.pending_conflict(), "option 13 off starts the linked battle without input");
+            continue;
+        }
+        const auto prompt = game.pending_conflict_view({1});
+        expect(prompt && prompt->choice_ready && prompt->arbitration.forced_tactical && !game.battle_entry_needs_service()
+            && !game.battle(), "the default link still waits for Begin after idle steps");
+        if (!prompt) continue;
+        const auto id = prompt->conflict.id;
+        take(game.submit({{game.completed_tick(), {1}, 2}, galactic::BattleChoice{id, false}}));
+        const auto refused = take(game.step(executor));
+        expect(!refused.battle_choice_responses.empty() && !refused.battle_choice_responses.front().refusal.empty(),
+            "a linked battle refuses Auto-Resolve");
+        take(game.submit({{game.completed_tick(), {1}, 3}, galactic::BattleChoice{id, true}}));
+        (void)take(game.step(executor));
+        const auto zoom = game.pending_conflict_view({1});
+        expect(zoom && zoom->zoom_wait, "Begin starts the camera flight");
+        take(game.submit({{game.completed_tick(), {1}, 4}, galactic::ConflictZoomDone{id}}));
+        for (int i = 0; i < 4 && !game.battle(); ++i) (void)take(game.step(executor));
+        expect(game.battle() != nullptr, "the story battle starts after Begin and the flight");
+    }
+}
 // A story event in the step the pause begins or the battle starts: its reward's object gets an identity the battle never uses (the
 // step that starts a battle applies no reward; it follows the return), and a second linked battle asked for there is built from
 // the galaxy the first one leaves.
@@ -336,7 +393,7 @@ int case_galactic_unprompted_battle_tests() {
                 else expect(hashes == reference[linked], "every step has the same state on every worker count");
                 saves(linked, hashes, executor);
             }
-            recorded_start(executor); orders_while_waiting(executor); story_while_waiting(executor);
+            recorded_start(executor); orders_while_waiting(executor); interactive_story_link(executor); story_while_waiting(executor);
         }
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
     return failures ? 1 : 0;

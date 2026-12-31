@@ -2,6 +2,7 @@
 // docs/behaviour/battle-presentation.md BP-60 to BP-65).
 
 #include "../../support/check.hpp"
+#include "eawr/presentation/live/ability_blasts.hpp"
 #include "eawr/presentation/live/engine_brightness.hpp"
 #include "eawr/presentation/live/laser_quads.hpp"
 #include "eawr/presentation/live/projectiles.hpp"
@@ -168,6 +169,45 @@ void test_battle_model_name() {
     expect(live::battle_model_name("", "space.alo", true).empty(), "BP-01: land never reads the space name");
     expect(live::battle_model_name("land.alo", "space.alo", false) == "space.alo", "space is unchanged");
     expect(live::battle_model_name("land.alo", "", false).empty(), "space never reads the land name");
+}
+
+void test_presented_flights() {
+    // WLAN-27: an ordinary shot and a released weapon share the renderer, but
+    // only the latter changes hands with the caster's presented motion tick.
+    std::array<tactical::Projectile, 3> latest{};
+    latest[0].id = 2;
+    latest[1].id = 80;
+    latest[2].id = 90;
+    latest[2].position = vec(12, 0, 0);
+    auto prior = latest;
+    prior[0].id = 1;
+    prior[1].id = 70;
+    prior[2].position = vec(10, 0, 0);
+    live::PresentedFlights frame;
+    struct Snapshot {
+        std::uint64_t tick;
+        std::span<const tactical::Projectile> rows;
+        std::size_t combat;
+        auto completed_tick() const { return tick; }
+        auto projectiles() const { return rows.first(combat); }
+        auto render_projectiles() const { return rows; }
+    };
+    const Snapshot windup{7, {}, 0}, release{8, latest, 1}, returning{7, prior, 1}, caught{9, {}, 0};
+    frame.select(windup, release, 7.75);
+    expect(frame.rows().size() == 1 && frame.rows()[0].id == 2,
+        "the windup previews ordinary shots but no released weapons");
+    frame.select(windup, release, 8.0);
+    expect(frame.rows().data() == latest.data() && frame.rows().size() == 3 && frame.tick() == 8
+        && frame.ability(80) && !frame.ability(2), "release at the interval endpoint takes the new snapshot");
+    frame.select(returning, release, 7.5);
+    const auto mixed = frame.rows();
+    expect(mixed.size() == 3 && mixed[0].id == 2 && mixed[1].id == 70 && mixed[2].id == 90
+        && mixed[2].position == latest[2].position,
+        "one catch and another release retain the old owner set and the continuing flight's interpolation endpoint");
+    frame.select(release, caught, 8.0);
+    expect(frame.rows().size() == 2 && frame.rows().front().id == 80, "hold the last flight pose until catch");
+    frame.select(release, caught, 9.0);
+    expect(frame.rows().empty(), "catch restores the hand and removes the flight together");
 }
 
 void test_retain_flying_projectiles() {
@@ -354,6 +394,12 @@ void test_terminal_particle() {
     expect(live::terminal_particle(expired) == live::TerminalParticle::ground, "ground contact takes the ground particle");
     expired.kind = tactical::CombatEventKind::projectile_hit;
     expect(live::terminal_particle(expired) == live::TerminalParticle::lifetime, "only expiry events take the ground route");
+    expired.kind = tactical::CombatEventKind::projectile_expired;
+    expired.outcome = static_cast<std::uint32_t>(tactical::ProjectileExpiryReason::base_shield_contact);
+    expect(live::terminal_particle(expired) == live::TerminalParticle::base_shield,
+        "LBS-05: a dome contact takes the object detonation at the crossing");
+    expired.kind = tactical::CombatEventKind::projectile_hit;
+    expect(live::terminal_particle(expired) == live::TerminalParticle::lifetime, "a hit outcome cannot select a dome terminal");
 }
 
 void test_facing() {
@@ -810,6 +856,32 @@ void test_status_particles() {
         "WHE-62: every weaken recipient shows the weaken Spawn_Effect while its timed entry lasts");
 }
 
+void test_ability_blast_particle() {
+    namespace data = eawr::data;
+    const auto object = [](const std::string& type, const std::string& tag, const std::string& text) {
+        data::EffectiveObject made;
+        made.type_name = type;
+        data::EffectiveValue value;
+        value.value.name = tag;
+        value.value.raw_text = text;
+        made.values.push_back(value);
+        return made;
+    };
+    const auto particle = object("Particle", "Land_Model_Name", "blast.alo");
+    const auto projectile = object("Projectile", "Projectile_Lifetime_Detonation_Particle", " Blast_Picture ");
+    const auto unseen = object("Projectile", "Projectile_Object_Detonation_Particle", "Contact_Picture");
+    expect(live::ability_blast_particle("Blast_Projectile", &projectile, "Own_Lifetime") == "Blast_Picture",
+        "WLAB-39: a remote bomb's death explosion is a projectile, whose lifetime detonation is the picture");
+    expect(live::ability_blast_particle("Blast_Projectile", &unseen, "Own_Lifetime").empty(),
+        "WPJ-35: a projectile without a lifetime detonation shows nothing, and not the bomb's own one");
+    expect(live::ability_blast_particle("Blast_Particle", &particle, "Own_Lifetime") == "Blast_Particle",
+        "WLAB-41: a sticky bomb's death explosion is a particle and shows as itself");
+    expect(live::ability_blast_particle("Unknown", nullptr, "Own_Lifetime") == "Unknown",
+        "a name that is not in the catalog is still reported by that name");
+    expect(live::ability_blast_particle("", nullptr, "Own_Lifetime") == "Own_Lifetime",
+        "WHE-62: an object without a death explosion shows its own lifetime detonation");
+}
+
 } // namespace
 
 int main() {
@@ -820,7 +892,9 @@ int main() {
     test_lightning_uv();
     test_lightning_spread();
     test_status_particles();
+    test_ability_blast_particle();
     test_battle_model_name();
+    test_presented_flights();
     test_retain_flying_projectiles();
     test_flight_table();
     test_moved_frame();

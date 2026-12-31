@@ -127,6 +127,15 @@ Result run(const std::size_t workers) {
             const auto slot = root_owner.game()->ai_control_switch_slot();
             galactic_campaign_gate::check(slot && static_cast<bool>(*slot), "the installed native AI binds the control-switch slot");
             galactic_campaign_gate::check(must((*slot)(player, "None")).empty(), "the stock None type is accepted");
+            // Save before even one step can give the inbox to the AI.
+            galactic_campaign_gate::check(manager_type() == authored_type
+                && root_owner.game()->battle_ai_type_provider()().at(player) == "NONE",
+                "a battle sees the queued change while the lane still has the old controller");
+            const auto queued = must(ck::save_game_checkpoint(*root_owner.game(), identities));
+            auto restored = must(ck::load_game_checkpoint(queued, identities, configuration.restore, *setup->executor));
+            galactic_campaign_gate::check(restored.session.battle_ai_type_provider()().at(player) == "NONE"
+                && must(ck::save_game_checkpoint(restored.session, identities)) == queued,
+                "load exposes the pending controller without draining the inbox");
         }
         const auto state = must(root_owner.game()->step(*setup->executor));
         result.final_hash = state.state_hash.get();

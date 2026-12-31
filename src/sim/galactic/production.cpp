@@ -1862,6 +1862,20 @@ void GalacticSession::Impl::follow_faction_control(const PlayerId player, const 
         const auto row = row_of(economy_corruption->players);
         if (began != setup.economy_corruption->players.end() && !began->human && row != economy_corruption->players.end() && row->human != human) {
             row->human = human;
+            // A market's prices depend on who buys (WGEP-100), and a retained offer can be bought without its menu being open (WGEP-80):
+            // none that was priced for the last controller reaches the next. What the faction bought stays its own. The other menus
+            // stay: their prices are the same for both, and a script may wait for the answer (WGCH-223).
+            std::erase_if(economy_corruption->menus, [&](const auto& menu) {
+                return std::any_of(economy_corruption->buyers.begin(), economy_corruption->buyers.end(),
+                    [&](const auto& buyer) { return buyer.buyer == menu.buyer && buyer.owner == player; });
+            });
+            if (ability_host) {
+                std::erase_if(ability_host->preparations, [&](const auto& menu) {
+                    const auto actor = actor_records.find(menu.actor);
+                    return menu.kind == AbilityKind::black_market && actor != actor_records.end() && actor->second.owner == player;
+                });
+                touch_abilities(); // the published menus depend on the flag too
+            }
             dirty[static_cast<std::size_t>(StateSection::economy_corruption)] = true;
         }
     }

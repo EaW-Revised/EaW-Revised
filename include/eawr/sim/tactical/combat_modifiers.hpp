@@ -1,8 +1,16 @@
 #pragma once
 
+#include <algorithm>
+
 #include "eawr/sim/tactical/economy.hpp"
 
 namespace eawr::sim::tactical {
+
+inline constexpr auto command_bonus_limit = 8 * math::Fixed::scale;
+
+inline math::Fixed bounded_command_bonus(math::Fixed value) noexcept {
+    return math::Fixed::from_raw(std::clamp(value.raw(), -command_bonus_limit, command_bonus_limit));
+}
 
 // WHE-55: add each nonzero source contribution before reducing categories.
 // Zero means absent. A category with only negative contributions retains its largest value.

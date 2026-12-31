@@ -234,6 +234,9 @@ MountedSelector mounted_selector(const vfs::Vfs& filesystem, const std::string_v
             surface.mesh_index = static_cast<std::uint32_t>(mesh_index);
             surface.submesh_index = static_cast<std::uint32_t>(submesh_index);
             surface.mesh_name = mesh.name;
+            surface.skinned = mesh.bone >= 0 || !submesh.skin_bones.empty();
+            surface.vertices = static_cast<std::uint32_t>(submesh.vertices.size());
+            surface.indices = static_cast<std::uint32_t>(submesh.indices.size());
             surface.shader = submesh.shader;
             // The file check is on the authored name: a mod may ship an aliased effect only under that name.
             surface.effect_missing = missing_material_effect(access, submesh.shader);

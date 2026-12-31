@@ -981,6 +981,8 @@ core::Result<CampaignSetupPlan> plan_campaign_setup(const data::galactic::Galact
             || options.mode != CampaignSetupMode::single_player
             || options.resolved_rules_flavour() != CampaignRulesFlavour::single_player))
         return invalid<CampaignSetupPlan>("unsupported auto-resolve option", campaign->file);
+    if (const auto refusal = sim::galactic::auto_resolve_selection_refusal(options.auto_resolve_selection); !refusal.empty())
+        return invalid<CampaignSetupPlan>(refusal, campaign->file);
     CampaignSetupPlan plan;
     plan.player_bindings_ = options.players;
     if (options.mode == CampaignSetupMode::single_player) plan.solo_reference_human_ = options.solo_reference_human;
@@ -1005,6 +1007,8 @@ core::Result<CampaignSetupPlan> plan_campaign_setup(const data::galactic::Galact
     plan.galaxy_.pending_retreat_allowed = options.pending_retreat_allowed; // DEV-43
     plan.galaxy_.untagged_story_events = options.untagged_story_events; // WST-D1
     plan.galaxy_.space_fleet_grouping = options.space_fleet_grouping;
+    plan.galaxy_.auto_resolve_always = options.auto_resolve_always; // WAR-01
+    plan.galaxy_.auto_resolve_selection = options.auto_resolve_selection; // #3148
     plan.debug_spawn_types_ = options.debug_spawn_types;
     std::map<std::string, const CampaignPlayerBinding*> players;
     std::set<gc::FactionId> faction_ids;
@@ -1626,7 +1630,7 @@ core::Result<CampaignRoot> CampaignRoot::create(CampaignSetupPlan plan, const Ca
     }
     setup.player_economy.emplace();
     for (const auto& cap : caps) setup.player_economy->players.push_back({cap.player, {}, cap.value, 0, 0});
-    // WGS-74: Set_Credits is direct assignment, not cap clamping or income.
+    // WGS-74: setting the credits is direct assignment, not cap clamping or income.
     for (std::size_t index = 0; index < plan.credits().size(); ++index)
         setup.player_economy->players[index].credits = plan.credits()[index].amount;
     for (std::size_t index = 0; index < plan.tech().size(); ++index) {

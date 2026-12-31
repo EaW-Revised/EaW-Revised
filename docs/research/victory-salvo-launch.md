@@ -17,7 +17,7 @@ Ours aims the straight leg from the muzzle at the scattered aim point. Our rocke
 leave the flank already pointing at the target, with no sideways leg.
 
 This corrects the last sentence of RFL-10 in `docs/behaviour/rocket-flight.md` ("the bone's side
-axis is not used as the heading"). That is true of `Calculate_Projectile_Facing`, but its caller
+axis is not used as the heading"). That is true of the projectile-facing calculation, but its caller
 overrides the result for the rocket categories. RFL-12 "Same" is wrong for any rocket fired from
 a bone whose X axis does not point at the target.
 
@@ -63,18 +63,18 @@ WWP-47 cycles.)
 
 1. The projectile-firing step of the weapon behaviour. With a firing bone A index set,
    the firing matrix is the model's transform of bone A and the muzzle is its
-   translation. A Fire_Bone_B box is sampled only when `FiringBoneIndexB >= 0`. With no bone,
+   translation. A Fire_Bone_B box is sampled only when the weapon has a firing bone B. With no bone,
    the firing matrix is the unit matrix at the Z-adjusted position.
 2. Same function, category switch: `BOMB` takes the unit facing vector. `CLUSTER_BOMB` takes
-   muzzle -> target. **`ROCKET` / `MPTL_ROCKET` / `LIGHT_SABER`**: `ok = Calculate_Projectile_Facing(...)`,
+   muzzle -> target. **`ROCKET` / `MPTL_ROCKET` / `LIGHT_SABER`**: the projectile-facing calculation runs,
    then the projectile facing = normalize(x axis of the firing matrix). All other
-   categories use the `Calculate_Projectile_Facing` result. `Create_Object_Of_Type(..., muzzle,
-   projectile_facing)`, then `InitialFacing = Get_Facing_Vector()`, and `FireAtPosition` is the
-   scattered aim (`local_240`).
-3. `Calculate_Projectile_Facing` is as RFL-10 (muzzle -> intercept -> `Add_Random_Inaccuracy_To_Fire_At_Position`;
+   categories use the result of the projectile-facing calculation. The projectile is created at the
+   muzzle with that facing. Its launch facing is then its facing vector, and its fire-at point is
+   the scattered aim.
+3. The projectile-facing calculation is as RFL-10 (muzzle -> intercept -> the scatter step;
    for ROCKET the scattered point replaces the aim). It returns false on a zero aim or a
-   `Is_In_Cone_Of_Fire` refusal. For rockets this boolean is all that survives.
-4. `Is_In_Cone_Of_Fire` builds an identity matrix at the **bone translation**, rotates it by the
+   refusal by the cone-of-fire test. For rockets this boolean is all that survives.
+4. The cone-of-fire test builds an identity matrix at the **bone translation**, rotates it by the
    **unit's** facing (Z, Y, X) and transforms the aim into it. It refuses when |yaw| > `Turret_Rotate_Extent_Degrees`
    or (unless XY-only) |pitch| > `Turret_Elevate_Extent_Degrees` (deployed variants when
    deployed). The bone's rotation is not used. For the Victory, 300 > 180, so **the cone never
@@ -152,7 +152,7 @@ The section below describes the code before the fix.
   their **positions** reach the combat profile (`unit_combat.cpp`, `muzzles.push_back(placed)`).
   The bone axes are dropped.
 - Fire (`combat_fire.cpp`): next muzzle, lead from the muzzle, scatter, cone at the muzzle about
-  the unit facing (matches `Is_In_Cone_Of_Fire`), event `{muzzle, scattered}`.
+  the unit facing (matches the original's cone-of-fire test), event `{muzzle, scattered}`.
 - Creation (`projectiles.cpp`, DG-22): `step = normalize(aim - origin) * speed`.
 - Rocket spline (`rocket.cpp` `prepare_rocket_path`): the straight leg follows
   `projectile.step / speed`, which is **muzzle -> aim**.
@@ -165,8 +165,8 @@ The section below describes the code before the fix.
    use Fire_Bone_A's axis (`fire_axes`, already loaded) for hardpoint rockets.
 2. For `ROCKET` / `MPTL_ROCKET` shots, put the launch direction (bone X axis, or the unit facing
    when no bone) into the shot. Creation should set the rocket's initial facing/step from it, and
-   `prepare_rocket_path` should use it for the straight leg. Keep `FireAtPosition` = scattered aim.
-3. Scope check before the change: hardpoint rocket weapons (`Fire_Bone_A` with `FiringBoneIndexA`)
+   `prepare_rocket_path` should use it for the straight leg. Keep the fire-at point = scattered aim.
+3. Scope check before the change: hardpoint rocket weapons (`Fire_Bone_A` set)
    take the same branch, so this changes hardpoint rocket visuals and hashes too. Replay identity
    will move for any scene with rockets. Sim tick and replay format are affected; corpus upgrade
    per the format-bump rule if the hash encoding is involved.
@@ -174,7 +174,7 @@ The section below describes the code before the fix.
 
 ## STOPPED AT
 
-- Not traced: the exact caller that fills `FiringBoneIndexA` from the `MuzzleA` cycle for an
+- Not traced: the exact caller that picks firing bone A from the `MuzzleA` cycle for an
   object weapon (WWP-47 is taken as given), and `FULL_SALVO` activation (it changes rate/delay, not
   facing).
 - Not checked: whether the model's bone-transform lookup includes the unit's world rotation (assumed

@@ -631,6 +631,20 @@ bool GnsTransport::seat_released(PeerIndex peer) const {
     static_cast<void>(peer); return false;
 #endif
 }
+std::string GnsTransport::seat_identity(PeerIndex peer) const {
+#if EAWR_HAS_GNS
+    return mesh_ && peer < mesh_->peers ? mesh_->slot[peer].identity : std::string{};
+#else
+    static_cast<void>(peer); return {};
+#endif
+}
+std::string GnsTransport::roster_identity(PeerIndex peer) const {
+#if EAWR_HAS_GNS
+    return mesh_ && mesh_->room && peer < mesh_->peers ? mesh_->room->roster().slots[peer].identity : std::string{};
+#else
+    static_cast<void>(peer); return {};
+#endif
+}
 core::Result<void> GnsTransport::interrupt_peer(PeerIndex peer) {
 #if EAWR_HAS_GNS
     if (mesh_ && mesh_->locked && peer < mesh_->peers && peer != mesh_->self && !mesh_->slot[peer].excluded) {

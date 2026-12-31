@@ -380,7 +380,7 @@ to a long random room ownership credential, build/protocol/content/mod tags,
 mode/map, occupancy/capacity and starting/closed status. A guest name is not an
 ownership credential. Use leased heartbeats, stale expiry and atomic seat
 reservations: list counts cannot resolve simultaneous joins for the last seat.
-Exclude starting/running games from new-seat lists. Never expose passwords,
+Exclude starting games from new-seat lists; a running game shows only as one whose host takes new players. Never expose passwords,
 tokens, peer addresses or rejoin secrets in list rows or chat.
 
 Proposed listing defaults: one room per host principal, 30-second lease,

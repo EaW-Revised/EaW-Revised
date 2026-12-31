@@ -561,7 +561,7 @@ void EawrLanLobby::_input(const Ref<InputEvent>& event) {
     if (page_ == Page::staging) {
         // Escape cancels the options copy, except the press that closes the win-condition list.
         if (state_->editing || state_->galactic_editing) {
-            const bool popup = state_->galactic_editing && (state_->gc_auto_resolve->get_popup()->is_visible() || state_->gc_difficulty->get_popup()->is_visible());
+            const bool popup = state_->galactic_editing && (state_->gc_auto_resolve->get_popup()->is_visible() || state_->gc_auto_rules->get_popup()->is_visible() || state_->gc_difficulty->get_popup()->is_visible());
             if (!state_->opt_win_list_was_open && !popup) close_options(false);
             return;
         }
@@ -662,6 +662,13 @@ void EawrLanLobby::handle_button(const std::string& id) {
     if (impl.box != nullptr) return;
     // The password prompt is modal: only its own buttons act while it is up.
     if (impl.prompt && id != prompt_ok_button && id != prompt_cancel_button) return;
+    if (id == faction_choice_cancel) { if (page_ == Page::staging) leave_staging(); return; }
+    if (id.starts_with(faction_choice_button)) {
+        std::size_t row{};
+        const auto suffix = id.substr(std::string_view(faction_choice_button).size());
+        if (std::from_chars(suffix.data(), suffix.data() + suffix.size(), row).ec == std::errc{}) static_cast<void>(choose_faction(row));
+        return;
+    }
     const bool online = impl.join_selection.source() == model::LobbySourceKind::online;
     if (id == prompt_ok_button) {
         if (auto* edit = EAWR_CONTROL(EawrUiEdit, prompt_edit)) submit_password(utf8(edit->get_text()));
@@ -844,6 +851,14 @@ EawrLanLobby::Snapshot EawrLanLobby::snapshot() const {
             shot.credits_custom = gc.custom;
             shot.cheats_permitted = gc.cheats_permitted;
             shot.pending_retreat = gc.pending_retreat;
+            shot.modern_auto_resolve = gc.auto_resolve_selection.solver == sim::galactic::AutoResolveSolverId::modern;
+            shot.auto_resolve_difficulty = gc.auto_resolve_selection.difficulty_modifiers;
+            if (state_->galactic_editing) {
+                const auto row = [](const auto& control) {
+                    return std::string(!control.is_visible() ? "hidden" : control.is_disabled() ? "locked" : "open") + "|" + utf8(control.get_tooltip_text());
+                };
+                shot.auto_resolve_rows = {row(*state_->gc_auto_rules), row(*state_->gc_auto_difficulty)};
+            }
         }
         if (resources_->credits_bounds) {
             shot.credits_min = resources_->credits_bounds->minimum;

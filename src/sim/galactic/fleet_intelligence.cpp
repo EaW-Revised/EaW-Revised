@@ -51,10 +51,10 @@ struct CardScan {
     std::size_t card{};
     bool allied{};
     const PlanetKnowledge* knowledge{};
-    // One entry per published group, in group order: the (type, position) key,
+    // One entry per published group, in group order: the true type,
     // the representative member and the fleet owning it. The list is short (at
     // most the group capacity), so lookups scan it.
-    struct Entry { std::pair<TypeId, std::int64_t> key; const FleetMember* representative; FleetId owner; };
+    struct Entry { TypeId type; const FleetMember* representative; FleetId owner; };
     std::vector<Entry> entries;
     bool full{};
 };
@@ -106,6 +106,35 @@ FleetIntelligence observed_fleets(const GalacticSnapshot& snapshot,
     FlatTable<EntityId, std::int64_t> gui_indices;
     for (const auto& row : presentation_indices) if (row.second >= 0) gui_indices.emplace_back(row);
     seal(gui_indices);
+    struct PanelScan {
+        CardScan scan;
+        bool contents{};
+    };
+    FlatTable<PlanetId, PanelScan> panels;
+    const auto add_groups = [&](ObservedFleet& card, CardScan& scan, const Fleet& fleet) {
+        for (const auto& member : fleet.members) {
+            if (departing(member)) continue;
+            if (scan.full) return;
+            const auto type = true_type(snapshot, member);
+            // GHUD-S105: saved cells place a true-type stack, never split it after a merge.
+            auto index = std::find_if(scan.entries.begin(), scan.entries.end(), [&](const auto& entry) { return entry.type == type; });
+            if (index == scan.entries.end()) {
+                // WGUI-72: reaching a new-type limit ends the scan, including
+                // later duplicates and later merged fleets. WGUI-U07 keeps the
+                // supplied membership order (fleet order, then member order).
+                if (card.groups.size() >= group_capacity) { scan.full = true; return; }
+                scan.entries.push_back({type, &member, fleet.id});
+                index = scan.entries.end() - 1;
+                card.groups.emplace_back();
+            }
+            auto& group = card.groups[static_cast<std::size_t>(index - scan.entries.begin())];
+            ++group.count;
+            if (scan.allied && !group.gui_index) {
+                const auto gui = flat_find(gui_indices, member.id);
+                if (gui != gui_indices.end()) group.gui_index = gui->second;
+            }
+        }
+    };
     const auto scan_members = [&](ObservedFleet& card, CardScan& scan, const Fleet& fleet) {
         // GHUD-S76: size-awareness admits the stack before this scan. Rank
         // its image from the real members, independently of the masked group
@@ -154,27 +183,7 @@ FleetIntelligence observed_fleets(const GalacticSnapshot& snapshot,
                 if (!held || *hero < *held) card.overview_hero_type = *candidate;
             }
         for (const auto& member : fleet.members) if (!departing(member)) image(image, member, 0);
-        for (const auto& member : fleet.members) {
-            if (departing(member)) continue;
-            if (scan.full) return;
-            const auto type = true_type(snapshot, member);
-            // GHUD-S87: an individually positioned unit may split from its type
-            // stack. Hidden groups retain type-only grouping (no layout leak).
-            const auto gui = flat_find(gui_indices, member.id);
-            const auto position = scan.allied && gui != gui_indices.end() ? gui->second : std::int64_t{-1};
-            const auto key = std::pair{type, position};
-            auto index = std::find_if(scan.entries.begin(), scan.entries.end(), [&](const auto& entry) { return entry.key == key; });
-            if (index == scan.entries.end()) {
-                // WGUI-72: reaching a new-type limit ends the scan, including
-                // later duplicates and later merged fleets. WGUI-U07 keeps the
-                // supplied membership order (fleet order, then member order).
-                if (card.groups.size() >= group_capacity) { scan.full = true; return; }
-                scan.entries.push_back({key, &member, fleet.id});
-                index = scan.entries.end() - 1;
-                card.groups.emplace_back();
-            }
-            ++card.groups[static_cast<std::size_t>(index - scan.entries.begin())].count;
-        }
+        add_groups(card, scan, fleet);
     };
     for (const auto& fleet : snapshot.fleets()) {
         ++output.fleets_examined;
@@ -218,6 +227,20 @@ FleetIntelligence observed_fleets(const GalacticSnapshot& snapshot,
         // slot's panel shows every local fleet of (planet, slot) as one card. A
         // local fleet is always allied: its contents and identity are known.
         const bool local = fleet.owner == local_player;
+        if (!local && group_capacity) {
+            // WGUI-42: share one type limit across owners. Keep checking contents permission
+            // even after the list fills. WGUI-29 grants allies' contents to this observer.
+            if (flat_emplace(panels, fleet.orbit, PanelScan{{output.foreign_panels.size(), false, &knowledge, {}, false}})) {
+                auto& panel = output.foreign_panels.emplace_back();
+                panel.planet = fleet.orbit;
+                panel.owner = fleet.owner;
+            }
+            auto& state = panels[static_cast<std::size_t>(flat_find(panels, fleet.orbit) - panels.begin())].second;
+            state.contents |= allied || knowledge.fleet_contents;
+            auto& panel = output.foreign_panels[state.scan.card];
+            panel.count += count;
+            add_groups(panel, state.scan, fleet);
+        }
         const auto slot = std::pair{fleet.orbit, fleet.orbit_slot};
         const auto merged = local ? flat_find(slots, slot) : slots.end();
         if (merged != slots.end()) {
@@ -248,17 +271,20 @@ FleetIntelligence observed_fleets(const GalacticSnapshot& snapshot,
         std::optional<TypeId> type; // the listed (true) type
         bool complete{true};
     };
+    const auto rank = [&](Strongest& best, const CardScan& scan) {
+        for (const auto& entry : scan.entries) {
+            const auto type = flat_find(types, entry.representative->type);
+            if (type == types.end() || !type->second->damage) { best.complete = false; continue; }
+            if (*type->second->damage > best.greatest) { best.greatest = *type->second->damage; best.type = entry.type; }
+        }
+    };
     FlatTable<PlanetId, Strongest> strongest_ships;
     for (const auto& scan : scans) {
         const auto& card = output.cards[scan.card];
         if (scan.allied || scan.knowledge->fleet_contents || !scan.knowledge->strongest_ship) continue;
         static_cast<void>(flat_emplace(strongest_ships, card.planet, Strongest{}));
         auto& best = strongest_ships[static_cast<std::size_t>(flat_find(strongest_ships, card.planet) - strongest_ships.begin())].second;
-        for (const auto& entry : scan.entries) {
-            const auto type = flat_find(types, entry.representative->type);
-            if (type == types.end() || !type->second->damage) { best.complete = false; continue; }
-            if (*type->second->damage > best.greatest) { best.greatest = *type->second->damage; best.type = entry.key.first; }
-        }
+        rank(best, scan);
     }
     // GHUD-S104: the undisclosed types of each planet, numbered in the order they are met.
     FlatTable<std::pair<PlanetId, TypeId>, std::uint32_t> unknown_types;
@@ -271,15 +297,10 @@ FleetIntelligence observed_fleets(const GalacticSnapshot& snapshot,
         static_cast<void>(flat_emplace(unknown_types, key, next));
         return next++;
     };
-    // Groups are classified once per card, after every merged fleet is scanned.
-    for (const auto& scan : scans) {
-        auto& card = output.cards[scan.card];
+    const auto classify = [&](ObservedFleet& card, const CardScan& scan, const bool contents,
+                              const std::optional<TypeId> strongest, const bool panel) {
         const auto& entries = scan.entries;
-        const auto& knowledge = *scan.knowledge;
         const bool allied = scan.allied;
-        std::optional<TypeId> strongest;
-        if (const auto best = flat_find(strongest_ships, card.planet);
-            !allied && best != strongest_ships.end() && best->second.complete) strongest = best->second.type;
         for (std::size_t index = 0; index < card.groups.size(); ++index) {
             auto& group = card.groups[index];
             const auto& member = *entries[index].representative;
@@ -296,15 +317,14 @@ FleetIntelligence observed_fleets(const GalacticSnapshot& snapshot,
                     group.stealth = skip && skip.value();
                 } else group.stealth = observed_type && (observed_type->stealth_object || observed_type->stealth_hero);
                 group.fleet = entries[index].owner;
-                if (const auto gui = flat_find(gui_indices, member.id); gui != gui_indices.end()) group.gui_index = gui->second;
                 continue;
             }
             if (type == types.end() || !observed_type) continue; // a type without display facts names nothing
             const auto& display = *type->second;
             const bool superweapon = observed_type->superweapon;
             // Every fleet at the planet that holds the strongest type shows it: the original counts them in one cell.
-            const bool is_strongest = strongest == entries[index].key.first;
-            const bool details = allied || knowledge.fleet_contents || is_strongest || superweapon;
+            const bool is_strongest = strongest == entries[index].type;
+            const bool details = contents || is_strongest || superweapon;
             auto live_observer = *observed_type;
             if (!snapshot.actor_records().empty()) {
                 const auto skip = snapshot.actor_combat_skip(member.id);
@@ -315,23 +335,42 @@ FleetIntelligence observed_fleets(const GalacticSnapshot& snapshot,
             // WGUI-74 (#10578): a fleet list has no hero check. A visible fleet with known contents lists every
             // member, stealth named heroes included, with their mark (GHUD-S102).
             if (!details) continue;
-            group.type = true_type(snapshot, member); group.representative = member.id;
-            if (allied) if (const auto gui = flat_find(gui_indices, member.id); gui != gui_indices.end()) group.gui_index = gui->second;
+            group.type = entries[index].type;
+            if (!panel) group.representative = member.id;
             // Count-only knowledge names no fleet, as the card does (WGUI-29/42).
-            if (allied || knowledge.fleet_contents) group.fleet = entries[index].owner;
+            if (contents && !panel) group.fleet = entries[index].owner;
             group.gui_slot = display.gui_slot == -1 ? 0 : display.gui_slot;
             group.transport = display.transport;
             group.strongest = is_strongest; group.superweapon = superweapon; group.hero = display.hero;
             group.stealth = live_observer.stealth_object || live_observer.stealth_hero;
         }
         // GHUD-S104: a group known by its count alone is an unknown unit. Its type stays here; the card gets its number and look.
-        if (!allied && !knowledge.fleet_contents) for (std::size_t index = 0; index < card.groups.size(); ++index) {
+        if (!contents) for (std::size_t index = 0; index < card.groups.size(); ++index) {
             auto& group = card.groups[index];
             if (group.type) continue;
-            const TypeId hidden = entries[index].key.first;
+            const TypeId hidden = entries[index].type;
             group.unknown = number_unknown(card.planet, hidden);
             if (unknown_look) group.look = unknown_look(hidden);
         }
+    };
+    // Groups are classified once per card, after every merged fleet is scanned.
+    for (const auto& scan : scans) {
+        auto& card = output.cards[scan.card];
+        const auto& knowledge = *scan.knowledge;
+        const bool allied = scan.allied;
+        std::optional<TypeId> strongest;
+        if (const auto best = flat_find(strongest_ships, card.planet);
+            !allied && best != strongest_ships.end() && best->second.complete) strongest = best->second.type;
+        classify(card, scan, allied || knowledge.fleet_contents, strongest, false);
+    }
+    // Rank only the panel's admitted groups, including allied types, in fleet then member order.
+    // Do this after the cards so their anonymous numbers are independent of panel disclosure.
+    for (const auto& row : panels) {
+        const auto& state = row.second;
+        const auto& scan = state.scan;
+        Strongest best;
+        if (scan.knowledge->strongest_ship && !scan.knowledge->fleet_contents) rank(best, scan);
+        classify(output.foreign_panels[scan.card], scan, state.contents, best.complete ? best.type : std::nullopt, true);
     }
     std::sort(presence.begin(), presence.end());
     presence.erase(std::unique(presence.begin(), presence.end()), presence.end());

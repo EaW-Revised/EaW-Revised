@@ -432,7 +432,7 @@ sim::galactic::TypeId GalacticMode::State::focused_planet_hover_type() const {
             if (pointer != button->second && !button->second->is_ancestor_of(pointer)) continue;
             const auto& owners = fleet_cell_layouts[slot].owners;
             if (cell >= owners.size() || !owners[cell] || *owners[cell] >= card->groups.size()) return 0;
-            return card->groups[*owners[cell]].type.value_or(0);
+            return fleet_panels.tooltip_type(slot, *owners[cell]);
         }
     }
     return 0;

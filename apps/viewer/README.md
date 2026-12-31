@@ -79,11 +79,25 @@ its comparison captures and pixel evidence are unbloomed.
 
 ## Ground relief
 
-`--eawr-ground-relief on` lights the ground of a land map through its relief textures, with the sun's highlight
-(`docs/behaviour/land-ground-relief.md`). It is off by default and needs `--eawr-lighting`. The environment variable
-`EAWR_GROUND_RELIEF=on` does the same for a battle that the front end starts; `terrain.blend.relief` in the report says what
-was drawn. `--eawr-ground-relief refused` draws the ground as if the graphics card had refused the relief textures,
+The ground of a land map is lit through its relief textures, with the sun's highlight
+(`docs/behaviour/land-ground-relief.md`). This needs `--eawr-lighting`. `--eawr-ground-relief off` draws the plain ground, for
+checks. The environment variable `EAWR_GROUND_RELIEF=off` does the same for a battle that the front end starts;
+`terrain.blend.relief` in the report says what was drawn. `--eawr-ground-relief refused` draws the ground as if the graphics card had refused the relief textures,
 `refused-normals` as if it had refused the table of normals that goes with them, and `unpacked` keeps them unpacked, to compare picture and cost with the compressed ones.
+
+The ground's colour textures stay block-compressed on the graphics card, a quarter of the memory. `--eawr-ground-colours unpacked`
+unpacks them, for checks that compare pictures to the pixel; the environment variable `EAWR_GROUND_COLOURS=unpacked` does the same
+for a battle that the front end starts. `terrain.blend.layers_compressed` in the report says what was done
+(`docs/behaviour/land-ground-layers.md`).
+
+## Open water
+
+Open water of a land map is drawn with waves, sky and a mirror picture (`docs/behaviour/land-water-draw.md`). `--eawr-map-water` takes
+a cheaper step for checks: `1` is the same without the mirror picture, `0` one moving texture with a soft shore, `stand-in` one even
+sheet, `none` no water. `2` gives ice the mirror picture too, and `refused` draws as if the graphics card had refused that picture,
+`refused-tile` and `refused-setup` as if it had refused a part of the plane later. The environment
+variable `EAWR_LAND_WATER` takes the same values except these three, for a battle that the front end starts. `water.plane_look` and
+`water.mirror_drawn` in the report say what was drawn.
 
 ## Environment record
 
@@ -829,7 +843,7 @@ scene and image hashes. Original assets and generated captures remain ignored ou
 `common/`; generated `out/` evidence is excluded. After building the extension, the
 cross-platform helper exports one package, validates its sidecars/PCK allowlist and can
 run the packaged headless probe. Before export it runs a bounded `--version` probe and
-requires the pinned Godot build (the EAWR fork `4.7.2.stable.eawr.b6a872469`, on Linux `4.7.2.stable.eawr.5b733a90f`, or the stock `4.7.2.stable.official.ed1daf0bf`), a matching
+requires the pinned Godot build (the EAWR fork `4.7.2.stable.eawr.b664db561`, on Linux `4.7.2.stable.eawr.5b733a90f`, or the stock `4.7.2.stable.official.ed1daf0bf`), a matching
 `export-templates.json` `godot_version`, and package/receipt roots that resolve inside
 the repository's ignored `out/` tree. If a smoke receipt reports an engine version, it
 must also match the pin. The matching template is selected from `export-templates.json`:

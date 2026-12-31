@@ -224,6 +224,13 @@ remain under Video. Apply and Accept
 save only this page's preferences; Cancel discards them; Defaults resets them and saves only after
 Apply or Accept. Other Video settings are preserved.
 
+**Use system memory for textures** (`video.system_memory_textures`, 0 or 1, default 0) (legacy EAWR-13761) is for graphics cards with
+little memory. Off: a battle that does not fit on the card is loaded with less detailed textures. On: up to
+512 MiB may lie in main memory, less when little of it is free (nothing with 2 GiB free or less). That can keep the detail, and it
+can make the game much slower. What is beyond it still loses detail. It is read as a battle loads, so a change counts from
+the next battle on. It belongs to the rule described in [gpu-memory.md](../performance/gpu-memory.md) and does nothing when that
+rule is switched off for a run. A settings file without the entry means off.
+
 The [performance-deviation registry](../behaviour/performance-deviations.md) defines the approved
 policy and the checked metadata table. It starts empty; this page adds no simulation or match option.
 CLI and manager-profile startup precedence remains as described in the [launcher guide](../../apps/launcher/README.md).
@@ -371,7 +378,7 @@ the same path in its own `Data/XML` with only the entries it changes:
 | RF-04 | Otherwise `Fixed` wins, then the player's own choice, then `Default`. Readers get the resolved value; the player's settings file never receives a mod's value. |
 | RF-05 | A stored value other than the project's default is the player's choice. A choice equal to it is recorded in the `tweaks.chosen` line, so it still outranks a mod's `Default`. Selection hotkeys and the build tray keep their own untouched markers; a `Default` a mod names for them outranks `SelectionControls.xml` and the tray's layout file. |
 | RF-06 | On the Tweaks page a hidden row's space closes up; a fixed row is shown disabled with the tooltip "Set by the mod." |
-| RF-07 | Multiplayer galactic games take the host's value through the room setup. A new room opens with the retreat entry's value (the lobby's check stays; a mod hides or locks it) and with the story-event entry's value (no control anywhere). A loaded save keeps the values it was played with; a save or replay that carries no story-event flag reads as off, only a new room takes the file's value. |
+| RF-07 | Multiplayer galactic games take the host's value through the room setup. A new room opens with the retreat entry's value and the two auto-resolve entries' values (the lobby's rows stay; a mod hides or locks them) and with the story-event entry's value (no control anywhere). A loaded save keeps the values it was played with; a save or replay that carries no story-event flag reads as off, only a new room takes the file's value. |
 | RF-08 | An unknown id, element, attribute or value, or a file that is not XML, logs `EAWR-UI-FEATURES` and is skipped; the rest applies and the mod loads. The retired id `developer_console` is skipped without a log line: a mod can no longer hide or lock the console. |
 
 | `Id` | Values | Project default | When not offered |
@@ -389,6 +396,8 @@ the same path in its own `Data/XML` with only the entries it changes:
 | `unit_icon_colours` | tinted, frame_only | tinted | tinted |
 | `cursor_size` | 1, 2, 3 | 1 | 1 |
 | `space_fleet_grouping` (Keep fleets together) | Yes, No | No in ordinary builds, Yes in owner kits. The shipped entry leaves Default unset. Multiplayer uses the host choice. | No (DEV-66) |
+| `modern_auto_resolve` | original, modern | original | Campaign space battles. Solo: a change applies from the next battle. Multiplayer: the host's room value. |
+| `auto_resolve_difficulty` | Yes, No | Yes | Apply battle difficulty modifiers when Modern is selected. |
 | `untagged_story_events_mp` (no setting) | Yes, No | Yes in the shipped file (owner 2026-12-11); No when no file is read | No (WST-14, WST-D1) |
 
 ### Tweaks defaults (owner decision 2026-11-17)

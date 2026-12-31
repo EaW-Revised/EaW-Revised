@@ -86,6 +86,7 @@ inline constexpr std::array<std::uint8_t, 4> arrival_tag{'A', 'R', 'R', 'V'};
 inline constexpr std::array<std::uint8_t, 4> pending_creation_tag{'P', 'C', 'R', 'E'}; // TL-20
 inline constexpr std::array<std::uint8_t, 4> script_departure_tag{'D', 'P', 'R', 'T'}; // TL-22
 inline constexpr std::array<std::uint8_t, 4> sensor_jam_tag{'J', 'S', 'T', 'P'}; // FC-78
+inline constexpr std::array<std::uint8_t, 4> beaten_tag{'B', 'T', 'E', 'N'}; // PU-06
 inline constexpr std::array<std::uint8_t, 4> population_tag{'P', 'O', 'P', 'S'};
 // Killed craft spinning away (#447), in the state and the snapshot; only while any spins.
 inline constexpr std::array<std::uint8_t, 4> spin_tag{'S', 'P', 'I', 'N'};

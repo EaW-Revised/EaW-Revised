@@ -274,6 +274,9 @@ public:
     // The transferred stream owns match framing and maps roster indices to
     // the underlying room peers. It remains valid for this result's lifetime.
     [[nodiscard]] MessageTransport& transport();
+    // Hot join (#11147): the stream gets one more peer, for the room peer `room_peer` that had no seat at Start. Returns its index. The
+    // thread that owns the match's stream calls it. Refused for a room peer that is in the match, and for one the room does not have.
+    [[nodiscard]] core::Result<PeerIndex> add_peer(PeerIndex room_peer);
 private:
     friend class LobbySession;
     LobbyResult(std::shared_ptr<LobbyRuntime> lifetime, SetupResult setup)
@@ -281,6 +284,14 @@ private:
     std::shared_ptr<LobbyRuntime> lifetime_;
     SetupResult setup_;
 };
+
+// Hot join C4: the match stream of a person who was not in the room at Start. The room, revision and attempt are those of the host's
+// first frame; `slots` is the room slot of each match peer. It carries match frames only, as LobbyResult::transport() after Start.
+// `outer` outlives it.
+[[nodiscard]] std::unique_ptr<MessageTransport> open_match_stream(MessageTransport& outer, std::string room, std::uint64_t revision,
+    LobbyDigest attempt, std::vector<PeerIndex> slots);
+// Hot join A2: one more match peer on such a stream, as LobbyResult::add_peer. The result is its match peer index.
+[[nodiscard]] core::Result<PeerIndex> add_match_stream_peer(MessageTransport& stream, PeerIndex slot);
 
 // Single-threaded, caller-time-driven room over already authenticated/admitted
 // reliable streams. Host serializes requests; changes take effect only on its

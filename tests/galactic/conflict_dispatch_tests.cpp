@@ -779,9 +779,267 @@ void third_human_sees_passive_alert_and_cannot_vote(const bool retreat_rule = fa
         expect(hashes[0] == hashes[1], "both peers reach the same state");
     }
 }
+// #14112: under the modern rules a land conflict of a human side waits like a space conflict, with Auto-Resolve and, for the
+// invader, "Call off the attack". It has no Begin.
+gc::GalacticSetup land_prompt_setup(const bool invader_human, const bool defender_human, const bool modern = true) {
+    auto setup = persistence_setup();
+    setup.seats[0].kind = invader_human ? gc::SeatKind::human : gc::SeatKind::ai;
+    setup.seats[0].human_side_id = invader_human ? 1 : 0;
+    setup.seats[1].kind = defender_human ? gc::SeatKind::human : gc::SeatKind::ai;
+    setup.seats[1].human_side_id = defender_human ? 2 : 0;
+    if (modern) setup.auto_resolve_selection.solver = gc::AutoResolveSolverId::modern;
+    return setup;
+}
+template<class T> std::vector<T> copied(const std::span<const T> rows) { return {rows.begin(), rows.end()}; }
+// The stock land layer (no provider) and a solver that lets the defender win without a loss.
+void land_prompt_layer(Game& game, unsigned& resolved, const bool always = false) {
+    Game::ConflictLayerServices land; land.tactical_refusal = "land tactical provider is unavailable";
+    land.auto_resolve_always = always;
+    // An admission service makes the session take conflicts; the tests queue theirs themselves.
+    land.admission = [](const auto&, const auto&, auto) {
+        return core::Result<std::optional<campaign::RecordedAdmission>>::success({});
+    };
+    check(game.install_conflict_layer(Layer::land, std::move(land)));
+    campaign::AutoResolveOutcomeServices services;
+    services.control = [](auto&, const auto&) { return core::Result<void>::success(); };
+    game.set_auto_resolve_outcome_services(std::move(services));
+    game.set_auto_resolver([&resolved](const campaign::ConflictRecord& record, const auto&, const auto&, const auto&) {
+        ++resolved;
+        campaign::AutoResolveOutcomeApplication out;
+        out.planet = record.planet; out.planet_type = "ModPlanet"; out.land = true;
+        out.invader = record.invader; out.defender = record.defender;
+        out.result.conflict = record.id; out.result.winner = record.defender;
+        for (const auto& force : record.forces) { campaign::ForceResult row; row.id = force.id; out.result.forces.push_back(row); }
+        return core::Result<std::optional<campaign::AutoResolveOutcomeApplication>>::success(std::move(out));
+    });
+}
+campaign::Arbitration land_arbitration(const bool waits = true) {
+    campaign::Arbitration out{campaign::ConflictRoute::tactical, false, campaign::OverrunLoser::none};
+    out.land_prompt = waits; return out;
+}
+campaign::ConflictRecord land_conflict(const Game& game, const gc::GalacticSetup& setup) {
+    auto record = conflict(setup, Layer::land);
+    record.id = game.galaxy().next_entity_id(); record.tactical.first_free_entity_id = record.id + 1;
+    return record;
+}
+bool wait_for_land_prompt(Game& game, const std::uint32_t seat) {
+    const sim::InlineExecutor executor;
+    for (unsigned i = 0; i < 6; ++i) {
+        const auto view = game.pending_conflict_view(gc::SeatId{seat});
+        if (view && view->choice_ready) return true;
+        take(game.step(executor));
+    }
+    return false;
+}
+void land_prompt_choices() {
+    const sim::InlineExecutor executor;
+    // The human invades, or an AI attacks the human.
+    for (const bool attacker : {true, false}) for (const bool call_off : {true, false}) {
+        const std::uint32_t seat = attacker ? 1 : 2;
+        const auto setup = land_prompt_setup(attacker, !attacker);
+        auto game = take(Game::create(setup));
+        unsigned resolved{}; land_prompt_layer(game, resolved);
+        const auto fleets = copied(game.galaxy().snapshot()->fleets());
+        const auto planets = copied(game.galaxy().snapshot()->planets());
+        const auto surface = game.galaxy().snapshot()->control()->planets;
+        const auto record = land_conflict(game, setup);
+        check(game.queue_conflict(record, land_arbitration()));
+        expect(wait_for_land_prompt(game, seat), "a land conflict of a human side waits under the modern rules");
+        for (unsigned i = 0; i < 5; ++i) take(game.step(executor));
+        const auto view = game.pending_conflict_view(gc::SeatId{seat});
+        expect(view && view->choice_ready && resolved == 0 && game.galaxy().clock().pause_depth == 1,
+            "it holds the galaxy like a space prompt and nothing resolves unseen");
+        if (!view) return;
+        expect(view->conflict.layer == Layer::land && view->land == campaign::PendingLandChoices{true, true, attacker}
+                && view->retreat.offered == attacker,
+            "the view names a land prompt: Auto-Resolve for both sides, calling off for the invader only");
+        std::uint64_t sequence{};
+        check(game.submit({{game.completed_tick(), {seat}, ++sequence}, gc::BattleChoice{record.id, true}}));
+        expect(!take(game.step(executor)).diagnostics.empty() && game.pending_conflict() && resolved == 0 && !game.battle(),
+            "a land prompt has no Begin");
+        if (call_off) check(game.submit({{game.completed_tick(), {seat}, ++sequence}, gc::PendingBattleRetreat{record.id}}));
+        else check(game.submit({{game.completed_tick(), {seat}, ++sequence}, gc::BattleChoice{record.id, false}}));
+        const auto chosen = take(game.step(executor));
+        if (call_off && !attacker) {
+            expect(!chosen.diagnostics.empty() && game.pending_conflict() && resolved == 0, "a defender cannot call the attack off");
+            continue;
+        }
+        expect(!game.pending_conflict() && game.galaxy().clock().pause_depth == 0 && resolved == (call_off ? 0U : 1U),
+            "either choice closes the prompt and releases its pause");
+        if (!call_off) { expect(chosen.result && chosen.result->conflict == record.id, "Auto-Resolve returns the battle's result"); continue; }
+        const auto after = game.galaxy().snapshot();
+        expect(!chosen.result && !game.latest_tactical_result() && copied(after->fleets()) == fleets && copied(after->planets()) == planets
+                && after->control()->planets == surface,
+            "a called off attack has no result, loses nobody and changes no fleet, owner or surface");
+        const auto again = land_conflict(game, setup);
+        check(game.queue_conflict(again, land_arbitration()));
+        expect(wait_for_land_prompt(game, seat), "the same invasion can be ordered again");
+    }
+}
+void land_prompt_exceptions() {
+    const sim::InlineExecutor executor;
+    struct Case { const char* name; bool human, modern, waits; const char* plot; };
+    for (const auto& row : {Case{"AI against AI", false, true, true, ""}, Case{"Always auto-resolve", true, true, false, ""},
+             Case{"the original rules", true, false, true, ""}, Case{"a story battle", true, true, true, "Mission.xml"}}) {
+        const auto setup = land_prompt_setup(row.human, false, row.modern);
+        std::array<std::string, 2> hashes;
+        for (const bool answered : {true, false}) {
+            auto game = take(Game::create(setup));
+            unsigned resolved{}; land_prompt_layer(game, resolved);
+            auto record = land_conflict(game, setup); record.story_plot = row.plot;
+            check(game.queue_conflict(record, answered ? land_arbitration(row.waits)
+                : campaign::Arbitration{campaign::ConflictRoute::tactical, false, campaign::OverrunLoser::none}));
+            for (unsigned i = 0; i < 4; ++i) {
+                const auto view = game.pending_conflict_view(gc::SeatId{1});
+                expect(!view || (!view->choice_ready && !view->land.active), std::string(row.name) + " opens no land prompt");
+                take(game.step(executor));
+            }
+            expect(resolved == 1 && !game.pending_conflict(), std::string(row.name) + " resolves at once");
+            hashes[answered ? 1 : 0] = game.state_sha256();
+        }
+        expect(hashes[0] == hashes[1], std::string(row.name) + " reaches the state it reached before");
+    }
+}
+// The waiting state survives a save, and a recording repeats either choice.
+void land_prompt_checkpoint_and_replay() {
+    const sim::InlineExecutor executor;
+    for (const bool call_off : {true, false}) {
+        const auto setup = land_prompt_setup(true, false);
+        auto game = take(Game::create(setup));
+        unsigned resolved{}, restored_resolved{}, replay_resolved{};
+        land_prompt_layer(game, resolved);
+        const auto record = land_conflict(game, setup);
+        check(game.queue_conflict(record, land_arbitration()));
+        expect(wait_for_land_prompt(game, 1), "the prompt waits before the save");
+        const auto identities = checkpoint::game_identities(setup);
+        const auto saved = take(checkpoint::save_game_checkpoint(game, identities));
+        checkpoint::GameLoadOptions options;
+        options.content = [](const auto& context) { return core::Result<tt::TacticalContent>::success(content(context)); };
+        options.configure_session = [&](Game& owner) { land_prompt_layer(owner, restored_resolved); return core::Result<void>::success(); };
+        auto restored = take(checkpoint::load_game_checkpoint(saved, identities, options, executor)).session;
+        const auto before = game.pending_conflict_view(gc::SeatId{1}), after = restored.pending_conflict_view(gc::SeatId{1});
+        expect(before && after && after->choice_ready && after->land == before->land && after->conflict == before->conflict
+                && restored.state_sha256() == game.state_sha256(), "a save made while waiting restores the same open prompt");
+        for (auto* owner : {&game, &restored}) {
+            if (call_off) check(owner->submit({{owner->completed_tick(), {1}, 1}, gc::PendingBattleRetreat{record.id}}));
+            else check(owner->submit({{owner->completed_tick(), {1}, 1}, gc::BattleChoice{record.id, false}}));
+            for (unsigned i = 0; i < 4; ++i) take(owner->step(executor));
+        }
+        expect(!game.pending_conflict() && !restored.pending_conflict() && resolved == restored_resolved
+                && restored.state_sha256() == game.state_sha256(), "the restored game takes the choice exactly as the saved one");
+        // A save starts a new recording window, so the replay takes a game that was never saved.
+        auto played = take(Game::create(setup));
+        unsigned played_resolved{}; land_prompt_layer(played, played_resolved);
+        const auto order = land_conflict(played, setup);
+        check(played.queue_conflict(order, land_arbitration()));
+        expect(wait_for_land_prompt(played, 1), "the recorded prompt waits");
+        if (call_off) check(played.submit({{played.completed_tick(), {1}, 1}, gc::PendingBattleRetreat{order.id}}));
+        else check(played.submit({{played.completed_tick(), {1}, 1}, gc::BattleChoice{order.id, false}}));
+        for (unsigned i = 0; i < 4; ++i) take(played.step(executor));
+        const auto recording = played.recording();
+        auto replay = take(Game::from_recording(recording, options.content, {}, campaign::ScriptRequirement::required, [&](Game& owner) {
+            land_prompt_layer(owner, replay_resolved); return core::Result<void>::success();
+        }));
+        while (replay.completed_tick() < recording.commands.final_tick_count) take(replay.step(executor));
+        expect(!replay.pending_conflict() && replay_resolved == played_resolved && replay.state_sha256() == played.state_sha256(),
+            call_off ? "a replay repeats the called off attack" : "a replay repeats the auto-resolve choice");
+    }
+}
+// GCMP-06: the votes and the time limit of the space prompt; a missing vote is Auto-Resolve.
+void land_prompt_votes() {
+    const sim::InlineExecutor executor;
+    enum class Play { both_auto, timeout, defender_auto_then_call_off, room_always, campaign_always };
+    for (const auto play : {Play::both_auto, Play::timeout, Play::defender_auto_then_call_off, Play::room_always, Play::campaign_always}) {
+        std::array<std::string, 2> hashes;
+        for (auto& hash : hashes) {
+            auto setup = land_prompt_setup(true, true);
+            setup.networked_transport = true; setup.auto_resolve_always = play == Play::room_always;
+            auto game = take(Game::create(setup));
+            check(game.configure_multiplayer_votes(30));
+            unsigned resolved{}; land_prompt_layer(game, resolved, play == Play::campaign_always);
+            const auto fleets = copied(game.galaxy().snapshot()->fleets());
+            const auto record = land_conflict(game, setup);
+            // The admission's own answer is "wait" for a room (it does not read the room's rule) and "Always" for a campaign.
+            check(game.queue_conflict(record, land_arbitration(play != Play::campaign_always)));
+            if (play == Play::room_always || play == Play::campaign_always) {
+                for (unsigned i = 0; i < 4; ++i) {
+                    const auto view = game.pending_conflict_view(gc::SeatId{1});
+                    expect(!view || (view->arbitration.route == campaign::ConflictRoute::instant_auto && !view->land.active),
+                        "Always is never turned back into a vote");
+                    take(game.step(executor));
+                }
+                expect(resolved == 1 && !game.pending_conflict(), "Always, of the room or of the campaign, resolves a land battle at once");
+                hash = game.state_sha256(); continue;
+            }
+            expect(wait_for_land_prompt(game, 1), "two human sides vote on a land conflict");
+            const auto invader = game.pending_conflict_view(gc::SeatId{1}), defender = game.pending_conflict_view(gc::SeatId{2});
+            expect(invader && defender && invader->arbitration.route == campaign::ConflictRoute::vote && invader->alert && defender->alert
+                    && !invader->alert->begin_admitted && invader->alert->resolve_admitted && defender->alert->resolve_admitted
+                    && invader->land == campaign::PendingLandChoices{true, true, true}
+                    && defender->land == campaign::PendingLandChoices{true, true, false},
+                "each side sees its own choices, whatever the room says about Retreat, and no Begin");
+            if (play == Play::timeout) {
+                for (unsigned i = 0; i < 20; ++i) take(game.step(executor));
+                expect(resolved == 0 && game.pending_conflict(), "the vote waits for its time limit");
+                for (unsigned i = 0; i < 20; ++i) take(game.step(executor));
+            } else {
+                check(game.submit({{game.completed_tick(), {2}, 1}, gc::BattleChoice{record.id, false}}));
+                for (unsigned i = 0; i < 3; ++i) take(game.step(executor));
+                expect(resolved == 0 && game.pending_conflict(), "one vote waits for the other side");
+                if (play == Play::both_auto) check(game.submit({{game.completed_tick(), {1}, 1}, gc::BattleChoice{record.id, false}}));
+                else check(game.submit({{game.completed_tick(), {1}, 1}, gc::PendingBattleRetreat{record.id}}));
+                for (unsigned i = 0; i < 3; ++i) take(game.step(executor));
+            }
+            const bool called_off = play == Play::defender_auto_then_call_off;
+            expect(!game.pending_conflict() && !game.battle() && resolved == (called_off ? 0U : 1U),
+                "missing votes and two Auto-Resolves resolve; only the invader's own choice calls the attack off");
+            if (called_off) expect(copied(game.galaxy().snapshot()->fleets()) == fleets, "the called off attack leaves every fleet as it was");
+            hash = game.state_sha256();
+        }
+        expect(hashes[0] == hashes[1], "both peers reach the same state");
+    }
+}
+// A seat that leaves while the prompt waits: nobody waits for it any more, and leaving never calls the attack off.
+void land_prompt_seat_leaves() {
+    const sim::InlineExecutor executor;
+    enum class Leaves { invader, defender, both };
+    for (const auto leaves : {Leaves::invader, Leaves::defender, Leaves::both}) {
+        auto setup = land_prompt_setup(true, true);
+        setup.networked_transport = true;
+        setup.seat_control.emplace();
+        setup.seat_control->teams.push_back({1, {1}, false});
+        setup.seat_control->teams.push_back({2, {2}, false});
+        for (std::uint32_t player = 1; player <= 2; ++player)
+            setup.seat_control->controllers.push_back({player, gc::FactionControl::human, gc::FactionControl::ai, {}, {}});
+        setup.seat_control->controllers.push_back({3, gc::FactionControl::ai, gc::FactionControl::ai, {}, {}});
+        auto game = take(Game::create(setup));
+        check(game.configure_multiplayer_votes(30));
+        unsigned resolved{}; land_prompt_layer(game, resolved);
+        const auto record = land_conflict(game, setup);
+        check(game.queue_conflict(record, land_arbitration()));
+        expect(wait_for_land_prompt(game, 1), "both human sides are asked");
+        if (leaves != Leaves::defender) check(game.submit({{game.completed_tick(), {1}, 1}, gc::SeatLeave{}}));
+        if (leaves != Leaves::invader) check(game.submit({{game.completed_tick(), {2}, 1}, gc::SeatLeave{}}));
+        for (unsigned i = 0; i < 3; ++i) take(game.step(executor));
+        if (leaves == Leaves::both) {
+            expect(!game.pending_conflict() && resolved == 1, "with no human side left the battle resolves instead of waiting for nobody");
+            continue;
+        }
+        const bool attacker_stays = leaves == Leaves::defender;
+        const std::uint32_t stays = attacker_stays ? 1 : 2;
+        const auto view = game.pending_conflict_view(gc::SeatId{stays});
+        expect(view && view->choice_ready && resolved == 0 && view->required == std::vector<gc::PlayerId>{stays}
+                && view->land == campaign::PendingLandChoices{true, true, attacker_stays},
+            "the prompt stays open for the side that is still there, with its own choices");
+        check(game.submit({{game.completed_tick(), {stays}, 1}, gc::BattleChoice{record.id, false}}));
+        for (unsigned i = 0; i < 3; ++i) take(game.step(executor));
+        expect(!game.pending_conflict() && resolved == 1, "its Auto-Resolve alone resolves the battle");
+    }
+}
 }
 int case_galactic_conflict_dispatch_tests() {
-    try { layer_hooks(); land_fallback(); auto_resolve_registry_reset(); land_admission_refusal(); land_recording(); land_vote_route(); vote_tag_defaults(); coop_vote_route(); uninvolved_human_never_blocks_vote(); uninvolved_human_never_blocks_vote(true); third_human_sees_passive_alert_and_cannot_vote(); third_human_sees_passive_alert_and_cannot_vote(true); entry_failure_falls_back(); entry_failure_checkpoint(false); entry_failure_checkpoint(true); automatic_persistence(); child_persistence(); }
+    try { layer_hooks(); land_fallback(); auto_resolve_registry_reset(); land_admission_refusal(); land_recording(); land_vote_route(); vote_tag_defaults(); coop_vote_route(); uninvolved_human_never_blocks_vote(); uninvolved_human_never_blocks_vote(true); third_human_sees_passive_alert_and_cannot_vote(); third_human_sees_passive_alert_and_cannot_vote(true); entry_failure_falls_back(); entry_failure_checkpoint(false); entry_failure_checkpoint(true); automatic_persistence(); child_persistence();
+        land_prompt_choices(); land_prompt_exceptions(); land_prompt_checkpoint_and_replay(); land_prompt_votes(); land_prompt_seat_leaves(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

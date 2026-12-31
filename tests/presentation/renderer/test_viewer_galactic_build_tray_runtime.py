@@ -10,7 +10,9 @@ import json
 import os
 import pathlib
 import shutil
+import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -20,6 +22,56 @@ from tests.presentation.renderer import test_viewer_galactic_command_bar_runtime
 
 ROOT, RUNTIME, GAME_ROOT = support.ROOT, support.RUNTIME, support.GAME_ROOT
 CAMPAIGN = "Sandbox_Equal_Footing_Empire"
+sys.path.insert(0, str(ROOT / "tests/assets/fixtures"))
+import scene_fixture  # noqa: E402
+
+# #12970: more shell meshes behind the bar's slots than the engine keeps in order without a draw index (16 siblings). The top one
+# has the first colour, all below it the second.
+SHELL_LAYERS = 20
+TOP_COLOUR, COVERED_COLOUR = (0, 255, 0), (255, 0, 255)
+
+
+def shell_with_layers(model, rect):
+    """The bytes of a command bar shell with SHELL_LAYERS more meshes on its root bone, each a quad over `rect` (left, bottom,
+    right, top in shell units), one above the other."""
+    fixture = scene_fixture
+    left, bottom, right, top = rect
+    chunks, offset = [], 0
+    while offset + 8 <= len(model):
+        kind, word = struct.unpack_from("<II", model, offset)
+        end = offset + 8 + (word & 0x7FFFFFFF)
+        chunks.append((kind, model[offset:end]))
+        offset = end
+    joints = next(index for index, (kind, _) in enumerate(chunks) if kind == 0x600)
+    first = sum(kind in (0x400, 0x1300) for kind, _ in chunks[:joints])
+    layers, bindings = b"", b""
+    for layer in range(SHELL_LAYERS):
+        height = 10000.0 + layer  # above every mesh of the bar: the shell is drawn in the order of its heights
+        texture = "eawr_layer_top.tga" if layer == SHELL_LAYERS - 1 else "eawr_layer_covered.tga"
+        parameters = fixture._chunk(0x10101, fixture._cstring("MeshAlpha.fx")) + fixture._chunk(
+            0x10105, fixture._mini(1, fixture._cstring("BaseTexture")) + fixture._mini(2, fixture._cstring(texture)))
+        corners = ((left, bottom, 0, 1), (right, bottom, 1, 1), (right, top, 1, 0), (left, top, 0, 0))
+        geometry = (fixture._chunk(0x10001, struct.pack("<II", 4, 2)) + fixture._chunk(0x10002, fixture._cstring("alD3dVertNU2"))
+                    + fixture._chunk(0x10007, b"".join(fixture._vertex((x, y, height), (0, 0, 1), (u, v)) for x, y, u, v in corners))
+                    + fixture._chunk(0x10004, struct.pack("<6H", 0, 1, 2, 0, 2, 3)))
+        info = struct.pack("<I3f3fIII", 1, left, bottom, height, right, top, height, 0, 0, 0)
+        layers += fixture._chunk(0x400, fixture._chunk(0x401, fixture._cstring(f"eawr_layer_{layer}")) + fixture._chunk(0x402, info)
+                                 + fixture._chunk(0x10100, parameters, True) + fixture._chunk(0x10000, geometry, True), True)
+        bindings += fixture._chunk(0x602, fixture._mini(2, struct.pack("<I", first + layer)) + fixture._mini(3, struct.pack("<I", 0)))
+    # The connections: a header with the number of bound objects (field 1), the objects, then the proxies.
+    body = chunks[joints][1][8:]
+    header_end = 8 + (struct.unpack_from("<I", body, 4)[0] & 0x7FFFFFFF)
+    header, at = bytearray(body[:header_end]), 8
+    while header[at] != 1:
+        at += 2 + header[at + 1]
+    bound = struct.unpack_from("<I", header, at + 2)[0]
+    struct.pack_into("<I", header, at + 2, bound + SHELL_LAYERS)
+    objects_end = header_end
+    for _ in range(bound):
+        objects_end += 8 + (struct.unpack_from("<I", body, objects_end + 4)[0] & 0x7FFFFFFF)
+    connections = fixture._chunk(0x600, bytes(header) + body[header_end:objects_end] + bindings + body[objects_end:], True)
+    return (b"".join(data for _, data in chunks[:joints]) + layers + connections
+            + b"".join(data for _, data in chunks[joints + 1:]))
 
 DRIVER = '''extends SceneTree
 var frame = 0
@@ -60,6 +112,41 @@ func press(position, button = MOUSE_BUTTON_LEFT):
         event.global_position = position
         Input.parse_input_event(event)
 var states = []
+var held = null
+var hold_at = Vector2()
+var hold_frame = 0
+var hold_overflow = false
+var hold_log = {}
+func hold_queue(action):
+    hold_overflow = action["overflow"]
+    held = root.find_child("build_tray_queue_space_6" if hold_overflow else "build_tray_queue_space_0", true, false)
+    hold_at = held.get_global_rect().get_center()
+    hover(hold_at)
+    # A rapid first click removes the tail, but its order has not yet been published when the next press lands.
+    if hold_overflow:
+        send_item(["button", hold_at, MOUSE_BUTTON_RIGHT, true, false])
+        send_item(["button", hold_at, MOUSE_BUTTON_RIGHT, false, false])
+        Input.flush_buffered_events()
+    send_item(["button", hold_at, MOUSE_BUTTON_RIGHT, true, false])
+    Input.flush_buffered_events()
+    hold_log = {"pressed": held.button_pressed, "released": false}
+    held.pressed.connect(func(): hold_log["released"] = true)
+    states.append(hold_log)
+    hold_frame = frame
+    if not hold_overflow: key("Space", false)
+func service_hold():
+    # Let the second slot disappear on completion, or let the earlier cancel reach the paused strip.
+    if frame - hold_frame < 20: return
+    if not hold_overflow and shown("build_tray_queue_space_1"):
+        if frame - hold_frame > 2400: finish()
+        return
+    hold_log["still_down"] = held.button_pressed and held.is_visible_in_tree()
+    send_item(["button", hold_at, MOUSE_BUTTON_RIGHT, false, false])
+    Input.flush_buffered_events()
+    held = null
+    if not hold_overflow: key("Space", false)
+    opened = frame - 20 * clicks.size()
+
 func key(name, ctrl):
     for down in [true, false]:
         var event = InputEventKey.new()
@@ -186,6 +273,9 @@ func _process(delta):
     # The space tab's hit area (from a first run's report) is smaller than its art: press its centre.
     if frame == 40 and space != null: press(Vector2(space[0], space[1]))
     if frame < 80: return false
+    if held != null:
+        service_hold()
+        return false
     if not open_tray:
         if frame == 100: finish()
         return false
@@ -239,6 +329,7 @@ func _process(delta):
             var at = clicks[step - 1]
             if at is Dictionary and at.has("move"): hover(Vector2(at["move"][0], at["move"][1]))
             elif at is Dictionary and at.has("right"): press(Vector2(at["right"][0], at["right"][1]), MOUSE_BUTTON_RIGHT)
+            elif at is Dictionary and at.has("hold_queue"): hold_queue(at)
             elif at is Dictionary: key(at["key"], at.get("ctrl", false))
             else: press(Vector2(at[0], at[1]))
         if (frame - opened) %% 20 == 15 and step >= 1 and step <= clicks.size():
@@ -250,7 +341,7 @@ func _process(delta):
                 state["swaps_pad"] = over is TextureButton and over.texture_hover != null
             states.append(state)
         if frame - opened >= 20 * (clicks.size() + 1) + 20: finish()
-    if frame > 900: finish()
+    if frame > 900 and hold_log.is_empty(): finish()
     return false
 '''
 
@@ -331,13 +422,16 @@ class GalacticBuildTrayRuntime(unittest.TestCase):
         return self.tab_point("b_space_tab")
 
     def run_viewer(self, name, *, overflow, space, open_tray=False, clicks=(), switch=None, layer=None, tray_key=None,
-                   mod=None, size="1280x720", probe=False, extra=(), plan=False, press_handle=True, default=False):
+                   mod=None, size="1280x720", probe=False, extra=(), plan=False, press_handle=True, default=False,
+                   campaign=CAMPAIGN):
         settings = self.directory / (name + ".cfg")
         lines = ["eawr-settings 1", "revised_layer_enabled=1", "revised_layer_path=" + (layer or self.layer).as_posix()]
         # The add-on tray unless a case asks for the layer's own default (the replacing tray) or switches it off.
         if switch is not None or not default:
             lines.append("gameplay.galactic_build_tray=" + ("0" if switch is False else "1"))
             lines.append("migrate.build_tray_choices=1")
+        if any(isinstance(step, dict) and "hold_queue" in step for step in clicks):
+            lines.append("gameplay.space_pauses_galactic=1")
         if tray_key is not None:
             lines.append("key.GALACTIC_BUILD_TRAY=" + tray_key)
         settings.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -348,7 +442,7 @@ class GalacticBuildTrayRuntime(unittest.TestCase):
             "capture": json.dumps(capture.as_posix()), "probe": "true" if probe else "false", "plan": "true" if plan else "false",
             "press": "true" if press_handle else "false"},
             encoding="utf-8")
-        arguments = ["--eawr-galactic", CAMPAIGN, "--eawr-game-root", GAME_ROOT, "--eawr-galactic-paused", "yes",
+        arguments = ["--eawr-galactic", campaign, "--eawr-game-root", GAME_ROOT, "--eawr-galactic-paused", "yes",
                      "--eawr-galactic-dismiss-story", "yes", "--eawr-settings-file", str(settings), "--eawr-report", str(report),
                      "--eawr-environment", "map", "--eawr-lighting", "sh", "--eawr-shadows", "on"]
         if overflow:
@@ -791,6 +885,22 @@ class GalacticBuildTrayRuntime(unittest.TestCase):
         return self.run_viewer(name, overflow=overflow, space=space, default=True, open_tray=True, press_handle=False,
                                **options)
 
+    def test_verification_compares_the_bar_after_tray_layout(self):
+        """GBV-01: the paused fixture redraws the same bar under the replacing tray."""
+        data, _ = self.run_viewer("verify-replaced", overflow=False, space=False, default=True, campaign="synthetic",
+                                  extra=("--eawr-galactic-hud-fixture", "production", "--eawr-galactic-hud-verify", "yes",
+                                         "--eawr-galactic-queue", "E_Ground_Barracks", "--eawr-galactic-queue-planet", "101"))
+        self.assertTrue(data["build_tray"]["replacing"])
+        self.assertGreater(data["build_tray"]["entries"], 0)
+        order, = data["production_queues"]
+        slot, = data["command_bar"]["queue_slots"]
+        self.assertFalse(slot["space"])
+        self.assertEqual(slot["build_id"], order["build_id"])
+        work = data["hud_work"]
+        self.assertGreater(work["updates"], work["command_updates"] + 1)
+        self.assertGreater(work["verify_checks"], 0)
+        self.assertEqual(work["verify_mismatches"], 0, work["verify_detail"])
+
     def test_the_replacing_tray_is_two_rows_in_the_slots_place_and_buys_like_the_bar(self):
         """GBT-15: with the shipped layer untouched the tray takes the slots' place, collapsed to two rows with the
         no card counting what they leave out; a card buys, the handle and the key expand it to every choice."""
@@ -849,11 +959,13 @@ class GalacticBuildTrayRuntime(unittest.TestCase):
         """GBT-19 to GBT-22: the same unit bought three times is one slot on the tray's top edge; a left click removes
         nothing, the hover shows the entry a right click would remove, and the right click removes that one and refunds
         its stored price."""
-        data, _ = self.replaced("queue-cards", overflow=True, space=True)
+        data, _ = self.replaced("queue-cards", overflow=True, space=True, mod=self.queue_mod)
         card = next(entry for entry in data["build_tray"]["shown_entries"]
                     if entry["enabled"] and entry["price"] and "squadron" in entry["type"].lower())
         buy = [centre(card["rect"])] * 3
-        bought, _ = self.replaced("queue-stack", overflow=True, space=True, clicks=buy)
+        plain, _ = self.replaced("queue-plain", overflow=True, space=True, clicks=buy)
+        self.assertEqual([slot["count"] for slot in plain["build_tray"]["queue_strip"]["slots"]], [1, 1, 1])
+        bought, _ = self.replaced("queue-stack", overflow=True, space=True, mod=self.queue_mod, clicks=buy)
         tray = bought["build_tray"]
         queued = [row for row in bought["production_queues"] if row["type"] == card["type_id"]]
         self.assertEqual(len(queued), 3, bought["production_queues"])
@@ -870,17 +982,17 @@ class GalacticBuildTrayRuntime(unittest.TestCase):
         self.assertLessEqual(stack["rect"][1] + stack["rect"][3], tray["panel_rect"][1] + 0.5, "the strip rests on the tray")
         at = centre(stack["rect"])
 
-        left, _ = self.replaced("queue-left", overflow=True, space=True, clicks=[*buy, at])
+        left, _ = self.replaced("queue-left", overflow=True, space=True, mod=self.queue_mod, clicks=[*buy, at])
         self.assertEqual(left["live_session"]["submitted_orders"], bought["live_session"]["submitted_orders"],
                          "a left click cancels nothing")
 
         # The steps count frames and the card waits in seconds: a fast host needs the pointer to stay for many steps.
-        hovered, _ = self.replaced("queue-hover", overflow=True, space=True, clicks=[*buy] + [{"move": at}] * 25)
+        hovered, _ = self.replaced("queue-hover", overflow=True, space=True, mod=self.queue_mod, clicks=[*buy] + [{"move": at}] * 25)
         popup = hovered["queue_encyclopedia"]["tooltip"]
         self.assertIsNotNone(popup, "the stack opens the queue card")
         self.assertEqual(popup["price"], queued[-1]["price"], "of the entry a right click removes")
 
-        cancelled, _ = self.replaced("queue-cancel", overflow=True, space=True, clicks=[*buy, {"right": at}])
+        cancelled, _ = self.replaced("queue-cancel", overflow=True, space=True, mod=self.queue_mod, clicks=[*buy, {"right": at}])
         self.assertEqual(cancelled["live_session"]["submitted_orders"], bought["live_session"]["submitted_orders"] + 1)
         self.assertEqual([row["build_id"] for row in cancelled["production_queues"]], [row["build_id"] for row in queued[:2]],
                          "the last entry of the stack went; the front and its progress stay")
@@ -888,6 +1000,46 @@ class GalacticBuildTrayRuntime(unittest.TestCase):
                          "refunded its stored price")
         self.assertEqual(cancelled["build_tray"]["queue_strip"]["slots"][0]["count"], 2)
         self.assertEqual(cancelled["build_tray"]["queue_strip"]["cancels"], 1)
+
+    def test_right_release_after_a_queue_refill_keeps_the_replacement(self):
+        """GBT-22: the real button stays down while its purchase disappears and the strip refills."""
+        from tools.inventory.census_catalog import Catalog
+        cards, _ = self.replaced("held-cards", overflow=True, space=True)
+        choices = [entry for entry in cards["build_tray"]["shown_entries"]
+                   if entry["enabled"] and entry["price"] and "squadron" in entry["type"].lower()]
+        first, second = choices[0], next(row for row in choices if row["type_id"] != choices[0]["type_id"])
+        # Finish A promptly after unpausing, leaving B in place for the release.
+        quick = self.directory / "mod-quick"
+        shutil.copytree(self.mod, quick)
+        catalog = Catalog(GAME_ROOT)
+        path = catalog.resolve(first["type"])["source"]
+        tree, _ = catalog.read(path)
+        unit = next(node for node in tree if node.get("Name", "").lower() == first["type"].lower())
+        for old in unit.findall("Build_Time_Seconds"):
+            unit.remove(old)
+        ET.SubElement(unit, "Build_Time_Seconds").text = "1"
+        target = quick / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(ET.tostring(tree, encoding="utf-8"))
+        for overflow, mod, count in ((False, quick, 2), (True, self.queue_mod, 8)):
+            with self.subTest(overflow=overflow):
+                name = "held-more" if overflow else "held-front"
+                buys = [centre((first if i % 2 == 0 else second)["rect"]) for i in range(count)]
+                before, _ = self.replaced(name + "-before", overflow=True, space=True, mod=mod, clicks=buys)
+                queue = before["production_queues"]
+                self.assertEqual(len(queue), count)
+                self.assertEqual(before["build_tray"]["queue_strip"]["slots"][-1]["more"], 2 if overflow else 0)
+                after, _ = self.replaced(name, overflow=True, space=True, mod=mod,
+                                         clicks=[*buys, {"hold_queue": True, "overflow": overflow}])
+                steps = json.loads((self.directory / (name + "-steps.json")).read_text(encoding="utf-8"))
+                held = next(step for step in steps if "pressed" in step)
+                self.assertEqual(held, {"pressed": True, "still_down": True, "released": True})
+                strip = after["build_tray"]["queue_strip"]
+                self.assertEqual(strip["cancels"], int(overflow), "only the first rapid click can issue a cancel")
+                self.assertEqual(strip["slots"][-1]["more"], 0)
+                survivors = queue[:-1] if overflow else queue[1:]
+                self.assertEqual([row["build_id"] for row in after["production_queues"]],
+                                 [row["build_id"] for row in survivors])
 
     def test_the_plus_n_slot_lists_what_is_behind_it_and_a_right_click_takes_the_last_entry(self):
         """GBT-21: with more stacks than slots the seventh slot is +N; its hover card lists the hidden entries by type
@@ -917,8 +1069,10 @@ class GalacticBuildTrayRuntime(unittest.TestCase):
         self.assertTrue(card["visible"], card)
         self.assertEqual(card["title"], "+4", card)
         lines = card["body"].splitlines()
-        self.assertEqual(len(lines), 2, lines)
-        self.assertEqual(sorted(line.split(" x ")[0] for line in lines), ["2", "2"], lines)
+        self.assertEqual(len(lines), 3, lines)
+        self.assertEqual(sorted(line.split(" x ")[0] for line in lines[:2]), ["2", "2"], lines)
+        last_name = lines[1].split(" x ", 1)[1]
+        self.assertEqual(lines[2], f"Right-click to cancel {last_name} (refund {queued[-1]['price']})")
 
         # A right click takes the last entry and refunds its price; the next click takes the one before it.
         cancelled, _ = self.replaced("plus-n-cancel", overflow=True, space=True, mod=self.queue_mod,
@@ -972,6 +1126,73 @@ class GalacticBuildTrayRuntime(unittest.TestCase):
         self.assertFalse(tray["replacing"], tray)
         self.assertTrue(tray["handle"], tray)
         self.assertEqual((tray["art_holes"], tray["riding"]), (0, []), tray)
+
+    def layered_mod(self, stock):
+        """A copy of the mod whose bar has SHELL_LAYERS more meshes behind its slots and under its queue places. `stock` is the
+        report of a run without them, for where those are."""
+        from tools.inventory.corpus import Corpus
+
+        corpus = Corpus(pathlib.Path(GAME_ROOT))
+        components = ET.fromstring(corpus.read_effective("foc", "data/xml/commandbarcomponents.xml").data)
+        shell = next(node for node in components if node.get("Name", "").lower() == "i_main_commandbar")
+        model = next(node.text.strip() for node in shell if node.tag.lower() == "model_name")
+        # UI-L1 at 1280x720: the shell's origin in the lower-left corner, 720/768 pixels a unit.
+        scale, height = 720 / 768, 720
+        bar = stock["build_tray"]["bar_rect"]
+        places = [control["rect"] for control in stock["command_bar"]["controls"] if control["name"].startswith("queue")]
+        self.assertTrue(places, "the stock bar has queue places")
+        # Up to 25 units below the queue places: over the cells of their lights, not over the places themselves (GBT-23).
+        top = (height - max(centre(rect)[1] for rect in places)) / scale - 25
+        left = min(rect[0] for rect in [bar, *places]) / scale
+        right = max(rect[0] + rect[2] for rect in [bar, *places]) / scale
+        bottom = (height - bar[1] - bar[3]) / scale
+        self.assertGreater(top, (height - bar[1]) / scale, "the queue places stand above the slots")
+        mod = self.directory / "mod-layers"
+        shutil.copytree(self.mod, mod)
+        models, textures = mod / "Data/Art/Models", mod / "Data/Art/Textures"
+        models.mkdir(parents=True)
+        textures.mkdir(parents=True)
+        source = corpus.read_effective("foc", "data/art/models/" + model.lower())
+        (models / model).write_bytes(shell_with_layers(source.data, (left, bottom, right, top)))
+        for name, colour in (("top", TOP_COLOUR), ("covered", COVERED_COLOUR)):
+            (textures / f"eawr_layer_{name}.dds").write_bytes(scene_fixture.dds_bytes((*colour, 255)))
+        return mod
+
+    def test_a_bar_with_many_layers_keeps_their_order_in_the_tray_and_its_queue_strip(self):
+        """HCB-09a (#12970): a mod's bar with 20 more meshes behind its slots. The tray's back and frame and the queue strip copy
+        each of them; only the top one's colour may show."""
+        from PIL import Image
+
+        stock, _ = self.replaced("layers-stock", overflow=True, space=True)
+        # Without the shipped layout's queue panels, so the strip copies the art under the queue places, mesh by mesh (GBT-23).
+        layer = self.directory / "revised-no-panels"
+        shutil.copytree(self.layer, layer)
+        path = layer / "Data/XML/RevisedBuildTray.xml"
+        layout = ET.fromstring(path.read_bytes())
+        for panels in layout.findall("Queue_Panels"):
+            layout.remove(panels)
+        path.write_bytes(ET.tostring(layout, encoding="utf-8"))
+        data, _ = self.replaced("layers", overflow=True, space=True, layer=layer, mod=self.layered_mod(stock))
+        tray = data["build_tray"]
+        for now, before in zip(tray["bar_rect"], stock["build_tray"]["bar_rect"]):
+            self.assertAlmostEqual(now, before, delta=0.5, msg="the added meshes do not move the bar")
+        self.assertGreaterEqual(tray["backdrop"]["back_layers"], SHELL_LAYERS, tray["backdrop"])
+        self.assertGreaterEqual(tray["backdrop"]["frame_layers"], SHELL_LAYERS, tray["backdrop"])
+        strip = tray["queue_strip"]
+        self.assertTrue(strip["active"] and strip["height"] > 0, strip)
+        self.assertEqual(strip["art"], "lights", "the strip copies the art under the bar's queue places")
+        x, y, width, height = tray["panel_rect"]
+        areas = {"tray": (x, y, x + width, y + height), "strip": (x, y - strip["height"], x + width, y)}
+        capture = self.directory / "layers.png"
+        with Image.open(capture) as image:
+            pixels = image.convert("RGB")
+        for name, box in areas.items():
+            area = pixels.crop(tuple(round(value) for value in box))
+            data = [area.getpixel((column, row)) for row in range(area.height) for column in range(area.width)]
+            top, covered = (sum(all(abs(value - wanted) < 60 for value, wanted in zip(pixel, colour)) for pixel in data) / len(data)
+                            for colour in (TOP_COLOUR, COVERED_COLOUR))
+            self.assertGreater(top, 0.1, (name, "the top layer shows between the cards and slots", str(capture)))
+            self.assertLess(covered, 0.001, (name, "no layer under it shows", str(capture)))
 
 
 if __name__ == "__main__":

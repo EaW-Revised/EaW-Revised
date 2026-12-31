@@ -133,6 +133,7 @@ class MapModeGraphicalCases:
                                        allowed_failure="no drawn placement projects into the capture")
                     self.assertEqual(report["water"]["plane_family"], family)
                     self.assertEqual(report["water"]["plane_look"], "0", report["water"]["cause"])
+                    self.assertFalse(report["water"]["mirror_drawn"])
                     image = Image.open(capture).convert("RGB")
                     self.assertEqual(image.size, (1280, 720))
                     patch = image.crop(box).tobytes()
@@ -142,15 +143,166 @@ class MapModeGraphicalCases:
 
     @unittest.skipUnless(
         os.environ.get("EAWR_GODOT_VIEWER_RUNTIME_TEST") and os.environ.get("EAWR_EAW_GAME_ROOT"),
+        "set EAWR_GODOT_VIEWER_RUNTIME_TEST and EAWR_EAW_GAME_ROOT for the mirror picture of the water")
+    def test_the_mirror_picture_is_drawn_only_with_water_in_view(self):
+        """LWD-14: no extra camera pass where the camera sees no tile of the water (Honoghr, a lake and a dry place beside it)."""
+        with tempfile.TemporaryDirectory(prefix="eawr-map-mirror-") as temporary:
+            for name, target, drawn in (("lake", "2680,2320", True), ("dry", "1300,900", False)):
+                with self.subTest(name):
+                    capture = pathlib.Path(temporary) / f"{name}.png"
+                    report = self._run(pathlib.Path(os.environ["EAWR_EAW_GAME_ROOT"]), "data/art/maps/_mp_land_honoghr.ted",
+                                       pathlib.Path(temporary) / f"{name}.json",
+                                       ("--eawr-map-view", "tactical", "--eawr-map-target", target, "--eawr-map-zoom", "1",
+                                        "--eawr-environment", "map", "--eawr-lighting", "sh", "--eawr-map-water", "2",
+                                        "--eawr-map-water-time", "10", "--eawr-capture", str(capture)),
+                                       allowed_failure="sh and hemisphere terrain shading is degenerate or identical")
+                    self.assertEqual(report["water"]["plane_look"], "2", report["water"]["cause"])
+                    self.assertGreater(report["water"]["plane_pieces"], 20)
+                    self.assertEqual(report["water"]["mirror_drawn"], drawn)
+
+    @unittest.skipUnless(
+        os.environ.get("EAWR_GODOT_VIEWER_RUNTIME_TEST") and os.environ.get("EAWR_EAW_GAME_ROOT"),
+        "set EAWR_GODOT_VIEWER_RUNTIME_TEST and EAWR_EAW_GAME_ROOT for the default of the water")
+    def test_water_has_the_mirror_picture_by_default_and_waves_when_it_is_refused(self):
+        """The default is step 2. A graphics card that refuses the mirror picture, or a tile of the water before or after its upload,
+        gets the picture of step 1. The map loads, and nothing of the refused step stays on the card."""
+        captures, held = {}, {}
+        with tempfile.TemporaryDirectory(prefix="eawr-map-water-default-") as temporary:
+            for name, water, look in (("default", (), "2"), ("two", ("--eawr-map-water", "2"), "2"),
+                                      ("one", ("--eawr-map-water", "1"), "1"), ("refused", ("--eawr-map-water", "refused"), "1"),
+                                      ("refused-tile", ("--eawr-map-water", "refused-tile"), "1"),
+                                      ("refused-setup", ("--eawr-map-water", "refused-setup"), "1")):
+                with self.subTest(name):
+                    capture = pathlib.Path(temporary) / f"{name}.png"
+                    report = self._run(pathlib.Path(os.environ["EAWR_EAW_GAME_ROOT"]), "data/art/maps/_mp_land_honoghr.ted",
+                                       pathlib.Path(temporary) / f"{name}.json",
+                                       ("--eawr-map-view", "tactical", "--eawr-map-target", "2680,2320", "--eawr-map-zoom", "1",
+                                        "--eawr-environment", "map", "--eawr-lighting", "sh", *water,
+                                        "--eawr-map-water-time", "10", "--eawr-capture", str(capture)),
+                                       allowed_failure="sh and hemisphere terrain shading is degenerate or identical")
+                    self.assertEqual(report["water"]["plane_look"], look, report["water"]["cause"])
+                    self.assertEqual(report["water"]["mirror_drawn"], look == "2")
+                    captures[name] = Image.open(capture).convert("RGB").tobytes()
+                    memory = report["gpu_memory"]["current"]
+                    held[name] = [(kind, memory[kind]["live"], memory[kind]["live_bytes"]) for kind in ("textures", "meshes")]
+        self.assertEqual(captures["default"], captures["two"])
+        for name in ("refused", "refused-tile", "refused-setup"):
+            self.assertEqual(captures[name], captures["one"], name)
+            self.assertEqual(held[name], held["one"], name)
+        self.assertNotEqual(captures["default"], captures["one"])
+
+    @unittest.skipUnless(
+        os.environ.get("EAWR_GODOT_VIEWER_RUNTIME_TEST") and os.environ.get("EAWR_EAW_GAME_ROOT")
+        and Image, "set the graphical Godot variables and install Pillow for see-through surfaces in the mirror picture")
+    def test_the_mirror_picture_starts_white(self):
+        """LWD-18: over white, a surface that only adds light darkens nothing, and a half see-through one mixes with white. A house in a
+        lake has all three kinds: a glowing globe, see-through walks and a solid frame. Each is drawn alone, from a low camera."""
+        sys.path.insert(0, str(ROOT))
+        from tools.inventory.census_catalog import Catalog
+        import xml.etree.ElementTree as ET
+        root = os.environ["EAWR_EAW_GAME_ROOT"]
+        catalog = Catalog(root)
+        model = "data/art/models/nb_gunga_building.alo"
+        cameras, _ = catalog.read("data/xml/tacticalcameras.xml")
+        for row in next(row for row in cameras if row.get("Name", "").casefold() == "land_mode"):
+            if row.tag in ("Pitch_Min", "Pitch_Max", "Pitch_Default", "Pitch_When_Zoomed_In"):
+                row.text = "20"
+            elif row.tag == "Use_Splines":
+                row.text = "False"
+
+        def leaves(data, start, end, path=()):
+            while start + 8 <= end:
+                kind, size = struct.unpack_from("<II", data, start)
+                body, stop = start + 8, start + 8 + (size & 0x7FFFFFFF)
+                if size >> 31:
+                    yield from leaves(data, body, stop, (*path, (kind, start)))
+                else:
+                    yield (*path, (kind, start)), body, stop
+                start = stop
+
+        def house(effect):
+            """The model with the meshes of one effect only. Its see-through ones shine by themselves and have no highlight."""
+            data = bytearray(catalog.corpus.read_effective("foc", model).data)
+            hidden, effects = {}, {}
+            for path, body, stop in leaves(data, 0, len(data)):
+                if path[0][0] != 0x400:
+                    continue
+                if path[-1][0] == 0x402:
+                    hidden[path[0]] = body + 32
+                elif path[-1][0] == 0x10101:
+                    effects.setdefault(path[0], set()).add(bytes(data[body:stop]).split(b"\0")[0].decode("ascii").casefold())
+                elif path[-1][0] == 0x10106 and effect == "meshalphagloss.fx":
+                    for name, value in ((b"Emissive", 1.0), (b"Specular", 0.0)):
+                        if bytes(data[body + 2:stop]).startswith(name + b"\0"):
+                            struct.pack_into("<4f", data, stop - 16, value, value, value, 0.0)
+            shown = [mesh for mesh, names in effects.items() if effect in names]
+            self.assertTrue(shown or not effect, effect)
+            for mesh, place in hidden.items():
+                if mesh not in shown:
+                    struct.pack_into("<I", data, place, 1)
+            return bytes(data)
+
+        def sheet(level, alpha):
+            """A texture of one colour, 4 x 4, 32 bits."""
+            header = struct.pack("<7I44x8I5I", 124, 0x100F, 4, 4, 16, 0, 0, 32, 0x41, 0, 32, 0xFF0000, 0xFF00, 0xFF, 0xFF000000, 0x1000, 0, 0, 0, 0)
+            return b"DDS " + header + bytes((level, level, level, alpha)) * 16
+
+        # Only the mirrored house is in this part of the picture: below the platform and beside its legs.
+        box, pictures = (560, 395, 720, 515), {}
+        above, seen = (540, 170, 740, 330), {}  # the house itself
+        with tempfile.TemporaryDirectory(prefix="eawr-map-mirror-white-") as temporary:
+            for name, effect, texture in (("nothing", "", None), ("glow", "nebula.fx", None), ("solid", "meshbumpcolorize.fx", None),
+                                          ("black", "meshalphagloss.fx", (0, 255)), ("half black", "meshalphagloss.fx", (0, 128)),
+                                          ("half white", "meshalphagloss.fx", (255, 128))):
+                mod = pathlib.Path(temporary) / f"mod {name}"
+                files = {model: house(effect), "data/xml/tacticalcameras.xml": ET.tostring(cameras, encoding="utf-8", xml_declaration=True)}
+                if texture:
+                    files["data/art/textures/nb_gunga_building.dds"] = sheet(*texture)
+                for path, content in files.items():
+                    (mod / path).parent.mkdir(parents=True, exist_ok=True)
+                    (mod / path).write_bytes(content)
+                capture = pathlib.Path(temporary) / f"{name}.png"
+                # Without shadows the viewer's own check allows no changed pixel beside the objects, and their mirror pictures are such.
+                report = self._run(pathlib.Path(root), "data/art/maps/_land_planet_naboo_02.ted", pathlib.Path(temporary) / f"{name}.json",
+                                   ("--eawr-mod-root", str(mod), "--eawr-populate", "--eawr-map-view", "tactical",
+                                    "--eawr-map-target", "2948,1944", "--eawr-map-zoom", "1",
+                                    "--eawr-environment", "map", "--eawr-lighting", "sh", "--eawr-shadows", "off", "--eawr-map-effects", "off",
+                                    "--eawr-map-water-time", "10", "--eawr-capture", str(capture)),
+                                   allowed_failure="adding units changed pixels outside every unit's projected bounds")
+                self.assertTrue(report["water"]["mirror_drawn"], report["water"]["cause"])
+                picture = Image.open(capture).convert("RGB")
+                pictures[name] = list(picture.crop(box).getdata())
+                seen[name] = list(picture.crop(above).getdata())
+
+        def darker(name):
+            """By how much each pixel is darker than without the house, in the channel that lost most."""
+            return [max(a - b for a, b in zip(empty, pixel)) for empty, pixel in zip(pictures["nothing"], pictures[name])]
+        lost = {name: darker(name) for name in pictures}
+        # Each kind stands there, in the direct view: in the water white over white may look like nothing at all.
+        for name in pictures:
+            changed = sum(max(abs(a - b) for a, b in zip(empty, pixel)) > 30 for empty, pixel in zip(seen["nothing"], seen[name]))
+            self.assertTrue(name == "nothing" or changed > 1000, f"{name}: {changed}")
+        for name in ("glow", "half white"):
+            self.assertLessEqual(max(lost[name]), 2, name)
+        self.assertGreater(sum(value > 20 for value in lost["solid"]), 1000)
+        covered = [index for index, value in enumerate(lost["black"]) if value > 30]
+        self.assertGreater(len(covered), 1000)
+        self.assertGreater(max(lost["black"]), 90)  # the scene's bloom, which has no place here (LWD-16), left 30
+        share = sum(lost["half black"][index] for index in covered) / sum(lost["black"][index] for index in covered)
+        self.assertTrue(0.4 < share < 0.85, share)  # one layer takes half of the light, two take three quarters
+
+    @unittest.skipUnless(
+        os.environ.get("EAWR_GODOT_VIEWER_RUNTIME_TEST") and os.environ.get("EAWR_EAW_GAME_ROOT"),
         "set EAWR_GODOT_VIEWER_RUNTIME_TEST and EAWR_EAW_GAME_ROOT for the holes in the ground")
     def test_holes_in_the_ground_show_the_sky(self):
         """LWD-24: the orange sky stands in the holes of the two cloud cities. The water plane of the second lies below them and
-        is never seen: neither today's sheet nor the clear plane of step 1, which writes depth, may hide the sky (LSD-09)."""
+        is never seen: no step of it may hide the sky, also none that writes depth (LSD-09)."""
         views = {
             # map, camera target, water, places in the 1280 x 720 picture
             "bespin": ("_land_planet_bespin_01", "2600,3200", "standard", ((1100, 560), (1200, 660))),
             "cloud city": ("um07_cloud_city_conflict", "1110,1140", "standard", ((416, 524), (860, 524))),
             "cloud city, step 1": ("um07_cloud_city_conflict", "1110,1140", "1", ((416, 524), (860, 524))),
+            "cloud city, step 0": ("um07_cloud_city_conflict", "1110,1140", "0", ((416, 524), (860, 524))),
         }
         with tempfile.TemporaryDirectory(prefix="eawr-map-holes-") as temporary:
             for name, (map_name, target, water, places) in views.items():

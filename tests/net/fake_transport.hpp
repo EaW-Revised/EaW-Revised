@@ -117,12 +117,15 @@ public:
         inbox.erase(entry);
         return received;
     }
-    void fail_repair(net::PeerIndex peer, unsigned) override { rejected_.at(peer) = true; }
+    void fail_repair(net::PeerIndex peer, unsigned) override {
+        if (rejected_.size() <= peer) rejected_.resize(static_cast<std::size_t>(peer) + 1); // the match can have a row more by now
+        rejected_[peer] = true;
+    }
     // A new connection of that peer.
     void reopen(net::PeerIndex peer) { rejected_.at(peer) = false; ++edge_; }
     std::uint64_t edge_identity(net::PeerIndex) const override { return edge_; }
     net::LinkState link(net::PeerIndex peer) const override {
-        if (rejected_.at(peer)) return net::LinkState::closed;
+        if (peer < rejected_.size() && rejected_[peer]) return net::LinkState::closed;
         if (network_->pair_closed && network_->pair_closed(self_, peer)) return net::LinkState::closed;
         if (network_->connecting_peer == peer && network_->open[peer]) return net::LinkState::connecting;
         return network_->open[peer] ? net::LinkState::open : net::LinkState::closed;

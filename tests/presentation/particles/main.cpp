@@ -1852,6 +1852,14 @@ void test_authored_request() {
     system.emitters = {mesh};
     expect(particles::authored_request(system, 8) == 24, "an every-vertex effect asks once per vertex of its mesh");
     expect(particles::authored_request(system) == 1, "without a mesh it is still admitted, so its own cause is reported");
+    particles::MeshGeometry small, large;
+    small.submeshes.resize(1); small.submeshes[0].vertices.resize(8);
+    large.submeshes.resize(2); large.submeshes[0].vertices.resize(300); large.submeshes[1].vertices.resize(84);
+    expect(particles::vertex_capacity(system, small, 256) == 256, "a few vertices keep the caller's reserve");
+    expect(particles::vertex_capacity(system, large, 256) == particles::authored_request(system, 384)
+        && particles::vertex_capacity(system, large, 256) >= 384, "an engine of the stock game keeps its glow on each of 384 vertices");
+    system.emitters[0].mesh_mode = particles::MeshSpawnMode::random_vertex;
+    expect(particles::vertex_capacity(system, large, 256) == 256, "an emitter that picks its vertices does not need one share for each");
     system.emitters = {mesh, mesh};
     expect(particles::authored_request(system, std::numeric_limits<std::size_t>::max())
             == std::numeric_limits<std::size_t>::max(), "absurd multiplicities saturate instead of wrapping");

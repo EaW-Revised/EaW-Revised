@@ -74,8 +74,8 @@ void collect_heroes(const HeroCollectInput& input, const HeroTrayPolicy& policy,
         const HeroTypeFlags* own = input.types->find(instance.type_id);
         const bool hero = listed(own);
         if (!hero && (!policy.list_carried_heroes || instance.contained.empty())) continue;
-        const bool allied = tactical::players_allied(input.players, input.local, instance.owner);
-        const bool hostile = !allied && tactical::players_hostile(input.players, input.local, instance.owner);
+        const bool allied = input.players.allied(input.local, instance.owner);
+        const bool hostile = !allied && input.players.hostile(input.local, instance.owner);
         if (!allied && !hostile) continue;
         // U-12: an enemy the local team does not see has no icon.
         if (hostile && policy.hostile_requires_sight && !seen(input.visible, instance.entity_id)) continue;
@@ -130,8 +130,8 @@ void dispatch_hero_click(const HeroCollectInput& input, const HeroTrayPolicy& po
     };
     if (!alive(*represented) || !alive(*ordered)) return;
     const auto same_side = [&](const tactical::TacticalInstance& unit) {
-        return hostile ? tactical::players_hostile(input.players, input.local, unit.owner)
-                       : tactical::players_allied(input.players, input.local, unit.owner);
+        return hostile ? input.players.hostile(input.local, unit.owner)
+                       : input.players.allied(input.local, unit.owner);
     };
     if (!same_side(*represented) || !same_side(*ordered)) return;
     if (!hostile) {

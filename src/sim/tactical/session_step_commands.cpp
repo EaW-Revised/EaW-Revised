@@ -72,6 +72,36 @@ std::vector<const PlayerCommand*> placed_order(const std::map<CommandKey, Player
 
 } // namespace
 
+core::Result<void> TacticalSession::Impl::restore_difficulty() {
+    // At load the factory has submitted the entire sealed log. Ignore the pending suffix and
+    // use the same cross-player order as live play if a tick contains several switches.
+    std::map<PlayerId, const ScriptStoryPayload*> last;
+    for (auto first = pending.begin(); first != pending.end() && first->first.tick < completed_tick;) {
+        const auto tick = first->first.tick;
+        auto end = first;
+        bool switches = false;
+        while (end != pending.end() && end->first.tick == tick) {
+            const auto* row = std::get_if<ScriptStoryPayload>(&end->second.payload);
+            if (row && row->action == StoryCommand::switch_control) switches = true;
+            ++end;
+        }
+        if (switches) {
+            const auto remember = [&](const PlayerCommand& command) {
+                const auto* row = std::get_if<ScriptStoryPayload>(&command.payload);
+                if (row && row->action == StoryCommand::switch_control) last[row->player] = row;
+            };
+            const std::map<CommandKey, PlayerCommand> frame(first, end);
+            const auto order = placed_order(frame, tick);
+            if (order.empty()) for (auto it = first; it != end; ++it) remember(it->second);
+            else for (const auto* row : order) remember(pending.at(row->key));
+        }
+        first = end;
+    }
+    for (const auto& [player, command] : last)
+        if (auto bound = switch_difficulty(*command, nullptr); !bound) return bound;
+    return core::Result<void>::success();
+}
+
 core::Result<void> session_detail::Tick::service_retreat_flight(UnitStage& staged,
     std::vector<Event>& events, std::vector<UnitState>& killed) {
     if (impl_->setup.domain != BattleDomain::space) return core::Result<void>::success();
@@ -186,6 +216,7 @@ core::Result<void> session_detail::Tick::retreat_service() {
 }
 
 void session_detail::Tick::register_jammer(const EntityId source, const bool active) {
+    if (active) jammer_activations_.push_back(source);
     const auto& static_sources = targets_.value().world.value().value().static_projectile_defences;
     if (std::binary_search(static_sources.begin(), static_sources.end(), source)
         || std::find(created_static_defences_.begin(), created_static_defences_.end(), source) != created_static_defences_.end()) return;
@@ -1018,6 +1049,12 @@ core::Result<void> session_detail::Tick::commands() {
                     command_context(command.key) + ": story command in a battle without a story", {}, core::Severity::warning));
                 continue;
             }
+            if (story->action == StoryCommand::switch_control) {
+                if (!difficulty_rollback_) difficulty_rollback_.emplace(DifficultyRollback{impl_->durability.difficulty,
+                    impl_->owner_profiles, impl_->economy.players, impl_->active_switches});
+                if (auto applied = impl_->switch_difficulty(*story, &staged); !applied) return applied;
+                continue;
+            }
             if (story->action == StoryCommand::change_owner) {
                 // WST-40: the units of the type that the commands before this one left in the battle, in identity order.
                 std::vector<EntityId> units;
@@ -1490,7 +1527,7 @@ core::Result<void> session_detail::Tick::commands() {
                     // and loaded carriers with their passengers included.
                     std::vector<EntityId> enemies;
                     for (const auto& entry : staged)
-                        if (players_hostile(impl_->snapshot_players, winner, entry.second.state.owner)) enemies.push_back(entry.first);
+                        if (impl_->is_hostile_to(winner, entry.second.state.owner)) enemies.push_back(entry.first);
                     for (const auto id : enemies) static_cast<void>(remove_whole(id));
                 }
                 // The battle is decided for the winner now, replacing a countdown that was still running.
@@ -1530,7 +1567,7 @@ core::Result<void> session_detail::Tick::commands() {
             const auto target = staged.find(attack->target);
             if (target == staged.end()) {
                 command_reason = RejectReason::target_not_live;
-            } else if (!players_hostile(impl_->snapshot_players, issuer, target->second.state.owner)) {
+            } else if (!impl_->is_hostile_to(issuer, target->second.state.owner)) {
                 command_reason = RejectReason::target_not_hostile;
             } else if (attack->hardpoint != attack_hull
                 && !impl_->target_hardpoint_standing(target->second, attack->hardpoint)) {
@@ -1752,9 +1789,12 @@ void session_detail::Tick::pay_bounty(const TypeId victim, const PlayerId owner,
             if (!profile || profile->bounties.empty()) continue;
             const auto source = live.find(held.station);
             if (source == live.end()) continue;
+            // LR4-24, WPR-33: in a space skirmish the buyer holds the research even at an allied station.
+            const auto holder = !impl_->setup.campaign && impl_->setup.domain == BattleDomain::space
+                ? account.player : source->second.state.owner;
             for (const auto& bounty : profile->bounties) {
-                if (recipient.player != source->second.state.owner
-                    && (!bounty.all_allies || !impl_->allied(recipient.player, source->second.state.owner))) continue;
+                if (recipient.player != holder
+                    && (!bounty.all_allies || !impl_->allied(recipient.player, holder))) continue;
                 if (!std::binary_search(bounty.factions.begin(), bounty.factions.end(), player->faction_id)) continue;
                 auto& category = categories[bounty.category];
                 category = std::max(category, bounty.percentage);
@@ -1785,7 +1825,7 @@ void session_detail::Tick::pay_bounty(const TypeId victim, const PlayerId owner,
 }
 
 Event session_detail::Tick::destruction_event(const std::uint64_t event_tick, const EventKind kind, const UnitState& unit,
-    const std::uint32_t hardpoint, const PlayerId killer) {
+    const std::uint32_t hardpoint, const PlayerId killer, const bool killed) {
     if (const auto* health = impl_->durability.find(unit.type_id)) {
         if (kind == EventKind::hardpoint_destroyed && hardpoint < health->hardpoints.size())
             set_named_hardpoint_gate(unit, health->hardpoints[hardpoint].special_ability_name, false);
@@ -1806,8 +1846,8 @@ Event session_detail::Tick::destruction_event(const std::uint64_t event_tick, co
         // WHE-41/50: sparse ordered destruction, members before their contained team.
         // These limbo identities were never admitted to the victory or spatial census.
         const auto destroy_rider = [&](auto&& self, const CarriedObject& rider) -> void {
-            // G-09: a land garrison host that is not hovering releases its occupants; the garrison service places them.
-            if (impl_->land) if (const auto* hiding = impl_->land->garrison_hiding(rider.entity_id); hiding && !hiding->destroy_with_host) return;
+            // G-09: a land garrison host that is not off the ground releases its occupants; the garrison service places them.
+            if (impl_->land) if (const auto* hiding = impl_->land->garrison_hiding(rider.entity_id); hiding && !impl_->land->garrison_dies_with_host(*hiding)) return;
             for (const auto& member : rider.members) self(self, member);
             if (!loss_ids_.insert(rider.entity_id).second) return;
             pay_bounty(rider.type_id, unit.owner, killer);
@@ -1818,6 +1858,7 @@ Event session_detail::Tick::destruction_event(const std::uint64_t event_tick, co
         };
         for (const auto& rider : unit.contained) destroy_rider(destroy_rider, rider);
         track_victory_change(&unit, nullptr, true);
+        if (killed) note_lost_structure(unit);
         if (loss_ids_.insert(unit.entity_id).second) {
             pay_bounty(unit.type_id, unit.owner, killer);
             loss_killers_.emplace(unit.entity_id, std::pair{pending_losses_.size() + 1U, killer});

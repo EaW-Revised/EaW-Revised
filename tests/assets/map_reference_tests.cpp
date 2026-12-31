@@ -46,8 +46,53 @@ void hint_strings() {
         "a hint group never changes the placement shape accounting");
 }
 
+// WLAI-05: the land group 1/267 is the AI hint zone list: one group 0 per zone, in file order, whose data record 0 names the
+// zone (mini 1) and its centre (mini 5) and whose table 7 lists the zone's cells, each an entry 0 with the key (row << 16) +
+// column in mini 1. Links (14) and threat cells (15) are not read.
+void ai_zones() {
+    using namespace eawr::assets;
+    const auto cell = [](const std::uint32_t key, const bool value) {
+        std::vector<std::byte> stream; mini(stream, 1, integer(key)); mini(stream, 2, {static_cast<std::byte>(value ? 1 : 0)});
+        return chunk(0, stream);
+    };
+    const auto zone = [&](const std::string& name, const std::vector<std::byte>& centre, const std::vector<std::uint32_t>& keys) {
+        std::vector<std::byte> data; mini(data, 1, narrow(name)); mini(data, 2, integer(0)); mini(data, 3, integer(static_cast<std::uint32_t>(keys.size())));
+        mini(data, 4, integer(0)); if (!centre.empty()) mini(data, 5, centre); mini(data, 13, integer(9));
+        std::vector<std::byte> cells; for (const auto key : keys) add(cells, cell(key, key % 2 == 0));
+        std::vector<std::byte> record; add(record, chunk(0, data)); add(record, chunk(7, cells, true));
+        add(record, chunk(14, {}, true)); add(record, chunk(15, {}, true));
+        return chunk(0, record, true);
+    };
+    Fixture fixture;
+    add(fixture.ai_zones, zone("New Zone 1", vector3(30.0F, 50.0F, 0.0F), {(3U << 16) + 2U, (2U << 16) + 1U, (2U << 16) + 1U}));
+    add(fixture.ai_zones, zone("New Zone 0", vector3(1.5F, -2.5F, 7.0F), {0U}));
+    add(fixture.ai_zones, zone("No Centre", {}, {}));
+    add(fixture.ai_zones, zone("Bad Centre", vector3(std::numeric_limits<float>::infinity(), 0.0F, 0.0F), {(1U << 16)}));
+    auto loaded = load(fixture);
+    expect(bool(loaded), "WLAI-05: the hint zone fixture loads");
+    if (!loaded) return;
+    const auto& zones = loaded.value().ai_zones;
+    expect(zones.size() == 4, "WLAI-05: one hint zone per group 0 of 1/267");
+    if (zones.size() != 4) return;
+    expect(zones[0].name == "New Zone 1" && zones[1].name == "New Zone 0", "WLAI-05: zones keep file order, not name or index order");
+    expect(zones[0].position && zones[0].position->x == 30.0F && zones[0].position->y == 50.0F,
+        "WLAI-05: a zone's centre is mini 5 of its data record");
+    expect(zones[0].cells == std::vector<std::uint32_t>{(2U << 16) + 1U, (3U << 16) + 2U},
+        "WLAI-05: a zone's cells are its table 7 keys, ascending and unique, whatever each entry's value");
+    expect(zones[1].cells == std::vector<std::uint32_t>{0U} && zones[1].position && zones[1].position->x == 1.5F,
+        "WLAI-05: a one-cell zone decodes");
+    expect(!zones[2].position && zones[2].cells.empty(), "WLAI-05: a zone without centre or cells keeps its name");
+    expect(!zones[3].position && zones[3].cells.size() == 1 && count_issue(loaded.value(), MapIssue::ai_zone_invalid) == 1,
+        "WLAI-05: a non-finite centre is dropped and named once");
+    Fixture empty;
+    auto none = load(empty);
+    expect(none && none.value().ai_zones.empty() && count_issue(none.value(), MapIssue::ai_zone_invalid) == 0,
+        "WLAI-05: an empty 1/267 group has no zones and no notice");
+}
+
 void placements() {
     hint_strings();
+    ai_zones();
     using namespace eawr::assets;
     expect(object_type_crc("Skirmish_Build_Pad") == 0x09964BDAU, "public-name CRC vector 1");
     expect(object_type_crc("Base Shield Structure Position") == 0x5AA37424U, "public-name CRC vector 2");

@@ -12,6 +12,7 @@
 #include "eawr/sim/world.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -1085,6 +1086,241 @@ void test_neutral_pad_detection() {
     }
 }
 
+// WGT-30, SND-65 (legacy #11880): in a campaign's network battle the invader or the defender with overwhelming odds sees the
+// whole map, once each.
+void test_overwhelming_odds() {
+    // The comparison: strictly more and exact.
+    expect(!tactical::overwhelms(units(300), units(100), units(3)), "WGT-30: exactly the multiple is not enough");
+    expect(tactical::overwhelms(Fixed::from_raw(units(300).raw() + 1), units(100), units(3)), "WGT-30: more than the multiple is");
+    expect(!tactical::overwhelms(units(5), units(5), units(1)) && tactical::overwhelms(units(6), units(5), units(1)),
+        "WGT-30: a multiple of one asks for more power only");
+    expect(tactical::overwhelms(units(1), Fixed{}, units(999)) && !tactical::overwhelms(Fixed{}, Fixed{}, units(3)),
+        "WGT-30: any power is more than none, no power is not");
+    expect(!tactical::overwhelms(units(900000000), units(1000000), units(999)), "WGT-30: a multiple of 999 is compared as it is");
+    expect(!tactical::overwhelms(units(std::int64_t{1} << 38), units(std::int64_t{1} << 37), units(std::int64_t{1} << 38)),
+        "WGT-30: the product cannot overflow");
+    expect(!tactical::overwhelms(units(9), units(1), Fixed{}) && !tactical::overwhelms(units(9), units(1), units(-1)),
+        "WGT-30: a multiple that is not positive switches the rule off");
+    expect(tactical::overrun_first_frame(units(30)) == 900 && tactical::overrun_first_frame(Fixed::from_raw(one / 2 + 1)) == 16
+            && tactical::overrun_first_frame(units(-5)) == 0, "WGT-30: the time counts in frames, rounded up");
+
+    constexpr tactical::PlayerId invader = 1, invader_ally = 2, defender = 3, defender_ally = 4;
+    // `counts`: the ships of each of the four players, in ID order.
+    const auto battle = [&](const std::array<int, 4>& counts) {
+        tactical::TacticalSetup setup;
+        setup.seed = 405;
+        setup.players = {{invader, 0, 1, tactical::player_flag_commandable}, {invader_ally, 0, 1, tactical::player_flag_commandable},
+            {defender, 1, 2, tactical::player_flag_commandable}, {defender_ally, 1, 2, tactical::player_flag_commandable}};
+        eawr::sim::EntityId id = 1;
+        for (std::size_t player = 0; player < counts.size(); ++player)
+            for (int ship = 0; ship < counts[player]; ++ship)
+                setup.units.push_back(unit(id++, tartan_type, setup.players[player].player_id,
+                    at(player < 2 ? -4000 : 4000, -4000 + 2000 * static_cast<std::int64_t>(player) + 500 * ship)));
+        setup.first_free_entity_id = 1000;
+        setup.campaign.emplace();
+        for (const auto& player : setup.players) {
+            tactical::EconomyPlayer account;
+            account.player = player.player_id;
+            account.population_cap = 10;
+            account.credit_cap = units(1000);
+            account.ai = player.player_id != invader; // a network battle against the computer, unless a case says otherwise
+            setup.campaign->players.push_back(account);
+        }
+        setup.campaign->network_conflict = tactical::CampaignNetworkConflict{invader, defender, false};
+        return setup;
+    };
+    tactical::AbilityTable ratings; // a squadron's container is rated with the sum of its three craft
+    ratings.combat_ratings = {{container_type, units(300)}, {craft_type, units(100)}, {enemy_type, units(10000)}, {tartan_type, units(100)}};
+    tactical::VictoryRules victory; // every type but `enemy_type` matters for victory
+    victory.relevant_types = {container_type, craft_type, tartan_type};
+    auto hulls = durability();
+    hulls.profiles.push_back(tactical::DurabilityProfile{tartan_type, units(90), units(4), false, {}});
+    std::sort(hulls.profiles.begin(), hulls.profiles.end(),
+        [](const auto& left, const auto& right) { return left.type_id < right.type_id; });
+    const auto rules = [](const Fixed multiple) {
+        auto fog = coruscant();
+        fog.overrun_multiple = multiple;
+        fog.overrun_first_frame = 20;
+        return fog;
+    };
+    const auto money = [](const tactical::TacticalSetup& setup) {
+        tactical::EconomyRules economy;
+        economy.campaign = true;
+        economy.players = setup.campaign->players;
+        return economy;
+    };
+    const auto create = [&](const tactical::TacticalSetup& setup, const Fixed multiple) {
+        return tactical::TacticalSession::create(setup, sensors(), hulls, {}, rules(multiple), {}, victory, ratings, money(setup));
+    };
+    const auto play_back = [&](const tactical::TacticalReplay& record, const Fixed multiple) {
+        return tactical::TacticalSession::from_replay(record, sensors(), hulls, {}, rules(multiple), {}, victory, ratings, money(record.setup));
+    };
+    // The players told of the odds, and on which frame.
+    using Told = std::vector<std::pair<std::uint64_t, tactical::PlayerId>>;
+    const auto advance = [](tactical::TacticalSession& session, const std::uint64_t until, const auto& executor, Told& told) {
+        while (session.completed_tick() < until) {
+            const auto stepped = session.step(executor);
+            if (!stepped) { expect(false, "WGT-30: the battle steps"); return; }
+            for (const auto& event : stepped.value().snapshot->events())
+                if (event.kind == tactical::EventKind::overwhelming_odds) told.emplace_back(event.tick, event.player);
+        }
+    };
+    const auto revealed = [](const tactical::TacticalSession& session) {
+        std::vector<tactical::PlayerId> players;
+        for (const auto player : {invader, invader_ally, defender, defender_ally})
+            if (session.fog_cells()->fully_revealed(player)) players.push_back(player);
+        return players;
+    };
+    using Players = std::vector<tactical::PlayerId>;
+    const auto lose = [](const std::uint64_t tick, const std::uint64_t sequence, const eawr::sim::EntityId ship) {
+        return tactical::PlayerCommand{{tick, invader, sequence}, {ship}, tactical::DamagePayload{units(1000000)}};
+    };
+    // The invader has 4 ships, the defender 1; their allies have 1 and 6. Then the invader loses all four.
+    const auto start = battle({4, 1, 1, 6});
+    std::string reference;
+    for (const auto workers : std::vector<std::size_t>{1, 2, 4, 8}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto created = create(start, units(3));
+        expect(static_cast<bool>(created), "WGT-30: the network battle creates");
+        if (!created) return;
+        auto& session = created.value();
+        Told told;
+        advance(session, 30, executor, told);
+        expect(told.empty() && revealed(session).empty(), "WGT-30: nothing before the first sample after the minimum time");
+        advance(session, 40, executor, told);
+        expect(told == Told{{30, invader}} && revealed(session) == Players{invader},
+            "WGT-30: the invader alone is told and sees the whole map, also against a computer player; the enemy's ally does not count");
+        // A debug command takes the reveal back: the rule does not fire again for this player.
+        expect(static_cast<bool>(session.submit({{session.completed_tick(), invader, 0}, {}, tactical::RevealAllPayload{invader, true}})),
+            "WGT-30: the restore command submits");
+        advance(session, 42, executor, told);
+        expect(revealed(session).empty(), "WGT-30: the debug command takes the reveal back");
+        const auto saved = session.save_checkpoint_state();
+        auto fresh = create(start, units(3));
+        const bool loaded = saved && fresh && fresh.value().load_checkpoint_state(saved.value());
+        expect(loaded && fresh.value().state_sha256() == session.state_sha256(), "WGT-30: the battle saves and loads after the reveal");
+        advance(session, 70, executor, told);
+        expect(told == Told{{30, invader}} && revealed(session).empty(), "WGT-30: a side gets it once in a battle");
+        for (std::uint64_t ship = 1; ship <= 4; ++ship)
+            expect(static_cast<bool>(session.submit(lose(70, ship, ship))), "WGT-30: the invader's losses submit");
+        advance(session, 120, executor, told);
+        expect(told == Told{{30, invader}, {75, defender}} && revealed(session) == Players{defender},
+            "WGT-30: then the defender gets it, its one ship against none; the invader's ally does not count");
+        if (loaded) {
+            Told later;
+            advance(fresh.value(), 70, executor, later);
+            for (std::uint64_t ship = 1; ship <= 4; ++ship)
+                expect(static_cast<bool>(fresh.value().submit(lose(70, ship, ship))), "WGT-30: the losses submit after the load");
+            advance(fresh.value(), 120, executor, later);
+            expect(later == Told{{75, defender}} && fresh.value().state_sha256() == session.state_sha256(),
+                "WGT-30: the loaded battle knows that the invader already had it");
+        }
+        if (reference.empty()) reference = session.state_sha256();
+        expect(session.state_sha256() == reference, "WGT-30: hashes equal on 1/2/4/8 workers");
+        const auto written = tactical::write_replay(session.record());
+        const auto parsed = written ? tactical::parse_replay(written.value()) : tactical::parse_replay({});
+        expect(parsed && parsed.value().setup.campaign
+                && parsed.value().setup.campaign->network_conflict == start.campaign->network_conflict,
+            "WGT-30: the recording keeps the network marks");
+        if (!parsed) continue;
+        auto replay = play_back(parsed.value(), units(3));
+        expect(static_cast<bool>(replay), "WGT-30: the recording binds");
+        if (replay) {
+            Told replayed;
+            advance(replay.value(), 120, executor, replayed);
+            expect(replayed == told && replay.value().state_sha256() == reference, "WGT-30: the recording plays back exactly");
+        }
+    }
+    const eawr::sim::InlineExecutor executor;
+    // Who is told in the first 60 frames, when the listed objects are destroyed on `frame`.
+    const auto outcome = [&](const tactical::TacticalSetup& setup, const Fixed multiple,
+                             const std::vector<eawr::sim::EntityId>& lost = {}, const std::uint64_t frame = 5) {
+        Told told;
+        auto created = create(setup, multiple);
+        expect(static_cast<bool>(created), "WGT-30: the case creates");
+        if (!created) return told;
+        std::uint64_t sequence = 1;
+        for (const auto ship : lost)
+            expect(static_cast<bool>(created.value().submit(lose(frame, sequence++, ship))), "WGT-30: the case's losses submit");
+        advance(created.value(), 60, executor, told);
+        expect(told.empty() == revealed(created.value()).empty(), "WGT-30: the reveal and the notice come together");
+        return told;
+    };
+    const Told invader_told{{30, invader}};
+    expect(outcome(start, units(4)).empty(), "WGT-30: four times the power is not more than a multiple of four");
+    expect(outcome(start, units(999)).empty(), "WGT-30: a multiple of 999 switches the rule off in effect");
+    expect(outcome(start, Fixed{}).empty(), "WGT-30: a table without the multiple has no such rule");
+    expect(outcome(battle({3, 5, 1, 0}), units(3)).empty(), "WGT-30: an ally's ships that would tip the result do not count");
+    // What counts.
+    {
+        auto extra = battle({3, 0, 1, 0});
+        extra.units.push_back(unit(5, enemy_type, invader, at(-4000, 4000)));
+        expect(outcome(extra, units(3)).empty(), "WGT-30: a rated object that does not matter for victory does not count");
+        expect(outcome(start, units(3), {1, 2, 3}, 30).empty(),
+            "WGT-30: an object destroyed on the sampled frame does not count, nor does what is left of it later");
+        auto wing = battle({0, 0, 1, 0});
+        wing.units.push_back(unit(2, container_type, invader, at(-4000, 0)));
+        for (eawr::sim::EntityId id = 3; id <= 5; ++id)
+            wing.units.push_back(unit(id, craft_type, invader, at(-4000, 40 * static_cast<std::int64_t>(id))));
+        wing.squadrons = {{2, {3, 4, 5}}};
+        expect(outcome(wing, units(3)).empty(), "WGT-30: a squadron of three counts three, not six: its craft are not added again");
+        expect(outcome(wing, units(2)) == invader_told, "WGT-30: a squadron counts by its container");
+        expect(outcome(wing, units(2), {3, 4}) == invader_told, "WGT-30: a squadron that lost craft still counts in full");
+        expect(outcome(wing, units(2), {3, 4, 5}) == Told{{30, defender}}, "WGT-30: a destroyed squadron does not count");
+    }
+    // Which battles have the rule.
+    {
+        auto humans = start;
+        for (auto& account : humans.campaign->players) account.ai = false;
+        expect(outcome(humans, units(3)) == invader_told, "WGT-30: a network battle between two humans has the rule");
+        auto off = humans;
+        off.campaign->network_conflict->overrun_off = true;
+        expect(outcome(off, units(3)).empty(), "WGT-30: a corruption mission or a tutorial battle between two humans does not");
+        auto story = start;
+        story.story = tactical::StoryBattleSetup{};
+        expect(outcome(story, units(3)).empty(), "WGT-30: a story battle has the rule switched off");
+        auto wrong = start;
+        wrong.campaign->network_conflict->defender = 9;
+        expect(!tactical::validate_setup(wrong), "WGT-30: marks that name nobody of the battle are refused");
+        wrong.campaign->network_conflict->defender = invader;
+        expect(!tactical::validate_setup(wrong), "WGT-30: marks that name one player twice are refused");
+    }
+    // A recording and a save from before the marks, like every battle on one machine: silent, and the same with and without the values.
+    {
+        auto older = start;
+        older.campaign->network_conflict.reset();
+        expect(outcome(older, units(3)).empty(), "WGT-30: a battle without the marks has no such rule");
+        auto before = create(older, Fixed{}); // the build that knew no such rule
+        expect(static_cast<bool>(before), "WGT-30: the older battle creates");
+        if (!before) return;
+        Told told;
+        advance(before.value(), 25, executor, told);
+        const auto saved = before.value().save_checkpoint_state();
+        advance(before.value(), 60, executor, told);
+        const auto bytes = tactical::write_replay(before.value().record());
+        const auto parsed = bytes ? tactical::parse_replay(bytes.value()) : tactical::parse_replay({});
+        expect(parsed && !parsed.value().setup.campaign->network_conflict, "WGT-30: an older recording reads without the marks");
+        if (!parsed) return;
+        const auto again = tactical::write_replay(parsed.value());
+        expect(again && again.value() == bytes.value(), "WGT-30: a setup without the marks keeps its bytes");
+        const auto marked = tactical::write_replay(tactical::TacticalReplay{start, 0, {}});
+        const auto plain = tactical::write_replay(tactical::TacticalReplay{older, 0, {}});
+        expect(marked && plain && marked.value().size() == plain.value().size() + 12, "WGT-30: the marks add three words, only when set");
+        auto replay = play_back(parsed.value(), units(3));
+        expect(static_cast<bool>(replay), "WGT-30: the older recording binds");
+        if (replay) {
+            advance(replay.value(), 60, executor, told);
+            expect(told.empty() && replay.value().state_sha256() == before.value().state_sha256(), "WGT-30: an older recording matches");
+        }
+        auto resumed = create(older, units(3));
+        expect(saved && resumed && resumed.value().load_checkpoint_state(saved.value()), "WGT-30: the older save loads");
+        if (resumed) {
+            advance(resumed.value(), 60, executor, told);
+            expect(told.empty() && resumed.value().state_sha256() == before.value().state_sha256(), "WGT-30: an older save goes on the same");
+        }
+    }
+}
+
 int main() {
     test_neutral_pad_detection();
     test_reveal_owner_transfer();
@@ -1108,6 +1344,7 @@ int main() {
     test_staged_fog_failure();
     test_flash();
     test_reveal_all_outside();
+    test_overwhelming_odds();
     test_determinism();
     if (failures != 0) {
         std::cerr << failures << " squadron/fog check(s) failed\n";

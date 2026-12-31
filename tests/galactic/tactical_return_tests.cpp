@@ -3,12 +3,14 @@
 #include "../support/env.hpp"
 #include "../support/temp_dir.hpp"
 #include "galactic_support.hpp"
+#include "ability_fixture.hpp"
 #include "eawr/campaign/game_session.hpp"
 #include "eawr/campaign/conflict_policy.hpp"
 #include "eawr/checkpoint/game.hpp"
 #include "eawr/campaign/tactical_return_live.hpp"
 #include "eawr/campaign/space_entry.hpp"
 #include "eawr/campaign/auto_resolve_outcome.hpp"
+#include "eawr/campaign/auto_resolve_live.hpp"
 #include "eawr/assets/map.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/sim/tactical/admission.hpp"
@@ -19,6 +21,7 @@
 #include "../../src/campaign/campaign_battle_globals.hpp"
 #include "../../src/campaign/galactic_ai_lane_inbox.hpp"
 #include "eawr/script/foc/galactic_ai_state.hpp"
+#include "eawr/script/foc/tactical_ai.hpp"
 
 #include <algorithm>
 #include <array>
@@ -161,7 +164,7 @@ void retreat_destination_ties() {
                 if (player.player_id == 3 || planet.id == 3) setup.movement->access.push_back({player.player_id, planet.id, true, false});
             setup.movement->players.push_back({3, f(1), f(3), false});
             std::erase_if(setup.fleets, [](const auto& fleet) { return fleet.id == 11; });
-            if (tier == (surface ? 1U : 0U)) {
+            if (tier == 0) {
                 setup.fleets.push_back({11, 1, 2, {{30, 1}}});
                 setup.fleets.push_back({13, 1, 3, {{31, 1}}});
             }
@@ -178,12 +181,14 @@ void retreat_destination_ties() {
             control.types = {{1, 0, false, false}, {2, 0, false, true}, {3, 0, false, false}};
             for (const auto& planet : setup.planets) {
                 gc::ControlPlanet row; row.planet = planet.id; row.type = 100 + planet.id; row.surface_accessible = true;
-                if (planet.id != 1 && tier == (surface ? 0U : 1U)) row.ground_base = {1, 1};
+                if (planet.id != 1 && tier == 1) row.ground_base = {1, 1};
                 control.planets.push_back(row);
             }
-            // Source qualifies too, at zero distance, and must still be excluded.
-            control.planets[0].ground_base = {1, 1};
+            // Source qualifies too, at zero distance, and must still be excluded from an orbital retreat. A surface retreat may stay
+            // (surface_retreat_may_stay), so there nothing of the player's holds the source.
+            if (!surface) control.planets[0].ground_base = {1, 1};
             if (surface) {
+                for (auto& fleet : setup.fleets) if (fleet.orbit == 1) fleet.owner = 2;
                 setup.movement->types[1].hyperspace_speed = f(2);
                 setup.movement->types[1].hyperspace_eligible = true;
                 setup.movement->types[1].squadron = false;
@@ -253,7 +258,9 @@ void retreat_orbital_occupation() {
             std::sort(setup.movement->access.begin(), setup.movement->access.end(), [](const auto& a, const auto& b) {
                 return std::pair{a.player, a.planet} < std::pair{b.player, b.planet};
             });
-            // Planet 2 is the closer fallback; only genuine own occupation at 3 outranks it.
+            // Planet 2 is the closer fallback; only genuine own occupation at 3 outranks it. The orbit of the source would count for a
+            // surface retreat (#7983), so somebody else holds it there.
+            if (surface) setup.fleets[0].owner = 2;
             setup.fleets[1].orbit = 3;
             if (presence == 2) setup.fleets[1].owner = 2;
             if (presence == 4 || presence == 7 || presence == 8 || presence == 9) {
@@ -278,7 +285,7 @@ void retreat_orbital_occupation() {
             for (const auto& planet : setup.planets) {
                 gc::ControlPlanet row; row.planet = planet.id; row.type = 100 + planet.id; row.surface_accessible = true;
                 row.ground_base = {2, 1};
-                if (!surface && planet.id == 2 && presence != 6) row.ground_base = {1, 1};
+                if (planet.id == 2 && presence != 6) row.ground_base = {1, 1};
                 // Owner-save shape: a friendly spy does not override a hostile starbase.
                 if (planet.id == 3 && (presence == 3 || presence == 6)) row.starbase = {presence == 3 ? 2U : 1U, 1};
                 control.planets.push_back(row);
@@ -1750,6 +1757,307 @@ gc::GalacticSetup company_galaxy(const bool orbit) {
     for (auto& row : setup.census->objects) if (row.id == 30) row.original_type = 3; // the company, on its live transport
     return setup;
 }
+void retreating_companies() {
+    auto setup = company_galaxy(false);
+    auto& nested = setup.production->nested_creation.emplace();
+    nested.fleet_type = 4;
+    for (const auto& type : setup.census->types) {
+        gc::NestedCreationType row;
+        row.type = type.type;
+        row.combat_role = gc::ActorCombatRole::ordinary;
+        nested.types.push_back(row);
+    }
+    nested.types[1].role = gc::NestedCreationRole::transport;
+    nested.types[1].combat_role = gc::ActorCombatRole::transport;
+    nested.types[2].role = gc::NestedCreationRole::company;
+    nested.types[2].transport = 2;
+    nested.types[2].members = {1, 1, 1, 1};
+    nested.types[3].combat_role = gc::ActorCombatRole::fleet;
+    for (const auto& a : setup.players) for (const auto& b : setup.players)
+        nested.relations.push_back({a.player_id, b.player_id, false});
+    auto& actors = setup.census->objects;
+    std::erase_if(actors, [](const auto& row) { return row.id == 33; });
+    for (auto& row : actors) if (row.id == 31) row.original_type = 3;
+    // The higher transport ID comes first. The survivor must follow surface order.
+    setup.control->planets.front().landed = {{31, 2, 1}, {30, 2, 1}, {32, 2, 2}};
+    setup.movement->contents[0].children.clear();
+    for (eawr::sim::EntityId id = 50; id < 58; ++id) {
+        gc::CensusObject actor;
+        actor.id = id; actor.owner = 1; actor.original_type = actor.current_type = 1;
+        actor.planet = 1; actor.container = id < 54 ? 30 : 31;
+        actor.combat_role = gc::ActorCombatRole::ordinary;
+        actors.push_back(actor);
+        setup.movement->contents[id < 54 ? 0 : 1].children.push_back({id, 1});
+    }
+    auto world = checked(gc::GalacticSession::create(setup));
+    campaign::ConflictRecord c;
+    c.id = world.next_entity_id(); c.planet = 1; c.invader = 1; c.defender = 2; c.layer = campaign::BattleLayer::land;
+    c.forces = {{20, 1, 1, 10}, {40, 1, 2, 12}};
+    c.seats = {{{1}, 1}, {{2}, 2}}; c.tactical.players = {{1, 1, 1, 1}, {2, 2, 2, 1}};
+    c.tactical.first_free_entity_id = c.id + 1;
+    for (const auto& actor : actors) if (actor.current_type == 1) {
+        tactical::UnitState unit;
+        unit.entity_id = actor.id; unit.type_id = 1; unit.owner = actor.owner;
+        c.tactical.units.push_back(unit);
+    }
+    auto live = c.tactical.units;
+    std::erase_if(live, [](const auto& unit) { return unit.entity_id == 53 || unit.entity_id >= 56; });
+    const auto rows = campaign::land_company_strengths(c, *world.snapshot(), live, {});
+    expect(rows.size() == 2 && rows[0].transport == 31 && rows[0].living.size() == 2 && rows[1].living.size() == 3,
+        "the land return counts 2/4 then 3/4 in surface order");
+    if (rows.size() != 2) return;
+    campaign::BattleResult result;
+    result.conflict = c.id; result.winner = 2; result.retreat_player = 1; result.forces = {{20}, {40}};
+    const auto plan = [&](const auto& companies, Fixed threshold = Fixed::from_raw(Fixed::scale / 2)) {
+        return checked(campaign::plan_tactical_return(c, result, *world.snapshot(), false, companies, threshold));
+    };
+    auto raid = c; raid.raid = true;
+    const auto withdrawal = checked(campaign::plan_tactical_return(raid, result, *world.snapshot(), false, rows));
+    expect(withdrawal.result.retreat_player == raid.invader && withdrawal.arrivals.size() == 2
+        && withdrawal.regroup_losses == std::vector<eawr::sim::EntityId>{30, 52}
+        && withdrawal.destroyed == std::vector<eawr::sim::EntityId>{53, 56, 57},
+        "a losing raid regroups before withdrawal");
+    {
+        auto orbit = setup;
+        auto& surface = orbit.control->planets.front().landed;
+        std::erase_if(surface, [](const auto& force) { return force.id == 30; });
+        orbit.fleets.front().members.push_back({30, 2});
+        for (auto& actor : orbit.census->objects) if (actor.id == 30) actor.container = 10;
+        auto staged = checked(gc::GalacticSession::create(orbit));
+        auto landing = c;
+        landing.forces.push_back({30, 2, 1, 10, campaign::ForceRole::reinforcement});
+        std::erase_if(landing.tactical.units, [](const auto& unit) { return unit.entity_id >= 50 && unit.entity_id < 54; });
+        expect(campaign::land_company_strengths(landing, *staged.snapshot(), landing.tactical.units, {}).size() == 1,
+            "an unused reserve stays in orbit");
+        const auto called = campaign::land_company_strengths(landing, *staged.snapshot(), live, {{53, 2}});
+        expect(called.size() == 2 && called.back().living.size() == 3 && called.back().fallen.size() == 1,
+            "a reserve that came down counts its surviving and fallen passengers");
+        landing.forces.back().role = campaign::ForceRole::deployed;
+        expect(campaign::land_company_strengths(landing, *staged.snapshot(), landing.tactical.units, {}).size() == 2,
+            "the first invading transport joins the garrison before the conquest commits");
+    }
+    {
+        auto automatic = setup;
+        automatic.control->planets.front().landed[1].owner = 2;
+        for (auto& actor : automatic.census->objects) if (actor.id == 30 || actor.container == 30) actor.owner = 2;
+        auto returned = checked(gc::GalacticSession::create(automatic));
+        campaign::AutoResolveOutcomeApplication outcome;
+        outcome.land = true; outcome.planet = 1; outcome.planet_type = "Place";
+        outcome.invader = 1; outcome.defender = 2; outcome.result = result;
+        outcome.destroyed = {53, 56, 57};
+        campaign::AutoResolveOutcomeServices services;
+        services.control = campaign::apply_auto_resolve_control_return;
+        services.retreat = [](auto& galaxy, const auto& a) {
+            return galaxy.apply_retreat_return(*a.result.retreat_player, a.planet, 2, true, {}, a.destroyed);
+        };
+        okay(campaign::apply_auto_resolve_outcome(returned, outcome, services));
+        const auto snapshot = returned.snapshot();
+        const auto& cargo = snapshot->movement()->contents;
+        expect(std::any_of(cargo.begin(), cargo.end(), [](const auto& row) {
+            return row.container == 30 && row.children.size() == 4 && row.children.back().id > 57;
+        }) && std::any_of(cargo.begin(), cargo.end(), [](const auto& row) {
+            return row.container == 31 && row.children.size() == 2;
+        }), "auto-resolve refills the defender after losses and leaves the evacuated company damaged");
+    }
+    auto separate = rows;
+    separate[1].company = 5;
+    const auto different = plan(separate);
+    expect(different.regroup_losses.empty() && different.arrivals.size() == 3
+        && std::all_of(different.arrivals.begin(), different.arrivals.end(), [](const auto& row) { return !row.passenger; }),
+        "different company types sharing a transport and member type get separate replacements");
+    separate = rows;
+    separate[1].owner = 2;
+    const auto half = plan(separate);
+    expect(half.arrivals.size() == 3 && half.regroup_losses.empty()
+        && std::none_of(half.arrivals.begin(), half.arrivals.end(), [](const auto& row) { return row.passenger; }),
+        "both owners refill independently at or above half strength");
+    expect(plan(separate, Fixed::from_raw(Fixed::scale / 2 + 1)).regroup_losses.size() == 3,
+        "one fixed-point step below a mod threshold loses the transport and both survivors");
+    {
+        auto after = c.tactical.units;
+        std::erase_if(after, [](const auto& unit) { return unit.entity_id >= 54; });
+        const auto wiped = plan(campaign::land_company_strengths(c, *world.snapshot(), after,
+            {{54, 2}, {55, 3}, {56, 3}, {57, 3}}));
+        auto returned = checked(gc::GalacticSession::create(setup));
+        campaign::TacticalReturnState state;
+        eawr::platform::ThreadWorkerAdapter executor(1);
+        okay(campaign::apply_tactical_return(returned, c, wiped, state, executor));
+        expect(returned.score_ledger().deaths == decltype(gc::CampaignScoreLedger::deaths){{{1, 3, 3}, 1}},
+            "WGP-177: a wiped company scores once for the player who killed three of its four soldiers");
+    }
+    for (const bool emptied : {false, true}) {
+        auto after = live;
+        if (emptied) std::erase_if(after, [](const auto& unit) { return unit.entity_id == 52; });
+        auto battle = c;
+        battle.forces = {{30, 2, 1, 1}, {31, 2, 1, 1}};
+        auto outcome = result;
+        outcome.forces = {{30}, {31}};
+        auto returned = checked(gc::GalacticSession::create(setup));
+        const auto regrouped = checked(campaign::plan_tactical_return(battle, outcome, *returned.snapshot(), false,
+            campaign::land_company_strengths(battle, *returned.snapshot(), after, {})));
+        using Ids = std::vector<eawr::sim::EntityId>;
+        expect(regrouped.regroup_losses == (emptied ? Ids{30} : Ids{30, 52})
+            && regrouped.result.forces.front().disposition == campaign::ForceDisposition::despawned
+            && regrouped.result.casualties.empty(), "neither an emptied donor nor a discarded remainder is a casualty");
+        Ids story;
+        returned.set_loss_story_handler([&](const gc::GalacticSession::LossStoryNotice& lost) {
+            story.push_back(lost.actor);
+            return eawr::core::Result<void>::success();
+        });
+        campaign::TacticalReturnState state;
+        eawr::platform::ThreadWorkerAdapter executor(1);
+        okay(campaign::apply_tactical_return(returned, battle, regrouped, state, executor));
+        expect(returned.score_ledger().deaths.empty() && story == regrouped.destroyed,
+            "regrouping adds no scoring death or story loss to the battle losses");
+        const auto remaining = returned.snapshot()->actor_records();
+        expect(std::none_of(remaining.begin(), remaining.end(), [](const auto& actor) {
+            return actor.id == 30 || actor.id == 52 || actor.container == 30;
+        }), "the donor and any discarded passenger leave the galaxy");
+    }
+    separate = rows;
+    separate[1].living.push_back({53, 1}); separate[1].fallen.clear();
+    expect(plan(separate).arrivals.size() == 2 && !plan(separate).arrivals.front().passenger,
+        "an undamaged company never donates");
+    tactical::CompanyReturnRules ignored;
+    ignored.excluded = {3};
+    const auto skipped = plan(campaign::land_company_strengths(c, *world.snapshot(), live, {}, ignored));
+    expect(skipped.arrivals.empty() && skipped.regroup_losses.empty() && skipped.destroyed.size() == 3,
+        "excluded companies keep just their survivors");
+    auto mixed = setup;
+    auto& templates = mixed.production->nested_creation->types;
+    templates[2].members = {1, 5, 1, 5};
+    auto second = templates.front(); second.type = 5; templates.push_back(second);
+    mixed.census->types[2].members.push_back(5);
+    mixed.census->types.push_back({5, f(1), 0});
+    auto movement = mixed.movement->types.front(); movement.type = 5; mixed.movement->types.push_back(movement);
+    for (auto& transport : mixed.movement->contents) for (auto& passenger : transport.children)
+        if (passenger.id % 2) passenger.type = 5;
+    for (auto& actor : mixed.census->objects) if (actor.id >= 50 && actor.id % 2) actor.current_type = actor.original_type = 5;
+    auto mixed_world = checked(gc::GalacticSession::create(mixed));
+    auto mixed_battle = c;
+    for (auto& unit : mixed_battle.tactical.units) if (unit.entity_id >= 50 && unit.entity_id % 2) unit.type_id = 5;
+    auto survivors = mixed_battle.tactical.units;
+    std::erase_if(survivors, [](const auto& unit) {
+        return unit.entity_id >= 50 && unit.entity_id != 51 && unit.entity_id != 54 && unit.entity_id != 56;
+    });
+    tactical::CompanyReturnRules tagged;
+    tagged.support_types.emplace(3, 5);
+    for (const bool with_support : {false, true}) {
+        auto after = mixed_battle.tactical.units;
+        std::erase_if(after, [&](const auto& unit) {
+            return unit.entity_id >= 50 && unit.entity_id != 50 && !(with_support && unit.type_id == 5);
+        });
+        const auto strengths = campaign::land_company_strengths(mixed_battle, *mixed_world.snapshot(), after, {}, tagged);
+        const auto restored = plan(strengths);
+        expect(restored.arrivals.size() == 3 && restored.arrivals[0].type == 1
+            && restored.arrivals[1].type == 5 && restored.arrivals[2].type == 5
+            && std::all_of(restored.arrivals.begin(), restored.arrivals.end(), [](const auto& row) {
+                return row.transport == 30 && !row.passenger;
+            }), "one of two primary units refills with or without surviving support");
+        if (with_support) expect(restored.regroup_losses == std::vector<eawr::sim::EntityId>{31, 51, 53, 55, 57},
+            "old support disappears silently and support alone cannot save a company");
+        const auto strict = plan(strengths, Fixed::from_raw(3 * Fixed::scale / 4));
+        expect(strict.arrivals.empty() && std::binary_search(strict.regroup_losses.begin(), strict.regroup_losses.end(), 30),
+            "the mod threshold applies to primary units alone");
+    }
+    {
+        auto after = mixed_battle.tactical.units;
+        std::erase_if(after, [](const auto& unit) { return unit.entity_id == 52 || unit.entity_id == 56; });
+        auto strengths = campaign::land_company_strengths(mixed_battle, *mixed_world.snapshot(), after, {}, tagged);
+        const auto together = plan(strengths);
+        expect(together.arrivals.size() == 3 && together.arrivals.front().transport == 30
+            && together.arrivals.front().passenger == 54, "the last tagged company takes the first one's primary unit");
+        strengths.front().owner = 2;
+        const auto apart = plan(strengths);
+        expect(apart.arrivals.size() == 6 && std::none_of(apart.arrivals.begin(), apart.arrivals.end(),
+            [](const auto& row) { return row.passenger; }), "opposing tagged companies refill without exchanging passengers");
+    }
+    const auto combined = checked(campaign::plan_tactical_return(mixed_battle, result, *mixed_world.snapshot(), false,
+        campaign::land_company_strengths(mixed_battle, *mixed_world.snapshot(), survivors, {})));
+    const auto replacement = mixed_world.next_entity_id();
+    campaign::TacticalReturnState mixed_state;
+    eawr::platform::ThreadWorkerAdapter mixed_executor(1);
+    okay(campaign::apply_tactical_return(mixed_world, mixed_battle, combined, mixed_state, mixed_executor));
+    const auto& contents = mixed_world.snapshot()->movement()->contents;
+    expect(std::any_of(contents.begin(), contents.end(), [&](const auto& row) {
+        return row.container == 31 && row.children == std::vector<gc::FleetMember>{{54, 1}, {56, 1}, {51, 5}, {replacement, 5}};
+    }), "a homogeneous multi-type company keeps the donor's type and refills the missing authored type");
+    auto hero = c;
+    hero.forces.push_back({54, 1, 1, 1, campaign::ForceRole::rider, false, true});
+    const auto protected_rows = campaign::land_company_strengths(hero, *world.snapshot(), live, {});
+    expect(protected_rows.front().members.empty() && plan(protected_rows).arrivals.size() == 1,
+        "a hero aboard keeps that transport out of the donor and recipient lists");
+
+    // Exercise the campaign barrier with a synthetic land provider and persistent tactical passenger IDs.
+    const auto binding = [&](const campaign::ConflictRecord& record) {
+        auto bound = content(record);
+        if (std::any_of(record.tactical.units.begin(), record.tactical.units.end(), [](const auto& unit) { return unit.type_id == 5; })) {
+            bound.motion.companies = tagged;
+            auto profile = bound.durability.profiles.front(); profile.type_id = 5;
+            bound.durability.profiles.push_back(profile);
+        }
+        for (const auto& unit : record.tactical.units) if (unit.entity_id >= 50) {
+            tactical::RetreatActor actor{unit.entity_id, 1, true, true, true, true};
+            actor.persistent = true;
+            bound.retreat->actors.push_back(actor);
+        }
+        return eawr::core::Result<tactical::TacticalContent>::success(std::move(bound));
+    };
+    const auto install = [&](campaign::GameSession& game) {
+        campaign::GameSession::ConflictLayerServices layer;
+        layer.script_requirement = campaign::ScriptRequirement::none;
+        layer.content = binding;
+        return game.install_conflict_layer(campaign::BattleLayer::land, std::move(layer));
+    };
+    struct ReturnCase { bool winner, defender, support; };
+    for (const auto [winner, defender, support] : std::array<ReturnCase, 5>{{
+            {false, false, false}, {false, true, false}, {true, false, false}, {true, true, false}, {true, false, true}}}) {
+        if (support) c = mixed_battle;
+        c.invader = defender ? 2 : 1; c.defender = defender ? 1 : 2;
+        std::optional<std::string> reference;
+        for (const auto workers : eawr::platform::determinism_worker_counts()) {
+            eawr::platform::ThreadWorkerAdapter executor(workers);
+            auto game = checked(campaign::GameSession::create(support ? mixed : setup));
+            okay(install(game));
+            okay(game.stage_battle(c, checked(binding(c)), campaign::ScriptRequirement::none));
+            checked(game.step(executor));
+            okay(game.submit({{game.completed_tick(), {2}, 1}, envelope(c, {{0, 2, 1}, {support ? 52U : 53U, 56, 57}, tactical::DamagePayload{f(1000)}})}));
+            checked(game.step(executor));
+            if (winner) okay(game.submit({{game.completed_tick(), {1}, 1}, envelope(c, {{0, 1, 1}, {40}, tactical::DamagePayload{f(1000)}})}));
+            else okay(game.submit({{game.completed_tick(), {1}, 1}, envelope(c, {{0, 1, 1}, {}, tactical::RetreatPayload{tactical::RetreatAction::start}})}));
+            for (unsigned tick = 0; tick < 600 && game.battle(); ++tick) {
+                if (!winner && tick == 4) okay(game.submit({{game.completed_tick(), {1}, 2},
+                    envelope(c, {{0, 1, 1}, {}, tactical::RetreatCinematicPayload{false, 0}})}));
+                checked(game.step(executor));
+            }
+            const auto snapshot = game.galaxy().snapshot();
+            const auto& cargo = snapshot->movement()->contents;
+            const auto kept = support ? 30U : 31U;
+            const auto carrier = std::find_if(cargo.begin(), cargo.end(), [&](const auto& row) { return row.container == kept; });
+            expect(!game.battle() && carrier != cargo.end() && carrier->children.size() == 4
+                && std::none_of(cargo.begin(), cargo.end(), [&](const auto& row) { return row.container == (support ? 31U : 30U); }),
+                "the recipient leaves full and the donor is gone");
+            if (carrier != cargo.end() && carrier->children.size() == 4) {
+                const auto& units = carrier->children;
+                if (support) expect(units[0].id == 50 && units[1].id == 54 && units[2].type == 5 && units[3].type == 5
+                    && units[2].id > 57 && units[3].id > units[2].id, "each primary unit gets fresh support");
+                else expect(units == std::vector<gc::FleetMember>{{54, 1}, {55, 1}, {50, 1}, {51, 1}},
+                    "the first company keeps its passengers and receives two in donor order");
+            }
+            expect(std::count_if(snapshot->actor_records().begin(), snapshot->actor_records().end(),
+                [&](const auto& row) { return row.container == kept; }) == 4, "all four actors belong to the surviving transport");
+            const auto hash = game.state_sha256();
+            if (!reference) reference = hash; else expect(hash == *reference, "regrouping agrees on 1/2/4/8 workers");
+            auto restored = checked(gc::GalacticSession::from_replay(game.galaxy().record()));
+            okay(restored.load_checkpoint_state(checked(game.galaxy().save_checkpoint_state())));
+            expect(restored.state_sha256() == game.galaxy().state_sha256(), "the post-return save retains the new roster");
+            auto replay = checked(campaign::GameSession::from_recording(game.recording(), binding, {},
+                campaign::ScriptRequirement::none, install));
+            while (replay.completed_tick() < game.completed_tick()) checked(replay.step(executor));
+            expect(replay.state_sha256() == hash, "the recorded battle reconstructs the regrouped companies");
+        }
+    }
+}
 using ScoringNotice = gc::GalacticSession::ScoringNotice;
 struct ScoredDeath {
     eawr::sim::EntityId object{}; gc::TypeId type{}; gc::PlayerId killer{};
@@ -2042,11 +2350,22 @@ void removed_company_played_battle() {
     for (const auto& row : c.forces) if (row.role == campaign::ForceRole::deployed) {
         tactical::UnitState unit; unit.entity_id = row.id; unit.type_id = row.type; unit.owner = row.owner; c.tactical.units.push_back(unit);
     }
-    for (const bool shot : {false, true}) {
+    enum class Case { removed, shot, hero, whole_team };
+    for (const auto which : {Case::removed, Case::shot, Case::hero, Case::whole_team}) {
+        const bool shot = which != Case::removed;
+        const bool named = which == Case::hero || which == Case::whole_team;
+        c.forces[2].hero = named;
         std::optional<std::string> reference;
         for (const auto workers : eawr::platform::determinism_worker_counts()) {
             eawr::platform::ThreadWorkerAdapter executor(workers);
-            auto game = checked(campaign::GameSession::create(setup)); hero(game);
+            auto game = checked(campaign::GameSession::create(setup));
+            if (named) game.set_hero_defeat_resolver([which](const auto& conflict, const auto& force, const auto& loss, const auto&) {
+                gc::HeroDefeat d; d.id = force.id; d.type = force.type; d.owner = force.owner; d.named = true;
+                d.planet = conflict.planet; d.killer = loss.final_blow_player; d.default_seconds = f(1);
+                d.parent = gc::HeroParent::transport; d.respawn_type = 3; // company_galaxy stores the original company on transport 30.
+                d.companions = {{33}, {34}}; d.respawn_whole_team = which == Case::whole_team;
+                return eawr::core::Result<std::optional<gc::HeroDefeat>>::success(d);
+            });
             okay(game.stage_battle(c, content(c), eawr::campaign::ScriptRequirement::none));
             checked(game.step(executor));
             const auto kill = [&](const eawr::sim::EntityId id) { return envelope(c, {{0, 1, 1}, {id}, tactical::DamagePayload{f(1000)}}); };
@@ -2060,7 +2379,9 @@ void removed_company_played_battle() {
                 const auto stepped = checked(game.step(executor));
                 if (stepped.result) result = stepped.result;
             }
-            const std::string what = shot ? "a played battle, one unit shot and one removed: " : "a played battle, both units removed: ";
+            const std::string what = which == Case::hero ? "hero shot and companion removed: "
+                : which == Case::whole_team ? "whole-team hero shot and companion removed: "
+                : shot ? "a played battle, one unit shot and one removed: " : "a played battle, both units removed: ";
             expect(result && result->winner == 1, what + "the invader wins");
             const auto snapshot = game.galaxy().snapshot();
             const auto actors = snapshot->actor_records();
@@ -2070,6 +2391,20 @@ void removed_company_played_battle() {
             expect(game.galaxy().score_ledger().deaths == decltype(gc::CampaignScoreLedger::deaths){{{2, 1, 1}, 1}},
                 what + "only the defender's ship is a scoring death");
             const auto hash = game.state_sha256();
+            if (named) {
+                const auto& returns = game.return_state().heroes;
+                expect(returns.size() == 1 && returns.front().defeated == 33 && returns.front().type == 3
+                    && returns.front().owner == 1, what + "the shot hero returns once as the company");
+                const auto identities = eawr::checkpoint::game_identities(setup);
+                const auto saved = checked(eawr::checkpoint::save_game_checkpoint(game, identities));
+                eawr::checkpoint::GameLoadOptions options; options.script_requirement = campaign::ScriptRequirement::none;
+                options.content = resolve_content;
+                auto loaded = checked(eawr::checkpoint::load_game_checkpoint(saved, identities, options, executor));
+                expect(loaded.session.state_sha256() == hash && loaded.session.return_state().heroes == returns,
+                    what + "the restored state and pending return match");
+                expect(checked(eawr::checkpoint::save_game_checkpoint(loaded.session, identities)) == saved,
+                    what + "the rebuilt save is byte-identical");
+            }
             if (!reference) reference = hash; else expect(hash == *reference, what + "1/2/4/8 workers agree");
         }
     }
@@ -2775,15 +3110,615 @@ void land_return_keeps_orbit() {
                 return std::any_of(f.members.begin(), f.members.end(), [](const auto& m) { return m.id == 30; });
             });
             if (no_survivors) expect(surface == snapshot->fleets().end(), "zero landed survivors create no departing surface fleet");
-            else expect(surface != snapshot->fleets().end() && surface->id != 10 && surface->motion.transit
+            // The player's own fleet came first and holds the orbit: the lifted force stays, though its player has a base elsewhere
+            // (#7983). A losing raid leaves the orbit. The auto-resolve service of this case names the other planet itself.
+            else expect(surface != snapshot->fleets().end() && surface->id != 10 && surface->motion.transit.has_value() == (raid || automatic)
                     && surface->members == std::vector<gc::FleetMember>{{30, 2}},
-                    "only living landed transports form a new departing fleet");
+                    "only living landed transports form a new fleet");
             expect(snapshot->control()->planets.front().landed == std::vector<gc::SurfaceForce>{{32, 2, 2}},
                 "surface return removes casualties and survivors while retaining the other owner");
             std::vector<std::string> hashes{world.state_sha256()};
             for (unsigned tick = 0; tick < 3; ++tick) hashes.push_back(checked(world.step(executor)).state_sha256);
             if (reference.empty()) reference = hashes; else expect(hashes == reference, "land returns agree on 1/2/4/8 workers");
         }
+    }
+}
+// #13093: the prompt's Retreat of a defender. `services` stand for the installed layer: both sides may retreat, every unit can leave.
+campaign::PendingRetreatPlanner plain_retreat_planner() {
+    return [](const campaign::ConflictRecord& record) {
+        campaign::PendingRetreatRules rules;
+        for (const auto player : {record.invader, record.defender}) {
+            campaign::PendingRetreatSide side; side.player = player;
+            side.forfeit_assets = campaign::pending_retreat_forfeits(record, player);
+            rules.sides.push_back(side);
+        }
+        for (const auto& force : record.forces) {
+            tactical::RetreatActor actor; actor.id = force.id; actor.owner = force.owner;
+            actor.live = actor.locomotion = actor.hyperspace = actor.locomotor_allowed = actor.persistent = true;
+            rules.actors.push_back(actor);
+        }
+        return eawr::core::Result<campaign::PendingRetreatRules>::success(std::move(rules));
+    };
+}
+// The human player 2 answers the open prompt of `record` with Retreat: live, from a save at the open prompt, and in a replay, on
+// 1/2/4/8 workers. `check` reads the galaxy after the retreat.
+void prompt_retreat_of_the_defender(gc::GalacticSetup setup, const campaign::ConflictRecord& record,
+    const std::function<void(const campaign::GameSession&)>& check) {
+    namespace ck = eawr::checkpoint;
+    setup.seats = {{{1}, 1, gc::SeatKind::ai, 0, true, 0}, {{2}, 2, gc::SeatKind::human, 1, true, 1}};
+    const auto quiet = [](const auto&, const auto&, auto) {
+        return eawr::core::Result<std::optional<campaign::RecordedAdmission>>::success({}); };
+    const auto configure = [&](campaign::GameSession& game) -> eawr::core::Result<void> {
+        game.set_conflict_service(quiet, resolve_content, {}, campaign::ScriptRequirement::none);
+        if (record.layer == campaign::BattleLayer::land) {
+            campaign::GameSession::ConflictLayerServices layer;
+            layer.script_requirement = campaign::ScriptRequirement::none; layer.content = resolve_content; layer.admission = quiet;
+            if (auto installed = game.install_conflict_layer(campaign::BattleLayer::land, std::move(layer)); !installed) return installed;
+        }
+        game.set_pending_retreat_planner(record.layer, plain_retreat_planner());
+        return eawr::core::Result<void>::success();
+    };
+    const auto identities = ck::game_identities(setup);
+    ck::GameLoadOptions options; options.script_requirement = campaign::ScriptRequirement::none;
+    options.content = resolve_content; options.conflict_service = quiet; options.configure_session = configure;
+    std::vector<std::string> reference;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers), other(workers == 8 ? 1 : workers * 2);
+        auto game = checked(campaign::GameSession::create(setup));
+        okay(configure(game));
+        okay(game.queue_conflict(record, {campaign::ConflictRoute::pending_tactical}));
+        for (unsigned tick = 0; tick < 3; ++tick) (void)checked(game.step(executor));
+        const auto view = game.pending_conflict_view(gc::SeatId{2});
+        expect(view && view->choice_ready && view->retreat.offered, "the prompt offers the defender its retreat");
+        if (!view || !view->retreat.offered) return;
+        auto loaded = checked(ck::load_game_checkpoint(checked(ck::save_game_checkpoint(game, identities)), identities, options, other));
+        const auto retreat = [&](campaign::GameSession& owner, const eawr::sim::PartitionExecutor& pool) {
+            okay(owner.submit({{owner.completed_tick(), {2}, 1}, gc::PendingBattleRetreat{record.id}}));
+            const auto step = checked(owner.step(pool));
+            expect(step.diagnostics.empty() && !owner.pending_conflict() && !owner.battle(), "the retreat ends the prompt without a battle");
+            const auto* result = owner.latest_tactical_result();
+            expect(result && result->winner == 1 && result->retreat_player == std::optional<gc::PlayerId>{2} && result->casualties.empty(),
+                "the opponent wins and no unit is lost");
+            check(owner);
+            std::vector<std::string> hashes{step.state_hash.get()};
+            for (unsigned tick = 0; tick < 3; ++tick) hashes.push_back(checked(owner.step(pool)).state_hash.get());
+            return hashes;
+        };
+        const auto hashes = retreat(game, executor);
+        expect(retreat(loaded.session, other) == hashes, "a game loaded at the open prompt retreats alike");
+        auto replayed = checked(ck::replay_game_checkpoint_for_testing(checked(ck::save_game_checkpoint(game, identities)), identities, options, other));
+        expect(replayed.session.state_sha256() == game.state_sha256(), "the replay retreats alike");
+        if (reference.empty()) reference = hashes; else expect(hashes == reference, "the defender's retreat is equal on 1/2/4/8 workers");
+    }
+}
+// Space structures of player 2 at planet 1, with the production, economy and census rows that a galaxy with production has.
+void add_shipyards(gc::GalacticSetup& setup, const std::vector<eawr::sim::EntityId>& ids) {
+    const auto full = company_galaxy(false);
+    setup.rules.fiscal_cycle_frames = full.rules.fiscal_cycle_frames;
+    setup.player_economy = full.player_economy; setup.fiscal = full.fiscal; setup.production = full.production;
+    for (auto& row : setup.production->players) { // player 2 answers the prompt
+        row.human = row.uses_population_cap = row.player == 2; row.pay_as_you_go = !row.human;
+    }
+    setup.census = full.census; setup.census->objects.clear();
+    std::map<eawr::sim::EntityId, gc::CensusObject> rows;
+    for (const auto& fleet : setup.fleets) for (const auto& member : fleet.members) {
+        gc::CensusObject row; row.id = member.id; row.original_type = row.current_type = member.type; row.owner = fleet.owner;
+        row.planet = fleet.orbit; row.container = fleet.id; row.combat_role = gc::ActorCombatRole::ordinary; rows.emplace(row.id, row);
+    }
+    for (const auto id : ids) {
+        gc::CensusObject row; row.id = id; row.original_type = row.current_type = 4; row.owner = 2; row.planet = 1;
+        rows.emplace(id, row);
+        gc::ProductionObject object; object.id = id; object.type = 4; object.owner = 2;
+        object.domain = gc::ProductionDomain::space; object.kind = gc::ProductionKind::structure;
+        setup.production->planets[0].objects.push_back(object);
+    }
+    for (const auto& [id, row] : rows) setup.census->objects.push_back(row);
+}
+// DEV-43 / WR-52: only the planet's station meets the attacker, and at the prompt no force stands for it. The defender may still
+// retreat: the station is lost, the opponent wins, no fleet leaves and the planet keeps its owner.
+void station_only_forfeit() {
+    auto side = full_side_case(true);
+    auto& setup = side.setup;
+    setup.fleets[1].orbit = 2; // the defender's only fleet is elsewhere
+    setup.control->planets[0].landed.clear(); setup.control->planets[0].starbase = {2, 3};
+    setup.movement->contents.clear();
+    // The planet has two shipyards. None stands on a battle map, for no battle is loaded.
+    add_shipyards(setup, {35, 36});
+    auto record = side.conflict; record.layer = campaign::BattleLayer::space;
+    record.forces = {{20, 1, 1, 10}}; record.tactical.units.clear();
+    record.station = 0; record.station_level = 3;
+    for (const gc::PlayerId named : {2U, 0U}) { // zero names the defender
+        record.station_owner = named;
+        prompt_retreat_of_the_defender(setup, record, [&](const campaign::GameSession& game) {
+            const auto snapshot = game.galaxy().snapshot();
+            expect(game.latest_tactical_result()->station_level == 0 && snapshot->control()->planets[0].starbase == gc::ControlBase{},
+                "the station is given up");
+            const auto& yards = snapshot->production()->planets[0].objects;
+            expect(yards.size() == 2 && yards[0].id == 35 && yards[1].id == 36, "the shipyards stay (DEV-43, #13794)");
+            expect(snapshot->planets()[0].owner == 2 && snapshot->control()->planets[0].ground_base == gc::ControlBase{2, 1},
+                "the planet and its ground base stay with their owner");
+            expect(snapshot->fleets().size() == 2 && std::none_of(snapshot->fleets().begin(), snapshot->fleets().end(),
+                [](const auto& fleet) { return fleet.motion.transit.has_value(); }), "no fleet leaves");
+        });
+    }
+    // The station of somebody else, or none at all, is nothing to forfeit.
+    record.forces.clear(); // the attacker's own ship would count for the attacker
+    record.station_owner = 3;
+    expect(!campaign::pending_retreat_forfeits(record, 2), "a third player's station is not the defender's to give up");
+    record.station_owner = 2;
+    expect(!campaign::pending_retreat_forfeits(record, 1), "the attacker gives up nothing that it does not own");
+    record.station_level = 0;
+    expect(!campaign::pending_retreat_forfeits(record, 2), "a planet without a station has nothing to forfeit");
+    record.station_level = 3; record.layer = campaign::BattleLayer::land;
+    expect(!campaign::pending_retreat_forfeits(record, 2), "a land retreat gives no station up");
+}
+// WGM-62/140/201 (#13093): the defender loses the ground and retreats. Its living landed transports leave with their cargo in a new
+// fleet, though the conquest clears the ground of everybody but the invader; its orbit fleet stays.
+void land_defender_evacuates() {
+    const auto evacuation = [](const gc::GalacticSnapshot& snapshot, const eawr::sim::EntityId transport) -> const gc::Fleet* {
+        for (const auto& fleet : snapshot.fleets())
+            if (std::any_of(fleet.members.begin(), fleet.members.end(), [&](const auto& member) { return member.id == transport; })) return &fleet;
+        return nullptr;
+    };
+    // At the prompt, through the whole campaign session.
+    {
+        const auto side = full_side_case(true);
+        auto record = side.conflict;
+        prompt_retreat_of_the_defender(side.setup, record, [&](const campaign::GameSession& game) {
+            const auto snapshot = game.galaxy().snapshot();
+            const auto* fleet = evacuation(*snapshot, 31);
+            expect(fleet && fleet->owner == 2 && fleet->id != 12 && fleet->motion.transit
+                && fleet->members == std::vector<gc::FleetMember>{{31, 2}}, "the landed transport leaves in a new fleet");
+            expect(snapshot->control()->planets[0].landed == std::vector<gc::SurfaceForce>{{30, 2, 1}}, "the invader alone holds the ground");
+            expect(std::any_of(snapshot->fleets().begin(), snapshot->fleets().end(), [](const auto& row) {
+                return row.id == 12 && row.orbit == 1 && !row.motion.transit; }), "the defender's orbit fleet stays");
+        });
+    }
+    // After a played battle: one transport is lost, the other one leaves with its hero aboard. Then the same with a single place on
+    // the ground, which the leaving transport does not take from the invader landing from orbit, and with no other planet to go to.
+    enum class Case { lost_transport, full_ground, no_other_planet };
+    for (const auto which : {Case::lost_transport, Case::full_ground, Case::no_other_planet}) {
+        auto setup = company_galaxy(false);
+        auto& ground = setup.control->planets[0];
+        campaign::ConflictRecord c; c.id = 90; c.planet = 1; c.invader = 2; c.defender = 1; c.layer = campaign::BattleLayer::land;
+        c.forces = {{30, 2, 1, 1}, {31, 2, 1, 1}, {32, 2, 2, 1}};
+        campaign::BattleResult result; result.conflict = c.id; result.winner = 2; result.retreat_player = 1;
+        result.forces = {{30, campaign::ForceDisposition::retreated}, {31, campaign::ForceDisposition::destroyed, 2},
+            {32, campaign::ForceDisposition::survived}};
+        if (which == Case::full_ground) {
+            setup.control->max_ground_forces = 1;
+            for (auto& row : setup.production->planets) row.maximum_ground_forces = 1;
+            ground.landed = {{30, 2, 1}};
+            setup.fleets[1].members.push_back({32, 2});
+            std::erase_if(setup.census->objects, [](const auto& row) { return row.id == 31; });
+            for (auto& row : setup.census->objects) if (row.id == 32) row.container = 12;
+            std::erase_if(setup.movement->contents, [](const auto& row) { return row.container == 31; });
+            c.forces.erase(c.forces.begin() + 1); result.forces.erase(result.forces.begin() + 1);
+        }
+        std::vector<std::string> reference;
+        for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            auto world = checked(gc::GalacticSession::create(setup));
+            const auto plan = checked(campaign::plan_tactical_return(c, result, *world.snapshot()));
+            auto returned = campaign::build_control_battle_return(c, plan.result, campaign::resolve_conflict_parties(nullptr, {.admitted = &c}), 0, true, plan.destroyed);
+            returned.surviving_invaders = {{32, 2, 2}};
+            okay(world.apply_control_battle(returned)); // the order of a played battle: control, then the losses and the departure
+            if (which == Case::no_other_planet) okay(world.apply_retreat_return(1, 1, 1, true, {}, plan.destroyed));
+            else {
+                campaign::TacticalReturnState state;
+                okay(campaign::apply_tactical_return(world, c, plan, state, executor));
+            }
+            const auto snapshot = world.snapshot();
+            const auto* fleet = evacuation(*snapshot, 30);
+            expect(fleet && fleet->owner == 1 && fleet->id != 10 && fleet->members == std::vector<gc::FleetMember>{{30, 2}}
+                && !fleet->motion.transit && fleet->orbit == 1,
+                "the living transport alone forms the evacuation fleet, over the planet whose orbit its player holds");
+            const auto& contents = snapshot->movement()->contents;
+            const auto aboard = std::find_if(contents.begin(), contents.end(), [](const auto& row) { return row.container == 30; });
+            expect(aboard != contents.end() && aboard->children == std::vector<gc::FleetMember>{{33, 1}}, "its hero is aboard");
+            expect(snapshot->control()->planets[0].landed == std::vector<gc::SurfaceForce>{{32, 2, 2}}, "the invader alone holds the ground");
+            const auto orbit = std::find_if(snapshot->fleets().begin(), snapshot->fleets().end(), [](const auto& row) { return row.id == 10; });
+            expect(orbit != snapshot->fleets().end() && orbit->orbit == 1 && !orbit->motion.transit, "the unrelated orbit fleet stays");
+            const auto& returned_row = snapshot->production()->planets[0];
+            expect(returned_row.ground_occupier == 2 && returned_row.landed_transports == 1,
+                "the planet's production sees the invader's one transport before the first tick");
+            const auto saved = checked(world.save_checkpoint_state());
+            auto restored = checked(gc::GalacticSession::from_replay(world.record()));
+            okay(restored.load_checkpoint_state(saved));
+            std::vector<std::string> hashes{world.state_sha256()}, again{restored.state_sha256()};
+            for (unsigned tick = 0; tick < 3; ++tick) {
+                hashes.push_back(checked(world.step(executor)).state_sha256);
+                again.push_back(checked(restored.step(executor)).state_sha256);
+            }
+            const auto& production = world.snapshot()->production()->planets[0];
+            expect(production.ground_occupier == 2 && production.landed_transports == 1, "the planet's production still sees it after the ticks");
+            expect(again == hashes, "a save after the evacuation goes on alike");
+            if (reference.empty()) reference = hashes; else expect(hashes == reference, "the evacuation is equal on 1/2/4/8 workers");
+        }
+    }
+}
+const gc::Fleet* fleet_of(const gc::GalacticSnapshot& snapshot, const eawr::sim::EntityId member) {
+    for (const auto& fleet : snapshot.fleets())
+        if (std::any_of(fleet.members.begin(), fleet.members.end(), [&](const auto& row) { return row.id == member; })) return &fleet;
+    return nullptr;
+}
+// A galaxy of company_galaxy whose fleets at planet 1 are `orbit`, in that order; player 1 has company 30 with a hero and the empty
+// transport 31 landed, player 2 transport 32.
+struct OrbitFleet { gc::PlayerId owner{}; std::uint8_t slot{}; bool stealth{}; };
+gc::GalacticSetup orbit_galaxy(const std::vector<OrbitFleet>& orbit) {
+    auto setup = company_galaxy(false);
+    setup.fleets.clear();
+    std::erase_if(setup.census->objects, [](const auto& row) { return row.id == 20 || row.id == 40; });
+    for (std::size_t i = 0; i < orbit.size(); ++i) {
+        const gc::FleetId id = 10 + i; const eawr::sim::EntityId ship = 40 + i;
+        setup.fleets.push_back({id, orbit[i].owner, 1, {{ship, 1}}, orbit[i].slot});
+        gc::CensusObject row; row.id = ship; row.original_type = row.current_type = 1; row.owner = orbit[i].owner; row.planet = 1;
+        row.container = id; row.combat_role = gc::ActorCombatRole::ordinary;
+        row.abilities.present = true; row.abilities.combat_skip = orbit[i].stealth;
+        setup.census->objects.push_back(row);
+    }
+    return setup;
+}
+// WGM-62/63/140 (#7983): a surface retreat asks for an own orbit, an own base, a neutral planet and any planet, and leaves the battle's
+// planet out of the last choice only. The new fleet is in that orbit before the choice. An orbital retreat never stays.
+void surface_retreat_may_stay() {
+    using Base = gc::ControlBase;
+    const OrbitFleet own{1}, enemy{2}, enemy_spy{2, 0, true};
+    struct Row {
+        const char* what; std::vector<OrbitFleet> orbit; Base ground_here, station_here, ground_there, station_there;
+        gc::PlayerId here_owner; gc::PlanetId expected; gc::PlanetId base_first;
+    };
+    const std::vector<Row> rows = {
+        {"own orbit here, base elsewhere", {own, enemy}, {2, 1}, {}, {1, 1}, {}, 2, 1, 2},
+        {"base here, own station elsewhere", {enemy}, {1, 1}, {}, {}, {1, 1}, 1, 2, 1},
+        {"base here, base elsewhere", {enemy}, {1, 1}, {}, {1, 1}, {}, 1, 1, 1},
+        {"base elsewhere only", {enemy}, {2, 1}, {}, {1, 1}, {}, 2, 2, 2},
+        {"own station here", {enemy}, {}, {1, 1}, {1, 1}, {}, 1, 1, 1},
+        {"neutral planet, foreign orbit", {enemy}, {}, {}, {}, {}, 3, 1, 1},
+        {"nothing", {enemy}, {}, {}, {}, {}, 1, 2, 2},
+        {"the owner of a missing base", {enemy}, {1, 0}, {}, {}, {}, 1, 2, 2},
+        {"empty orbit, base elsewhere", {}, {2, 1}, {}, {1, 1}, {}, 2, 1, 2},
+        {"enemy station, no fleet", {}, {}, {2, 1}, {1, 1}, {}, 2, 2, 2},
+        {"enemy station, own fleet", {own}, {}, {2, 1}, {1, 1}, {}, 2, 2, 2},
+        {"stealth fleet only", {enemy_spy}, {}, {}, {1, 1}, {}, 2, 1, 2},
+        {"enemy first, own fleet later", {enemy, own}, {}, {}, {1, 1}, {}, 2, 2, 2},
+    };
+    for (const auto& row : rows) {
+        auto world = checked(gc::GalacticSession::create(orbit_galaxy(row.orbit)));
+        const auto snapshot = world.snapshot();
+        std::vector<gc::Planet> planets(snapshot->planets().begin(), snapshot->planets().end());
+        planets[0].owner = row.here_owner; planets[1].owner = 2;
+        auto control = *snapshot->control();
+        control.planets[0].ground_base = row.ground_here; control.planets[0].starbase = row.station_here;
+        control.planets[1].ground_base = row.ground_there; control.planets[1].starbase = row.station_there;
+        const auto choose = [&](const bool surface, const bool base_first) {
+            return checked(gc::select_retreat_destination(planets, &control, snapshot->fleets(), snapshot->movement(),
+                snapshot->actor_records(), 1, 1, surface, {}, base_first));
+        };
+        expect(choose(true, false) == row.expected, std::string("a surface retreat asks for the orbit first: ") + row.what);
+        expect(choose(true, true) == row.base_first, std::string("a story-linked played battle asks for the base first: ") + row.what);
+        expect(choose(false, false) == 2 && choose(false, true) == 2, std::string("an orbital retreat never stays: ") + row.what);
+    }
+    {
+        auto setup = orbit_galaxy({{2}});
+        for (auto& row : setup.control->planets) row.ground_base = {};
+        auto world = checked(gc::GalacticSession::create(setup));
+        expect(world.snapshot()->control()->planets[0].ground_base == Base{} && world.snapshot()->control()->planets[0].starbase == Base{},
+            "a planet without a base names no base owner");
+    }
+    // Auto-resolve chooses before the losses are committed: a base counts while one of its structures stands, a fleet while a ship of it
+    // lives.
+    for (const bool standing : {true, false}) for (const bool enemy_lives : {true, false}) {
+        auto built = orbit_galaxy({{2}});
+        built.control->planets[0].ground_base = {1, 1}; built.control->planets[1].ground_base = {};
+        gc::ProductionObject object; object.id = 35; object.type = 4; object.owner = 1;
+        object.domain = gc::ProductionDomain::ground; object.kind = gc::ProductionKind::structure;
+        built.production->planets[0].objects = {object}; built.production->planets[0].ground_level = 1;
+        gc::CensusObject row; row.id = 35; row.original_type = row.current_type = 4; row.owner = 1; row.planet = 1;
+        built.census->objects.insert(std::find_if(built.census->objects.begin(), built.census->objects.end(),
+            [](const auto& at) { return at.id > 35; }), row);
+        auto game = checked(gc::GalacticSession::create(built));
+        std::vector<eawr::sim::EntityId> dead{31};
+        if (!standing) dead.push_back(35);
+        if (!enemy_lives) dead.push_back(40);
+        expect(checked(campaign::surface_retreat_destination(*game.snapshot(), 1, 1, dead)) == (standing || !enemy_lives ? 1U : 2U),
+            "a fallen base and a destroyed fleet hold nothing");
+    }
+}
+// The same through the return of a played battle, with the loser's base standing elsewhere. Who held the orbit before the victor landed
+// decides, and only a story-linked battle prefers the base.
+void surface_return_chooses_by_orbit() {
+    enum class Orbit { loser_first, loser_first_linked, nobody, victor_first, victor_lands_all };
+    for (const auto which : {Orbit::loser_first, Orbit::loser_first_linked, Orbit::nobody, Orbit::victor_first, Orbit::victor_lands_all}) {
+        const bool stays = which == Orbit::loser_first || which == Orbit::nobody;
+        auto setup = orbit_galaxy(which == Orbit::nobody ? std::vector<OrbitFleet>{}
+            : which == Orbit::victor_first || which == Orbit::victor_lands_all ? std::vector<OrbitFleet>{{2}, {1}} : std::vector<OrbitFleet>{{1}, {2}});
+        campaign::ConflictRecord c; c.id = 90; c.planet = 1; c.invader = 2; c.defender = 1; c.layer = campaign::BattleLayer::land;
+        c.forces = {{30, 2, 1, 1}, {31, 2, 1, 1}, {32, 2, 2, 1}};
+        if (which == Orbit::loser_first_linked) c.linked_mission_options.assign(7, 0);
+        if (which == Orbit::victor_lands_all) {
+            // The victor's fleet is transport 32 alone, with a unit aboard: an empty transport holds no orbit.
+            std::find_if(setup.movement->contents.begin(), setup.movement->contents.end(),
+                [](const auto& row) { return row.container == 32; })->children = {{40, 1}};
+            setup.fleets[0].members = {{32, 2}}; std::erase(setup.control->planets[0].landed, gc::SurfaceForce{32, 2, 2});
+            c.forces[2].parent = 10;
+            for (auto& row : setup.census->objects) { if (row.id == 32) row.container = 10; if (row.id == 40) row.container = 32; }
+        }
+        campaign::BattleResult result; result.conflict = c.id; result.winner = 2; result.retreat_player = 1;
+        result.forces = {{30, campaign::ForceDisposition::retreated}, {31, campaign::ForceDisposition::destroyed, 2},
+            {32, campaign::ForceDisposition::survived}};
+        std::vector<std::string> reference;
+        for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            auto world = checked(gc::GalacticSession::create(setup));
+            const auto plan = checked(campaign::plan_tactical_return(c, result, *world.snapshot()));
+            auto returned = campaign::build_control_battle_return(c, plan.result, campaign::resolve_conflict_parties(nullptr, {.admitted = &c}), 0, true, plan.destroyed);
+            returned.surviving_invaders = {{32, 2, 2}};
+            okay(world.apply_control_battle(returned));
+            campaign::TacticalReturnState state;
+            okay(campaign::apply_tactical_return(world, c, plan, state, executor));
+            const auto snapshot = world.snapshot();
+            const auto* fleet = fleet_of(*snapshot, 30);
+            expect(fleet && fleet->owner == 1 && fleet->members.size() == 1 && fleet->motion.transit.has_value() == !stays
+                && (stays ? fleet->orbit == 1 : fleet->motion.transit->path.back() == 2),
+                "who held the orbit before the landing decides whether the new fleet stays, case " + std::to_string(static_cast<unsigned>(which)));
+            expect(snapshot->control()->planets[0].landed == std::vector<gc::SurfaceForce>{{32, 2, 2}}, "the victor alone holds the ground");
+            const auto saved = checked(world.save_checkpoint_state());
+            auto restored = checked(gc::GalacticSession::from_replay(world.record()));
+            okay(restored.load_checkpoint_state(saved));
+            std::vector<std::string> hashes{world.state_sha256()}, again{restored.state_sha256()};
+            for (unsigned tick = 0; tick < 3; ++tick) {
+                hashes.push_back(checked(world.step(executor)).state_sha256);
+                again.push_back(checked(restored.step(executor)).state_sha256);
+            }
+            expect(again == hashes, "a save after the retreat goes on alike");
+            if (reference.empty()) reference = hashes; else expect(hashes == reference, "the choice is equal on 1/2/4/8 workers");
+        }
+    }
+}
+// WGM-15/140: the new fleet takes slot 1, then slot 2, and slot 0 only when its player holds both. Another player's fleet takes none.
+void surface_retreat_slot() {
+    struct Row { std::vector<OrbitFleet> orbit; std::uint8_t slot; };
+    const std::vector<Row> rows = {{{{1}}, 1}, {{{1, 0}, {1, 1}}, 2}, {{{1, 0}, {1, 1}, {1, 2}}, 0}, {{{1, 0}, {2, 1}}, 1}, {{{1, 2}}, 1}};
+    for (const auto& row : rows) {
+        auto world = checked(gc::GalacticSession::create(orbit_galaxy(row.orbit)));
+        okay(world.apply_retreat_return(1, 1, 1, true, {}, {}));
+        const auto* fleet = fleet_of(*world.snapshot(), 30);
+        expect(fleet && fleet->orbit == 1 && !fleet->motion.transit && fleet->orbit_slot == row.slot, "the staying fleet takes the first free slot of its player");
+        expect(fleet && fleet->motion.position == eawr::sim::math::Vec3{f(18), f(10), {}}
+            && fleet->motion.facing == eawr::sim::math::Vec3{{}, f(1), {}}, "lifted survivors enter orbit at the same point in every slot");
+        expect(!fleet || !fleet->motion.orbit_entry || std::all_of(world.snapshot()->fleets().begin(), world.snapshot()->fleets().end(),
+            [&](const auto& other) { return other.id == fleet->id || other.motion.orbit_entry < fleet->motion.orbit_entry; }), "it entered the orbit last");
+    }
+}
+// WST-42 (#7983): a story gives the planet to another faction. The previous owner's orbit leaves first, then its surface, so the lifted
+// force stays in the orbit when nobody else holds it.
+void faction_change_departure() {
+    for (const bool foreign : {false, true}) {
+        auto world = checked(gc::GalacticSession::create(orbit_galaxy(foreign ? std::vector<OrbitFleet>{{1}, {2}} : std::vector<OrbitFleet>{{1}})));
+        expect(checked(world.send_planet_forces_away(1, 1)), "the previous owner's forces are sent away");
+        const auto snapshot = world.snapshot();
+        const auto* orbit = fleet_of(*snapshot, 40); const auto* lifted = fleet_of(*snapshot, 30);
+        expect(orbit && orbit->motion.transit && orbit->motion.transit->path.back() == 2, "the orbit fleet leaves");
+        expect(lifted && lifted == fleet_of(*snapshot, 31) && lifted->motion.transit.has_value() == foreign && (foreign || lifted->orbit == 1),
+            "the lifted force stays unless somebody else holds the orbit");
+    }
+}
+// WGCH-17 (#7983): the revolt after the removal of a corrupt militia asks each owner for the surface first, then the orbit. The lifted
+// force would stay in the orbit its player holds, and leaves with the second step.
+void revolt_departure() {
+    std::vector<std::string> reference;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto setup = ability_fixture::base_setup();
+        const auto target = setup.planets[0].id;
+        const auto owner = setup.fleets[1].owner; const auto ship = setup.fleets[1].members.front().id;
+        constexpr eawr::sim::EntityId transport = 50000, unit = 50001;
+        setup.economy_corruption->planets[0].corruption = gc::corruption_fixture::Type::militia;
+        setup.fleet_control->types.push_back({2000, true, true, false});
+        setup.census->types.push_back({2000, {}, 0}); setup.census->types.push_back({3000, {}, 0});
+        auto& control = ability_fixture::add_control(setup); control.types = {{1000, 0, false, false}, {2000, 0, false, true}};
+        for (const auto& planet : setup.planets) {
+            gc::ControlPlanet row; row.planet = planet.id; row.type = 3000; row.surface_accessible = true; control.planets.push_back(row);
+            gc::CorruptionPlanet corrupt; corrupt.planet = planet.id; corrupt.type = 3000; setup.ability_host->corruption_planets.push_back(corrupt);
+        }
+        for (const auto player : ability_fixture::all_players) {
+            gc::CorruptionPlayer row; row.player = player; setup.ability_host->corruption_players.push_back(row);
+        }
+        control.planets[0].landed = {{transport, 2000, owner}};
+        auto& movement = ability_fixture::add_movement(setup);
+        for (auto& row : movement.types) if (row.type == 2000) row.transport = true;
+        movement.contents = {{transport, {{unit, 1000}}}};
+        auto lifted_row = ability_fixture::census_actor(transport, 2000, owner, target, 0);
+        lifted_row.combat_role = gc::ActorCombatRole::transport;
+        setup.census->objects.push_back(lifted_row);
+        setup.census->objects.push_back(ability_fixture::census_actor(unit, 1000, owner, target, transport));
+        auto world = checked(gc::GalacticSession::create(setup));
+        expect(checked(world.begin_corruption(target, gc::corruption_fixture::Type::none, f(1))), "the militia's removal begins");
+        std::vector<std::string> hashes;
+        bool revolted{};
+        for (unsigned tick = 0; tick < 60 && !revolted; ++tick) {
+            hashes.push_back(checked(world.step(executor)).state_sha256);
+            revolted = world.snapshot()->control()->planets[0].landed.empty();
+        }
+        const auto snapshot = world.snapshot();
+        const auto* orbit = fleet_of(*snapshot, ship); const auto* lifted = fleet_of(*snapshot, transport);
+        expect(revolted && orbit && orbit->motion.transit, "the revolt sends the orbit fleet away");
+        expect(lifted && orbit && lifted != orbit && lifted->motion.transit && lifted->motion.transit->path == orbit->motion.transit->path,
+            "the lifted force leaves with the orbit fleet");
+        if (reference.empty()) reference = hashes; else expect(hashes == reference, "the revolt is equal on 1/2/4/8 workers");
+    }
+}
+// The admitted manifest includes another fleet and is ID-sorted. The native order
+// selects only fleet 10, in reverse ID order, even after saving at the prompt.
+enum class InvasionCase { full_defence, mixed, single, withdraw, played };
+void ordered_invasion_return(const InvasionCase which) {
+    namespace ck = eawr::checkpoint;
+    using Id = eawr::sim::EntityId;
+    const bool played = which == InvasionCase::played, withdraw = which == InvasionCase::withdraw;
+    auto [record, setup] = full_side_case(true);
+    if (!withdraw && !played) setup.seats = {{{1}, 1, gc::SeatKind::ai, 0, true, 0}, {{2}, 2, gc::SeatKind::human, 1, true, 1}};
+    const gc::SeatId human = setup.seats[0].kind == gc::SeatKind::human ? gc::SeatId{1} : gc::SeatId{2};
+    auto& ground = setup.control->planets.front().landed;
+    ground.clear();
+    setup.movement->contents.clear();
+    record.forces.clear();
+    const auto capacity = setup.control->max_ground_forces;
+    const unsigned held = which == InvasionCase::mixed ? 4 : 0;
+    const unsigned defenders = played ? 0 : which == InvasionCase::full_defence ? capacity : 1;
+    for (unsigned i = 0; i < held + defenders; ++i) {
+        const gc::PlayerId owner = i < held ? 1 : 2;
+        ground.push_back({30 + i, 2, owner});
+        setup.movement->contents.push_back({30 + i, {}});
+        record.forces.push_back({30 + i, 2, owner, 1});
+    }
+    setup.fleets.insert(setup.fleets.begin() + 1, gc::Fleet{11, 1, 1, {{41, 2}}, 1});
+    setup.movement->contents.push_back({41, {{141, 1}}});
+    record.forces.push_back({41, 2, 1, 11, campaign::ForceRole::retained});
+    std::vector<Id> order;
+    const unsigned count = which == InvasionCase::mixed ? 8 : 13;
+    for (Id id = 50; id < 50 + count; ++id) {
+        setup.fleets[0].members.push_back({id, 2});
+        setup.movement->contents.push_back({id, {{id + 100, 1}}});
+        record.forces.push_back({id, 2, 1, 10, campaign::ForceRole::retained});
+        order.push_back(id);
+    }
+    std::reverse(order.begin(), order.end());
+    if (which == InvasionCase::single) order.resize(1);
+    if (played) {
+        // Deploy the first transport as a tactical unit and shoot it before the defender falls.
+        record.forces.back().role = campaign::ForceRole::deployed;
+        record.forces.back().tactical_type = 1;
+        record.forces.insert(record.forces.begin(), {{20, 1, 1, 10}, {40, 1, 2, 12}});
+        for (const auto& force : record.forces) if (force.role == campaign::ForceRole::deployed) {
+            tactical::UnitState unit; unit.entity_id = force.id; unit.type_id = 1; unit.owner = force.owner;
+            record.tactical.units.push_back(unit);
+        }
+    }
+    record.id = checked(gc::GalacticSession::create(setup)).next_entity_id();
+    record.tactical.first_free_entity_id = record.id + 1;
+    const auto configure = [&](campaign::GameSession& game) {
+        game.set_conflict_service({}, resolve_content, {}, campaign::ScriptRequirement::none);
+        campaign::GameSession::ConflictLayerServices layer;
+        layer.script_requirement = campaign::ScriptRequirement::none;
+        layer.content = resolve_content; layer.pending_retreat = plain_retreat_planner();
+        layer.native_admission = [&](const auto& snapshot, const auto&, Id first) {
+            expect(first == record.id, "native admission reserves the fixture conflict");
+            return eawr::core::Result<std::optional<campaign::RecordedAdmission>>::success(
+                campaign::RecordedAdmission{snapshot.completed_tick(), record, {campaign::ConflictRoute::pending_tactical}});
+        };
+        return game.install_conflict_layer(campaign::BattleLayer::land, std::move(layer));
+    };
+    const auto identities = ck::game_identities(setup);
+    ck::GameLoadOptions options; options.script_requirement = campaign::ScriptRequirement::none;
+    options.content = resolve_content; options.configure_session = configure;
+    auto expected = ground;
+    if (!withdraw) {
+        expected.resize(held);
+        for (const auto id : order) {
+            if (played && id == order.front()) continue;
+            if (expected.size() == capacity) break;
+            expected.push_back({id, 2, 1});
+        }
+    }
+    std::string reference;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers), other(workers == 8 ? 1 : workers * 2);
+        auto game = checked(campaign::GameSession::create(setup));
+        okay(configure(game));
+        okay(game.configure_native_replay_owners([&](auto& world) {
+            expect(checked(world.admit_native_invasion(1, 10, order)).queued, "the native order is queued");
+            return eawr::core::Result<void>::success();
+        }));
+        for (unsigned tick = 0; tick < 3; ++tick) (void)checked(game.step(executor));
+        const auto view = game.pending_conflict_view(human);
+        expect(view && view->choice_ready && view->retreat.offered, "the invasion reaches the open prompt");
+        if (!view || !view->retreat.offered) return;
+        auto loaded = checked(ck::load_game_checkpoint(checked(ck::save_game_checkpoint(game, identities)), identities, options, other));
+        const auto finish = [&](campaign::GameSession& session, const eawr::sim::PartitionExecutor& pool) {
+            if (played) {
+                okay(session.submit({{session.completed_tick(), human, 1}, gc::BattleChoice{record.id, true}}));
+                (void)checked(session.step(pool));
+                expect(session.battle() != nullptr, "Begin opens the land battle");
+                const auto kill = [&](Id id) { return envelope(record, {{0, 1, 1}, {id}, tactical::DamagePayload{f(1000)}}); };
+                okay(session.submit({{session.completed_tick(), human, 2}, kill(order.front())}));
+                okay(session.submit({{session.completed_tick() + 1, human, 3}, kill(40)}));
+                for (unsigned tick = 0; tick < 600 && session.battle(); ++tick) (void)checked(session.step(pool));
+            } else {
+                okay(session.submit({{session.completed_tick(), human, 1}, gc::PendingBattleRetreat{record.id}}));
+                (void)checked(session.step(pool));
+            }
+            const auto* result = session.latest_tactical_result();
+            expect(result && result->winner == (withdraw ? 2U : 1U), "the expected side wins the land conflict");
+            const auto snapshot = session.galaxy().snapshot();
+            expect(snapshot->control()->planets.front().landed == expected, "only living selected transports land in order up to capacity");
+            if (!withdraw) {
+                for (const auto& unit : ground) if (unit.owner == 2) {
+                    const auto* lifted = fleet_of(*snapshot, unit.id);
+                    expect(lifted && lifted->owner == 2, "each departing defender leaves its place free");
+                }
+                for (const auto& member : setup.fleets[0].members) if (member.type == 2) {
+                    const auto* fleet = fleet_of(*snapshot, member.id);
+                    const bool absent = (played && member.id == order.front())
+                        || std::find(expected.begin(), expected.end(), gc::SurfaceForce{member.id, 2, 1}) != expected.end();
+                    expect(absent ? !fleet : fleet && fleet->id == 10 && fleet->orbit == 1, "surplus stays in the source fleet");
+                }
+                const auto* other_fleet = fleet_of(*snapshot, 41);
+                expect(other_fleet && other_fleet->id == 11 && other_fleet->orbit == 1, "the unselected fleet stays in orbit");
+            }
+            return session.state_sha256();
+        };
+        const auto hash = finish(game, executor);
+        expect(finish(loaded.session, other) == hash, "an open-prompt save preserves the invasion order");
+        auto replay = checked(ck::replay_game_checkpoint_for_testing(checked(ck::save_game_checkpoint(game, identities)), identities, options, other));
+        expect(replay.session.state_sha256() == hash, "replay preserves the invasion return");
+        if (reference.empty()) reference = hash; else expect(reference == hash, "invasion return agrees on 1/2/4/8 workers");
+    }
+}
+// WGM-60 (#13789): a land defender who retreats at the prompt leaves the ground to the invader, whose living transports land from orbit as
+// after a won battle, up to the places on the ground. The defender's leaving transport takes none of them.
+void prompt_retreat_lands_the_invader() {
+    for (const auto which : {InvasionCase::full_defence, InvasionCase::mixed, InvasionCase::single, InvasionCase::withdraw, InvasionCase::played})
+        ordered_invasion_return(which);
+    enum class Case { ground, orbit, both, more_than_places, whole_fleet };
+    for (const auto which : {Case::ground, Case::orbit, Case::both, Case::more_than_places, Case::whole_fleet})
+        for (const bool defender_first : {false, true}) {
+        auto side = full_side_case(true);
+        auto& setup = side.setup; auto& ground = setup.control->planets[0]; auto& record = side.conflict;
+        const bool on_ground = which != Case::orbit && which != Case::whole_fleet;
+        auto& invaders = setup.fleets[0].members;
+        if (which == Case::whole_fleet) { invaders.clear(); setup.fleets[0].members = {{32, 2}}; }
+        else if (which != Case::ground) invaders.push_back({32, 2});
+        if (which == Case::both || which == Case::more_than_places) invaders.push_back({33, 2});
+        if (which == Case::more_than_places) setup.control->max_ground_forces = 2; // both taken before the retreat
+        if (!on_ground) {
+            std::erase(ground.landed, gc::SurfaceForce{30, 2, 1});
+            std::erase_if(record.forces, [](const auto& force) { return force.id == 30; });
+            std::erase_if(setup.movement->contents, [](const auto& row) { return row.container == 30; });
+        }
+        for (const auto& member : invaders) if (member.type == 2) {
+            record.forces.push_back({member.id, 2, 1, 10}); setup.movement->contents.push_back({member.id, {{member.id + 3, 1}}}); // an empty transport holds no orbit
+        }
+        if (defender_first) { // the defender's fleet came first and holds the orbit
+            auto fleet = setup.fleets[1]; fleet.id = 9; setup.fleets = {fleet, setup.fleets[0]};
+        }
+        std::vector<gc::SurfaceForce> landed;
+        if (on_ground) landed.push_back({30, 2, 1});
+        if (which != Case::ground) landed.push_back({32, 2, 1});
+        if (which == Case::both) landed.push_back({33, 2, 1});
+        prompt_retreat_of_the_defender(setup, record, [&](const campaign::GameSession& game) {
+            const auto snapshot = game.galaxy().snapshot();
+            expect(snapshot->control()->planets[0].landed == landed, "the invader's transports land, up to the places on the ground");
+            for (const auto& force : landed) expect(!fleet_of(*snapshot, force.id), "a landed transport is in no fleet");
+            const auto* surplus = fleet_of(*snapshot, 33);
+            expect((surplus != nullptr) == (which == Case::more_than_places) && (!surplus || (surplus->id == 10 && surplus->orbit == 1)),
+                "a transport without a place stays in its fleet in orbit");
+            const bool emptied = std::none_of(snapshot->fleets().begin(), snapshot->fleets().end(), [](const auto& row) { return row.id == 10; });
+            expect(emptied == (which == Case::whole_fleet), "only a fleet that landed whole is gone");
+            const auto* lifted = fleet_of(*snapshot, 31);
+            expect(lifted && lifted->owner == 2 && lifted->id != 9 && lifted->id != 12 && lifted->motion.transit.has_value() == !defender_first
+                && (!defender_first || lifted->orbit == 1), "the defender's transport stays over the planet only when its player holds the orbit");
+        });
     }
 }
 // WGM-140/141: a surface retreat with no other planet in the galaxy. The living survivors leave the surface into one new fleet; its
@@ -3144,6 +4079,60 @@ void battle_only_story_victory() {
         expect(game.mode() == campaign::SessionMode::galaxy, "the battle-only victory reaches the galaxy");
         if (reference.empty()) reference = hashes; else expect(hashes == reference, "battle-only victory agrees on 1/2/4/8 workers");
     }
+    // Empire mission 4, isolated from the campaign walk. The map made the Pirates side 4, already
+    // somebody else's number on the galaxy map. Only campaign player 3 may lose its AI.
+    namespace st = gc::story;
+    namespace foc = eawr::script::foc;
+    namespace auth = eawr::script::authoritative;
+    using Real = eawr::script::numeric::LuaNumber;
+    c.tactical.players.back() = {4, 4, eawr::battle::faction_id("Pirates"), 1};
+    c.tactical.units.back().owner = 4;
+    rules.victory.contenders = rules.victory.controlled_players = {1, 2, 4};
+    const eawr::platform::ThreadWorkerAdapter executor(1);
+    auto game = checked(campaign::GameSession::create(setup)); hero(game);
+    st::Config config; config.factions = {{"EMPIRE", 1}, {"REBELS", 2}, {"PIRATES", 3}, {"NEUTRAL", 4}};
+    st::SubPlotDef parent; parent.name = "PARENT.XML"; parent.owner = 1; parent.active = true;
+    okay(game.install_story(config, {{1, parent.name}}, {parent}));
+    game.set_story_identities({}, {{1, "Empire"}, {2, "Rebels"}, {3, "Pirates"}, {4, "Neutral"}});
+    st::SubPlotDef mission; mission.name = "MISSION.XML"; mission.active = true;
+    st::EventDef change; change.name = "HANDOVER"; change.type = "STORY_ELAPSED"; change.params[0] = {"0"};
+    change.reward_type = "SWITCH_CONTROL"; change.reward_params[0] = {"Pirates"}; change.reward_params[1] = {"Human"};
+    auto finish = change; finish.name = "FINISH"; finish.reward_type = "VICTORY";
+    finish.reward_params[0] = {"Empire"}; finish.reward_params[1] = {"1"};
+    mission.events = {change, finish};
+    game.set_story_missions({{mission.name, {mission}}});
+    campaign::GameSession::BattleAiTypes controllers{{1, "HUMAN"}, {2, "REBEL_AI"}, {3, "NONE"}, {4, "NEUTRAL_AI"}};
+    auto expected = controllers; expected.at(3) = "HUMAN";
+    *game.ai_control_switch_slot() = [&](gc::PlayerId player, std::string_view type) {
+        controllers.at(player) = type;
+        return eawr::core::Result<std::string>::success({});
+    };
+    campaign::GameSession::ConflictLayerServices layer;
+    layer.content = [&](const auto&) { return eawr::core::Result<tactical::TacticalContent>::success(rules); };
+    campaign::GameSession::ChildConfigurator bind;
+    layer.scripts = [&](const auto& conflict) {
+        const auto hooks = checked(game.story_battle_hooks(conflict)).value();
+        foc::AiSetup host;
+        host.players = {{1, "EMPIRE", false, false, ""}, {2, "REBELS", false, false, ""}, {4, "PIRATES", false, true, "NONE"}};
+        host.story_plots = hooks.link; host.switches_control = hooks.switches_control; host.wrap_engine = hooks.wrap;
+        foc::AiType ship; ship.name = "SHIP"; ship.type_id = 1;
+        host.content.types = {ship};
+        host.bounds = foc::AiBounds{-Real(1000), Real(1000), Real(1000), -Real(1000)};
+        host.xml = {{"data/xml/gameconstants.xml", "<Root><AI_SpaceEvaluatorRegionSize>1000</AI_SpaceEvaluatorRegionSize></Root>"},
+            {"data/xml/ai/players/none.xml", "<AIPlayerType><Name>None</Name><SpaceFreeStoreScript>Idle</SpaceFreeStoreScript></AIPlayerType>"}};
+        auto prepared = checked(foc::prepare_session(host, {
+            {"Data/Scripts/Library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end"},
+            {"Data/Scripts/FreeStore/Idle.lua", "function Base_Definitions() ServiceRate=0 end function main() end"}}));
+        bind = std::move(prepared.bind);
+        return eawr::core::Result<auth::ScriptScheduler>::success(std::move(prepared.scripts));
+    };
+    layer.configure = [&](auto& child) { return bind(child); };
+    okay(game.install_conflict_layer(campaign::BattleLayer::space, std::move(layer)));
+    okay(game.stage_battle(c, rules));
+    std::optional<campaign::BattleResult> result;
+    for (unsigned tick = 0; tick < 90 && !result; ++tick) result = checked(game.step(executor)).result;
+    expect(result && game.mode() == campaign::SessionMode::galaxy && controllers == expected,
+        "the Pirates alone return to the campaign without AI after the mission 4 handover");
 }
 // The same id rule for the rest of the return: kill credit moves to the faction's galactic player, and a battle-only
 // player's credit ledger is dropped.
@@ -3174,7 +4163,10 @@ void battle_only_return_ids() {
         plan.result.forces = {{20, campaign::ForceDisposition::destroyed, row.battle_only}};
         plan.killers = {{20, row.battle_only}};
         plan.result.credits = {{1, f(10)}, {row.battle_only, f(20)}};
-        campaign::to_galactic_players(*world.snapshot(), c, {{1, "Rebels"}, {2, "Imperials"}, {3, "Outsiders"}}, plan);
+        campaign::GameSession::BattleAiTypes controllers{{row.battle_only, "REPLACEMENT"}};
+        campaign::to_galactic_players(*world.snapshot(), c, {{1, "Rebels"}, {2, "Imperials"}, {3, "Outsiders"}}, plan, &controllers);
+        expect(controllers == campaign::GameSession::BattleAiTypes{{row.galactic, "REPLACEMENT"}},
+            "the switched stand-in returns by faction even when its number belongs to another player");
         expect(plan.result.winner == row.galactic && plan.result.superweapon_killer == row.galactic
                 && plan.result.forces[0].final_blow_player == row.galactic && plan.killers[0].killer == row.galactic,
             "every battle-only id returns as its faction's galactic player");
@@ -3331,6 +4323,17 @@ void stock_faction_retreat() {
     for (const auto* registry : {"GameObjectFiles", "HardpointDataFiles", "CampaignFiles", "SFXEventFiles"})
         write(std::string(registry) + ".xml", "<Files/>");
     write("FactionFiles.xml", "<Faction_Files><File>Factions.xml</File></Faction_Files>");
+    write("GameObjectFiles.xml", "<Game_Object_Files><File>Objects.xml</File></Game_Object_Files>");
+    write("Objects.xml", R"xml(<Types>
+        <GroundCompany Name="ScoutGroup">
+            <Is_Homogeneous>No</Is_Homogeneous>
+            <Ignore_For_Reoptimization> ScoutUnit </Ignore_For_Reoptimization>
+        </GroundCompany>
+        <GroundInfantry Name="ScoutUnit"/>
+        <GroundCompany Name="SeparateGroup"><Is_Homogeneous>No</Is_Homogeneous></GroundCompany>
+        <GroundCompany Name="CombinedGroup"><Is_Homogeneous>Yes</Is_Homogeneous></GroundCompany>
+        <GroundCompany Name="DefaultGroup"/>
+        </Types>)xml");
     // Two differently named factions exercise overrides, omission and request eligibility.
     const auto factions = [&](const std::string_view second_tags) {
         write("Factions.xml", std::string(R"xml(<Factions>
@@ -3359,6 +4362,19 @@ void stock_faction_retreat() {
     campaign::CampaignSetupOptions options;
     options.players = {{{1, 1, 0}, "First", true}, {{2, 2, 0}, "Second", true}, {{3, 3, 0}, "Neutral", true}};
     options.types = {{1, "RenamedWell"}, {3, "RenamedOther"}};
+    eawr::units::GalacticType company; company.name = "ScoutGroup"; company.object_class = "GroundCompany";
+    auto scout = ship; scout.name = "ScoutUnit"; scout.object_class = "GroundInfantry";
+    types.types.push_back(scout);
+    options.types.push_back({4, scout.name});
+    company.company_units = {ship.name, scout.name};
+    types.types.push_back(company);
+    options.types.push_back({5, company.name});
+    // The setup also binds a company absent from the catalog. It contributes no return rules.
+    for (const auto* name : {"SeparateGroup", "CombinedGroup", "DefaultGroup", "MissingGroup"}) {
+        company.name = name;
+        types.types.push_back(company);
+        options.types.push_back({options.types.back().id + 1, company.name});
+    }
     const auto plan = checked(campaign::plan_campaign_setup(data, types, authored.name, options));
     for (const auto second_tags : {"<Is_Playable>Yes</Is_Playable>", "<Is_Playable>No</Is_Playable>", ""}) {
         factions(second_tags);
@@ -3369,6 +4385,13 @@ void stock_faction_retreat() {
         const auto c = conflict(galaxy());
         auto binding = content(c);
         okay(services.bind(c, binding));
+        expect(binding.motion.companies.threshold == Fixed::from_raw(Fixed::scale / 2), "omitted transport threshold defaults to half");
+        auto land = c; land.layer = campaign::BattleLayer::land;
+        auto ground = content(land);
+        okay(services.bind(land, ground));
+        expect(ground.motion.companies.excluded == std::vector<gc::TypeId>{6}
+            && ground.motion.companies.support_types == std::map<gc::TypeId, gc::TypeId>{{5, 4}},
+            "named support overrides Is_Homogeneous No, which excludes the untagged company");
         const auto& rules = binding.retreat->rules;
         expect(rules.players[0].countdown_frames == 33, "WR-86 XML override truncates fractional seconds times FPS");
         expect(rules.players[1].countdown_frames == 479, "WR-86 omitted countdown uses 15.99 seconds times 30 FPS, truncated");
@@ -3414,6 +4437,64 @@ void stock_faction_retreat() {
             else expect(hashes == reference, "WR-86/87 every tick agrees on 1/2/4/8 workers");
         }
     }
+}
+// WR-43: only an owned object with the TACTICAL_SUPER_WEAPON behaviour forbids the retreat. The conflict's recorded ship of the
+// Super category (WGT-20) does not by itself, so a mod's hero city ship may leave.
+void superweapon_retreat(const campaign::StockTacticalReturnServices& services) {
+    auto c = conflict(galaxy());
+    c.superweapon = 40; // the defender's ship, of the Super category
+    const auto bound = [&](const std::optional<tactical::TypeId> weapon) {
+        auto binding = content(c);
+        if (weapon) {
+            tactical::CombatProfile profile; profile.type_id = *weapon; profile.tactical_super_weapon.emplace();
+            binding.combat.profiles.push_back(profile);
+        }
+        okay(services.bind(c, binding));
+        return binding;
+    };
+    const auto category = bound(std::nullopt), behaviour = bound(tactical::TypeId{3}); // type 3: the invader's 21, 25 and station
+    expect(category.retreat->superweapons.empty(), "WR-43: the Super category alone gives no superweapon that forbids a retreat");
+    std::vector<std::string> reference;
+    for (const auto workers : eawr::platform::determinism_worker_counts()) {
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> hashes;
+        const auto refusal = [](const tactical::TacticalSession& session, const tactical::PlayerId player) {
+            const auto views = session.retreat_views();
+            return std::find_if(views.begin(), views.end(), [&](const auto& row) { return row.player == player; })->refusal;
+        };
+        auto city = checked(tactical::TacticalSession::create(c.tactical, category));
+        expect(refusal(city, 1) == tactical::RetreatRefusal::none && refusal(city, 2) == tactical::RetreatRefusal::none,
+            "WR-43: the owner of a Super-category ship without the behaviour may retreat");
+        okay(city.submit({{0, 2, 1}, {}, tactical::RetreatPayload{tactical::RetreatAction::start}}));
+        hashes.push_back(checked(city.step(executor)).state_sha256);
+        expect(city.retreat_state().phase == tactical::RetreatPhase::countdown && city.retreat_state().player == 2,
+            "WR-43: that owner's retreat starts");
+        auto weapon = checked(tactical::TacticalSession::create(c.tactical, behaviour));
+        expect(refusal(weapon, 1) == tactical::RetreatRefusal::superweapon,
+            "WR-43: the owner of an object with the behaviour may not retreat, also when the enemy's Super ship is the recorded one");
+        expect(refusal(weapon, 2) == tactical::RetreatRefusal::none, "WR-43: the enemy of a superweapon may retreat");
+        okay(weapon.submit({{0, 1, 1}, {}, tactical::RetreatPayload{tactical::RetreatAction::start}}));
+        hashes.push_back(checked(weapon.step(executor)).state_sha256);
+        expect(weapon.retreat_state().phase == tactical::RetreatPhase::idle, "WR-43: the superweapon owner's request is refused");
+        for (const auto id : {eawr::sim::EntityId{21}, eawr::sim::EntityId{25}, c.station}) okay(weapon.stage_remove(id));
+        expect(refusal(weapon, 1) == tactical::RetreatRefusal::none, "WR-43: losing the last superweapon frees its owner's retreat");
+        if (reference.empty()) reference = hashes;
+        else expect(hashes == reference, "WR-43: superweapon retreat gates agree on 1/2/4/8 workers");
+    }
+    c.tactical.campaign.emplace();
+    c.tactical.campaign->reserves = {{22, 3, 1, false, 0, {}}};
+    const auto reserve = bound(tactical::TypeId{3});
+    expect(std::count(reserve.retreat->superweapons.begin(), reserve.retreat->superweapons.end(), eawr::sim::EntityId{22}) == 1,
+        "WR-43: a superweapon in reserve is known, and forbids the retreat once it is deployed");
+    // DEV-43: the prompt too offers the retreat to the owner of a Super-category ship.
+    eawr::units::UnitTables tables; tables.campaign_scene = true;
+    eawr::units::UnitType plain; plain.id = "RenamedWell"; plain.xml_type = "SpaceUnit";
+    eawr::units::UnitType armed; armed.id = "RenamedOther"; armed.xml_type = "SpaceUnit"; armed.tactical_super_weapon.emplace();
+    tables.units = {plain, armed}; tables.rebuild_unit_name_index();
+    campaign::ConflictRecord pending; pending.id = 5; pending.invader = 1; pending.defender = 2;
+    pending.forces = {{101, 1, 1}, {102, 3, 2}};
+    expect(campaign::pending_retreat_gate(checked(services.pending_retreat(pending, tables)), 1).offered,
+        "WR-43: the prompt offers the retreat to the owner of a Super-category ship without the behaviour");
 }
 void stock_interdiction() {
     namespace dg = eawr::data::galactic;
@@ -3462,12 +4543,13 @@ void stock_interdiction() {
             write("GameConstants.xml", "<GameConstants><Default_Hero_Respawn_Time>1</Default_Hero_Respawn_Time>"
                 "<Space_Retreat_Attrition_Factor>" + std::string(factor) + "</Space_Retreat_Attrition_Factor>"
                 "<Space_Retreat_Allowed_Countdown_Seconds>" + std::string(seconds)
-                + "</Space_Retreat_Allowed_Countdown_Seconds></GameConstants>");
+                + "</Space_Retreat_Allowed_Countdown_Seconds><Transport_Refill_Threshold>0.75</Transport_Refill_Threshold></GameConstants>");
             // The VFS indexes loose-file sizes at mount time; refresh after rewriting the fixture.
             const auto numeric_files = checked(eawr::vfs::Vfs::mount(mounts));
             const auto parsed = checked(campaign::prepare_stock_tactical_return(numeric_files, catalog.catalog, plan));
             auto probe = conflict(galaxy()); auto bound = content(probe);
             okay(parsed.bind(probe, bound));
+            expect(bound.motion.companies.threshold == Fixed::from_raw(3 * Fixed::scale / 4), "mod transport threshold is bound");
             expect(bound.retreat && bound.retreat->rules.lockout_frames == expected,
                 "LSA-37 countdown accepts negative/text/fraction/overflow with bounded frame conversion");
             expect(bound.retreat && bound.retreat->attrition_factor == (std::string_view(factor) == "-2" ? f(0) : f(1)),
@@ -3479,6 +4561,7 @@ void stock_interdiction() {
         "<Space_Retreat_Allowed_Countdown_Seconds>0</Space_Retreat_Allowed_Countdown_Seconds></GameConstants>");
     const auto reset_files = checked(eawr::vfs::Vfs::mount(mounts));
     const auto services = checked(campaign::prepare_stock_tactical_return(reset_files, catalog.catalog, plan));
+    superweapon_retreat(services);
     auto c = conflict(galaxy());
     c.tactical.first_free_entity_id = 100;
     c.tactical.players.push_back({3, 2, 3, 1}); // allied observer must not receive prevention
@@ -3860,6 +4943,10 @@ void installed() {
             };
             expect(forfeits(plain, 1) && forfeits(plain, 2) && forfeits(reserve, 1) && !forfeits(reserve, 2),
                 "a side with a deployed object has something to forfeit; a side with only a reserve has not");
+            // #13093: only the planet's station is there, and at the prompt no force stands for it.
+            pending.forces = {{102, frigate, 1}}; pending.station_level = 1; pending.station_owner = 2;
+            const auto alone = checked(space->pending_retreat(pending));
+            expect(forfeits(alone, 2) && campaign::pending_retreat_gate(alone, 2).offered, "the station alone lets its owner forfeit");
         }
     }
     // #9634 (owner): any retreat-preventing source of the effective tables disables the ENEMY side's Retreat at the prompt, mod
@@ -4046,7 +5133,12 @@ void attacker_leaves_station() {
 }
 }
 int case_galactic_tactical_return_tests(int argc, char** argv) {
-    try { if (argc > 1 && std::string_view(argv[1]) == "--nonadjacent-retreat") parent_return(true); else if (argc > 1) installed(); else { purchased_station_upgrade_return(); retreat_destination_ties(); retreat_orbital_occupation(); retreat_reported_geometry(); gift_keeps_campaign_return(); campaign_globals_round_trip(); restored_battle_campaign_globals(); pure_policy(); hero_fallback(); cinematic_authority(); countdown_turn(); countdown_turn_craft(); station_explosion(); faction_factors(); parent_return(); parent_return(true); hero_victory_return(); hero_space_battle_story(); land_loss_story_notices(); company_loss_scoring(); rider_company_loss_scoring(); rider_company_played_battle(); removed_company_return(); removed_company_played_battle(); stealth_loser_fleet_retreats(); despawned_family_return(); hero_respawn_negative_default(); selected_recording(); same_tick_landing(); vanished_force_begin(); vanished_side_begin(); squadron_return(); deployed_reserve(); paused_battle_call_in(); land_return_keeps_orbit(); surface_retreat_without_alternative(); nonwinner_space_return(); nonwinner_departure_edges(); linked_resolution_return(); third_side_story_victory(); battle_only_story_victory(); battle_only_return_ids(); retreat_clears_space_structures(); attacker_leaves_station(); stock_faction_retreat(); stock_interdiction(); } }
+    if (argc > 1 && std::string_view(argv[1]) == "--ordered-invasion") {
+        try { ordered_invasion_return(InvasionCase::full_defence); }
+        catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+        return galactic_test::failures ? 1 : 0;
+    }
+    try { if (argc > 1 && std::string_view(argv[1]) == "--nonadjacent-retreat") parent_return(true); else if (argc > 1) installed(); else { purchased_station_upgrade_return(); retreat_destination_ties(); retreat_orbital_occupation(); retreat_reported_geometry(); gift_keeps_campaign_return(); campaign_globals_round_trip(); restored_battle_campaign_globals(); pure_policy(); hero_fallback(); cinematic_authority(); countdown_turn(); countdown_turn_craft(); station_explosion(); faction_factors(); parent_return(); parent_return(true); hero_victory_return(); hero_space_battle_story(); land_loss_story_notices(); company_loss_scoring(); retreating_companies(); rider_company_loss_scoring(); rider_company_played_battle(); removed_company_return(); removed_company_played_battle(); stealth_loser_fleet_retreats(); despawned_family_return(); hero_respawn_negative_default(); selected_recording(); same_tick_landing(); vanished_force_begin(); vanished_side_begin(); squadron_return(); deployed_reserve(); paused_battle_call_in(); land_return_keeps_orbit(); surface_retreat_without_alternative(); station_only_forfeit(); land_defender_evacuates(); surface_retreat_may_stay(); surface_return_chooses_by_orbit(); surface_retreat_slot(); faction_change_departure(); revolt_departure(); prompt_retreat_lands_the_invader(); nonwinner_space_return(); nonwinner_departure_edges(); linked_resolution_return(); third_side_story_victory(); battle_only_story_victory(); battle_only_return_ids(); retreat_clears_space_structures(); attacker_leaves_station(); stock_faction_retreat(); stock_interdiction(); } }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

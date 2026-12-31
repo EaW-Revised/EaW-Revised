@@ -61,6 +61,15 @@ def production_hover_polling_violations(sources):
 
 
 class ProductionRendererContract(unittest.TestCase):
+    def test_hardware_cursor_uses_decoded_frames_and_only_overlay_uploads(self):
+        cursor = source_text("apps/viewer/src/battle_cursor.cpp")
+        live, overlay = cursor.split("void BattleCursor::capture_overlay(")
+        self.assertIn("install(*input, pointer.scaled_images[frame_], pointer.scaled_hot)", live)
+        self.assertNotIn("ImageTexture::create_from_image", live)
+        self.assertIn("pointer.scaled_textures.clear()", live.split("void BattleCursor::rescale(")[1])
+        self.assertIn("if (texture.is_null()) texture = ImageTexture::create_from_image(pointer.scaled_images[frame_])", overlay)
+        self.assertIn("capture_pointer_->set_texture(texture)", overlay)
+
     def test_production_hover_polling_borrows_through_panel_map_and_hud(self):
         self.assertEqual(production_hover_polling_violations(production_hover_sources()), [])
 

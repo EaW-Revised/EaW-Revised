@@ -20,6 +20,31 @@ void check(const bool condition, const char* message) {
     if (!condition) { std::cerr << message << '\n'; std::exit(EXIT_FAILURE); }
 }
 
+void particle_region_commits() {
+    struct Region {
+        std::array<std::uint8_t, 4> data{};
+        const std::uint8_t* ptr() const { return data.data(); }
+    };
+    ParticleRegionCache history;
+    std::array<Region, 2> vertices{}, attributes{};
+    const auto changed = [&](const auto& pair) {
+        return history.changed(pair, pair[history.pending()].ptr(), 2, 2);
+    };
+    check(changed(vertices) && changed(attributes), "first upload must submit both regions");
+    history.commit(2);
+    check(!changed(vertices) && !changed(attributes), "identical packed bytes need no update");
+    vertices[history.pending()].data.back() = 1;
+    check(changed(vertices) && !changed(attributes), "motion alone keeps the attribute region");
+    vertices[history.pending()].data.back() = 0;
+    attributes[history.pending()].data.front() = 2;
+    check(!changed(vertices) && changed(attributes), "superseded preparation never becomes the reference");
+    history.commit(2);
+    check(changed(attributes), "reverting to earlier attributes submits them again");
+    check(history.changed(vertices, vertices[history.pending()].ptr(), 1, 2), "live count changes refresh regions");
+    history.reset();
+    check(changed(vertices), "replacement surfaces forget the previous bytes");
+}
+
 void instanced_emitter_keys() {
     std::string scratch;
     std::string program(4096, 'p');
@@ -446,6 +471,7 @@ void exact_submission_and_lifetimes() {
 } // namespace
 
 int main() {
+    particle_region_commits();
     instanced_emitter_keys();
     instanced_group_order();
     instanced_emitter_store();

@@ -34,7 +34,9 @@ struct ConflictForce {
     ForceRole role{ForceRole::deployed};
     bool destroy_after_tactical{}, hero{};
     sim::tactical::TypeId tactical_type{}; // zero retains the original type (ADR-017)
-    sim::EntityId carrier{}; // spatial carrier for a resolved contained rider
+    // Spatial carrier for a resolved contained rider. On a waiting land conflict of the modern rules (#14112): the fleet an
+    // invading company was taken out of for this landing, where it returns when the attack is called off.
+    sim::EntityId carrier{};
     sim::tactical::TypeId purchase_type{}; // zero retains type; ADR-017 original tactical purchase identity
     friend bool operator==(const ConflictForce&, const ConflictForce&) = default;
 };
@@ -145,17 +147,6 @@ struct BattleResult {
 // their pad; one that a script despawned, or whose pad it despawned, was only detached, which removes no record.
 struct TacticalBuiltChanges {
     std::vector<sim::galactic::TacticalBuiltStructure> removed, built;
-};
-
-// Replaceable deterministic solver seam (WAR-28/51). The model owns its bounded progress and
-// checkpoint encoding; GameSession never supplies a wall clock or invents a FoC solver here.
-class AutoResolveModel {
-public:
-    virtual ~AutoResolveModel() = default;
-    [[nodiscard]] virtual core::Result<void> begin(const ConflictRecord& conflict) = 0;
-    [[nodiscard]] virtual core::Result<std::optional<BattleResult>> step(const sim::PartitionExecutor& executor) = 0;
-    [[nodiscard]] virtual std::vector<std::uint8_t> encode_state() const = 0;
-    [[nodiscard]] virtual core::Result<void> restore(std::span<const std::uint8_t> state) = 0;
 };
 
 // H(session seed, conflict ID), without ambient RNG state.

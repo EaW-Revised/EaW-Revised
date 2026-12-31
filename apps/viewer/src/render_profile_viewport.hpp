@@ -10,6 +10,7 @@
 #include <godot_cpp/classes/rendering_server.hpp>
 #include <godot_cpp/classes/viewport.hpp>
 #include <godot_cpp/classes/viewport_texture.hpp>
+#include <godot_cpp/variant/callable_method_pointer.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 #include <godot_cpp/classes/window.hpp>
 #include <godot_cpp/core/object.hpp>
@@ -93,6 +94,7 @@ struct RenderState final {
     float supersampling{1.0F};
     AdapterMemory memory{};
     bool budget_dirty{};
+    std::uint64_t main_view_changes{}; // resizes and anti-aliasing of the main view: each makes the engine free its picture buffers
     std::uint64_t budget_viewports{};
     std::unordered_map<std::uint64_t, AaViewportState> targets;
     std::vector<std::uint64_t> loading_viewports; // disappear between readiness and the first battle frame
@@ -187,6 +189,10 @@ inline void apply_render_state(godot::Viewport& viewport) {
         render_profile_detail::count_apply("anisotropic_filtering_level", id);
     }
     if (state.memory.pending) return; // Keep the old targets until the fresh render-thread sample completes.
+    const auto changed = [&](const char* setter) {
+        render_profile_detail::count_apply(setter, id);
+        if (&viewport == render_root()) ++state.main_view_changes;
+    };
     const auto size = viewport.get_texture()->get_size();
     const auto decision = apply_render_state(state.targets[id], requested,
         render_profile_detail::settings_of(viewport), static_cast<std::uint32_t>(std::max(0.0F, size.x)),
@@ -205,22 +211,31 @@ inline void apply_render_state(godot::Viewport& viewport) {
     // Above native resolution the pinned engine supports bilinear only.
     if (viewport.get_scaling_3d_mode() != godot::Viewport::SCALING_3D_MODE_BILINEAR) {
         viewport.set_scaling_3d_mode(godot::Viewport::SCALING_3D_MODE_BILINEAR);
-        render_profile_detail::count_apply("scaling_3d_mode", id);
+        changed("scaling_3d_mode");
     }
     if (viewport.get_scaling_3d_scale() != scale) {
         viewport.set_scaling_3d_scale(scale);
-        render_profile_detail::count_apply("scaling_3d_scale", id);
+        changed("scaling_3d_scale");
     }
     const auto msaa = render_profile_detail::msaa(settings.msaa_samples);
     const auto aa = settings.smaa ? godot::Viewport::SCREEN_SPACE_AA_SMAA : godot::Viewport::SCREEN_SPACE_AA_DISABLED;
     if (viewport.get_msaa_3d() != msaa) {
         viewport.set_msaa_3d(msaa);
-        render_profile_detail::count_apply("msaa_3d", id);
+        changed("msaa_3d");
     }
     if (viewport.get_screen_space_aa() != aa) {
         viewport.set_screen_space_aa(aa);
-        render_profile_detail::count_apply("screen_space_aa", id);
+        changed("screen_space_aa");
     }
+}
+
+// The main view's resizes count as well, from the first call on.
+inline void note_main_view_resized() { ++render_state().main_view_changes; }
+inline void watch_main_view() {
+    static bool watched{};
+    auto* root = render_root();
+    if (watched || root == nullptr) return;
+    watched = root->connect("size_changed", callable_mp_static(&note_main_view_resized)) == godot::OK;
 }
 
 // Pushes the state to every registered SubViewport that is still alive and forgets the freed ones.

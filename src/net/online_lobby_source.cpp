@@ -62,6 +62,17 @@ LobbyGame game_row(const OnlineRoomRow& row, const OnlineRoomMetadata* tags = nu
     game.player_names.push_back(row.metadata.host_name);
     return game;
 }
+LobbyGame running_row(const RunningGameRow& row, const OnlineRoomMetadata* tags = nullptr) {
+    auto game = game_row({row.room, row.metadata, row.passworded}, tags);
+    // A running row carries the campaign content ID. Compare it with the local campaign once loaded.
+    game.version_matches = !tags || (row.metadata.build == tags->build && row.metadata.protocol == tags->protocol && row.metadata.mod == tags->mod);
+    game.campaign_content = row.metadata.content;
+    game.running = true; game.free_seats = row.free_seats; game.player_names.clear();
+    return game;
+}
+std::vector<LobbyGame> all_games(const std::vector<LobbyGame>& open, const std::vector<LobbyGame>& running) {
+    auto games = open; games.insert(games.end(), running.begin(), running.end()); return games;
+}
 }
 struct OnlineLobbyGameSource::Impl {
     std::unique_ptr<OnlineLobbyService> service;
@@ -80,6 +91,7 @@ struct OnlineLobbyGameSource::Impl {
     bool leave_requested{}, refresh_requested{};
     std::deque<std::string> sends;
     std::vector<LobbyGame> games;
+    std::vector<LobbyGame> running; // hot join: started matches with a free seat
     std::map<std::string, std::string> room_builds;
     std::vector<LobbyPlayer> players;
     // Menu channel (#3758): the players in the online browser and the lines the player queued for it.
@@ -121,6 +133,13 @@ struct OnlineLobbyGameSource::Impl {
         auto next_menu_try = Clock::now(), next_menu_send = next_menu_try;
         auto next_list = Clock::now(), next_heartbeat = next_list, next_chat = next_list, next_publish = next_list;
         auto last_list = Clock::time_point{};
+        // Running games. running_dead latches when the relay predates seat claims (EAWR-NET-1521).
+        // Each page opens its own connection. Four one-page browsers behind one router used 48 of the
+        // relay's 30 accepts per minute at 5 s. Leave headroom for joining and the host's probe.
+        constexpr auto running_interval = std::chrono::seconds(15);
+        bool running_dead{};
+        auto running_expires = Clock::time_point{};
+        auto next_running = next_list, last_running = Clock::time_point{};
         std::string cursor;
         std::vector<LobbyGame> page_games;
         std::map<std::string, std::string> page_builds;
@@ -143,6 +162,28 @@ struct OnlineLobbyGameSource::Impl {
                     if (menu_players.size() < 1024) menu_players.push_back({member.id, member.name, 0, LobbyPlace::lobby, {}});
             }
             changed = true;
+        };
+        // Like the menu channel it never feeds error(): the list of open rooms does not depend on it.
+        auto list_running = [&] {
+            last_running = Clock::now();
+            std::vector<LobbyGame> found; std::string after;
+            for (unsigned page = 0; page < 4; ++page) { // of 50 each
+                auto result = service->running(after);
+                if (!result) {
+                    running_dead = result.error().code == "EAWR-NET-1521";
+                    next_running = Clock::now() + running_interval;
+                    // Keep the last complete page set through one missed update. A successful empty reply clears it at once.
+                    if (!running_dead && Clock::now() < running_expires) return;
+                    std::lock_guard lock(mutex); if (!running.empty()) { running.clear(); changed = true; }
+                    return;
+                }
+                for (const auto& row : result.value().games) found.push_back(running_row(row, &tags));
+                after = result.value().next;
+                if (after.empty()) break;
+            }
+            next_running = Clock::now() + running_interval;
+            running_expires = next_running + running_interval;
+            std::lock_guard lock(mutex); if (running != found) { running = std::move(found); changed = true; }
         };
         auto menu_drop = [&](OnlineMenuState state) {
             if (menu_connected) service->menu_leave();
@@ -298,7 +339,8 @@ struct OnlineLobbyGameSource::Impl {
                 auto result = service->send_chat(std::move(text)); if (!result) chat_error(result.error()); else success();
             }
             // A refresh never lists inside the directory's one-second spacing; it keeps the current rooms meanwhile.
-            if (refreshing) { next_list = std::max(Clock::now(), last_list + std::chrono::seconds(1)); cursor.clear(); page_games.clear(); page_builds.clear(); }
+            if (refreshing) { next_list = std::max(Clock::now(), last_list + std::chrono::seconds(1)); cursor.clear(); page_games.clear(); page_builds.clear();
+                next_running = std::max(Clock::now(), last_running + std::chrono::seconds(1)); }
             const auto now = Clock::now();
             if (publication && now >= next_heartbeat) heartbeat();
             if (now >= next_list) {
@@ -322,6 +364,11 @@ struct OnlineLobbyGameSource::Impl {
                     }
                 }
                 next_list = Clock::now() + std::chrono::seconds(1);
+            }
+            if (!running_dead && !publication && !admitted && !wants_host && now >= next_running) {
+                bool browsing{};
+                { std::lock_guard lock(mutex); browsing = menu_visible && presence.place == LobbyPlace::lobby && !current_attempt; }
+                if (browsing) list_running();
             }
             if (admitted && now >= next_chat) {
                 auto result = service->chat(chat_sequence);
@@ -446,7 +493,7 @@ void OnlineLobbyGameSource::send_chat(LobbyChatScope scope, const std::string& g
     impl_->sends.push_back(text); impl_->condition.notify_all();
 }
 bool OnlineLobbyGameSource::pump() { std::lock_guard lock(impl_->mutex); const bool changed = impl_->changed; impl_->changed = false; return changed; }
-std::vector<LobbyGame> OnlineLobbyGameSource::games() const { std::lock_guard lock(impl_->mutex); return impl_->games; }
+std::vector<LobbyGame> OnlineLobbyGameSource::games() const { std::lock_guard lock(impl_->mutex); return all_games(impl_->games, impl_->running); }
 void OnlineLobbyGameSource::set_menu_visible(bool visible) {
     std::lock_guard lock(impl_->mutex);
     if (impl_->menu_visible != visible) { impl_->menu_visible = visible; impl_->condition.notify_all(); }
@@ -469,6 +516,10 @@ void FixedOnlineLobbySource::set_rooms(std::vector<OnlineRoomRow> rows) {
     rows_ = rows;
     games_.clear(); for (const auto& row : rows) if (games_.size() < 2048 && !row.metadata.starting && !row.metadata.closed) games_.push_back(game_row(row)); changed_ = true;
 }
+void FixedOnlineLobbySource::set_running(const std::vector<RunningGameRow>& rows) {
+    running_.clear(); for (const auto& row : rows) running_.push_back(running_row(row)); changed_ = true;
+}
+std::vector<LobbyGame> FixedOnlineLobbySource::games() const { return listing_failed_ ? std::vector<LobbyGame>{} : all_games(games_, running_); }
 void FixedOnlineLobbySource::set_members(std::string game, std::vector<OnlineRoomMember> members) {
     players_.clear(); for (const auto& member : members) if (players_.size() < 64)
         players_.push_back({member.seat, relay::clean_text(member.name, 20), 0, member.seat == 1 ? LobbyPlace::hosting : LobbyPlace::joining, game});

@@ -52,6 +52,11 @@ core::Result<TacticalSession::Impl::CompanyBirth> TacticalSession::Impl::spawn_c
         if (motion.squadrons.find_spawner(type, issuer) != nullptr) stage.born_spawners.push_back(id);
         if (share > 0) stage.shares.emplace(id, PopulationShare{issuer, share});
         if (economy.earner_stream(type) != nullptr) stage.earners.emplace_back(id, issuer);
+        // WBP-01: a ship that carries the build-pad behaviour is a pad however it enters the battle.
+        if (economy.pads.point(type) != nullptr) {
+            stage.pad_stage.touch(id);
+            stage.pads.emplace(id, PadState{issuer});
+        }
         if (!persistent) stage.next_id = id == std::numeric_limits<EntityId>::max() ? invalid_entity_id : id + 1;
         return Id::success(id);
     };

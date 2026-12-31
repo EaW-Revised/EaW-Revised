@@ -3,6 +3,7 @@
 #include "eawr/core/result.hpp"
 #include "eawr/sim/math/fixed.hpp"
 #include "eawr/sim/tactical/types.hpp"
+#include "eawr/sim/tactical/frame_time.hpp"
 #include "eawr/sim/tactical/combat.hpp"
 #include "eawr/sim/tactical/damage.hpp"
 
@@ -100,6 +101,7 @@ struct SpecialAbilityProfile {
     bool causes_despawn{};
     std::uint32_t service_interval{}; // WHE-09: code interval, not an XML timer
     std::uint32_t jamming_duration_frames{}; // WJM-01: nested-only initial counter
+    std::string jamming_owner_particle{};    // WJM-02, presentation only: Owner_Particle_Effect
     SpecialAbilityFilter filter;
     std::optional<ChargedBlastProfile> charged_blast{}; // WHE-35/36: BLAST only
     // WHE-25: target contributions, keyed by source and authored stacking category.
@@ -747,18 +749,6 @@ void service_charged_blast(std::optional<ChargedBlastState>&, std::uint32_t elig
     const UnitAbilityProfile* profile = nullptr) noexcept {
     const auto hold = profile ? profile->stealth_detection_frames : 30U;
     return state.stealth_on && frame > state.stealth_detected && frame - state.stealth_detected > hold;
-}
-
-// Exact trunc(seconds x factor x logical FPS) for bounded ability profiles (WST-03, WAB-11).
-[[nodiscard]] inline std::uint64_t scaled_ability_frames(const math::Fixed seconds, const math::Fixed factor) noexcept {
-    if (seconds.raw() <= 0 || factor.raw() <= 0) return 0;
-    const auto scaled = static_cast<std::uint64_t>(seconds.raw()) * logical_frames_per_second; // < 2^41 within max_ability_frames
-    const auto multiplier = static_cast<std::uint64_t>(factor.raw());
-    // floor(scaled x multiplier / 2^48) in two steps; each product stays below 2^64 for a factor below 2^14.
-    constexpr int split = 16;
-    const auto high = scaled * (multiplier >> split);
-    const auto low = scaled * (multiplier & ((std::uint64_t{1} << split) - 1U));
-    return (high + (low >> split)) >> (2 * math::Fixed::fractional_bits - split);
 }
 
 // WST-03: the cloak treats a nonpositive factor as one.

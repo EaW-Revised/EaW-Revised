@@ -6,14 +6,18 @@
 #include "../support/check.hpp"
 #include "eawr/net/lan_broadcast.hpp"
 #include "eawr/net/lan_directory.hpp"
+#include "../../src/net/platform_socket.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -53,6 +57,14 @@ void codec() {
     auto decoded = net::decode_lan_message(net::encode_presence(presence));
     expect(decoded && decoded.value().presence && *decoded.value().presence == presence,
            "a presence survives the round trip, including flags and UTF-8");
+
+    presence.free_seats = 3; presence.content = "campaign-data";
+    decoded = net::decode_lan_message(net::encode_presence(presence));
+    expect(decoded && *decoded.value().presence == presence, "a running game says how many seats are free");
+    presence.locked = false;
+    decoded = net::decode_lan_message(net::encode_presence(presence));
+    expect(decoded && decoded.value().presence->free_seats == 0, "only a running game has them");
+    presence.locked = true;
 
     net::LanChat chat;
     chat.sender = 9;
@@ -134,6 +146,20 @@ void directory() {
     expect(directory.joining("Fleet night").size() == 1 && directory.joining("Fleet night")[0].name == "Bob"
                && directory.joining("Other").empty(),
            "the joiners of one game are listed by game name");
+
+    auto campaign = hosting(2, "Host", "Fleet night");
+    campaign.locked = true; campaign.content = "campaign-data";
+    directory.receive(net::encode_presence(campaign), "10.0.0.2", t0);
+    expect(directory.games().empty(), "a campaign starts unlisted");
+    campaign.free_seats = 1;
+    directory.receive(net::encode_presence(campaign), "10.0.0.2", t0);
+    games = directory.games();
+    expect(games.size() == 1 && games.front().content == campaign.content && games.front().player_names.empty(),
+        "the running row carries the content ID and no stale player names");
+    campaign.free_seats = 0;
+    directory.receive(net::encode_presence(campaign), "10.0.0.2", t0);
+    expect(directory.games().empty(), "closing the door withdraws a running LAN game immediately");
+    directory.receive(net::encode_presence(hosting(2, "Alice", "Fleet night")), "10.0.0.2", t0);
 
     net::LanPresence stranger = hosting(4, "Carol", "Other build");
     stranger.build = "build-b";
@@ -491,6 +517,74 @@ void menu_chat_limits() {
            "outgoing room chat keeps its original behavior");
 }
 
+namespace {
+// #14094: EAWR_NET_LOOPBACK=1 (every lab run) keeps the game's sockets on 127.0.0.1, so no other machine reaches them and
+// Windows has nothing to ask. 127.0.0.2 stands in for "any other address of this machine": a socket on every address answers
+// there, one on 127.0.0.1 does not. Where the platform has no 127.0.0.2 (macOS) the control says so and that half is skipped.
+void set_loopback_switch(const char* value) {
+#ifdef _WIN32
+    static_cast<void>(_putenv_s("EAWR_NET_LOOPBACK", value));
+#else
+    static_cast<void>(setenv("EAWR_NET_LOOPBACK", value, 1));
+#endif
+}
+
+bool tcp_reaches(const std::string_view address, const std::uint16_t port) {
+    const auto handle = net::socket::connect(address, port);
+    if (handle == net::socket::invalid) return false;
+    auto status = net::socket::Status::pending;
+    for (int wait = 0; wait < 300 && status == net::socket::Status::pending; ++wait) {
+        status = net::socket::connected(handle);
+        if (status == net::socket::Status::pending) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    net::socket::close(handle);
+    return status == net::socket::Status::ready;
+}
+
+bool udp_reaches(const net::socket::Handle receiver, const std::uint32_t address, const std::uint16_t port) {
+    const auto sender = net::socket::udp_open("127.0.0.1", 0, false);
+    const std::array<std::uint8_t, 3> sent{1, 2, 3};
+    std::array<std::uint8_t, 16> buffer{};
+    bool heard = false;
+    for (int wait = 0; wait < 30 && !heard; ++wait) {
+        static_cast<void>(net::socket::udp_send(sender.handle, address, port, sent));
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        const auto datagram = net::socket::udp_receive(receiver, buffer);
+        heard = datagram.status == net::socket::Status::ready && datagram.count == sent.size();
+    }
+    net::socket::close(sender.handle);
+    return heard;
+}
+
+void test_loopback_switch() {
+    constexpr std::uint32_t second_address = 0x7F000002U; // 127.0.0.2
+    set_loopback_switch("0");
+    expect(!net::socket::loopback_only() && net::socket::bind_address("0.0.0.0") == "0.0.0.0",
+           "without the switch a game listens on every address");
+    set_loopback_switch("1");
+    expect(net::socket::loopback_only() && net::socket::bind_address("0.0.0.0") == "127.0.0.1",
+           "the switch turns every address into this machine only");
+    expect(net::socket::bind_address("127.0.0.2") == "127.0.0.2", "an address a caller names stays as it is");
+
+    const auto control = net::socket::listen("127.0.0.2", 0);
+    const bool has_second = control.handle != net::socket::invalid && tcp_reaches("127.0.0.2", control.port);
+    if (!has_second) std::cout << "loopback switch: no 127.0.0.2 here, reach checks limited to 127.0.0.1\n";
+    const auto tcp = net::socket::listen("0.0.0.0", 0);
+    expect(tcp.handle != net::socket::invalid && tcp_reaches("127.0.0.1", tcp.port), "a hosted game is reachable on this machine");
+    if (has_second) expect(!tcp_reaches("127.0.0.2", tcp.port), "a hosted game is not reachable on another address");
+    net::socket::close(tcp.handle); net::socket::close(control.handle);
+
+    const auto udp = net::socket::udp_open("0.0.0.0", 0);
+    expect(udp.handle != net::socket::invalid && udp_reaches(udp.handle, net::socket::ipv4_loopback, udp.port),
+           "discovery hears this machine");
+    const auto udp_control = net::socket::udp_open("127.0.0.2", 0, false);
+    if (udp_control.handle != net::socket::invalid && udp_reaches(udp_control.handle, second_address, udp_control.port))
+        expect(!udp_reaches(udp.handle, second_address, udp.port), "discovery hears no other address");
+    net::socket::close(udp.handle); net::socket::close(udp_control.handle);
+    set_loopback_switch("0");
+}
+} // namespace
+
 int main() {
     codec();
     menu_chat_limits();
@@ -498,6 +592,7 @@ int main() {
     directory();
     flood();
     loopback();
+    test_loopback_switch();
     if (failures != 0) {
         std::cerr << failures << " LAN directory contract(s) failed\n";
         return 1;

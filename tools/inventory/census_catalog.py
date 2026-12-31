@@ -214,7 +214,11 @@ def dependencies(catalog, obj, unit_abilities, special):
                     add(part, relation, node.tag)
     for ability in unit_abilities + special:
         for tag, vals in ability["fields"].items():
-            if tag.lower().split("/")[-1] in ("spawned_object_type", "bomb_type", "projectile_type", "object_type"):
+            if tag.lower() == "additional_garrison_units" and ability["handler"].lower() == "garrison_upgrade_ability":
+                for val in vals:
+                    for name in tokens(val):
+                        add(name, "ability_spawn", tag)
+            elif tag.lower().split("/")[-1] in ("spawned_object_type", "bomb_type", "projectile_type", "object_type"):
                 for val in vals:
                     if val:
                         add(val, "ability_spawn", tag)

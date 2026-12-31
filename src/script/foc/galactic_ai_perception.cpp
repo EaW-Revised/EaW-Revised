@@ -889,14 +889,14 @@ std::optional<Real> GalacticWorld::uncached(const GalacticQueryKey& key, ReadMod
         if (token == "ANYCURRENTTHREATS") {
             // WGA-474: a human evaluator is never threatened. Otherwise the AI is threatened when a human-owned planet that
             // has a human fleet attached has any neighbourhood planet (WGA-192) owned by the evaluated player.
-            if (who->human) return Real{};
+            if (human(*who)) return Real{};
             if (!setup_.maximum_fleet_distance) return {};
             for (const auto& target : bound().planets_) {
                 const auto* holder = player(target.planet.owner);
-                if (!holder || !holder->human) continue;
+                if (!holder || !human(*holder)) continue;
                 const auto attached = std::any_of(bound().snapshot_->fleets().begin(), bound().snapshot_->fleets().end(), [&](const auto& fleet) {
                     const auto* fleet_owner = player(fleet.owner);
-                    return fleet.orbit == target.planet.id && !fleet.motion.transit && fleet_owner && fleet_owner->human;
+                    return fleet.orbit == target.planet.id && !fleet.motion.transit && fleet_owner && human(*fleet_owner);
                 });
                 if (!attached) continue;
                 for (const auto& near : target.nearby) {
@@ -908,7 +908,7 @@ std::optional<Real> GalacticWorld::uncached(const GalacticQueryKey& key, ReadMod
         }
         if (token == "ISFACTION") return boolean_value(parameter_matches(key.bindings, "PARAMETER_FACTION", who->faction));
         if (token == "ISDIFFICULTY") {
-            if (who->human || !who->ai) return Real{}; // WGA-424: no AI-controlled seat difficulty.
+            if (human(*who) || !who->ai) return Real{}; // WGA-424: no AI-controlled seat difficulty.
             const auto value = parameter_number(key.bindings, "PARAMETER_DIFFICULTY_LEVEL_TYPE");
             if (!value) return {};
             const Real selected = who->difficulty == "EASY" ? real(0) : who->difficulty == "NORMAL" ? real(1) : who->difficulty == "HARD" ? real(2) : real(-1);
@@ -971,7 +971,7 @@ std::optional<Real> GalacticWorld::uncached(const GalacticQueryKey& key, ReadMod
     if (token == "TYPE.TOKEN") return row->facts.type ? std::optional{real(static_cast<std::int64_t>(row->facts.type))} : std::nullopt;
     if (token == "TYPE.ISTYPE") { const auto match = type_is_one_of(row->facts.name, key.bindings); return match ? std::optional{boolean_value(*match)} : std::nullopt; }
     if (token == "ISFACTION") { const auto* who = player(row->planet.owner); return who ? std::optional{boolean_value(parameter_matches(key.bindings, "PARAMETER_FACTION", who->faction))} : std::nullopt; }
-    if (token == "ISHUMANCONTROLLED") { const auto* who = player(row->planet.owner); return boolean_value(who && who->human); } // WGA-477: an unowned planet is zero
+    if (token == "ISHUMANCONTROLLED") { const auto* who = player(row->planet.owner); return boolean_value(who && human(*who)); } // WGA-477: an unowned planet is zero
     if (token == "BASEINCOME") return row->facts.base_income;
     if (token == "BASEINCOMENBTP") {
         if (!bound().economy_runtime_ || bound().economy_runtime_->completed_tick != bound().snapshot_->completed_tick()) return {};

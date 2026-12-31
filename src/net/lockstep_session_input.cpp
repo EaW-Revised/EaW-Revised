@@ -1,6 +1,7 @@
 #include "lockstep_session_internal.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/net/desync_monitor.hpp"
+#include "eawr/net/galactic_join.hpp"
 #include "eawr/net/setup.hpp"
 #include "eawr/sim/galactic/types.hpp"
 #include <algorithm>
@@ -99,6 +100,13 @@ core::Result<sim::SeatCommandKey> LockstepSession::submit(
     return core::Result<sim::SeatCommandKey>::success(key);
 }
 
+bool LockstepSession::admit_history_order(PeerIndex peer, const SeatInput& input) {
+    if (!options_.reconnect) return true;
+    const auto& policy = *options_.reconnect;
+    return history_budgets_[peer].admit(input, policy.max_log_bytes - policy.setup.size(), seats_.size(),
+        [&] { return adapter_->is_departure(input); });
+}
+
 core::Result<void> LockstepSession::seal() {
     const auto completed = adapter_->completed_tick();
     auto through = completed + options_.input_delay
@@ -151,9 +159,11 @@ core::Result<void> LockstepSession::seal() {
                 recovery_[self_].emplace(next_seal_, batch); mesh_tail_bytes_ += frame.value().size();
             }
         }
+        // Preserve wire digests, recovery evidence and producer cursors. Only admitted
+        // orders enter the open reconnect frontier and, later, the simulation.
+        if (!batch.commands.empty()) command_cursors_[self_] = batch.commands.back().key.sequence;
+        std::erase_if(batch.commands, [&](const auto& input) { return !admit_history_order(self_, input); });
         ready_[next_seal_].emplace(self_, std::move(batch));
-        const auto& sealed = ready_[next_seal_].at(self_);
-        if (!sealed.commands.empty()) command_cursors_[self_] = sealed.commands.back().key.sequence;
         ++next_seal_;
     }
     return core::Result<void>::success();
@@ -170,7 +180,7 @@ core::Result<void> LockstepSession::pump_galactic_recovery(bool obsolete_owner, 
         if (!frame) break;
         const auto from = frame->from;
         if (from >= seats_.size() || from == self_) continue;
-        if (!frame->frame.empty() && frame->frame.front() >= 90 && frame->frame.front() <= 98)
+        if (!frame->frame.empty() && galactic_recovery_kind(frame->frame.front()))
             galactic_recovery_handler_(std::move(*frame));
         else if (!frame->frame.empty() && frame->frame.front() == busy_notice_kind) continue; // nothing to retain
         else if (published_owner || (obsolete_owner && !failure_ && (!encode_departure_ || !departed_[self_]))) {
@@ -211,10 +221,9 @@ core::Result<void> LockstepSession::receive(Received received) {
     if (rejected_[from]) {
         const auto edge = transport_->edge_identity(from);
         if (edge == 0 || edge == *rejected_[from]) return core::Result<void>::success();
-        // A campaign's return comes over a new stream too. Only the recovery's own messages pass: the seat stays out of this session,
-        // and the one that replaces it at the return begins with a clean record.
-        if (galactic_recovery_handler_ && !received.frame.empty()
-            && received.frame.front() >= 90 && received.frame.front() <= 98) {
+        // A campaign's return, and a new person on that seat, come over a new stream too. Only their own messages pass: the seat stays
+        // out of this session, and the one that replaces it at the return begins with a clean record.
+        if (galactic_recovery_handler_ && !received.frame.empty() && galactic_recovery_kind(received.frame.front())) {
             galactic_recovery_handler_(std::move(received));
             return core::Result<void>::success();
         }
@@ -234,7 +243,7 @@ core::Result<void> LockstepSession::receive(Received received) {
         busy_heard_[received.from] = last_now_.value_or(0);
         return core::Result<void>::success();
     }
-    if (galactic_recovery_handler_ && !received.frame.empty() && received.frame.front() >= 90 && received.frame.front() <= 98) {
+    if (galactic_recovery_handler_ && !received.frame.empty() && galactic_recovery_kind(received.frame.front())) {
         galactic_recovery_handler_(std::move(received));
         return core::Result<void>::success();
     }
@@ -387,6 +396,8 @@ core::Result<void> LockstepSession::receive_batch(const Received& received, bool
     recovery_[sender].emplace(batch.tick, batch);
     if (stage_observer_) for (const auto& input : batch.commands)
         stage_observer_("receive", input, adapter_->completed_tick());
+    // As on the sealing peer, charge in stream order, once, after duplicate checks.
+    std::erase_if(decoded.value().commands, [&](const auto& input) { return !admit_history_order(sender, input); });
     ready_[batch.tick].emplace(sender, std::move(decoded).value());
     ++received_through_[sender];
     if (!recovery) drop_overtaken_vote(sender);

@@ -108,6 +108,9 @@ public:
     // Only meaningful after the leave was submitted: a lockstep driver answers false until the batch is sealed. A driver
     // with no lockstep has nothing to send and answers true.
     [[nodiscard]] virtual bool leave_settled() const noexcept { return true; }
+    // Hot join C3: the names of the people who took a seat after the start. They replace LiveSaveOptions::seating in every save
+    // from then on. Any thread; the live session may hold its own locks (as for may_save).
+    [[nodiscard]] virtual std::vector<LiveSaveSeating> seating_changes() const { return {}; }
     // #9636: the live session ends on a fault the driver did not see itself (a child battle refusal, a script fault). A
     // networked driver tells the other peers and ends its own match with that code, so no peer meets a lost link first.
     virtual void announce_failure(const core::Diagnostic&) noexcept {}

@@ -43,14 +43,15 @@ records what the engine runs today and the decisions it makes while rules are op
     sees the new level, so tech events follow in the same step). `SET_MAX_TECH_LEVEL` sets the maximum alone and is refused
     below the current level (unverified). The faction names the first active player of that faction.
   - Supported tech level, a project decision (legacy EAWR-10793): 5, or the highest level the agreed setup gives any player where that is
-    more. Either tech reward, a script's `Set_Tech_Level` and the console `tech` cheat are declined past it, never ending the
-    session. The original only asserts 0..5 (debug build) and clamps a level to the player's maximum. The cheat leaves a lower
-    maximum as it is and clamps to it (WGEP-42); only the story reward raises it.
+    more. Either tech reward and the console `tech` cheat are declined past it, never ending the session. A script's
+    `Set_Tech_Level` is held at the player's maximum instead (legacy EAWR-13530). The original only asserts 0..5 (debug build) and
+    clamps a level to the player's maximum. The cheat leaves a lower maximum as it is and clamps to it (WGEP-42); only the story reward raises it.
   - `CREDITS` (amount): a windfall with multiplier one. The amount is read as a float, so a fraction is paid (LSA-48).
   - `GIVE_BLACK_MARKET` (item name, WGEP-139): the first registered black-market item of that name joins the owning player's
     unlock list, deduplicated. It debits nothing, queues no production, despawns no buyer and sends no purchase feedback; the
     next market preparation shows the item as owned. An unregistered name, an unknown player or an open native barrier declines.
-  - `PLANET_FACTION` (planet, faction; both required, WST-42): the named planet's structures and starbase are cleared, its previous
+  - `PLANET_FACTION` (planet, faction; both required, WST-42) does nothing if the owner already belongs to that faction.
+    Otherwise the named planet's structures and starbase are cleared, its previous
     owner's forces are sent away (the destroy-for-non-local-owner half is unverified, WST-U19), its political modifiers are
     removed and it goes to the faction's active player at full control. Planet and faction are read from the plot, so any
     planet the galaxy has takes part (the Remake corner "Dummy" planets are ordinary planets to this reward). An unknown
@@ -118,9 +119,11 @@ records what the engine runs today and the decisions it makes while rules are op
   load by a running game that has the fog off keeps it off. A battle's own plot also changes its running battle, and hands both back when the battle ends.
   Seam: the fog switch does not change what the galaxy map itself shows.
 - **Story pause (WST-49).** `PAUSE_GALACTIC` adds one level to the galaxy's pause counter and `UNPAUSE_GALACTIC` removes one, as
-  the original counts them; an unpause never takes a pending battle's or an open battle summary's level. The player's play
-  button ends a story pause too. In multiplayer no movie end is sent, so a chain that pauses and waits for a movie stays
-  paused until a player resumes.
+  the original counts them. An unpause never takes a pending battle's or an open battle summary's level. A plot's levels
+  alone leave the pause button dim and the Game Paused banner hidden (HCB-73). A separate player pause still shows both.
+  The viewer tracks plot levels during play. After loading, it treats an unattributed pause as the player's.
+  The original ignores a pause press during a plot hold. Here the play control still acts on the stopped clock and can
+  release a plot pause. This keeps a way to resume in multiplayer, where a plot waiting for a movie receives no movie end.
 - **Camera (WST-76, WST-142).** `POSITION_CAMERA` (object, x,y,z offset), `SELECT_PLANET` (planet), `ZOOM_OUT` and `ZOOM_IN`
   are local screen requests, never saved or hashed, for the plot owner's seat, or the local screen when no human holds that seat.
   The viewer moves the galaxy camera (only x and y of the offset), selects the planet through the ordinary selection, zooms out,
@@ -374,10 +377,27 @@ movies, reports the end itself for the next step. A game without a human seat en
   owner it had; an event that names a ground base is listed as "cannot fire". A player whose balance changed, or took an
   addition the credit cap swallowed (WGEP-126), raises `STORY_ACCUMULATE` for that player's plots with the whole balance
   without its fraction, compared like a flag (WST-27). Each reward that changed the world is compared again before it ends, so its
-  payment or lost starbase is told inside the reward (WST-20): the events armed then hear it, and those its own event wakes do not. What a credit-cap refresh cuts after a planet is lost is no change (WGEP-126). Each telling is journaled (native
-  effect kind 27), so a replay repeats it at the same moment, also in the recording's last step, whose rewards are not paid again. Differences from the original: several changes in one step outside the rewards, or in one reward, are one notice with the last
-  balance; a reward that takes a planet tells the lost starbase after the change of owner, not before it; and the starting credits send
-  none (WST-U18).
+  payment or lost starbase is told inside the reward (WST-20). The events armed then hear it. Those its own event wakes do not.
+  A planet transfer reports the old owner's starbase loss before `STORY_CONQUER` and `STORY_CONQUER_COUNT` (WST-32/42,
+  WGEP-53). Control checks whether the starting owner's station is still there. A replacement belonging to the new owner
+  does not hide the loss. Consuming the starting station once also prevents a second transfer in the step from repeating it.
+  Older recordings and saves list the transferred planet among the losses in round zero of that step's `story_changes`
+  entry. Before control runs, replay leaves those planets to that entry alone. Their plots hear the loss once after the
+  ownership notices, including listeners armed by conquest. Other transfers keep the early notice. This works with or
+  without recorded writers and uses the existing save format.
+  A direct reward runs after the control service, so its ownership notices wait for its own comparison. The reward notice entry identifies those
+  transfers on replay. A first capture through either planet reward pays after the count. Its credit entry inside the notice
+  group distinguishes the payment from a later reward. The confirmed call order in the original is loss, departure of
+  forces, ownership change, conquest, count, bonus and balance. It finishes each planet before the next script call.
+  The ordered script commit follows that order for each planet. Count listeners see the new owner and the cap
+  for that planet before its payment. Later gifts and cash grants are still pending. A listener can arm an event
+  for the next planet. Its queued rewards run at the ordinary story service after the script, so the remaining
+  calls keep their order. Two single-planet rewards triggered together each finish before the next reward runs.
+  Playback uses the [recorded departure and site order](galactic-replay-format.md) and the account at each notice.
+  Older site-first batches retain their end-of-batch notices and payments. Unmarked transfers remain silent.
+  The comparisons use native effect kind 27 to repeat the notices at the same moment, including in the
+  recording's last step. A credit-cap cut after a planet loss sends no notice (WGEP-126). Starting credits are silent, and
+  several changes in one reward or in the rest of the step report only the final balance for that group (WST-U18).
 - **Corruption, black market and sabotage (WST-111..113).** `STORY_CORRUPTION_CHANGED` and the corruption missions'
   complete and failed events are evaluated from the corruption owner's notices. `STORY_GENERIC`, `STORY_BUY_BLACK_MARKET` and
   `STORY_GALACTIC_SABOTAGE` use the click evaluator; the world's ability story hook (`set_ability_story_handler`, installed

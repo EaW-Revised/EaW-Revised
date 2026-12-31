@@ -1,4 +1,5 @@
 #include "eawr/sim/tactical/space.hpp"
+#include "entity_lookup.hpp"
 
 #include "../math/wide.hpp"
 #include "tactical_internal.hpp"
@@ -91,8 +92,10 @@ core::Result<SpaceIndex> SpaceIndex::build(const std::span<const SpaceBody> bodi
     }
     SpaceIndex index;
     index.bodies_.assign(bodies.begin(), bodies.end());
-    std::sort(index.bodies_.begin(), index.bodies_.end(),
-        [](const SpaceBody& left, const SpaceBody& right) { return left.entity_id < right.entity_id; });
+    // Battle rows already arrive in ID order. Keep accepting arbitrary input order.
+    const auto by_id = [](const SpaceBody& left, const SpaceBody& right) { return left.entity_id < right.entity_id; };
+    if (!std::is_sorted(index.bodies_.begin(), index.bodies_.end(), by_id))
+        std::sort(index.bodies_.begin(), index.bodies_.end(), by_id);
     for (std::size_t position = 0; position < index.bodies_.size(); ++position) {
         const auto id = index.bodies_[position].entity_id;
         if (id == invalid_entity_id || (position != 0 && index.bodies_[position - 1].entity_id == id)) {
@@ -113,9 +116,7 @@ core::Result<SpaceIndex> SpaceIndex::build(const std::span<const SpaceBody> bodi
 }
 
 const SpaceBody* SpaceIndex::find(const EntityId entity_id) const noexcept {
-    const auto found = std::lower_bound(bodies_.begin(), bodies_.end(), entity_id,
-        [](const SpaceBody& body, const EntityId id) { return body.entity_id < id; });
-    return found != bodies_.end() && found->entity_id == entity_id ? &*found : nullptr;
+    return detail::find_entity(bodies_, entity_id, [](const SpaceBody& row) { return row.entity_id; });
 }
 
 core::Result<void> SpaceIndex::rebuild_sorted(const std::span<const SpaceBody> bodies) {

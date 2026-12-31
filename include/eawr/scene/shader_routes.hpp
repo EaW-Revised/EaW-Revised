@@ -78,6 +78,7 @@ struct ShaderAuditEntry final {
     std::string example_model; // a logical path of one model that names it
     std::uint64_t meshes{};    // visible submeshes naming it
     std::uint64_t models{};    // winning model files naming it on a visible mesh
+    std::string unmarked_effect{}; // in unhandled only: mounted game effect path excluded by SAC-13 for lack of a vertex marker
 };
 
 struct ShaderAuditRouteEntry final {

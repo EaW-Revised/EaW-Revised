@@ -207,11 +207,12 @@ runtime::StageResult Compiler::stage(const activation::Input& input, const asset
     auto translated = runtime::translate_stage(session_, program, current.resolved_options, &cancellation.requested);
     if (translated.artifact && cache_ && cache_key && !cancellation.cancelled()) {
         const auto encoded = runtime::encode_stage_result(*translated.artifact);
-        if (encoded.bytes) static_cast<void>(cache_->store(*cache_key, true,
-            {reinterpret_cast<const std::uint8_t*>(encoded.bytes->data()), encoded.bytes->size()}, validate));
+        if (!encoded.bytes || cache_->store(*cache_key, true,
+            {reinterpret_cast<const std::uint8_t*>(encoded.bytes->data()), encoded.bytes->size()}, validate)
+            != shader_cache::Status::stored) ++work_.unsaved;
     } else if (const auto refusal = refusal_payload(translated); refusal && cache_ && refusal_key && !cancellation.cancelled()) {
-        static_cast<void>(cache_->store(*refusal_key, true,
-            {reinterpret_cast<const std::uint8_t*>(refusal->data()), refusal->size()}, validate_refusal));
+        if (cache_->store(*refusal_key, true, {reinterpret_cast<const std::uint8_t*>(refusal->data()), refusal->size()},
+            validate_refusal) != shader_cache::Status::stored) ++work_.unsaved;
     }
     return translated;
 }
@@ -270,7 +271,7 @@ activation::Prepared Compiler::prepare(const activation::Input& input, const act
                 std::vector<std::uint8_t> payload;
                 for (const auto byte : compiled.stage->manifest_sha256) payload.push_back(std::to_integer<std::uint8_t>(byte));
                 for (const auto byte : compiled.stage->bytecode) payload.push_back(std::to_integer<std::uint8_t>(byte));
-                static_cast<void>(cache_->store(*cache_key, true, payload, validate));
+                if (cache_->store(*cache_key, true, payload, validate) != shader_cache::Status::stored) ++work_.unsaved;
             }
             return compiled;
         });

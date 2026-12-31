@@ -25,15 +25,25 @@ constexpr std::int64_t one_raw = math::Fixed::scale;
 // the step; the rules never reach one for bounded content and positions.
 class UnitCombat final {
 public:
+    struct TargetOnly {};
     UnitCombat(const CombatWorld& world, const CombatUnit& unit);
+    UnitCombat(const CombatWorld& world, const CombatUnit& unit, TargetOnly);
 
     core::Result<CombatStep> run(BattleDomain domain = BattleDomain::space);
     core::Result<CombatStep> fire_planetary(const CombatUnit& target);
     core::Result<bool> admit_manual(const CombatUnit& target, std::uint32_t hardpoint,
         std::optional<math::Fixed> soft_radius = std::nullopt);
-    math::Vec3 manual_angles(const ManualTurretProfile& turret, const math::Vec3& point);
+    math::Vec3 manual_angles(const WeaponProfile& weapon, const math::Vec3& point);
     math::Vec3 manual_rotate(const math::Vec3& value, const math::Vec3& pivot,
         const std::array<math::Vec3, 3>& axes, math::Fixed angle, bool pitch, bool direction);
+    [[nodiscard]] ActiveWeapon active_weapon(std::uint32_t slot, EntityId target);
+    [[nodiscard]] math::Vec3 object_origin(const ActiveWeapon& gun, const WeaponState::TurretState& pose);
+    [[nodiscard]] bool object_cone(const ActiveWeapon& gun, const math::Vec3& origin, const math::Vec3& point) {
+        return gun.straight_ahead() || pointable(*gun.weapon, origin, point);
+    }
+    [[nodiscard]] math::Vec3 land_weapon_point(const WeaponProfile& weapon, std::size_t muzzle,
+        bool second, math::Vec3 fallback, math::Fixed yaw, math::Fixed pitch, bool direction = false);
+    [[nodiscard]] math::Vec3 land_attachment_point(const WeaponProfile& weapon, math::Vec3 point, bool direction = false);
     WeaponProfile manual_pose(const WeaponProfile& weapon, const ManualWeaponState& state);
     void manual_turret(const WeaponProfile& weapon, ManualWeaponState& state);
     void hardpoint_turret(std::uint32_t slot);
@@ -42,10 +52,12 @@ public:
     bool hardpoint_turret_fire(const WeaponProfile& weapon, const ManualWeaponState& state,
         const CombatUnit& target);
     std::uint64_t hardpoint_turret_steps{}; // HPT-08: deterministic diagnostic; never authoritative state.
-    bool point_object_turret(std::uint32_t slot, const WeaponProfile& weapon, WeaponState::TurretState& state,
+    bool point_object_turret(const ActiveWeapon& gun, WeaponState::TurretState& state,
         const CombatUnit& target);
-    [[nodiscard]] static bool is_grenade(const WeaponProfile& weapon) noexcept; // WPJ-43
     [[nodiscard]] math::Vec3 adjusted_target(const CombatUnit& target); // its position plus Ranged_Target_Z_Adjust
+    [[nodiscard]] math::Vec3 body_origin() {
+        return unit_.fires_from_garrison ? unit_.position : adjusted_target(unit_);
+    }
     void point_object_turret_target(BattleDomain domain = BattleDomain::space);
     void advance_object_turret(const ManualTurretProfile& profile, WeaponState::TurretState& state);
     void idle_object_turret(const WeaponProfile& weapon, WeaponState::TurretState& state);
@@ -54,6 +66,8 @@ public:
     math::Vec3 object_turret_muzzle(const WeaponProfile& weapon, const WeaponState::TurretState& state,
         math::Vec3 muzzle, bool direction = false);
     [[nodiscard]] CombatState target_state(math::Fixed divert, EntityId formation_target,
+        math::Vec3 diversion_anchor, const FormationAttackContext* formation);
+    [[nodiscard]] TargetScan target_scan(math::Fixed divert, EntityId formation_target,
         math::Vec3 diversion_anchor, const FormationAttackContext* formation);
     [[nodiscard]] core::Result<CombatState> retaliation_state(const CombatUnit& attacker,
         math::Fixed divert, math::Vec3 anchor, const FormationAttackContext* formation);
@@ -134,7 +148,7 @@ public:
         return local_midpoint(weapon.has_fire_b, weapon.fire_a, weapon.fire_b);
     }
 
-    // Can_Weapon_Point_At for a fixed hardpoint: the point's yaw and pitch in Fire_Bone_A's
+    // The aim check for a fixed hardpoint: the point's yaw and pitch in Fire_Bone_A's
     // frame placed at the weapon midpoint lie within half the cone width and height; a zero
     // (unauthored) cone accepts only a point dead ahead (W-07). The object weapon's cone is its
     // turret extents about the unit's own facing, compared whole; without them it has none (W-09).
@@ -169,7 +183,13 @@ public:
     // null for a unit with no clip state (the profile's own bones apply).
     [[nodiscard]] const WeaponBonePose* posed_bones(std::uint32_t slot) const noexcept;
 
-    // Attempt_Fire_At_Target (R-13 and the audit's firing attempt): on success the shot is
+    struct FirePoints {
+        math::Vec3 a{}, b{}, middle{};
+    };
+    [[nodiscard]] FirePoints fire_points(const WeaponProfile& weapon,
+        const WeaponBonePose* bones, const ManualWeaponState* pose);
+
+    // One firing attempt (R-13 and the audit's firing attempt): on success the shot is
     // recorded and the weapon's burst and recharge advance.
     bool attempt(const std::uint32_t slot, const EntityId target_id, CombatRandom& random,
         const bool burst_begun = false, const CombatUnit* planetary_target = nullptr);
@@ -192,7 +212,7 @@ public:
     // W-10: the shot leads the target, which keeps the velocity of its last frame's move. No lead
     // without a projectile.
     [[nodiscard]] std::optional<math::Vec3> lead(
-        const WeaponProfile& weapon, const CombatUnit& target, const math::Vec3& aim, const math::Vec3& muzzle);
+        const ActiveWeapon& gun, const CombatUnit& target, const math::Vec3& aim, const math::Vec3& muzzle);
 
     // DG-24, W-11: a projectile shot is aimed off its led point by a draw in [-r, r] on each axis,
     // r = `distance` x the inaccuracy / range. A hardpoint measures the planar distance from the
@@ -200,7 +220,7 @@ public:
     // distance from its muzzle to the led point against its Targeting_Max_Attack_Distance. The
     // inaccuracy is the first Fire_Inaccuracy_Distance row that names one of the target's
     // categories, doubled: in space the authored distance counts twice (#536).
-    [[nodiscard]] math::Vec3 scatter(const WeaponProfile& weapon, const math::Fixed distance, const CombatUnit& target,
+    [[nodiscard]] math::Vec3 scatter(const ActiveWeapon& gun, const math::Fixed distance, const CombatUnit& target,
         const math::Vec3& point, CombatRandom& random);
 
     // Exact: |from - p|^2 < |from - q|^2.
@@ -227,7 +247,11 @@ public:
     class Opportunity final : public OpportunityWorld {
     public:
         Opportunity(UnitCombat& owner, const std::uint32_t slot, CombatRandom& random)
-            : owner_(owner), slot_(slot), random_(random) {}
+            : owner_(owner), slot_(slot), random_(random) {
+            const auto set_index = owner_.unit_.priority_override ? owner_.unit_.priority_override : owner_.profile_.priority_set;
+            priority_set_ = (set_index && owner_.world_.table != nullptr)
+                ? &owner_.world_.table->priority_sets[*set_index] : nullptr;
+        }
 
         [[nodiscard]] std::size_t player_count() const override { return owner_.world_.players.size(); }
         [[nodiscard]] PlayerRelation relation(const std::size_t index) const override {
@@ -242,36 +266,60 @@ public:
             const auto& weapon = owner_.profile_.weapons[slot_];
             // R-07: box of half extent 1.1 x range on every axis, one player's objects.
             const auto half = math::Fixed::from_raw(owner_.fire_reach(weapon).raw() * 11 / 10);
+            const auto player_id = owner_.world_.players[index].player_id;
+            hostile_player_id_ = owner_.world_.hostile(owner_.unit_.owner, player_id)
+                ? std::optional<PlayerId>{player_id} : std::nullopt;
             static thread_local std::vector<EntityId> ids; // one worker's query memory; the scan never nests
-            owner_.world_.candidates(owner_.unit_.position, half, owner_.world_.players[index].player_id, ids);
+            if (!owner_.opp_cache_valid_ || owner_.opp_cache_player_ != player_id || owner_.opp_cache_half_ != half) {
+                owner_.world_.candidates(owner_.unit_.position, half, player_id, ids);
+                owner_.opp_cache_valid_ = true;
+                owner_.opp_cache_player_ = player_id;
+                owner_.opp_cache_half_ = half;
+            }
             return ids;
         }
         [[nodiscard]] OpportunityCandidate candidate(const EntityId id) const override {
             OpportunityCandidate candidate;
             candidate.id = id;
             const auto* target = owner_.world_.find(id);
-            candidate.suitable = target != nullptr && target->profile != nullptr
-                && target->profile->valid_target // R-08: valid-type admission precedes turret pointing
-                && owner_.hostile(*target) && owner_.visible_to_me(*target);
+            last_target_ = target;
+            if (target == nullptr || target->profile == nullptr) return candidate;
+            candidate.suitable = target->profile->valid_target // R-08: valid-type admission precedes turret pointing
+                && ((hostile_player_id_ && target->owner == *hostile_player_id_) || owner_.hostile(*target))
+                && owner_.visible_to_me(*target);
             // R-08: pads can be hostile and visible while living projectiles cannot hit
             // them. Reject them before priority and aim so they cannot retain the weapon.
-            candidate.eligible = target != nullptr && target->profile != nullptr
-                && target->profile->living_projectile_collision
+            candidate.eligible = target->profile->living_projectile_collision
                 && !owner_.restricted(owner_.profile_.weapons[slot_], *target);
             if (!candidate.suitable || !candidate.eligible) return candidate;
-            candidate.priority = owner_.priority(*target);
+            if (priority_set_ == nullptr) {
+                candidate.priority = math::Fixed::from_raw(one_raw);
+            } else if (has_last_prio_ && target->type_id == last_prio_type_) {
+                candidate.priority = last_prio_val_;
+            } else {
+                const auto found = std::lower_bound(priority_set_->rows.begin(), priority_set_->rows.end(), target->type_id,
+                    [](const PriorityRow& row, const TypeId type) { return row.type_id < type; });
+                last_prio_type_ = target->type_id;
+                last_prio_val_ = found != priority_set_->rows.end() && found->type_id == target->type_id
+                    ? found->priority : priority_set_->unlisted;
+                has_last_prio_ = true;
+                candidate.priority = last_prio_val_;
+            }
             candidate.opportunity_fire_disabled = target->opportunity_fire_prevented; // R-08, POF-02
             return candidate;
         }
         [[nodiscard]] bool aim_acceptable(const OpportunityCandidate& candidate) override {
             const auto& weapon = owner_.profile_.weapons[slot_];
-            const auto* target = owner_.world_.find(candidate.id);
+            const auto* target = (last_target_ != nullptr && last_target_->id == candidate.id)
+                ? last_target_ : owner_.world_.find(candidate.id);
             if (target == nullptr) return false;
             if (!scan_) {
                 // WDP-05: the same posed bones the shot leaves from, so a bone the clip has brought into reach admits the target.
-                const auto* bones = owner_.posed_bones(slot_);
-                scan_ = owner_.aim_scan(weapon, owner_.world_point(owner_.unit_, bones
-                    ? owner_.local_midpoint(weapon.has_fire_b, bones->fire_a, bones->fire_b) : owner_.local_midpoint(weapon)));
+                const auto& mounts = owner_.state_.weapons;
+                const auto* pose = owner_.unit_.weapon_clock && slot_ < mounts.size() && mounts[slot_].manual
+                    ? &*mounts[slot_].manual : nullptr;
+                const auto points = owner_.fire_points(weapon, owner_.posed_bones(slot_), pose);
+                scan_ = owner_.aim_scan(weapon, owner_.world_point(owner_.unit_, points.middle));
             }
             return owner_.choose_aim(weapon, scan_->midpoint, *target, random_, RangeMetric::spatial, &*scan_).has_value();
         }
@@ -284,10 +332,16 @@ public:
         UnitCombat& owner_;
         std::uint32_t slot_;
         CombatRandom& random_;
+        const PrioritySet* priority_set_{};
+        std::optional<PlayerId> hostile_player_id_{};
+        mutable const CombatUnit* last_target_{};
+        mutable TypeId last_prio_type_{};
+        mutable bool has_last_prio_{};
+        mutable std::optional<math::Fixed> last_prio_val_{};
         std::optional<AimScan> scan_{}; // the unit stands while it searches, so one serves every candidate
     };
 
-    // Service_Hard_Point_Weapon, one frame (docs/behaviour/space-weapon-fire.md W-rules).
+    // A hardpoint weapon's turn, one frame (docs/behaviour/space-weapon-fire.md W-rules).
     void service_weapon(const std::uint32_t slot);
 
     // --- ship-level target choice (docs/behaviour/space-weapon-fire.md T-rules) -------------
@@ -301,7 +355,7 @@ public:
 
     [[nodiscard]] bool in_attack_range(const CombatUnit& target);
     // LC-29: land_in_reach from this unit's squad.
-    [[nodiscard]] bool in_squad_reach(const CombatUnit& target, math::Fixed distance, const WeaponProfile* gun = nullptr);
+    [[nodiscard]] bool in_squad_reach(const CombatUnit& target, math::Fixed distance, const ActiveWeapon& gun);
     [[nodiscard]] bool in_immobile_reach(const CombatUnit& target);
 
     [[nodiscard]] Suitability ship_suitable(const CombatUnit& target, BattleDomain domain = BattleDomain::space);
@@ -311,11 +365,11 @@ public:
     // WCC-15: the held target is sticky (its estimated time to death is within the threshold).
     [[nodiscard]] bool sticky(const CombatUnit& target) const;
 
-    // Is_Better_Target (T-04).
+    // The target comparison (T-04).
     [[nodiscard]] bool better(const CombatUnit& candidate, const std::optional<math::Fixed> candidate_priority,
         const CombatUnit* current, const std::optional<math::Fixed> current_priority);
 
-    // Scan_For_New_Target_In_Attack_Range (T-02, T-03).
+    // The new-target scan (T-02, T-03).
     [[nodiscard]] std::pair<const CombatUnit*, std::optional<math::Fixed>> scan(BattleDomain domain = BattleDomain::space);
 
     // T-01: the drop runs for every unit. Without an attack distance FoC's scan finds nothing,
@@ -346,7 +400,7 @@ public:
 
     // --- turning to bring weapons to bear (docs/behaviour/space-weapon-fire.md A-04 to A-07) ----
 
-    // Get_Total_Hard_Points: every hardpoint of the type, weapon or not.
+    // Every hardpoint of the type, weapon or not.
     [[nodiscard]] std::size_t total_hardpoints() const noexcept {
         if (unit_.durability_profile != nullptr) return unit_.durability_profile->hardpoints.size();
         const auto weapons = static_cast<std::size_t>(std::count_if(profile_.weapons.begin(), profile_.weapons.end(),
@@ -354,12 +408,12 @@ public:
         return std::max(profile_.hardpoints.size(), weapons);
     }
 
-    // Get_Max_Firepower_Z_Angle_Adjust (A-06): 0 to face the target, +90 to turn the right side
+    // The turn that brings most guns to bear (A-06): 0 to face the target, +90 to turn the right side
     // toward it, -90 the left, by the AI combat power each side's live weapon hardpoints bring.
     // `delta` is the bearing minus the unit's yaw, wrapped to [-180, 180).
     [[nodiscard]] std::int64_t firepower_adjust(motion_detail::Calc& calc, const math::Fixed delta);
 
-    // Service_Space_Based_Targeting's facing branch (A-04 to A-07; research AT-01 to AT-13): a
+    // The space targeting service's facing branch (A-04 to A-07; research AT-01 to AT-13): a
     // unit at rest whose player-ordered target is within its attack distance turns in place
     // toward the target's nearest live hardpoint, adjusted for firepower, when that heading lies
     // more than 10 degrees from its own. With Auto_Rotate_For_Space_Targeting false (FoC's
@@ -367,6 +421,15 @@ public:
     void face_target();
 
 private:
+    template<class Apply>
+    bool land_chain(std::uint32_t joint, const Apply& apply);
+    [[nodiscard]] const math::Mat3x4* land_socket(const WeaponProfile& weapon);
+    [[nodiscard]] math::Vec3 land_model_point(math::Vec3 value, bool direction);
+    [[nodiscard]] math::Vec3 land_bank(math::Vec3 point);
+    // Per combat step. All queries for one mount share its sampled owner chain.
+    std::optional<std::size_t> owner_turret_slot_;
+    std::uint32_t socket_slot_{object_weapon};
+    math::Mat3x4 socket_frame_{};
     const CombatWorld& world_;
     const CombatUnit& unit_;
     BattleDomain domain_ = BattleDomain::space; // set by run() and ship_target()
@@ -384,6 +447,23 @@ private:
     std::vector<ManualFire> manual_fired_;
     std::vector<ManualFeedback> manual_feedback_;
     std::optional<core::Diagnostic> error_;
+    // FO-04: hull-centred scans share one immutable world and origin for this unit's turn.
+    // Muzzle-relative and random-member attempts still resolve separately (WWP-19/49).
+    EntityId resolved_id_{invalid_entity_id};
+    const CombatUnit* resolved_{};
+    [[nodiscard]] const CombatUnit* resolved_from_hull(const EntityId id) {
+        if (id == invalid_entity_id) return nullptr;
+        if (id != resolved_id_) {
+            resolved_ = world_.resolve_target(world_.find(id), unit_.position);
+            resolved_id_ = id;
+        }
+        return resolved_;
+    }
+    std::optional<bool> parent_projectile_;
+    // Single-unit opportunity candidate cache shared across equal-range hardpoints in one run().
+    bool opp_cache_valid_{};
+    PlayerId opp_cache_player_{};
+    math::Fixed opp_cache_half_{};
 };
 
 

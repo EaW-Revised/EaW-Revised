@@ -4,12 +4,14 @@
 // (drawing, the pointer, the commands) runs in the viewer (tests/presentation/renderer).
 
 #include "eawr/presentation/ui/production.hpp"
+#include "eawr/core/object_type_crc.hpp"
 #include "eawr/platform/campaign_tactical_view.hpp"
 #include "eawr/presentation/ui/command_sink.hpp"
 #include "eawr/presentation/ui/pads.hpp"
 #include "eawr/presentation/ui/ability_buttons.hpp"
 #include "eawr/sim/tactical/land_session.hpp"
 #include "ui_test_support.hpp"
+#include "../../apps/viewer/src/station_cards.hpp"
 
 #include <array>
 #include <cmath>
@@ -61,6 +63,126 @@ tactical::StationMenu menu() {
         {y_wing, tactical::BuildKind::unit, tactical::BuildQueue::units, credits(550), 510, 510, 1, true},
         {upgrade, tactical::BuildKind::upgrade, tactical::BuildQueue::upgrades, credits(1000), 900, 900, 0, false}};
     return result;
+}
+
+void test_station_affiliation() {
+    const auto buyer = core::object_type_crc("Blue");
+    expect(ui::station_card_affiliated("blue", buyer)
+        && ui::station_card_affiliated("Red,\tBLUE Green", buyer), "PU-11: any whole faction name matches");
+    expect(!ui::station_card_affiliated("Neutral", buyer) && !ui::station_card_affiliated("Red, BlueTeam", buyer)
+        && !ui::station_card_affiliated("  ", buyer) && !ui::station_card_affiliated("", buyer),
+        "PU-11: neutral, another faction and partial names do not match; an empty list counts as neutral");
+    auto allied = menu();
+    allied.faction = core::object_type_crc("Red");
+    const auto visible = ui::layout_build_buttons(allied, credits(6000), {0, 0}, 5, 2, [&](const auto& option) {
+        return ui::BuildOptionState{ui::station_card_affiliated(option.type == x_wing ? "Red" : "Blue", buyer), true};
+    });
+    expect(visible.size() == 2 && visible[0].option == 1 && visible[1].type == upgrade,
+        "PU-11: the buyer determines visibility, skipped cards leave room for upgrades");
+    test::ui::TempTree tree("station-affiliation");
+    test::ui::write_text(tree.root / "XML/GameObjectFiles.xml", "<Game_Object_Files><File>ships.xml</File></Game_Object_Files>");
+    test::ui::write_text(tree.root / "XML/ships.xml", R"xml(<Units>
+        <SpaceUnit Name="Base"><Affiliation>Red, Blue</Affiliation></SpaceUnit>
+        <SpaceUnit Name="Child"><Variant_Of_Existing_Type>Base</Variant_Of_Existing_Type></SpaceUnit>
+        <SpaceUnit Name="Override"><Variant_Of_Existing_Type>Base</Variant_Of_Existing_Type><Affiliation>Neutral</Affiliation></SpaceUnit>
+        <GroundCompany Name="Squad"><Affiliation>Blue, Green</Affiliation></GroundCompany>
+        <GroundCompany Name="Inherited"><Variant_Of_Existing_Type>Squad</Variant_Of_Existing_Type></GroundCompany>
+        <GroundCompany Name="Foreign"><Variant_Of_Existing_Type>Squad</Variant_Of_Existing_Type><Affiliation>Red</Affiliation></GroundCompany>
+        <GroundCompany Name="Unaligned"/>
+        </Units>)xml");
+    const std::array mounts{vfs::MountSpec{"base", tree.root, "data", {}}};
+    auto mounted = vfs::Vfs::mount(mounts);
+    expect(static_cast<bool>(mounted), "station fixture mounts");
+    if (!mounted) return;
+    auto loaded = data::load_catalog(mounted.value(), data::Profile::foc);
+    expect(static_cast<bool>(loaded), "station fixture loads");
+    if (!loaded) return;
+    const auto child = loaded.value().catalog.resolve("Child");
+    const auto other = loaded.value().catalog.resolve("Override");
+    expect(child && ui::station_card_affiliated(child.value().single_text("Affiliation"), buyer)
+        && other && !ui::station_card_affiliated(other.value().single_text("Affiliation"), buyer),
+        "PU-11: inherited affiliation applies until the variant replaces it");
+
+    units::UnitTables tables;
+    tables.domain = tactical::BattleDomain::land;
+    auto station = menu();
+    const std::array names{"Foreign", "Unaligned", "Inherited"};
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        tables.land_companies.emplace_back().id = names[i];
+        station.options[i].type = core::object_type_crc(names[i]);
+    }
+    const auto cards = [&] {
+        presentation::godot_backend::StationCardAffiliations affiliations;
+        affiliations.rebuild(tables, &loaded.value().catalog, std::span{&station, 1});
+        return ui::layout_build_buttons(station, credits(6000), {0, 0}, 5, 1, [&](const auto& option) {
+            return affiliations.state(option.type, buyer, &option, {});
+        });
+    };
+    const auto land = cards();
+    expect(land.size() == 1 && land.front().option == 2 && land.front().slot == 0,
+        "Land companies use their own inherited affiliation, skipping foreign and unaffiliated rows before layout");
+
+    tables.domain = tactical::BattleDomain::space;
+    tables.campaign_scene = true;
+    tables.land_companies.clear();
+    for (const auto name : names) tables.units.emplace_back().id = name;
+    tables.units[0].affiliation = "Red";
+    tables.units[2].affiliation = "Blue";
+    const auto campaign = cards();
+    expect(campaign.size() == 1 && campaign.front().option == 0,
+        "Campaign station cards retain the first seller entry regardless of affiliation");
+
+    const auto owner = core::object_type_crc("Red");
+    tactical::EconomyRules rules;
+    auto red = menu();
+    red.station = 42;
+    red.faction = owner;
+    red.options.resize(2);
+    red.options[0].type = core::object_type_crc("A");
+    red.options[1].type = core::object_type_crc("Shared");
+    auto blue = red;
+    blue.faction = buyer;
+    blue.options[0].type = core::object_type_crc("Shared");
+    blue.options[1].type = core::object_type_crc("B");
+    rules.menus = owner < buyer ? std::vector{red, blue} : std::vector{blue, red};
+    const auto* seller = rules.producer_menu(42, owner, buyer);
+    const auto* offers = rules.menu(42, buyer);
+    expect(seller && offers && seller != offers, "PU-11: distinct buyer and owner groups");
+    if (!seller || !offers) return;
+    const std::array ids{"A", "Shared", "B"};
+    tables.units.clear();
+    for (const auto* name : ids) {
+        auto& row = tables.units.emplace_back();
+        row.id = name;
+        row.affiliation = "Blue";
+    }
+    presentation::godot_backend::StationCardAffiliations index;
+    for (const auto domain : {tactical::BattleDomain::space, tactical::BattleDomain::land}) {
+        tables.domain = domain;
+        tables.campaign_scene = true;
+        index.rebuild(tables, &loaded.value().catalog, rules.menus);
+        expect(index.menu(rules, 42, buyer, seller) == seller
+            && index.state(red.options.front().type, buyer, nullptr, {}).enabled,
+            "Campaign keeps the seller group and the original button state");
+        tables.campaign_scene = false;
+        index.rebuild(tables, &loaded.value().catalog, rules.menus);
+        const auto* shown = index.menu(rules, 42, buyer, seller);
+        expect(shown == offers, "PU-11: both skirmish domains choose the buyer group");
+        if (!shown) continue;
+        const auto buttons = ui::layout_build_buttons(*shown, credits(6000), {0, 0}, 5, 2, [&](const auto& option) {
+            return index.state(option.type, buyer, seller->find(option.type), {});
+        });
+        expect(buttons.size() == 2 && buttons[0].type == core::object_type_crc("Shared") && buttons[0].enabled
+            && buttons[1].type == core::object_type_crc("B") && !buttons[1].enabled,
+            "PU-11: buyer sees Shared and B, owner can only queue Shared");
+    }
+    tables.units[1].affiliation.clear();
+    index.rebuild(tables, &loaded.value().catalog, rules.menus);
+    const auto placeholder = index.state(offers->options.front().type, buyer, &seller->options.back(), {});
+    expect(placeholder.visible && !placeholder.enabled, "PU-11: missing catalog object stays visible and disabled");
+    rules.menus = {red};
+    expect(!index.menu(rules, 42, buyer, &rules.menus.front()) && rules.producer_menu(42, owner, buyer),
+        "PU-11: an owner-only list supplies no buyer cards but still resolves queued purchases");
 }
 
 void test_buttons() {
@@ -124,6 +246,41 @@ void test_queue() {
     expect(slots.size() == 3 && slots[0].component == 0 && slots[0].queue == tactical::BuildQueue::upgrades,
            "PU-63: upgrades take tqueue00 on, first in component order");
     expect(ui::queue_component(tactical::BuildQueue::units, 5) == std::nullopt, "PU-63: five slots per queue");
+
+    queues[0].insert(queues[0].begin() + 1, {x_wing, 1, credits(375), 450, 0, 14});
+    queues[1].push_back({upgrade, 1, credits(850), 900, 0, 15});
+    slots = ui::layout_build_queue(queues, 235, 5);
+    expect(slots.size() == 5 && slots[2].entry_id == 12 && slots[3].entry_id == 14, "plain repeats stay separate");
+    slots = ui::layout_build_queue(queues, 235, 6);
+    expect(slots.size() == 3 && slots[0].count == 2 && slots[0].entry_id == 15 && slots[0].refund == 850,
+        "upgrade stacks retain the last purchase");
+    expect(slots[1].count == 2 && slots[1].entry_id == 14 && slots[1].refund == 375 && slots[1].percent == "50%",
+        "the front keeps its dial while cancellation targets the second purchase");
+    for (auto& queue : queues) {
+        queue.insert(queue.begin() + 2, {queue.front().type, 1, credits(99), 450, 0, 0});
+    }
+    slots = ui::layout_build_queue(queues, 235, 15);
+    expect(slots[0].count == 3 && slots[0].entry_id == 15 && slots[0].refund == 850
+        && slots[1].count == 3 && slots[1].entry_id == 14 && slots[1].refund == 375,
+        "pending tails leave the last confirmed research and unit cancellable");
+    for (auto& queue : queues) queue[2].station = 2;
+    slots = ui::layout_build_queue(queues, 235, 15);
+    expect(slots.size() == 5 && slots[1].entry_id == 0 && slots[1].refund == 0 && slots[3].entry_id == 0,
+        "a second station has its own pending icon without a refund");
+    for (auto& queue : queues) queue.erase(queue.begin() + 2);
+    for (const auto type : {x_wing, y_wing, x_wing, y_wing, y_wing})
+        queues[0].push_back({type, 1, credits(400), 450, 0, 20U + queues[0].size()});
+    slots = ui::layout_build_queue(queues, 235, 8);
+    expect(slots.size() == 6 && slots.back().component == 9 && slots.back().hidden == 3
+        && slots.back().entry_id == 27 && slots.back().type == y_wing && !slots.back().percent,
+        "four runs plus all hidden entries, targeting the last identity");
+    queues[0].push_back({x_wing, 1, credits(99), 450, 0, 0});
+    slots = ui::layout_build_queue(queues, 235, 15);
+    expect(slots.back().hidden == 4 && slots.back().entry_id == 27 && slots.back().type == y_wing
+        && slots.back().refund == 400, "pending overflow tail skips back to the confirmed type and price");
+    for (auto& entry : queues[0]) entry.entry_id = 0;
+    slots = ui::layout_build_queue(queues, 235, 15);
+    expect(!slots.back().entry_id && !slots.back().refund, "all pending overflow offers no cancellation");
 }
 
 void test_menu_limits() {
@@ -832,6 +989,7 @@ int main() {
     large_menu.options.resize(10, large_menu.options.front());
     expect(ui::layout_pad_buttons(large_menu, credits(6000), 0, 0, 24).size() == 6,
         "WBP-36: a pad exposes at most six authored card slots");
+    test_station_affiliation();
     test_buttons();
     test_menu_limits();
     test_land_research();

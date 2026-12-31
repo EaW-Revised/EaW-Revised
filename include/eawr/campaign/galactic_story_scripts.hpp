@@ -50,7 +50,8 @@ struct GalacticStoryPlayers {
         sim::galactic::PlayerId id{};
         std::string faction;
         std::string difficulty{"Normal"};
-        // #7102: Player.Is_Human. True when the player's seat is human-controlled; SWITCH_CONTROL never changes it (WGS-136).
+        // #7102: Player.Is_Human by the setup's seats; SWITCH_CONTROL never changes it (WGS-136). A campaign with the seat-control
+        // policy answers who controls the faction now instead (WGS-P10).
         bool human{};
         // GA-10: Player.Is_Neutral, the faction's authored Is_Neutral flag.
         bool neutral{};
@@ -403,6 +404,8 @@ inline constexpr std::string_view verb_story_gui = "galactic.story_gui";
 inline constexpr std::string_view verb_particle_attach = "galactic.particle_attach";
 // WGUI-115: an object or story script's Game_Message (argument: the text key). Presentation only, like the particle requests.
 inline constexpr std::string_view verb_game_message = "galactic.game_message";
+// WGUI-104: player.Enable_Advisor_Hints(mode, flag) as a presentation request {player handle, mode name, flag}.
+inline constexpr std::string_view verb_advisor_hints = "galactic.advisor_hints";
 // The story host's per-instance, per-service bound on staged commands and on staged presentation requests (GUI requests count after
 // coalescing: one per call kind and component). A bound against a runaway loop, not a rule: past it commands end the script's service
 // with a named quota fault and presentation requests are dropped with one warning per service. The Tactics Reborn selector menu stages
@@ -412,8 +415,8 @@ inline constexpr std::uint32_t story_staged_limit = 32'768;
 // #7132: the verb a story script's Player.Set_Tech_Level / Lock_Tech / Unlock_Tech stages. Arguments (all text): the story reward type
 // the effect is (SET_TECH_LEVEL, LOCK_TECH, UNLOCK_TECH), the owning player's id, then the first and second parameter
 // (a faction and a level, or a type name, or empty). The session applies it through the story reward provider, in the step's ordered
-// commit; SET_TECH_LEVEL is that story reward, LOCK_TECH and UNLOCK_TECH only move the type between the player's lock lists. The
-// scripts never write the state themselves.
+// commit; SET_TECH_LEVEL is that story reward held at the player's maximum, LOCK_TECH and UNLOCK_TECH only move the type between the
+// player's lock lists. The scripts never write the state themselves.
 inline constexpr std::string_view verb_story_effect = "galactic.story_effect";
 
 class GalacticStoryLink final {

@@ -1,4 +1,5 @@
 #include "eawr/data/ui/text_database.hpp"
+#include "eawr/data/ui/auto_resolve_text.hpp"
 
 #include <algorithm>
 #include <array>
@@ -363,6 +364,7 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_PARTICLE_THREADS", u"Particle threads"},
     {"TEXT_EAWR_SIMULATION_THREADS", u"Simulation threads"},
     {"TEXT_EAWR_DEPTH_PREPASS", u"Depth pre-pass"},
+    {"TEXT_EAWR_SYSTEM_MEMORY_TEXTURES", u"Use system memory for textures"},
     {"TEXT_EAWR_AUTOMATIC", u"Automatic"},
     {"TEXT_EAWR_SELECTION_HOTKEYS", u"Selection hotkeys"},
     {"TEXT_EAWR_FIT_RADAR_TO_GALAXY", u"Fit radar to galaxy"},
@@ -470,11 +472,19 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_STAY_OUT_TIP", u"You stay out of this battle and keep playing on the galaxy."},
     {"TEXT_EAWR_WATCH_BATTLE_TIP", u"Watch this battle as a spectator. You command nothing in it."},
     // #9634 (DEV-43): the retreat button of the pending-battle prompt and the reason its tooltip gives while it is disabled.
+    {"TEXT_AR_RULE", u"Campaign auto-resolve"},
+    {"TEXT_AR_ORIGINAL", u"Original"},
+    {"TEXT_AR_MODERN", u"Modern"},
+    {"TEXT_AR_DIFFICULTY", u"Battle difficulty in auto-resolve"},
+    {"TEXT_AR_SOLO", u"Available in solo campaigns only."},
     {"TEXT_EAWR_PENDING_RETREAT", u"Retreat"},
     {"TEXT_EAWR_SET_BY_MOD", u"Set by the mod."},
     {"TEXT_EAWR_PENDING_RETREAT_SETTING", u"Retreat button on the battle prompt"},
     {"TEXT_EAWR_PENDING_RETREAT_SETTING_TIP", u"Lets a side withdraw from a pending battle without fighting it (on by default). Off: only Fight or Auto-Resolve, as in the original game. A multiplayer room uses the host's room rule instead."},
     {"TEXT_EAWR_PENDING_RETREAT_TIP", u"Retreat from this battle."},
+    // #14112: the invader's second choice at a waiting land conflict, where the space prompt has Retreat.
+    {"TEXT_EAWR_CALL_OFF_ATTACK", u"Call off the attack"},
+    {"TEXT_EAWR_CALL_OFF_ATTACK_TIP", u"Your companies return to their fleet in orbit. Nobody is lost, and you can attack again."},
     {"TEXT_EAWR_PENDING_RETREAT_INTERDICT", u"Retreat is blocked by:"},
     {"TEXT_EAWR_PENDING_RETREAT_PREVENTION", u"Your forces cannot retreat right now."},
     {"TEXT_EAWR_PENDING_RETREAT_FACTION", u"This faction cannot retreat."},
@@ -524,6 +534,7 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_BATTLE_NOT_READY", u"The battle is not ready for a choice yet"},
     {"TEXT_EAWR_BATTLE_SIDE_CHOSE_BEGIN", u"Your side already chose Begin: the battle starts"},
     {"TEXT_EAWR_BATTLE_SIDE_CHOSE_AUTO", u"Your side chose Auto-Resolve; waiting for the other side (any Begin starts the battle)"},
+    {"TEXT_EAWR_BATTLE_LAND_SIDE_CHOSE_AUTO", u"Your side chose Auto-Resolve; waiting for the other side"},
     {"TEXT_EAWR_BATTLE_TIME_UP", u"Time ran out: the battle starts"},
     {"TEXT_EAWR_BATTLE_FORCED_TACTICAL", u"Auto-Resolve is not available: this battle must be fought"},
     {"TEXT_EAWR_BATTLE_CHOICE_SENT", u"Your choice has been sent"},
@@ -561,6 +572,32 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_NET_REMOVING", u"Removing the player: agreeing with the others..."},
     {"TEXT_EAWR_NET_REMOVED", u"%s was removed"},
     {"TEXT_EAWR_NET_YOU_REMOVED", u"You were removed from this game"},
+    {"TEXT_EAWR_ONLINE_LOBBY_TITLE", u"Online Lobby"},
+    {"TEXT_EAWR_JOIN_UNSUPPORTED", u"This service does not support joining a running game."},
+    {"TEXT_EAWR_JOIN_RETRY", u"Could not confirm the game listing. Retrying..."},
+    {"TEXT_EAWR_JOIN_CLOSE_RETRY", u"Could not confirm that the listing closed. Retrying..."},
+    {"TEXT_EAWR_JOIN_FULL", u"Game not listed. No seats are available right now."},
+    {"TEXT_EAWR_ALLOW_JOINING", u"Players may join after Start"},
+    {"TEXT_EAWR_ALLOW_JOINING_TIP", u"Somebody with the room code can ask for a seat that a player left, or to play a faction together with its players. You decide each time."},
+    // Hot join: somebody asks for a free seat of the running game, and how their way in goes. `%s` is a name, a faction or a time.
+    {"TEXT_EAWR_JOIN_ASKS", u"%s wants to play %s"},
+    {"TEXT_EAWR_JOIN_PICK", u"Choose the faction you want to play:"},
+    {"TEXT_EAWR_JOIN_PICK_TAKEN", u"That faction is taken now. Choose another one:"},
+    {"TEXT_EAWR_JOIN_PICK_FREE", u"%s (a player left it)"},
+    {"TEXT_EAWR_JOIN_PICK_BESIDE", u"%s (together with other players)"},
+    {"TEXT_EAWR_JOIN_PICK_COMPUTER", u"%s (played by the computer now)"},
+    {"TEXT_EAWR_JOIN_PLAYED", u"A player named %s played %s in this game."},
+    {"TEXT_EAWR_JOIN_WAS_REMOVED", u"You removed a player named %s from this game."},
+    {"TEXT_EAWR_JOIN_TIME", u"Refused automatically in %s"},
+    {"TEXT_EAWR_JOIN_ACCEPT", u"Accept"},
+    {"TEXT_EAWR_JOIN_REFUSE", u"Refuse"},
+    {"TEXT_EAWR_JOIN_ASKING", u"%s is joining: agreeing with the other players"},
+    {"TEXT_EAWR_JOIN_CONNECTING", u"%s is joining: connecting"},
+    {"TEXT_EAWR_JOIN_LOADING", u"%s is joining: loading the game"},
+    {"TEXT_EAWR_JOIN_BATTLE", u"%s is joining: waiting for the battle to end"},
+    {"TEXT_EAWR_JOIN_RETURNING", u"%s is joining: receiving the current state"},
+    {"TEXT_EAWR_JOIN_JOINED", u"%s joined the game"},
+    {"TEXT_EAWR_JOIN_FAILED", u"%s could not join: %s"},
     // #8954: a multiplayer save that came to nothing, and the line under "saved" for a save written after the match ended.
     {"TEXT_EAWR_SAVE_NO_ANSWER", u"Save failed: the other players did not answer in time."},
     {"TEXT_EAWR_SAVE_THIS_PC_ONLY", u"The match ended, so this save is from this PC only. It loads as a single-player game."},
@@ -572,6 +609,9 @@ std::u16string TextLookup::text(const std::string_view key) {
     if (const auto* entry = database_->find(key)) return entry->value;
     for (const BuiltinText& builtin : builtin_texts) {
         if (builtin.key == key) return std::u16string(builtin.value);
+    }
+    for (const AutoResolveText& text : auto_resolve_texts) {
+        if (text.key == key) return std::u16string(text.english);
     }
     if (missing_.insert(std::string(key)).second) {
         diagnostics_.push_back(warning(
@@ -585,6 +625,9 @@ bool TextLookup::contains(const std::string_view key) const noexcept {
     if (database_->find(key) != nullptr) return true;
     for (const BuiltinText& builtin : builtin_texts) {
         if (builtin.key == key) return true;
+    }
+    for (const AutoResolveText& text : auto_resolve_texts) {
+        if (text.key == key) return true;
     }
     return false;
 }

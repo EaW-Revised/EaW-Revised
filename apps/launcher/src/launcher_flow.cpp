@@ -1,5 +1,6 @@
 #include "launcher_flow.hpp"
 
+#include "engine_home.hpp"
 #include "error_report.hpp"
 #include "launch_plan.hpp"
 #include "instance.hpp"
@@ -223,6 +224,28 @@ std::optional<JsonValue> read_loop_json(const fs::path& path, std::size_t limit 
     auto json = parse_json(text);
     if (!json || json->kind != JsonValue::Kind::object) return {};
     return json;
+}
+
+// Keep room for the launcher's own switches and Windows command-line quoting.
+std::optional<std::vector<std::wstring>> profile_arguments(const JsonValue& action) {
+    std::vector<std::wstring> args;
+    const auto* field = action.member("arguments");
+    if (!field) return args;
+    if (field->kind != JsonValue::Kind::array || field->array.size() > 64) return std::nullopt;
+    std::size_t bytes = 0;
+    for (const auto& item : field->array) {
+        if (item.kind != JsonValue::Kind::string || item.string.size() > 2048) return std::nullopt;
+        bytes += item.string.size();
+        if (bytes > 8192) return std::nullopt;
+        auto arg = path_argument(path_from_utf8(item.string));
+        if (arg.empty() && !item.string.empty()) return std::nullopt;
+        if (std::any_of(arg.begin(), arg.end(), [](wchar_t c) {
+                return c < 0x20 || (c >= 0x7f && c <= 0x9f);
+            })) return std::nullopt;
+        args.push_back(std::move(arg));
+    }
+    if (evidence_requested(args)) return std::nullopt;
+    return args;
 }
 
 void clear_dead_running_state(const fs::path& path, Log& log) {
@@ -893,6 +916,32 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
                  + (chosen->actual.empty() ? "(unreadable)" : chosen->actual) + ", runtime.json records "
                  + (chosen->expected.empty() ? "(none: missing or unreadable)" : chosen->expected) + "; starting anyway, flagged");
     }
+    // The engine a GAME is started with, asked anew for each start: another version may have replaced the copy since. An
+    // engine named on the command line is started as it is. With --project the viewer looks for Revised and shader-runtime
+    // from the engine's path, so that start needs the installed engine.
+    bool copy_refused = false;
+    const auto game_engine = [&] {
+        if (options.engine_home.empty() || options.godot || options.project || copy_refused) return godot;
+        StableEngine stable = stable_engine(options.launcher_dir, *chosen, options.engine_home, state_dir / "engine-copy-hash.json");
+        log.line(stable.problem.empty() ? "game engine " + path_to_utf8(stable.exe) + (stable.copied ? " (copied)" : "")
+                                        : "game engine: this version's own, not the shared copy: " + stable.problem);
+        return stable.exe;
+    };
+    // Starts a game. When Windows refuses to start the copy (security software may block programs in that folder), the
+    // version's own engine is started, now and for the rest of this run. A copy that did start and was ended because its
+    // running state could not be published is no such case: `created` tells them apart.
+    const auto run_game = [&](const std::vector<std::wstring>& arguments, const std::function<bool(unsigned)>& publish) {
+        const fs::path engine = game_engine();
+        bool created = false;
+        ChildResult result = runner.run_monitored(engine, arguments, options.launcher_dir, {}, [&](unsigned pid) {
+            created = true;
+            return publish(pid);
+        });
+        if (result.started || created || engine == godot) return result;
+        copy_refused = true;
+        log.line("game engine: this version's own, not the shared copy: " + path_to_utf8(engine) + " could not be started: " + result.error);
+        return runner.run_monitored(godot, arguments, options.launcher_dir, {}, publish);
+    };
     const fs::path project = options.project ? *options.project : options.launcher_dir / "project";
     if (!is_file(project / "project.godot")) {
         return context.fail("The game project folder " + path_to_utf8(project) + " is missing or incomplete. Extract the whole EAWR "
@@ -999,9 +1048,24 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
         if (!save_state(options.user_data, state, save_error)) log.line("could not remember the profile: " + save_error);
         return true;
     };
+    std::vector<std::wstring> request_args;
+    const auto game_arguments = [&] {
+        // Classify the original start before appending the manager's game-only arguments after --.
+        auto args = godot_arguments(inputs);
+        args.insert(args.end(), request_args.begin(), request_args.end());
+        return args;
+    };
     const auto select_profile = [&](const JsonValue& action) {
+        request_args.clear();
+        auto args = profile_arguments(action);
+        if (!args) {
+            context.fail("Invalid launch arguments. Use up to 64 strings without control characters or evidence switches "
+                         "(2048 UTF-8 bytes each, 8192 total).");
+            return false;
+        }
         inputs.mod_names_file.reset();
         if (!select_profile_id(action.string_member("profile"))) return false;
+        if (player_start_requested(inputs.extra)) request_args = std::move(*args);
         if (const auto* names = action.string_member("mod_names_file"); names && !names->empty()) {
             const auto path = path_from_utf8(*names);
             if (path.is_absolute()) inputs.mod_names_file = path;
@@ -1074,7 +1138,7 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
         if (!manager && !game_data_problem.empty()) return context.fail(game_data_problem);
         if (!manager) refresh_depth_prepass();
         std::vector<std::wstring> args = manager
-            ? mods_arguments(options.launcher_dir, godot, project, game_root, next_action) : godot_arguments(inputs);
+            ? mods_arguments(options.launcher_dir, godot, project, game_root, next_action) : game_arguments();
         if (manager && !runner.watchdog_token().empty()) {
             args.insert(args.end(), {L"--eawr-watchdog", path_argument(watchdog_dir / "watchdog.json"),
                                     L"--eawr-watchdog-token", widen_ascii(runner.watchdog_token())});
@@ -1127,7 +1191,7 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
                     return published;
                 };
                 game_environment(true);
-                game = runner.run_monitored(godot, godot_arguments(inputs), options.launcher_dir, {}, publish);
+                game = run_game(game_arguments(), publish);
                 game_environment(false);
                 pending.release();
                 if (published) fs::remove(running_state, io_error);
@@ -1156,7 +1220,7 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
             if (unfit != Unfit::start_without) return false;
             std::error_code io_error;
             fs::remove(inputs.report, io_error);
-            args = godot_arguments(inputs);
+            args = game_arguments();
             return true;
         };
         if (direct_instance) {
@@ -1169,7 +1233,7 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
                     return published;
                 };
                 game_environment(true);
-                child = runner.run_monitored(godot, args, options.launcher_dir, {}, publish);
+                child = run_game(args, publish);
                 game_environment(false);
                 std::error_code io_error;
                 pending.release();
@@ -1194,7 +1258,7 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
                         if (!published) log.line("could not publish the running game state");
                         return true;
                     };
-                    child = runner.run_monitored(godot, args, options.launcher_dir, {}, publish);
+                    child = run_game(args, publish);
                     pending.release();
                     if (published) {
                         std::error_code io_error;

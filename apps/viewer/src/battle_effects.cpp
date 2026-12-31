@@ -36,10 +36,10 @@ BattleEffects::BattleEffects(godot::Node3D& host, const vfs::Vfs& filesystem, co
 
 BattleEffects::~BattleEffects() { release(); }
 
-void BattleEffects::move_feedback(const sim::math::Vec3& point, const ui::OrderMode mode,
+bool BattleEffects::move_feedback(const sim::math::Vec3& point, const ui::OrderMode mode,
                                   const bool double_click, const std::uint64_t tick) {
     particles::lane::guard_main(); // L1.2: counts a main-thread call while a lane job owns this state; never aborts
-    if (released_) return;
+    if (released_) return false;
     const std::size_t index = mode == ui::OrderMode::attack_move ? 2U
         : mode == ui::OrderMode::guard ? 3U : double_click ? 1U : 0U;
     // OF-03: the double click replaces the nearest ordinary acknowledgement.
@@ -50,7 +50,8 @@ void BattleEffects::move_feedback(const sim::math::Vec3& point, const ui::OrderM
             if (effect->particle != move_particles_[0]) continue;
             const double dx = effect->frame.origin.x - to_float(point.x);
             const double dy = effect->frame.origin.y - to_float(point.y);
-            const double candidate = dx * dx + dy * dy;
+            const double dz = effect->frame.origin.z - to_float(point.z);
+            const double candidate = dx * dx + dy * dy + dz * dz;
             if (candidate < distance) { distance = candidate; closest = effect; }
         }
         if (closest != effects_.end()) {
@@ -65,10 +66,11 @@ void BattleEffects::move_feedback(const sim::math::Vec3& point, const ui::OrderM
     // OF-02: the authored model scale affects the emitter frame; the particle
     // size tracks keep their authored dimensions through ordinary projection.
     basis.x.x = basis.y.y = basis.z.z = move_scale_;
-    static_cast<void>(process_spawn(move_particles_[index], {to_float(point.x), to_float(point.y), to_float(point.z)},
-        basis, "move_feedback", tick));
+    const auto result = spawn(move_particles_[index], {to_float(point.x), to_float(point.y), to_float(point.z)},
+        basis, "move_feedback", tick);
     birth_ = birth;
     due_ = due;
+    return result.state == SpawnState::spawned;
 }
 
 } // namespace eawr::presentation::godot_backend

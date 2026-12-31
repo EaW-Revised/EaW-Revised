@@ -25,10 +25,12 @@
 #include "../../src/sim/tactical/land_checkpoint_fields_internal.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <span>
@@ -1113,6 +1115,7 @@ std::map<sim::EntityId, LandSearch::Checkpoint> archived_land_searches(const Tac
     std::vector<session_detail::LandBaseShield> base_shields; // version 45: the shield states follow the motion records
     std::vector<session_detail::LandShieldCrossing> shield_crossings; // version 46: the crossing units follow the shield states
     std::vector<session_detail::LandBombardment> bombardments; // version 47: the bombardments follow the crossing units
+    std::vector<session_detail::LandBombingRun> bombing_runs; // version 59: the bombing runs follow the bombardments
     std::optional<session_detail::LandDominationHold> domination;
     std::uint32_t light{}; // version 33
     in(id, version, terrain, clear_bit, domination, light, occupancy, movement, requests, combat, dynamic_children, formations, landings, landed,
@@ -1120,7 +1123,7 @@ std::map<sim::EntityId, LandSearch::Checkpoint> archived_land_searches(const Tac
     for (auto& member : movement.members) in(member.walker, member.hover, member.settling); // hover: version 53
     for (auto& [object, entry] : garrison_entries)
         if (entry.detached) for (auto& member : entry.detached->members) in(member.walker, member.hover, member.settling);
-    in(force_disable_stamps, ability_motion, base_shields, shield_crossings, bombardments);
+    in(force_disable_stamps, ability_motion, base_shields, shield_crossings, bombardments, bombing_runs);
     std::map<sim::EntityId, LandSearch::Checkpoint> searches;
     const auto count = in.count();
     for (std::uint64_t i = 0; i < count; ++i) {
@@ -2224,6 +2227,18 @@ void land_console_pair(EconomyCase input) {
             && !land_console_structure(land, ambiguous, health, rules.abilities, pad_type, 1, alias),
             "a completed type cannot double as the company, vehicle or passenger");
     }
+    {
+        // #10887: a building that pays or serves is a result of its pad like any other.
+        auto earning = rules.economy;
+        IncomeProfile stream;
+        stream.source = turret_type;
+        stream.per_frame = whole(1);
+        earning.income = {stream};
+        auto serving = land;
+        serving.reinforcement.capacities = {{turret_type, 2}};
+        expect(land_console_structure(serving, earning, rules.durability, rules.abilities, pad_type, 1, turret_type) != nullptr,
+            "income and population room keep a completed structure on its pad's list");
+    }
 
     {
         auto fogged = rules;
@@ -2375,11 +2390,23 @@ void land_console_site(EconomyCase input) {
     occupied.content.land.occupations.front().primary_cells.clear();
     occupied.setup.units.front().position = pad.position;
     refused(occupied, create);
-    auto income = input;
-    auto stream = income.content.economy.income.front();
-    stream.source = turret_type;
-    income.content.economy.income.push_back(stream);
-    refused(income, create);
+    {
+        auto income = rules;
+        auto stream = income.economy.income.front();
+        stream.source = turret_type;
+        income.economy.income.push_back(stream);
+        auto game = take(TacticalSession::create(input.setup, income));
+        const auto id = game.next_entity_id();
+        must(game.submit(spawn));
+        const auto placed = take(game.step(serial));
+        expect(!count_events(placed, EventKind::order_rejected) && game.pads().at(5).constructed == id
+            && game.next_entity_id() == id + 1 && game.construction().empty(),
+            "an income tower occupies the pad immediately without a build queue");
+        const auto before = game.ledgers()[0].credits;
+        take(game.step(serial));
+        expect(game.ledgers()[0].credits.raw() - before.raw() == whole(2).raw(),
+            "the station and the console tower each pay their owner one credit per frame");
+    }
     auto fogged_site = input;
     const auto& terrain = *rules.land_terrain;
     fogged_site.content.fog = take(skirmish::land_fog_rules(terrain.width(), terrain.height(), terrain.spacing(),
@@ -3442,10 +3469,225 @@ void capture_research(EconomyCase input) {
     }
 }
 
+// PU-06 (legacy #11881): on land an alliance that loses its last ground structure is beaten for good and gets no losing-team
+// bonus. The sides earn 12, 8 and (0, 0) a frame, at 25%. The last pair, players 4 and 5, has troops and, by default, one structure.
+constexpr sim::tactical::TypeId small_station_type = 22, depot_type = 23;
+constexpr sim::EntityId depot = 8, second_depot = 9;
+using Pay = std::map<PlayerId, Fixed>;
+
+EconomyCase beaten_case(const std::shared_ptr<const LandTerrain>& terrain, const bool has_depot, const PlayerId second_owner = 0) {
+    EconomyCase result;
+    result.content = content(terrain, 1);
+    result.setup = setup();
+    result.setup.players.push_back({3, 3, 3, 0});
+    result.setup.players.push_back({4, 4, 1, player_flag_commandable});
+    result.setup.players.push_back({5, 4, 2, player_flag_commandable});
+    for (auto& unit : result.setup.units) unit.owner = std::array<PlayerId, 4>{1, 2, 4, 5}[unit.entity_id - 1];
+    const auto place = [&](const sim::EntityId id, const TypeId type, const PlayerId owner, const std::uint32_t row) {
+        constexpr std::uint32_t column = 15;
+        UnitState unit; unit.entity_id = id; unit.type_id = type; unit.owner = owner;
+        unit.position = {land_cell_centre(column, terrain->spacing()), land_cell_centre(row, terrain->spacing()), whole(17)};
+        result.setup.units.push_back(unit);
+        auto& types = result.content.land.static_objects;
+        if (std::find(types.begin(), types.end(), type) == types.end()) types.push_back(type);
+        LandOccupation occupation; occupation.object = id; occupation.primary_passability = wall;
+        for (std::uint32_t y = row - 1; y <= row + 1; ++y) for (std::uint32_t x = column - 1; x <= column + 1; ++x)
+            occupation.primary_cells.push_back(y * terrain->width() + x);
+        result.content.land.occupations.push_back(std::move(occupation));
+    };
+    place(5, pad_type, 4, 5);
+    place(6, station_type, 1, 11);
+    place(7, small_station_type, 2, 17);
+    if (has_depot) place(depot, depot_type, 4, 23);
+    if (second_owner != 0) place(second_depot, depot_type, second_owner, 29);
+    for (const TypeId type : {TypeId{12}, pad_type, station_type, small_station_type, depot_type, site_type, turret_type}) {
+        DurabilityProfile health; health.type_id = type; health.max_hull = whole(300);
+        result.content.durability.profiles.push_back(health);
+    }
+    auto& economy = result.content.economy;
+    economy.players = {{1, whole(1000), 0}, {2, whole(1000), 0}, {4, whole(1000), 0}, {5, whole(1000), 0}};
+    StationMenu menu; menu.station = pad_type; menu.faction = 1; menu.station_producer = false;
+    menu.options = {{site_type, BuildKind::structure, BuildQueue::units, whole(100), 30, 30, 0, true}};
+    economy.menus = {menu};
+    IncomeProfile large; large.source = station_type; large.per_frame = whole(12);
+    IncomeProfile small; small.source = small_station_type; small.per_frame = whole(8);
+    economy.income = {large, small};
+    economy.losing_team_bonus = Fixed::from_ratio(1, 4).value();
+    economy.ground_structures = {depot_type, turret_type};
+    economy.pads.neutral = 3;
+    economy.pads.capture = {{pad_type, whole(100), whole(5), {1, 2}, false, true, true}};
+    economy.pads.capture.front().captures = false;
+    economy.pads.construction = {{site_type, turret_type, whole(100), 1, 1}};
+    economy.pad_sales = {{turret_type, Fixed::from_ratio(1, 2).value()}};
+    economy.pads.influence = {{pad_type, false}, {site_type, false}, {turret_type, false}};
+    return result;
+}
+
+void beaten_contracts(const std::shared_ptr<const LandTerrain>& terrain) {
+    const sim::InlineExecutor serial;
+    const auto half = Fixed::from_ratio(3, 2).value();
+    const Pay paid{{1, whole(12)}, {2, whole(9)}, {4, half}, {5, half}};
+    const Pay unpaid{{1, whole(12)}, {2, whole(9)}, {4, Fixed{}}, {5, Fixed{}}};
+    const std::set<PlayerId> pair{4, 5};
+    const auto balances = [](const TacticalSession& session) {
+        Pay result;
+        for (const auto& view : session.snapshot()->economy()) result[view.player] = view.credits;
+        return result;
+    };
+    // What one frame gives each account.
+    const auto frame = [&](TacticalSession& session, const sim::PartitionExecutor& executor) {
+        const auto before = balances(session);
+        take(session.step(executor));
+        auto result = balances(session);
+        for (auto& [player, credits] : result) credits = Fixed::from_raw(credits.raw() - before.at(player).raw());
+        return result;
+    };
+    const auto marked = [](TacticalSession& session) { return checkpoint_detail::Access::state_for_testing(session).beaten_players; };
+    const auto domain = [](const TacticalSession& session) {
+        const auto bytes = take(session.save_checkpoint_state());
+        checkpoint_detail::Reader in(bytes);
+        std::uint32_t version{};
+        in(version);
+        return version;
+    };
+    const auto destroy = [](TacticalSession& session, const PlayerId owner, const std::uint64_t sequence, const sim::EntityId id) {
+        must(session.submit({{session.completed_tick(), owner, sequence}, {id}, DamagePayload{whole(1000)}}));
+    };
+
+    // The very last structure of the whole battle falls while both owners are connected and have troops.
+    std::vector<std::string> reference;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        platform::ThreadWorkerAdapter executor(workers);
+        const auto input = beaten_case(terrain, true);
+        const auto identities = checkpoint::tactical_identities(input.setup.content_identity);
+        auto session = take(TacticalSession::create(input.setup, input.content));
+        std::vector<std::string> hashes;
+        const auto next = [&] {
+            const auto result = frame(session, executor);
+            hashes.push_back(session.state_sha256());
+            return result;
+        };
+        static_cast<void>(next());
+        expect(next() == paid, "PU-06: 12, 8 and (0, 0) at 25% pay 0, 1 and (1.5, 1.5) while the pair's structure stands");
+        expect(marked(session).empty() && domain(session) < 67108864U, "PU-06: nobody is marked, and the save has no block for it");
+        destroy(session, 4, 1, depot);
+        expect(next() == unpaid && !session.unit_state(depot), "PU-06: with its last structure gone the pair gets nothing, from that frame on");
+        expect(marked(session) == pair && domain(session) >= 67108864U, "PU-06: the owner and its ally are marked, and the save holds it");
+        expect(session.unit_state(3) && session.unit_state(4) && !session.outcome(), "PU-06: troops change nothing, and the battle goes on");
+        const auto saved = checkpoint_bytes(session);
+        auto loaded = take(checkpoint::load_tactical_checkpoint(saved, identities, factory(input.content), executor));
+        expect(checkpoint_bytes(loaded.session) == saved && marked(loaded.session) == pair, "PU-06: the mark survives a save");
+        // A structure built later does not take the mark back.
+        const PlayerCommand build{{session.completed_tick(), 4, 2}, {5}, PadBuildPayload{site_type}};
+        must(session.submit(build));
+        must(loaded.session.submit(build));
+        for (int i = 0; i < 35; ++i) {
+            static_cast<void>(next());
+            take(loaded.session.step(executor));
+            expect(loaded.session.state_sha256() == hashes.back(), "PU-06: the loaded battle goes on the same");
+        }
+        const auto turret = session.pads().at(5).constructed;
+        expect(turret != 0 && session.unit_state(turret) && next() == unpaid && marked(session) == pair,
+            "PU-06: a structure built after the mark does not bring the bonus back");
+        auto replay = take(TacticalSession::from_replay(take(parse_replay(take(write_replay(session.record())))), input.content));
+        for (const auto& hash : hashes) {
+            take(replay.step(executor));
+            expect(replay.state_sha256() == hash, "PU-06: the recording plays back exactly");
+        }
+        if (reference.empty()) reference = hashes;
+        else expect(hashes == reference, "PU-06: hashes with a beaten pair equal on 1/2/4/8 workers");
+    }
+
+    { // An ally's structure is enough; the second loss marks both.
+        const auto input = beaten_case(terrain, true, 5);
+        auto session = take(TacticalSession::create(input.setup, input.content));
+        take(session.step(serial));
+        destroy(session, 4, 1, depot);
+        expect(frame(session, serial) == paid && marked(session).empty(), "PU-06: an ally's standing structure keeps the bonus");
+        destroy(session, 5, 1, second_depot);
+        expect(frame(session, serial) == unpaid && marked(session) == pair, "PU-06: the loss of the alliance's last one ends it");
+    }
+    { // An enemy's structure does not help, and its owner is not marked.
+        const auto input = beaten_case(terrain, true, 1);
+        auto session = take(TacticalSession::create(input.setup, input.content));
+        take(session.step(serial));
+        destroy(session, 4, 1, depot);
+        expect(frame(session, serial) == unpaid && marked(session) == pair, "PU-06: an enemy's structure does not count");
+    }
+    { // Both structures of the pair in one frame.
+        const auto input = beaten_case(terrain, true, 5);
+        auto session = take(TacticalSession::create(input.setup, input.content));
+        take(session.step(serial));
+        destroy(session, 4, 1, depot);
+        destroy(session, 5, 1, second_depot);
+        expect(frame(session, serial) == unpaid && marked(session) == pair, "PU-06: two losses in one frame leave none standing");
+    }
+    { // A player that only left. The departure record is set directly: only who is beaten matters here.
+        const auto input = beaten_case(terrain, true);
+        auto session = take(TacticalSession::create(input.setup, input.content));
+        take(session.step(serial));
+        checkpoint_detail::Access::state_for_testing(session).quits.push_back({5, 0});
+        expect(frame(session, serial) == paid && marked(session).empty(), "PU-06: a player that left is still paid while a structure stands");
+        destroy(session, 4, 1, depot);
+        expect(frame(session, serial) == unpaid && marked(session) == pair, "PU-06: the structure's loss marks the player that left too");
+    }
+    { // No structure from the start, then no troops either: no mark. Neither does a structure that is built and sold.
+        const auto input = beaten_case(terrain, false);
+        auto session = take(TacticalSession::create(input.setup, input.content));
+        take(session.step(serial));
+        expect(frame(session, serial) == paid && marked(session).empty(), "PU-06: a start without structures beats nobody");
+        std::vector<std::pair<sim::EntityId, PlayerId>> troops;
+        for (const auto& member : session.land_movement()->members())
+            if (const auto unit = session.unit_state(member.object); unit && pair.contains(unit->owner)) troops.emplace_back(member.object, unit->owner);
+        testing::require(troops.size() == 2, "the pair has one soldier each");
+        for (const auto& [id, owner] : troops) destroy(session, owner, 1, id);
+        expect(frame(session, serial) == paid && !session.unit_state(troops[0].first) && !session.unit_state(troops[1].first)
+            && marked(session).empty(), "PU-06: the loss of the last troops beats nobody");
+        must(session.submit({{session.completed_tick(), 4, 2}, {5}, PadBuildPayload{site_type}}));
+        for (int i = 0; i < 35; ++i) take(session.step(serial));
+        const auto turret = session.pads().at(5).constructed;
+        testing::require(turret != 0 && session.unit_state(turret).has_value(), "the pair built its first structure");
+        expect(frame(session, serial) == paid && marked(session).empty(), "PU-06: the first structure changes nothing");
+        must(session.submit({{session.completed_tick(), 4, 3}, {turret}, PadSellPayload{}}));
+        take(session.step(serial));
+        expect(!session.unit_state(turret) && marked(session).empty(), "PU-06: the sale of the last structure beats nobody");
+        expect(frame(session, serial) == paid, "PU-06: the pair is still paid after the sale");
+    }
+    // Pads and their children: which of the two has the role, whether the pad goes with its child, and which is killed.
+    struct PadCase {
+        TypeId role{};
+        bool finished{};
+        bool kill_pad{};
+        bool beaten{};
+        const char* message{};
+    };
+    for (const auto& test : {
+            PadCase{turret_type, true, true, true, "PU-06: a killed pad kills its finished structure, which counts"},
+            PadCase{site_type, false, true, true, "PU-06: a killed pad kills its construction site, which counts"},
+            PadCase{pad_type, true, false, false, "PU-06: a pad deleted because its structure was killed does not count"},
+            PadCase{pad_type, true, true, true, "PU-06: a killed pad with the role counts itself"}}) {
+        auto input = beaten_case(terrain, false);
+        input.content.economy.ground_structures = {test.role};
+        input.content.economy.pads.capture.front().destroy_when_child_dies = true;
+        auto session = take(TacticalSession::create(input.setup, input.content));
+        must(session.submit({{0, 4, 1}, {5}, PadBuildPayload{site_type}}));
+        for (int i = 0; i < (test.finished ? 35 : 10); ++i) take(session.step(serial));
+        const auto& link = session.pads().at(5);
+        const auto child = test.finished ? link.constructed : link.under_construction;
+        testing::require(child != 0 && session.unit_state(child).has_value() && marked(session).empty(), "the pair built on its pad");
+        destroy(session, 4, 2, test.kill_pad ? 5 : child);
+        const auto gained = frame(session, serial);
+        expect(!session.unit_state(5) && !session.unit_state(child), "PU-06: the pad and its structure are both gone");
+        expect(gained == (test.beaten ? unpaid : paid) && marked(session) == (test.beaten ? pair : std::set<PlayerId>{}), test.message);
+        expect(frame(session, serial) == (test.beaten ? unpaid : paid), test.message);
+    }
+}
+
 void economy_contracts() {
     auto field = make_field(std::vector<std::string>(40, std::string(48, '.')));
     land_console_site(battle_case(field.terrain, 1, false));
     const auto input = economy_case(field.terrain, 15, 9, 15);
+    beaten_contracts(field.terrain);
     for (const auto scenario : {HostSale::approaching, HostSale::inside, HostSale::locked, HostSale::mixed, HostSale::blocked})
         sold_garrison_contract(input, scenario);
     land_script_reward(input);
@@ -3459,6 +3701,19 @@ void economy_contracts() {
     prebuilt.content.land.pad_bodies.push_back({pad_type, whole(10), whole(10), units::LandCollisionGroup::build_pad});
     prebuilt.content.land.initial_pad_children.emplace_back(5, 6);
     prebuilt.content.economy.pad_sales = {{station_type, Fixed::from_ratio(1, 2).value()}};
+    // The prebuilt child participates in combat before the economy sells it.
+    // Even an idle gun owns a clock at that point.
+    const auto armed = battle_case(field.terrain, 1, false);
+    prebuilt.content.durability = armed.content.durability;
+    auto gun = armed.content.combat.profiles.front();
+    gun.type_id = station_type;
+    gun.weapons.front().muzzles.push_back({{}, {}, whole(1)});
+    auto rig = std::make_shared<LandWeaponAnimation>();
+    rig->clips[LandWeaponAnimation::idle].frames = 1;
+    rig->clips[LandWeaponAnimation::idle].fps = whole(30);
+    gun.land_rig.data = std::move(rig);
+    prebuilt.content.combat.profiles.push_back(std::move(gun));
+    prebuilt.content.combat.footprints.push_back({station_type, whole(2), whole(2), whole(2)});
     for (auto& unit : prebuilt.setup.units) if (unit.entity_id == 5)
         unit.rotation = {Fixed{}, Fixed{}, Fixed{}, whole(1)};
     auto prebuilt_session = take(TacticalSession::create(prebuilt.setup, prebuilt.content));
@@ -3468,6 +3723,11 @@ void economy_contracts() {
     must(prebuilt_session.submit({{0, 1, 1}, {6}, PadSellPayload{}}));
     must(prebuilt_session.submit({{0, 1, 2}, {6}, PadSellPayload{}}));
     const auto sale = take(prebuilt_session.step(serial));
+    const auto sold_bytes = checkpoint_bytes(prebuilt_session);
+    const auto sold = checkpoint::load_tactical_checkpoint(sold_bytes,
+        checkpoint::tactical_identities(prebuilt.setup.content_identity), factory(prebuilt.content), serial);
+    expect(sold && checkpoint_bytes(sold.value().session) == sold_bytes,
+        "the checkpoint immediately after selling an animated gun restores without a stale clock");
     const auto events = sale.snapshot->events();
     expect(count_events(sale, EventKind::pad_structure_sold) == 1
         && std::find(events.begin(), events.end(), Event{0, EventKind::order_accepted, 1, 1, 6, OrderKind::pad_sell}) != events.end()

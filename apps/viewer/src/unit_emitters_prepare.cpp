@@ -612,10 +612,8 @@ void UnitEmitters::plan_model(Ship& ship, const SpacePopulation::LiveShipEmitter
     if (view.build_clip && &placement == view.placement) input.posed_bone_visibility = ship.build_visibility;
     const particles::MapEffectPlan planned = particles::plan_map_effects({&input, 1}, plan_seed, SIZE_MAX / 2);
     for (const particles::MapEffectRecord& record : planned.records) {
-        if (record.status != particles::MapEffectStatus::admitted || !record.emitter_frame) {
-            if (record.cause != particles::MapEffectCause::hardpoint_state) {
-                ++not_admitted_[record.proxy_name + ": " + record.detail];
-            }
+        if (const auto refusal = plan_refusal(record)) {
+            ++not_admitted_[*refusal];
             continue;
         }
         // WBS-05: a finished land building runs its damage stage's effects only; its untagged ones are not compared yet.
@@ -649,7 +647,10 @@ void UnitEmitters::plan_model(Ship& ship, const SpacePopulation::LiveShipEmitter
         }
         // BP-42: engine emitters stop once the engines are permanently off-line, and while the
         // turbo engines stand in for them (AB-31).
-        if (suppress_engine(record.proxy_name, modes.engines_online, modes.turbo)) continue;
+        if (const char* refusal = engine_refusal(record.proxy_name, modes.engines_online, modes.turbo)) {
+            ++not_admitted_[record.proxy_name + ": " + refusal];
+            continue;
+        }
         Wanted wanted{proxy_base + record.proxy_ordinal, record.proxy_name, record.effect_logical_path, *record.emitter_frame,
                       record.seed + static_cast<std::uint32_t>(view.entity), record.capacity, {}, {}};
         // BP-45: the brightness goes to the engine type in use.
@@ -686,6 +687,8 @@ void UnitEmitters::plan_model(Ship& ship, const SpacePopulation::LiveShipEmitter
             if (binding && binding.value().owner_bone < frames->bones.size() && frames->bones[binding.value().owner_bone]) {
                 if (view.build_clip && &placement == view.placement) wanted.build_mesh_bone = binding.value().owner_bone;
                 wanted.mesh = std::move(binding.value().binding);
+                // Some engines of the stock game glow on each of up to 384 vertices, more than the flat reserve (PS-18).
+                wanted.capacity = particles::vertex_capacity(*system.system, wanted.mesh->geometry, wanted.capacity);
                 const auto frame = sim::math::compose(attachment, *frames->bones[binding.value().owner_bone]);
                 if (frame) wanted.mesh_local = frame.value();
                 else wanted.failed = true;
@@ -765,8 +768,10 @@ void UnitEmitters::plan_clone(Ship& ship, const SpacePopulation::LiveShipEmitter
                 continue;
             }
             entry.mesh_bone = binding.value().owner_bone;
+            // Read before the capture below moves the mesh: the order of the captures is not fixed.
+            const std::size_t reserve = particles::vertex_capacity(*definition, binding.value().binding.geometry, system.capacity);
             entry.life.emplace(*registry_,
-                [definition, capacity = system.capacity, mesh = std::move(binding.value().binding)](
+                [definition, capacity = reserve, mesh = std::move(binding.value().binding)](
                     particles::EffectRegistry& registry, const std::uint32_t draw) {
                     return registry.spawn(*definition, draw, capacity, mesh);
                 },

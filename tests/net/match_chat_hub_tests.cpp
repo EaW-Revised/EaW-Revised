@@ -192,6 +192,42 @@ void departed_seat_is_refused() {
     expect(hubs[1]->snapshot()->lines.size() == 2, "a guest shows the same");
 }
 
+// Hot join: somebody else takes the seat of a player who left. The old lines stay the old player's, the new ones are the new one's.
+void a_replaced_player_keeps_their_old_lines() {
+    auto hubs = make_hubs(3);
+    Match match(3, raw(hubs));
+    expect(hubs[2]->submit("old line", net::ChatChannel::all), "queued");
+    match.run(raw(hubs), 40);
+    auto& hub = *hubs[0];
+    hub.announce_cheat(2, 1, "money");
+    hub.depart(2);
+    expect(!hub.snapshot()->lines[0].former, "nothing is marked while the seat has its player");
+    hubs[1]->depart(2);
+    for (auto* each : {hubs[0].get(), hubs[1].get()}) { each->come_back(2); each->replace_player(2, {"Nova", 7}); }
+    expect(hub.snapshot()->seats[2] == net::ChatSeatLabel{"Nova", 7}, "the seat has the new name and colour");
+    match.run(raw(hubs), 3'000); // the rate window of the former player is over
+    expect(hubs[2]->submit("new line", net::ChatChannel::all), "queued");
+    match.run(raw(hubs), 40);
+    hub.announce_cheat(2, 2, "spawn");
+    hub.depart(2);
+    const auto lines = hub.snapshot()->lines;
+    const net::ChatSeatLabel old{"P2", 2};
+    std::size_t before{}, after{};
+    std::vector<std::uint64_t> departures;
+    for (const auto& line : lines) {
+        const bool first = line.text == "old line" || line.text == "money" || (line.system && !line.cheat && departures.empty());
+        if (line.system && !line.cheat) departures.push_back(line.announcement);
+        if (first) { ++before; expect(line.former == old, "the former player's line keeps their name and colour: " + line.text); }
+        else { ++after; expect(!line.former, "the new player's line reads the seat: " + line.text); }
+    }
+    expect(before == 3 && after == 3 && departures.size() == 2 && departures[0] != departures[1], "three lines of each, and two departures a window can tell apart");
+    // A third person: each keeps what is theirs.
+    hub.replace_player(2, {"Orion", 4});
+    const auto last = hub.snapshot()->lines;
+    expect(std::all_of(last.begin(), last.end(), [](const auto& line) { return line.former.has_value(); })
+        && last.front().former == old && last.back().former == net::ChatSeatLabel{"Nova", 7}, "the lines of both former players keep their own names");
+}
+
 // DC-7 #8374: every peer announces an executed cheat locally from the same recorded command: one line per id, nothing sent,
 // so a peer's announcement never reaches another peer and a recovered session that replays its record adds no duplicate.
 void cheat_announcement_is_local_deduplicated_and_never_networked() {
@@ -538,6 +574,7 @@ int main() {
         alliance_is_a_value_and_team_lines_follow_it();
         spectator_all_only_and_tagged();
         departed_seat_is_refused();
+        a_replaced_player_keeps_their_old_lines();
         chat_goes_on_while_the_host_is_away();
         chat_goes_on_after_the_host_left();
         pings_follow_the_peer_that_orders_the_chat();

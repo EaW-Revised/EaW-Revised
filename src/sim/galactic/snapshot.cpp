@@ -50,6 +50,7 @@ std::shared_ptr<const GalacticSnapshot> GalacticSnapshot::native_view(
     if (view->native_changes_->economy_generation) view->native_columns_[static_cast<std::size_t>(NativeColumn::economy_generation)] = view->native_changes_;
     if (view->native_changes_->ability_services) view->native_columns_[static_cast<std::size_t>(NativeColumn::ability_services)] = view->native_changes_;
     if (view->native_changes_->planets) view->native_columns_[static_cast<std::size_t>(NativeColumn::planets)] = view->native_changes_;
+    if (view->native_changes_->planet_access) view->native_columns_[static_cast<std::size_t>(NativeColumn::planet_access)] = view->native_changes_;
     return view;
 }
 

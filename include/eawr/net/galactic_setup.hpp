@@ -45,7 +45,7 @@ struct GalacticSetupPayload {
     friend bool operator==(const GalacticSetupPayload&, const GalacticSetupPayload&) = default;
 };
 
-// Canonical payload (little-endian): "GCSU", version:u32 = 4, campaign:text, difficulty:text, custom:u8,
+// Canonical payload (little-endian): "GCSU", version:u32 (13), campaign:text, difficulty:text, custom:u8,
 // credits/start tech/max tech:u64, allow heroes:u8, vote timeout seconds:u32 (0: the campaign's own constant; a lobby
 // always agrees a value, #6156), command quota:u32, byte quota:u32, factions (count:u32; player,
 // faction id, flags:u32, name:text, active:u8, dropout:u8, AI configuration:blob), seats (count:u32; seat, player:u32,
@@ -61,6 +61,13 @@ inline constexpr std::string_view setup_offer_differs_message = "host offer diff
 inline constexpr std::string_view setup_network_error_prefix = "network setup error ";
 inline constexpr std::string_view setup_difference_ai_configuration = "ai-configuration";
 inline constexpr std::string_view setup_difference_start_state = "start-state";
+inline constexpr std::string_view setup_difference_auto_resolve_solver = "auto-resolve solver";
+inline constexpr std::string_view setup_difference_auto_resolve_version = "auto-resolve version";
+inline constexpr std::string_view setup_difference_auto_resolve_fingerprint = "RevisedAutoResolve.xml";
+inline constexpr std::string_view setup_difference_auto_resolve_difficulty = "auto-resolve difficulty setting";
+// The preparation input that carries the fingerprint of RevisedAutoResolve.xml in a room with the modern rules (#14110). A new campaign
+// compares its preparation inputs before any offer exists, so a differing file is refused by name there, with the offer's own message.
+inline constexpr std::string_view preparation_auto_resolve_domain = "prepare-auto-resolve";
 // The part two canonical campaign payloads disagree on, or empty when they decode equal in the named parts, cannot be
 // decoded, or differ only in the room choices (campaign, roster, seats), which the caller already compares.
 [[nodiscard]] std::string_view galactic_setup_difference(std::span<const std::uint8_t> host, std::span<const std::uint8_t> local);

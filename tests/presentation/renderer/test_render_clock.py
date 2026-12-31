@@ -21,6 +21,9 @@ class RenderClockContract(unittest.TestCase):
         self.assertIsNotNone(toolchain, "the CPU contract requires a native C++ toolchain")
         # Compile the production clock, time controls and TIME conversion. The
         # fixture supplies only the admitted-frame producer, not a shader clock.
+        projectiles = (ROOT / "apps/viewer/src/battle_effects_projectiles.cpp").read_text()
+        lightning = projectiles.split("bool BattleEffects::draw_lightning(", 1)[1]
+        bolt_time = lightning.split("const double now = ", 1)[1].split(";", 1)[0]
         space_header = (ROOT / "include/eawr/presentation/space/space.hpp").read_text()
         constants = "\n".join(re.findall(r"inline constexpr (?:double|std::uint64_t) effect_clock_.*?;", space_header))
         conversion = (ROOT / "src/presentation/space/space_effects.cpp").read_text()
@@ -36,6 +39,8 @@ __CONSTANTS__
 __CONVERSION__
 using eawr::presentation::RenderClock;
 using eawr::presentation::ui::TimeControls;
+namespace space { using ::effect_clock_seconds_per_tick; }
+double bolt_time(double healing_presented_tick_) { return __BOLT_TIME__; }
 double effect_time(const RenderClock& clock) { return environment_effect_time(clock.sample()); }
 int main() {
     RenderClock clock;
@@ -51,6 +56,7 @@ int main() {
         if (time.running()) ++admitted;
         clock.observe(admitted);
         assert(effect_time(clock) == paused);
+        assert(std::abs(bolt_time(clock.sample()) - paused) < 0.00001);
     }
     assert(time.resume(admitted));
     // TM-02's whole-millisecond pacing: targets 30/60 admit 30/62
@@ -73,6 +79,9 @@ int main() {
     batched.observe(admitted); // An older snapshot cannot rewind the clock.
     assert(batched.admitted_frames() == admitted + 17);
     assert(environment_effect_time(effect_clock_wrap_ticks) == 0.0F);
+    const double born = bolt_time(effect_clock_wrap_ticks - 2);
+    const double age = bolt_time(effect_clock_wrap_ticks + 1) - born;
+    assert(std::abs(age - 0.09) < 0.00001); // A 0.095 s bolt still lives after three steps.
     std::cout << "paused=" << paused << " normal=" << effect_time(normal)
               << " fast=" << effect_time(fast) << " ratio=" << ratio << '\n';
 }
@@ -80,7 +89,7 @@ int main() {
         replacements = {
             "__CLOCK__": (ROOT / "include/eawr/presentation/render_clock.hpp").as_posix(),
             "__CONTROLS__": (ROOT / "src/presentation/ui/time_controls.cpp").as_posix(),
-            "__CONSTANTS__": constants, "__CONVERSION__": conversion,
+            "__CONSTANTS__": constants, "__CONVERSION__": conversion, "__BOLT_TIME__": bolt_time,
         }
         for old, new in replacements.items():
             source = source.replace(old, new)
@@ -336,6 +345,8 @@ namespace wind { float advance_clock(float clock, float step) { return clock + s
 struct Renderer {
     std::map<std::pair<int, std::string>, float> times;
     void set_cloud_coordinates(int) {}
+    float water{-1.0F};
+    void set_water_time(float time) { water = time; }
     bool set_material_scalar(int asset, const std::string& name, float time) { times[{asset, name}] = time; return true; }
 };
 struct Session {
@@ -348,7 +359,7 @@ struct Map {
     Session* live_session{};
     struct { bool attract{}; } options;
     std::optional<int> cloud_layer;
-    struct { std::optional<int> clock_asset; std::vector<int> track_clock_assets; } water;
+    struct { bool moving{}; std::vector<int> track_clock_assets; } water;
     float water_capture_time{}, wind_clock_seconds{}, cloud_clock_seconds{};
     std::uint64_t cloud_clock_frames{};
     void advance() { __ADVANCE__ }
@@ -371,17 +382,17 @@ int main() {
         map.wind_clock_seconds += 0.5F; // time passes outside
         map.advance();
     }
-    if (!at(4, "eawr_track_time", 0.9F)) return 2;
+    if (!at(4, "eawr_track_time", 0.9F) || renderer.water != -1.0F) return 2;
     battle.frames = 60;
-    map.water.clock_asset = 3;
+    map.water.moving = true;
     map.advance();
-    if (!at(4, "eawr_track_time", 1.8F) || !at(3, "eawr_water_time", 1.8F)) return 3;
+    if (!at(4, "eawr_track_time", 1.8F) || std::abs(renderer.water - 1.8F) > 1.0e-4F) return 3;
     // Without a battle the view's own held or running clock, on top of the time a capture asks for.
     map.live_session = nullptr;
     map.wind_clock_seconds = 2.0F;
     map.water_capture_time = 10.0F;
     map.advance();
-    return at(5, "eawr_track_time", 12.0F) && at(3, "eawr_water_time", 12.0F) ? 0 : 4;
+    return at(5, "eawr_track_time", 12.0F) && std::abs(renderer.water - 12.0F) < 1.0e-4F ? 0 : 4;
 }
 '''
         toolchain = select_toolchain()

@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <utility>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -58,9 +59,10 @@ inline constexpr std::uint16_t replay_extension_debug_permitted = 21; // DC-4 #8
 inline constexpr std::uint16_t replay_extension_garrison_marked = 22; // #9433 WU-37: initial escort objects carry the garrison mark; opt-in, absent = none
 inline constexpr std::uint16_t replay_extension_story_battle = 23; // WST-45: STRY, only in a story battle
 inline constexpr std::uint16_t replay_extension_opening_arrival = 24; // OA-01..05: only a campaign battle with an arriving attacker
-inline constexpr std::uint16_t replay_extension_paused_frame = 25; // #10201: the reinforcement call-ins that ran at the pause, before the next tick
+inline constexpr std::uint16_t replay_extension_paused_frame = 25; // #10201: the economy commands that ran at the pause, before the next tick
 inline constexpr std::uint16_t replay_extension_space_fleet_grouping = 27;
 inline constexpr std::uint16_t replay_extension_searched_ticks = 26; // SAE-10 #11456: the ticks with an AI reinforcement search; the records follow the object-turn uses
+inline constexpr std::uint16_t replay_extension_fitted_space_fog = 29;
 inline constexpr std::size_t replay_searched_tick_record_size = 12;
 inline constexpr std::size_t replay_max_bytes = 256U * 1024U * 1024U;
 
@@ -129,6 +131,14 @@ struct CampaignNamedLock {
     bool locked{};
     friend bool operator==(const CampaignNamedLock&, const CampaignNamedLock&) = default;
 };
+// WGT-30: the marks of a campaign's network battle, taken from the conflict at entry. Without them the overwhelming-odds rule is
+// off, as in every recording and save made before they existed.
+struct CampaignNetworkConflict {
+    PlayerId invader{};
+    PlayerId defender{};
+    bool overrun_off{}; // a corruption mission or a tutorial battle switches the rule off (WGT-31)
+    friend bool operator==(const CampaignNetworkConflict&, const CampaignNetworkConflict&) = default;
+};
 struct CampaignBattleSetup {
     bool corrupted{}; // WGCH-204/205: conflict location, retained by child replays/checkpoints
     bool planet_destroyed{}; // WSW-07: the conflict planet was destroyed before the battle (entry fact)
@@ -154,6 +164,8 @@ struct CampaignBattleSetup {
     // WSH-01: the conflict's defender, for whom a neutral-owned source heals. Recorded only when a neutral-owned initial unit
     // serves automatic healing (BHR-10); absent, a neutral source heals no one.
     std::optional<PlayerId> defender{};
+    std::optional<CampaignNetworkConflict> network_conflict{}; // WGT-30: absent in a battle on one machine
+    std::vector<CampaignRelations> relations{}; // SSU-11: empty recordings use only the teams
     friend bool operator==(const CampaignBattleSetup&, const CampaignBattleSetup&) = default;
 };
 struct CinematicSeat {
@@ -226,6 +238,10 @@ struct TacticalSetup {
     std::optional<OpeningArrivalSetup> opening_arrival{}; // OA-01..05; absent: every unit starts in place
     BattleDomain domain{BattleDomain::space};
     std::optional<BattleControllerPolicy> controllers{};
+    bool circle_parking{}; // Original grouped setup, including the campaign binding.
+    bool legacy_fleet_wheel{}; // Side parking before DEV-66 changed fleet turns.
+    bool legacy_fleet_places{}; // Started before equal ships in a column exchanged places.
+    bool fitted_space_fog{}; // V-18, tag 29. Untagged battles keep the authored cell size.
     friend bool operator==(const TacticalSetup&, const TacticalSetup&) = default;
 };
 
@@ -263,7 +279,7 @@ struct TacticalReplay {
     // (tick, unit, sequence) order, each tick below final_tick_count. Written as the OBJT header extension followed by the
     // fixed-size records after the last command; empty keeps every other replay byte.
     std::vector<ObjectTurnRecord> object_turns{};
-    // #10201: the keys (in strictly increasing order) of the reinforcement call-ins that ran in the paused frame: after
+    // #10201: the keys (in strictly increasing order) of the economy commands that ran in the paused frame: after
     // tick `key.tick - 1` completed and before tick `key.tick` ran, instead of in that tick's command phase. Each key names a
     // command of `commands`. Written as the PAUS header extension (tag 25); empty keeps every other replay byte.
     std::vector<CommandKey> paused_frame{};
@@ -271,6 +287,10 @@ struct TacticalReplay {
     // views at the same point of the tick, without the search. Written as header extension 26 followed by the fixed-size records
     // after the last object-turn use; empty keeps every other replay byte.
     std::vector<SearchedTick> searched_ticks{};
+    // A resumed circle battle switches at the start of this tick. max_ticks preserves
+    // an unmodified old journal with live movement commands and no grouping tag.
+    std::optional<std::uint64_t> parking_transition{};
+    std::optional<std::uint64_t> turn_transition{};
     friend bool operator==(const TacticalReplay&, const TacticalReplay&) = default;
 };
 

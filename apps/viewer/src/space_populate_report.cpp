@@ -205,6 +205,14 @@ void SpacePopulation::write_report(std::ostream& output, const std::string_view 
             first_shell = false;
         }
         output << "}, \"max_shown\": " << shield_shells_shown_ << "}";
+        // LBS-12: each land base shield type's dome and the most dome surfaces one frame drew.
+        output << ", \"base_shield_domes\": {\"types\": {";
+        bool first_dome = true;
+        for (const auto& [object, status] : base_shield_domes_) {
+            output << (first_dome ? "" : ", ") << json(object) << ": " << json(status);
+            first_dome = false;
+        }
+        output << "}, \"max_shown\": " << base_shield_domes_shown_ << "}";
         // WST-12: each STEALTH type's cloak sub-object and the most cloaks one frame drew.
         output << ", \"stealth_shells\": {\"types\": {";
         bool first_cloak = true;
@@ -335,10 +343,14 @@ void SpacePopulation::write_report(std::ostream& output, const std::string_view 
         if (!shown(ship)) continue;
         for (const auto& [hardpoint, binding] : hardpoint_turret_bindings_[ship]) {
             if (!binding.applied || (!land && !binding.muzzle)) continue;
-            const auto frame = sim::math::compose(*live_transforms_[ship], binding.attachment_frame);
-            if (!frame) continue;
+            auto frame = *live_transforms_[ship];
+            if (binding.attachment_bone) {
+                const auto placed = space::posed_attachment_frame(frame, contact_bones_[ship], *binding.attachment_bone);
+                if (!placed) continue;
+                frame = *placed;
+            }
             const auto& palette = binding.parent_model ? parent_hardpoint_turret_bindings_[ship]->pose : binding.pose;
-            write_turret(ship, binding, palette.bones, frame.value(), hardpoint);
+            write_turret(ship, binding, palette.bones, frame, hardpoint);
         }
     }
     output << "]";

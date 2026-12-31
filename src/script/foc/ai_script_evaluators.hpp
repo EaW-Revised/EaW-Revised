@@ -72,6 +72,8 @@ public:
     [[nodiscard]] Outcome evaluate(std::string_view upper_name, sim::tactical::PlayerId player,
         const ai::Target* target, const std::vector<ai::Binding>& bindings);
 
+    // The evaluator scheduler is private. Forward these lines once to the campaign service report.
+    [[nodiscard]] std::vector<authoritative::ScriptDiagnostic> take_faction_errors();
     [[nodiscard]] const Stats& stats() const noexcept;
 
 private:

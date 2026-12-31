@@ -43,6 +43,8 @@ struct GalacticSession::NativeActionShadow::Data {
         location.orbit = std::move(orbit);
     }
     std::map<PlanetId, PlayerId> script_owners;
+    bool tells_script_conquests{};
+    std::set<std::pair<PlayerId, TypeId>> script_captures; // room for the first credit of each type
     std::set<std::pair<PlanetId, PlayerId>> script_departed; // previous owners whose forces this batch has sent away
     using Force = NativeActionShadow::Force;
     using FleetRequest = NativeActionShadow::FleetRequest;
@@ -75,7 +77,8 @@ struct GalacticSession::NativeActionShadow::Data {
         enum class Kind { force, cash, journal, despawn, launch, fleet, owner } kind{};
         std::size_t force{};
         PlayerId player{};
-        math::Fixed actual{};
+        math::Fixed actual{}, delta{}, factor{};
+        CashReceipt cash_receipt{};
         NativeEffectKind effect{};
         std::vector<std::uint8_t> payload, departure;
         EntityId actor{};
@@ -164,6 +167,7 @@ struct GalacticSession::NativeActionShadow::Data {
     std::vector<std::shared_ptr<const Force>> forces;
     std::vector<NativeActorChange> actor_changes;
     std::shared_ptr<const VictoryState> victory;
+    bool orbit_conflict_pending{};
     std::vector<GalacticEvent> events;
     Work work;
 };

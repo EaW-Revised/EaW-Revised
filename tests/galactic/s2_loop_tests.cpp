@@ -266,7 +266,8 @@ void installed_loop(bool purchase_only) {
                 if (before.pending_conflict && before.pending_conflict->choice_ready
                     && before.pending_conflict->conflict.id != chosen) {
                     chosen = before.pending_conflict->conflict.id;
-                    const auto choice = eawr::platform::battle_choice_order(before, human_seat, chosen, false);
+                    const auto choice = eawr::platform::battle_choice_order(before, human_seat, chosen, false,
+                        eawr::platform::wait_for_battle_forecast(before));
                     if (!choice) throw std::runtime_error("S2 automatic choice refused");
                     live->submit(*choice);
                 }

@@ -152,11 +152,13 @@ core::Result<std::vector<std::uint8_t>> write_replay(const TacticalReplay& repla
         const auto& binding = *replay.setup.campaign;
         // 7 = base, + 1 with the reserve order, + 2 with the retreat heading (WR-90), + 4 with difficulty scales (WGT-128),
         // + 8 with ability locks (WST-41), + 16 with the retreat blocks (WST-43), + 32 with the defender a neutral healer
-        // serves (WSH-01), + 64 with the reinforcement blocks (WST-43), + 128 with the fog off (WST-42).
+        // serves (WSH-01), + 64 with the reinforcement blocks (WST-43), + 128 with the fog off (WST-42), + 256 with the
+        // network marks (WGT-30), + 512 with directed starting relations (SSU-11).
         sim::detail::append_u32(campaign, 7U + (binding.reserve_order.empty() ? 0U : 1U) + (binding.retreat_heading ? 2U : 0U)
             + (binding.difficulty.empty() ? 0U : 4U) + (binding.ability_locks.empty() ? 0U : 8U)
             + (binding.retreat_blocked.empty() ? 0U : 16U) + (binding.defender ? 32U : 0U)
-            + (binding.reinforcement_blocked.empty() ? 0U : 64U) + (binding.fog_off ? 128U : 0U));
+            + (binding.reinforcement_blocked.empty() ? 0U : 64U) + (binding.fog_off ? 128U : 0U)
+            + (binding.network_conflict ? 256U : 0U) + (binding.relations.empty() ? 0U : 512U));
         // The location flags: 1 corrupted (WGCH-204), 2 the planet was destroyed before the battle (WSW-07).
         sim::detail::append_u32(campaign, (binding.corrupted ? 1U : 0U) | (binding.planet_destroyed ? 2U : 0U));
         sim::detail::append_i64(campaign, binding.corruption_price_multiplier.raw());
@@ -228,6 +230,19 @@ core::Result<std::vector<std::uint8_t>> write_replay(const TacticalReplay& repla
             sim::detail::append_u32(campaign, static_cast<std::uint32_t>(binding.reinforcement_blocked.size()));
             for (const auto player : binding.reinforcement_blocked) sim::detail::append_u32(campaign, player);
         }
+        if (const auto& network = binding.network_conflict) {
+            sim::detail::append_u32(campaign, network->overrun_off ? 1U : 0U);
+            sim::detail::append_u32(campaign, network->invader);
+            sim::detail::append_u32(campaign, network->defender);
+        }
+        if (!binding.relations.empty()) {
+            sim::detail::append_u32(campaign, static_cast<std::uint32_t>(binding.relations.size()));
+            for (const auto& row : binding.relations) {
+                sim::detail::append_u64(campaign, row.defined);
+                sim::detail::append_u64(campaign, row.allies);
+                sim::detail::append_u64(campaign, row.enemies);
+            }
+        }
         if (binding.market_abilities) {
             sim::detail::append_u32(market_purchases, 1);
             sim::detail::append_u32(market_purchases, static_cast<std::uint32_t>(binding.market_abilities->items.size()));
@@ -285,14 +300,24 @@ core::Result<std::vector<std::uint8_t>> write_replay(const TacticalReplay& repla
             return fail<Bytes>(diagnostic_codes::resource_limit, "replay extension " + std::to_string(tag)
                 + " body size " + std::to_string(body_size) + " exceeds the 65535-byte limit", {});
     }
+    const bool transition = replay.parking_transition && *replay.parking_transition < max_ticks;
+    // A last-tick fragment can contain just a move, long after the live
+    // edit that identified a value 3 battle. Keep its header on every tick.
+    const bool parking_tag = replay.setup.space_fleet_grouping || replay.setup.legacy_fleet_wheel
+        || replay.setup.legacy_fleet_places || transition
+        || (!replay.parking_transition && edits_movement(replay));
+    if (replay.turn_transition && (!parking_tag || !replay.setup.legacy_fleet_wheel
+        || *replay.turn_transition >= max_ticks || (transition && *replay.turn_transition < *replay.parking_transition)))
+        return fail<Bytes>(diagnostic_codes::malformed, "invalid fleet turn transition", {});
+    const auto fleet_size = (transition ? 12U : 4U) + (replay.turn_transition ? 8U : 0U);
     const bool extensions = replay.setup.match_policy.has_value() || replay.setup.skirmish.has_value()
         || !disabled_garrisons.empty() || replay.setup.queue_identities || garrison_size != 0
         || replay.setup.first_free_entity_id.has_value() || replay.setup.campaign.has_value() || !carriers.empty()
         || !replay.setup.cinematic_seats.empty() || !identity.empty()
         || replay.setup.departure_policy.has_value() || !replay.setup.beacon_rules.empty()
         || replay.setup.attract_pool.has_value() || replay.setup.native_scene.has_value()
-        || !replay.object_turns.empty() || replay.setup.domain != BattleDomain::space || !controllers.empty() || !tsw_bytes.empty() || replay.setup.space_fleet_grouping || replay.setup.debug_permitted || !marked_garrisons.empty() || !story_bytes.empty() || !opening_bytes.empty()
-        || !replay.paused_frame.empty() || !replay.searched_ticks.empty();
+        || !replay.object_turns.empty() || replay.setup.domain != BattleDomain::space || !controllers.empty() || !tsw_bytes.empty() || parking_tag || replay.setup.debug_permitted || !marked_garrisons.empty() || !story_bytes.empty() || !opening_bytes.empty()
+        || !replay.paused_frame.empty() || !replay.searched_ticks.empty() || replay.setup.fitted_space_fog;
     const bool wide_header = replay.setup.native_scene.has_value();
     const auto header_size = replay_header_size + (wide_header ? 2U : 0U) + (extensions ? 4U : 0U)
         + (replay.setup.match_policy ? 8U : 0U) + (replay.setup.skirmish ? 4U + metadata.size() : 0U)
@@ -312,12 +337,12 @@ core::Result<std::vector<std::uint8_t>> write_replay(const TacticalReplay& repla
         + (market_purchases.empty() ? 0U : 4U + market_purchases.size())
         + (tsw_bytes.empty() ? 0U : 4U + tsw_bytes.size())
         + (replay.setup.debug_permitted ? 8U : 0U)
-        + (replay.setup.space_fleet_grouping ? 8U : 0U)
+        + (parking_tag ? fleet_size + 4U : 0U)
         + (marked_garrisons.empty() ? 0U : 8U + 8U * marked_garrisons.size())
         + (story_bytes.empty() ? 0U : 4U + story_bytes.size())
         + (opening_bytes.empty() ? 0U : 4U + opening_bytes.size())
         + (replay.paused_frame.empty() ? 0U : 12U + 20U * replay.paused_frame.size())
-        + (replay.searched_ticks.empty() ? 0U : 12U);
+        + (replay.searched_ticks.empty() ? 0U : 12U) + (replay.setup.fitted_space_fog ? 8U : 0U);
     if (header_size > (wide_header ? replay_max_bytes : std::numeric_limits<std::uint16_t>::max())) {
         return fail<Bytes>(diagnostic_codes::resource_limit, "encoded replay header size " + std::to_string(header_size) + " exceeds the "
             + std::to_string(wide_header ? replay_max_bytes : std::numeric_limits<std::uint16_t>::max()) + "-byte limit", {});
@@ -382,10 +407,10 @@ core::Result<std::vector<std::uint8_t>> write_replay(const TacticalReplay& repla
             + (replay.object_turns.empty() ? 0U : 1U)
             + (replay.setup.domain == BattleDomain::space ? 0U : 1U) + (controllers.empty() ? 0U : 1U)
             + (market_purchases.empty() ? 0U : 1U) + (tsw_bytes.empty() ? 0U : 1U)
-            + (replay.setup.space_fleet_grouping ? 1U : 0U)
+            + (parking_tag ? 1U : 0U)
             + (replay.setup.debug_permitted ? 1U : 0U) + (marked_garrisons.empty() ? 0U : 1U) + (story_bytes.empty() ? 0U : 1U)
             + (opening_bytes.empty() ? 0U : 1U) + (replay.paused_frame.empty() ? 0U : 1U)
-            + (replay.searched_ticks.empty() ? 0U : 1U));
+            + (replay.searched_ticks.empty() ? 0U : 1U) + (replay.setup.fitted_space_fog ? 1U : 0U));
     }
     if (replay.setup.match_policy) {
         sim::detail::append_u16(bytes, replay_extension_match_policy);
@@ -547,8 +572,21 @@ core::Result<std::vector<std::uint8_t>> write_replay(const TacticalReplay& repla
         sim::detail::append_u32(bytes, 1); // searched-ticks extension version
         sim::detail::append_u32(bytes, static_cast<std::uint32_t>(replay.searched_ticks.size()));
     }
-    if (replay.setup.space_fleet_grouping) {
+    if (parking_tag) {
         sim::detail::append_u16(bytes, replay_extension_space_fleet_grouping);
+        sim::detail::append_u16(bytes, static_cast<std::uint16_t>(fleet_size));
+        const auto version = transition ? (replay.setup.space_fleet_grouping ? 4U : 5U)
+            : !replay.setup.space_fleet_grouping ? 3U : replay.setup.circle_parking ? 1U : 2U;
+        // Layouts 2..5 repeat for current turns, for old saves upgraded mid-battle and, from 14, for
+        // turns that exchange equal ships.
+        const auto offset = version == 1 ? 0U : replay.turn_transition ? 8U : replay.setup.legacy_fleet_wheel ? 0U
+            : replay.setup.legacy_fleet_places ? 4U : 12U;
+        sim::detail::append_u32(bytes, version + offset);
+        if (transition) sim::detail::append_u64(bytes, *replay.parking_transition);
+        if (replay.turn_transition) sim::detail::append_u64(bytes, *replay.turn_transition);
+    }
+    if (replay.setup.fitted_space_fog) {
+        sim::detail::append_u16(bytes, replay_extension_fitted_space_fog);
         sim::detail::append_u16(bytes, 4);
         sim::detail::append_u32(bytes, 1);
     }

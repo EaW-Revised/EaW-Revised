@@ -51,6 +51,7 @@ struct EngineContractAccess {
         plan.definition = 0; plan.taskforces = {1}; plan.target_object = planet;
         engine.players_.back().running.emplace(plan.id, plan); engine.players_.back().plan_of_instance[instance] = plan.id;
         TaskForce force; force.id = 1; force.plan = plan.id; force.name = "MainForce"; force.types = {type};
+        force.sources = {0}; force.producers = {0};
         engine.players_.back().taskforces.emplace(force.id, std::move(force));
         Target target; target.id = 1; target.object = planet; engine.targets_.emplace(target.id, std::move(target));
 
@@ -214,7 +215,7 @@ void execution_work_contracts() {
         expect(work.indexed_tasks == 128 && work.reduced_tasks == 128,
             "execution block reduction is linear in retained tasks");
         for (const auto& [id, block] : player.blocks)
-            expect(block.finished && block.result == (id % 2 != 0), "interleaved tasks retain each block's success/failure result");
+            expect(block.finished && block.result, "interleaved blocks all return true once their tasks end");
         ai::EngineContractAccess::execution(engine); work = ai::galactic_execution_work();
         expect(work.reduced_tasks == 128, "a repeated reduction reads each retained task once again");
     }
@@ -345,11 +346,22 @@ void execution_work_contracts() {
 // when its build ends (WGA-350), so the fourth purchase is placed at the same planet as without the wait. In the structures arm every purchase belongs to the goal's
 // target: they wait in that planet's queue and enter production one at a time, also while the other planets are free.
 // In the arms lost, barred and kept that planet can no longer build them. WGA-351: each one fails with its own Production_Failed, at once,
-// and nothing is built elsewhere. The last failure also signals No_Units_Remaining, unless the force got something:
+// and nothing is built elsewhere. Four equal entries run out on failure three, even with one structure retained:
 // lost = the first structure is in production by then, barred = none was started, kept = one was finished before.
 // placeless: a structure of a goal without a planet waits for any planet, so it is built like a unit of the spread arm (WGA-342).
 // refused, dropped: the galaxy refuses an accepted purchase, the first one or every one. It is told at once, while others go on.
 void build_queue_contracts() {
+    ai::TaskForce alternating, adjacent;
+    alternating.types = {100, 101, 100};
+    adjacent.types = {100, 100, 101};
+    alternating.fail_type(100);
+    adjacent.fail_type(100);
+    expect(alternating.types == std::vector<std::uint64_t>{0, 101, 0}
+        && adjacent.types == std::vector<std::uint64_t>{0, 100, 101}, "one failure skips the shifted entry only");
+    adjacent.fail_type(101);
+    expect(adjacent.has_types(), "one adjacent type still counts");
+    alternating.fail_type(101);
+    expect(!alternating.has_types(), "both separated entries were removed");
     ai::AiData data; ai::GoalType goal; goal.name = "GOAL"; goal.reachability = "ANY";
     data.goals.emplace(goal.name, goal); data.constants.build_reservation_seconds = ai::real(15);
     ai::PlanDef plan; plan.name = "FIXTURE"; plan.taskforces.resize(1);
@@ -445,7 +457,7 @@ void build_queue_contracts() {
                     expect(take(actions->refuse_purchase(1, task.completion)), "the galaxy refuses an accepted purchase");
                     ++refusals;
                     ai::EngineContractAccess::execution(engine);
-                    expect(task.finished && task.failed && ai::EngineContractAccess::events(engine).size() == told + (refusals == 4 ? 2U : 1U),
+                    expect(task.finished && task.failed && ai::EngineContractAccess::events(engine).size() == told + (refusals >= 3 ? 2U : 1U),
                         "WGA-351: the refused purchase is told in the next service, whatever the others do");
                 }
             }
@@ -461,7 +473,7 @@ void build_queue_contracts() {
         if (failing) {
             const auto& events = ai::EngineContractAccess::events(engine);
             const std::size_t failed = arm == Arm::barred || arm == Arm::dropped ? 4 : arm == Arm::refused ? 1 : 3;
-            const bool empty = arm == Arm::barred || arm == Arm::dropped;
+            const auto empty_signals = failed > 2 ? failed - 2 : 0;
             const auto signalled = static_cast<std::size_t>(std::count_if(events.begin(), events.end(), [](const auto& event) {
                 return event.name == "Main_Production_Failed" && event.target == 101 && event.arguments.size() == 2
                     && std::get<auth::Handle>(event.arguments[0].data) == auth::Handle{ai::handle_taskforce, 1}
@@ -469,13 +481,14 @@ void build_queue_contracts() {
             }));
             expect(signalled == failed && std::count_if(player.tasks.begin(), player.tasks.end(), [](const auto& task) { return task.failed; })
                 == static_cast<std::ptrdiff_t>(failed), "WGA-351: every failed purchase signals Production_Failed once, with its type");
-            expect(events.size() == failed + (empty ? 1U : 0U) && (!empty || events.back().name == "Default_No_Units_Remaining"),
-                "WGA-351: No_Units_Remaining follows the last failure only when the TaskForce got nothing");
-            if (arm == Arm::lost) expect(failures_while_building == 3, "WGA-351: the failures are signalled while the first structure is still being built");
+            expect(events.size() == failed + empty_signals && (!empty_signals || events.back().name == "Default_No_Units_Remaining")
+                && (failed < 4 || (events[3].name == "Default_No_Units_Remaining" && events[4].name == "Main_Production_Failed")),
+                "WGA-351: four equal requests leave two, one and none, then signal again");
+            if (arm == Arm::lost) expect(failures_while_building == 4, "WGA-351: the third failure empties the list while one structure is still being built");
             if (refusing) expect(order.size() == 4 && refusals == failed, "every purchase is placed, also after one was refused");
             else expect(order == std::vector<gc::PlanetId>(arm == Arm::lost ? 1U : 0U, planets.front()), "WGA-521: no other planet builds a structure that lost its own");
             const auto& block = player.blocks.at(1);
-            expect(block.finished && !block.result, "a production with a failed purchase ends without success");
+            expect(block.finished && block.result, "failed purchases signal separately from block completion");
             continue;
         }
         expect(all && order.size() == 4 && deepest == 1, "WGA-521: the planet queues build every purchase and never hold two of them at once");
@@ -1622,9 +1635,9 @@ function Success()
     Owner = Unit.Get_Owner()
     Position = Unit.Get_Position()
     Finished = Block.IsFinished()
-    assert(not Finished)
+    assert(Finished and Block.Result())
     Repeat = Force.Build_All(Stage)
-    assert(Force.Get_Force_Count() == 1)
+    assert(Repeat.IsFinished() and Repeat.Result() and Force.Get_Force_Count() == 1)
 end
 function ObserveCompletion()
     Completed = Block.IsFinished()
@@ -1687,8 +1700,8 @@ end
     expect(actor >= frontier && std::get<auth::Handle>(lua("Type").data) == auth::Handle{foc::handle_type, type}
         && std::get<auth::Handle>(lua("Owner").data) == auth::Handle{foc::handle_player, player},
         "installed same-call magic handle resolves real original type and requested owner");
-    expect(world.next_entity_id() == frontier + 2 && !std::get<bool>(lua("Finished").data),
-        "same-call repeated magic production does not allocate twice or finish the block early");
+    expect(world.next_entity_id() == frontier + 2 && std::get<bool>(lua("Finished").data),
+        "same-call magic production finishes immediately and repeating it does not allocate twice");
     auto reference = take(gc::GalacticSession::create(setup));
     auto reference_funding = std::make_shared<ai::GalacticFunding>();
     expect(static_cast<bool>(reference_funding->initialize(player, std::span(&policy, 1), initial_credits)), "direct native reference ledger initializes");
@@ -1709,7 +1722,7 @@ end
     ai::EngineContractAccess::complete_native(engine);
     auto completed = deliver("ObserveCompletion");
     expect(completed.diagnostics.empty() && std::get<bool>(lua("Completed").data) && std::get<bool>(lua("Result").data),
-        "native task completion later finishes the ordinary production block");
+        "the immediate production block keeps its result after the engine adopts the actors");
     expect(actions.immediate_work().requests == 2 && actions.immediate_work().copied_scene_objects == 0,
         "installed shadow uses one cash write and one local placement, with no scene clone");
     const auto& work = actions.immediate_work();

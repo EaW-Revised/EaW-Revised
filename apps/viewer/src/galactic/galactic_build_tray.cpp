@@ -560,6 +560,9 @@ void GalacticBuildTray::draw_backdrop(GalacticMode::State& state, const Rect2& b
                 layers(top, {Rect2(size.x - line, 0, line, length)}, true, !right_end);
             }
         }
+        // Back to front in the order they were made (HCB-09a). Only now is their number known.
+        for (std::size_t index = 0; index < backdrop_items_.size(); ++index)
+            rendering->canvas_item_set_draw_index(backdrop_items_[index], tray::layer_draw_index(index, backdrop_items_.size()));
     }
     const bool bar_art = back_layers_ != 0;
     const bool component_art = !bar_art && (panel_back_->get_texture().is_valid() || panel_frame_->get_texture().is_valid());

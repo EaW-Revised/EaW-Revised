@@ -13,6 +13,7 @@
 #include "eawr/presentation/lighting/caster_reach.hpp"
 #include "eawr/presentation/lighting/distance_fog.hpp"
 #include "eawr/presentation/lighting/scene_bloom.hpp"
+#include "eawr/presentation/water_view.hpp"
 
 #include <array>
 #include <chrono>
@@ -23,6 +24,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -54,9 +56,24 @@ public:
     static constexpr std::size_t source_byte_limit = 2 * 1024 * 1024;
     // `refused_full` counts programs that fell back to resource ownership because a limit was reached.
     struct Stats final { std::size_t entries{}, source_bytes{}, refused_full{}; };
+    // SH-42 counting (proposal 2): what the cache keeps alive past a battle release, so a diagnostic run can tell
+    // over-kept token text from the compact reflection a late sampler check actually needs. Vector-byte figures count
+    // the element objects (capacity * sizeof element); character figures sum the string payloads separately, so a
+    // reader can see the overlap for short strings instead of double-counting them (as write_translation_memory does).
+    struct Memory final {
+        std::size_t entries{}, source_bytes{}, refused_full{};
+        std::size_t uniform_entries{}, uniform_vector_bytes{}, uniform_characters{};
+    };
+    // SH-42 #13184 verification: re-derive the old engine-supplied answer from each cached source and compare it to
+    // the stored flag. `mismatches` must stay 0; `supplied` counts the flags that are set, so that a run which met no
+    // engine-supplied sampler cannot pass for a proof. Diagnostic runs only.
+    struct FlagCheck final { std::size_t shaders{}, uniforms{}, supplied{}, mismatches{}; };
     GodotShaderCache();
     ~GodotShaderCache();
     [[nodiscard]] Stats stats() const noexcept;
+    // Walks every live entry; for the diagnostic report only, never the hot upload path.
+    [[nodiscard]] Memory memory() const;
+    [[nodiscard]] FlagCheck flag_check() const;
 private:
     friend class GodotRenderer;
     class Impl;
@@ -285,7 +302,8 @@ public:
     // In two parts, so the layer work (decompress, convert, resize, mip chain: seconds for a terrain with many large layers)
     // runs off the thread that owns the renderer. prepare_texture_array touches no renderer and no server: any thread, at most
     // `threads` layers at a time (the caller included). It takes the layers over and frees each one as soon as its image is
-    // made, so the files and the images of a large set are never in memory together.
+    // made, so the files and the images of a large set are never in memory together. `allowed_work`: blocks may take as much work
+    // as unpacking this many layers; 0 is as many as there are.
     // register_prepared_texture_array, on the renderer's thread, only creates the layered texture.
     enum class TextureArrayStorage : std::uint8_t {
         unpacked, // RGBA8
@@ -293,7 +311,7 @@ public:
     };
     struct PreparedTextureArray;
     [[nodiscard]] static std::shared_ptr<PreparedTextureArray> prepare_texture_array(std::vector<assets::Texture> layers,
-        std::uint32_t edge, unsigned threads, TextureArrayStorage storage = TextureArrayStorage::unpacked);
+        std::uint32_t edge, unsigned threads, TextureArrayStorage storage = TextureArrayStorage::unpacked, std::size_t allowed_work = 0);
     [[nodiscard]] static TextureArrayStorage texture_array_storage(const PreparedTextureArray& prepared) noexcept;
     [[nodiscard]] core::Result<void> register_prepared_texture_array(
         std::string_view name, const std::shared_ptr<PreparedTextureArray>& prepared);
@@ -332,17 +350,22 @@ public:
         std::uint32_t drop{}, minimum_drop{};
         std::uint64_t downsized{}, over_budget{}, rebuild_failures{};
         bool constrained{};
+        // #13663, with set_memory_rule: how much may lie in main memory, and the levels chosen before the battle loaded.
+        bool keeps_loaded{};
+        std::uint64_t overflow_bytes{};
+        std::uint32_t planned_drop{};
     };
     struct GpuMemory final {
         GpuMemoryCategory textures, texture_arrays, meshes;
         std::uint64_t device_textures{}, device_buffers{}, device_total{};
         // What the engine used of the memory blocks it took from the driver, both read at one moment (that of the sample
-        // before this one): blocks_used over all heaps, blocks_taken on the card, blocks_taken_system in main memory. 0: not known.
+        // before this one, unless the caller waits): blocks_used over all heaps, blocks_taken on the card, blocks_taken_system in main memory. 0: not known.
         std::uint64_t blocks_used{}, blocks_taken{}, blocks_taken_system{};
         TextureBudgetFacts budget{};
         std::uint64_t deferred{}, admissions{}, evictions{}, dormant{}, admission_failures{};
     };
-    [[nodiscard]] static GpuMemory gpu_memory();
+    // wait: the blocks are those of now, for a moment of loading; it holds the caller until the render thread has caught up.
+    [[nodiscard]] static GpuMemory gpu_memory(bool wait = false);
     // Off: every texture upload creates its own GPU copy (the footprint
     // before content sharing), for measurement only. On by default.
     static void set_texture_sharing(bool enabled) noexcept;
@@ -357,6 +380,11 @@ public:
     // GM-04: take the budget from `bytes` of device memory instead of the device's own figure
     // (a forced small budget for tests and small-card checks); 0 goes back to the device's.
     static void set_device_memory_override(std::uint64_t bytes);
+    // #13663: nothing on the card is made smaller or taken off it. The textures of a battle are made `texture_drop` levels
+    // smaller from the start, and up to `overflow_bytes` beyond the card count as room (main memory). Off by default.
+    static void set_memory_rule(bool on);
+    [[nodiscard]] static bool memory_rule();
+    static void plan_battle_memory(std::uint64_t overflow_bytes, std::uint32_t texture_drop);
     // GM-04 measurement switch: no budget, no device probe and no counter reads.
     static void disable_texture_budget();
     // GM-04: the texture detail setting: drop at least this many top mips (0..4) everywhere.
@@ -668,6 +696,8 @@ public:
         const assets::Texture& texture, const lighting::EffectCloudReaders& readers);
     // Where the clouds stand now. Ignored without a layer; repeating the current state changes nothing.
     void set_cloud_coordinates(const lighting::CloudCoordinates& coordinates);
+    // The time of the open water's textures in seconds (`eawr_water_time`), one value for every piece of the plane.
+    void set_water_time(float seconds);
     // The state of the last set_lighting call; empty before the first. Viewer
     // adapters outside the renderer (bump-mapped particles) follow it.
     [[nodiscard]] const std::optional<LightingState>& lighting() const noexcept;
@@ -706,6 +736,35 @@ public:
     [[nodiscard]] std::optional<std::array<std::array<float, 3>, 6>> sky_cube_face_means() const;
     // The captured cube's atlas (3 x 2 faces) as PNG bytes; empty before a capture.
     [[nodiscard]] std::vector<std::byte> sky_cube_atlas_png() const;
+    // The mirror picture of flat water (LWD-14 to LWD-18, docs/behaviour/land-water-draw.md): the scene seen from the eye mirrored
+    // at `height`, cut off below it. The picture is a map of the water surface, so a material that declares
+    // `uniform sampler2D eawr_mirror ` reads it at the world place (x, z, 1) . eawr_mirror_u and . eawr_mirror_v, two values shared
+    // by all materials; its alpha is 0
+    // where nothing is mirrored. It is drawn only while the camera sees one of the water's `pieces`.
+    struct MirrorPicture final {
+        float height{};
+        std::vector<water_view::Rectangle> pieces;
+        std::uint32_t edge{512};
+        // Lower-case names of the object types that are mirrored (LWD-17).
+        std::set<std::string> types;
+        // Ice: alpha 0 where nothing is mirrored, because the sky cube stands there. Water: the picture starts white, as the
+        // original's does (LWD-18), so that a surface that only adds light darkens nothing and a half see-through one mixes with white.
+        bool empty_places{};
+    };
+    // The layer of the mirrored instances; a program knows the mirror camera by CAMERA_VISIBLE_LAYERS.
+    static constexpr std::uint32_t mirror_layer = water_view::mirror_layer;
+    // Set before the scene names its objects (set_object_type, set_mirrored); what is named by neither is not mirrored. False when the
+    // graphics card refuses the picture: nothing of it stays then, and no material may read it.
+    [[nodiscard]] bool set_mirror(MirrorPicture mirror);
+    // Takes the picture away again, for a scene whose water does not read it after all.
+    void drop_mirror();
+    // An object that is mirrored whatever its type is (the ground).
+    void set_mirrored(sim::EntityId entity_id);
+    // The type of the object that this piece belongs to: it is mirrored when the picture takes that type. Models are shared between
+    // types, so the model does not say it. Nothing happens in a scene without the picture; a copy of an object keeps its part.
+    void set_object_type(sim::EntityId entity_id, std::string_view type);
+    // Whether the last camera drew the mirror picture.
+    [[nodiscard]] bool mirror_drawn() const noexcept;
     // Runtime toggle of the directional shadow; materials are unchanged.
     void set_shadows_enabled(bool enabled);
     // Scene bloom (#201): the retail SceneBloom post pass with one

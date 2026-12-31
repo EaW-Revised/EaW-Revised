@@ -1242,6 +1242,23 @@ void unrelated_ai_activity() {
     }
     roundtrip(game, executor);
 }
+// WGS-P12 (#11147): nobody joins the running game from the moment a battle is staged. One human seat is left out, so there is room.
+void battle_refuses_a_new_seat() {
+    const eawr::sim::InlineExecutor executor;
+    auto config = setup(); config.networked_transport = true;
+    std::erase_if(config.seats, [](const auto& seat) { return seat.seat_id.value == 8; });
+    const auto record = conflict(config);
+    auto game = take(campaign::GameSession::create(config));
+    expect(static_cast<bool>(game.plan_seat_admission(1)), "without a battle a new seat is admitted");
+    check(game.stage_battle(record, content(record), eawr::campaign::ScriptRequirement::none));
+    const auto refused = [&] {
+        const auto join = game.plan_seat_admission(1);
+        return !join && join.error().message.find("battle is in progress") != std::string::npos;
+    };
+    expect(refused(), "a staged battle refuses a new seat");
+    (void)take(game.step(executor));
+    expect(game.battle() != nullptr && refused(), "a running battle refuses a new seat");
+}
 void readiness_departure_and_return() {
     const eawr::sim::InlineExecutor executor;
     auto config = setup(); auto record = conflict(config); auto tables = content(record);
@@ -2374,6 +2391,7 @@ int case_galactic_seat_roles_tests() {
         running = "joiner_retreat_rule"; joiner_retreat_rule();
         running = "battle_start_events"; battle_start_events();
         running = "unrelated_ai_activity"; unrelated_ai_activity();
+        running = "battle_refuses_a_new_seat"; battle_refuses_a_new_seat();
         running = "readiness_departure_and_return"; readiness_departure_and_return();
         running = "all_peers_lockstep"; all_peers_lockstep();
         running = "generated_controller_orders"; generated_controller_orders();

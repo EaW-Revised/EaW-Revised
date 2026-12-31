@@ -521,6 +521,7 @@ void merge_land_pad_rules(sim::tactical::EconomyRules& land, sim::tactical::Econ
     land.income = std::move(builder.income);
     land.max_queue = builder.max_queue;
     land.pay_as_you_go = builder.pay_as_you_go;
+    land.losing_team_bonus = builder.losing_team_bonus; // PU-06
     land.upgrades = std::move(builder.upgrades);
     land.bounty_values = std::move(builder.bounty_values);
     // Keep normalization's disabled offers out of the land profile index too.
@@ -774,6 +775,84 @@ std::optional<LandBombardmentFaction> read_bombardment_faction(const data::Catal
     return row;
 }
 
+// LC-59: the skirmish recharge. An absent interval is the debug build's own default.
+void read_bombing_constants(const data::XmlNode& root, LandStartInputs& inputs, std::vector<std::string>& notes) {
+    const auto read = [&](const std::string_view tag) -> const data::XmlNode* {
+        const data::XmlNode* found = nullptr;
+        for (const auto& child : root.children) if (detail::iequals(child.name, tag)) found = &child;
+        if (found != nullptr) data::tag_trace::used(*found);
+        return found;
+    };
+    const auto note_absent = [&](const std::string_view tag) {
+        notes.push_back("GameConstants " + std::string(tag) + " is absent; the debug build's default is used");
+    };
+    const auto* interval = read("Max_Bombing_Run_Interval_Seconds");
+    // xml-fallback: Max_Bombing_Run_Interval_Seconds
+    inputs.bombing_interval_seconds = sim::math::Fixed::from_raw(60 * sim::math::Fixed::scale);
+    if (interval == nullptr) note_absent("Max_Bombing_Run_Interval_Seconds");
+    else if (const auto value = data::retail::float_value(interval->raw_text)) inputs.bombing_interval_seconds = value->value;
+}
+
+// LC-58: a lobby faction's Skirmish_Land_Bomber and the bomber's flight and weapon rows; none when the tag names no object.
+std::optional<LandBombingFaction> read_bombing_faction(const data::Catalog& catalog, const data::EffectiveObject& faction) {
+    const auto* named = faction.value("Skirmish_Land_Bomber");
+    if (named == nullptr) return std::nullopt;
+    data::tag_trace::used(named->value);
+    const auto name = core::trim(named->value.raw_text);
+    if (name.empty()) return std::nullopt;
+    auto bomber = catalog.resolve(name, data::Category::game_object);
+    if (!bomber) return std::nullopt;
+    const auto text = [&](const std::string_view tag) -> std::string {
+        const auto* value = bomber.value().value(tag);
+        if (value == nullptr) return {};
+        data::tag_trace::used(value->value);
+        return value->value.raw_text;
+    };
+    const auto real = [&](const std::string_view tag) {
+        const auto value = data::retail::float_value(text(tag));
+        return value ? value->value : sim::math::Fixed{};
+    };
+    LandBombingFaction row;
+    row.bomber = bomber.value().object_id;
+    row.speed = real("Max_Speed");
+    row.lift = real("Max_Lift");
+    row.turn = real("Max_Rate_Of_Turn");
+    row.hover = real("Hover_Offset");
+    row.attack_range = real("Targeting_Max_Attack_Distance");
+    const auto projectiles = detail::tokens(text("Projectile_Types"));
+    if (!projectiles.empty()) row.projectile = projectiles.front();
+    if (const auto pulses = data::retail::integer_value(text("Projectile_Fire_Pulse_Count")); pulses && pulses->value > 0)
+        row.pulses = static_cast<std::uint32_t>(pulses->value);
+    row.pulse_delay = real("Projectile_Fire_Pulse_Delay_Seconds");
+    row.recharge = real("Projectile_Fire_Recharge_Seconds");
+    return row;
+}
+
+// LC-63: the positive Bombing_Run_Prevention_Radius of every type the battle loaded: its units, placed objects and the pads'
+// types and children. The query reads it from any live object whose owner is not the caller.
+void read_bombing_preventions(LandStartInputs& inputs, const data::Catalog& catalog, const units::UnitTables& tables) {
+    std::set<std::string> seen;
+    const auto read = [&](const std::string& id) {
+        if (id.empty() || !seen.insert(core::to_lower(id)).second) return;
+        auto object = [&] {
+            const data::tag_trace::Unrecorded probe;
+            return catalog.resolve(id, data::Category::game_object);
+        }();
+        if (!object) return;
+        const auto* node = object.value().value("Bombing_Run_Prevention_Radius");
+        if (node == nullptr) return;
+        data::tag_trace::used(node->value);
+        const auto radius = data::retail::float_value(node->value.raw_text);
+        if (!radius || radius->value.raw() <= 0) return;
+        inputs.bombing_prevention_radii.emplace(type_id(object.value().object_id), radius->value);
+    };
+    for (const units::UnitTables* source : {&tables, static_cast<const units::UnitTables*>(&inputs.static_tables),
+                                            static_cast<const units::UnitTables*>(&inputs.pad_tables)}) {
+        for (const auto& unit : source->units) read(unit.id);
+        for (const auto& object : source->land_static_objects) read(object.id);
+    }
+}
+
 // LC-45: a completed structure need not have a production menu. Read just these fields
 // from its decoded variant chain without making it a placed object or retaining the catalog.
 void read_pad_preventions(LandStartInputs& inputs, const data::Catalog& catalog) {
@@ -845,6 +924,7 @@ core::Result<LandStartInputs> read_land_start_inputs_impl(const Fixture& fixture
         if (auto read = read_reinforcement_constants(constants.value().root, result.reinforcement_constants, ignored); !read)
             return Result::failure(read.error());
         read_bombardment_constants(constants.value().root, result, ignored);
+        read_bombing_constants(constants.value().root, result, ignored);
     }
     if (const auto environments = land_environments(result.map); std::any_of(environments.begin(), environments.end(),
             [](const auto& row) { return !row.weather_scenario.empty(); })) {
@@ -979,15 +1059,36 @@ core::Result<LandStartInputs> read_land_start_inputs_impl(const Fixture& fixture
             [](const auto& a, const auto& b) { return a.x == b.x; }) != curve.value().end();
         row.company_cap = std::move(curve).value();
         row.bombardment = read_bombardment_faction(catalog, faction.value());
+        row.bombing = read_bombing_faction(catalog, faction.value());
         result.factions.push_back(std::move(row));
+    }
+    {
+        units::LoadInput bombers;
+        bombers.domain = sim::tactical::BattleDomain::land; bombers.catalog = &catalog; bombers.filesystem = &filesystem;
+        bombers.model = model;
+        for (const auto& faction : result.factions)
+            if (faction.bombing && std::none_of(bombers.types.begin(), bombers.types.end(),
+                    [&](const auto& seen) { return detail::iequals(seen, faction.bombing->bomber); }))
+                bombers.types.push_back(faction.bombing->bomber);
+        if (!bombers.types.empty()) {
+            auto decoded = units::load_unit_tables(bombers);
+            if (!decoded) return Result::failure(decoded.error());
+            result.bomber_tables = std::move(decoded).value();
+        }
     }
     std::vector<std::string> strike_projectiles;
     for (const auto& faction : result.factions) if (faction.bombardment)
         for (const auto& name : faction.bombardment->projectiles)
             if (std::none_of(strike_projectiles.begin(), strike_projectiles.end(),
                     [&](const auto& seen) { return detail::iequals(seen, name); })) strike_projectiles.push_back(name);
+    for (const auto& faction : result.factions)
+        if (faction.bombing && !faction.bombing->projectile.empty()
+            && std::none_of(strike_projectiles.begin(), strike_projectiles.end(),
+                [&](const auto& seen) { return detail::iequals(seen, faction.bombing->projectile); }))
+            strike_projectiles.push_back(faction.bombing->projectile);
     if (!strike_projectiles.empty())
         result.strike_projectiles = units::load_land_strike_projectiles(filesystem, catalog, tables, strike_projectiles);
+    read_bombing_preventions(result, catalog, tables);
     return Result::success(std::move(result));
 }
 } // namespace
@@ -2008,6 +2109,34 @@ core::Result<LandStart> build_bound_land_start(const Fixture& fixture, const Lan
             profile.ownership_sticks = row->reinforcement_point || row->ownership_sticks;
             pads.capture.push_back(std::move(profile));
         }
+        // #10887: a structure only the console can place brings its own income, population room and prevention radius.
+        // A row that the map or a pad gave the type above wins.
+        if (extra && !result.content.land.console_structures.empty()) {
+            std::set<TypeId> covered;
+            for (const auto* row : rows) covered.insert(type_id(row->id));
+            std::set<TypeId> console_types;
+            for (const auto& row : result.content.land.console_structures)
+                if (!covered.contains(row.type)) console_types.insert(row.type);
+            for (const auto& row : extra->land_static_objects) {
+                const auto type = type_id(row.id);
+                if (!console_types.contains(type)) continue;
+                if (row.additional_population_capacity != 0)
+                    land_rules.capacities.push_back({type, row.additional_population_capacity});
+                if (row.reinforcement_prevention_radius && row.reinforcement_prevention_radius->raw() > 0
+                    && std::none_of(land_rules.preventions.begin(), land_rules.preventions.end(),
+                        [type](const auto& seen) { return seen.type == type; }))
+                    land_rules.preventions.push_back({type, *row.reinforcement_prevention_radius, row.energy_pool});
+            }
+            auto& income = result.content.economy.income;
+            auto built = detail::land_pad_economy(start, inputs.common, *extra, bindings, {});
+            if (!built) result.notes.push_back("land console: no income for console structures: " + built.error().message);
+            else for (auto& stream : built.value().income) {
+                if (!console_types.contains(stream.source) || result.content.economy.stream(stream.source)) continue;
+                const auto at = std::lower_bound(income.begin(), income.end(), stream.source,
+                    [](const auto& row, TypeId type) { return row.source < type; });
+                income.insert(at, std::move(stream));
+            }
+        }
         const auto by_type = [](const auto& a, const auto& b) { return a.type < b.type; };
         const auto same_type = [](const auto& a, const auto& b) { return a.type == b.type; };
         for (auto* list : {&land_rules.points}) { std::sort(list->begin(), list->end(), by_type); list->erase(std::unique(list->begin(), list->end(), same_type), list->end()); }
@@ -2163,6 +2292,29 @@ core::Result<LandStart> build_bound_land_start(const Fixture& fixture, const Lan
             for (const auto& shot : row.shots) { word(shot.profile.damage_type); word(static_cast<std::uint64_t>(shot.blast_range.raw())); }
         }
     }
+    if (const auto& bombing = result.content.land.bombing; !bombing.players.empty()) {
+        constexpr std::string_view domain = "land-bombing"; // LC-58..63
+        static_identity.insert(static_identity.end(), domain.begin(), domain.end());
+        const auto projectiles = units::content_identity(inputs.strike_projectiles);
+        static_identity.insert(static_identity.end(), projectiles.begin(), projectiles.end());
+        const auto bombers = units::content_identity(inputs.bomber_tables);
+        static_identity.insert(static_identity.end(), bombers.begin(), bombers.end());
+        word(bombing.recharge_frames);
+        for (const auto value : {bombing.box_min.x, bombing.box_min.y, bombing.box_min.z, bombing.box_max.x, bombing.box_max.y,
+                 bombing.box_max.z}) word(static_cast<std::uint64_t>(value.raw()));
+        word(bombing.preventions.size());
+        for (const auto& row : bombing.preventions) { word(row.type); word(static_cast<std::uint64_t>(row.radius.raw())); }
+        word(bombing.players.size());
+        for (const auto& row : bombing.players) {
+            const auto& bomber = row.bomber;
+            word(row.player); word(bomber.type);
+            for (const auto value : {bomber.speed, bomber.lift, bomber.turn, bomber.hover, bomber.attack_range})
+                word(static_cast<std::uint64_t>(value.raw()));
+            word(bomber.pulses); word(bomber.pulse_frames); word(bomber.recharge_frames);
+            word(bomber.shot.has_value());
+            if (bomber.shot) { word(bomber.shot->damage_type); word(static_cast<std::uint64_t>(bomber.shot->damage.raw())); }
+        }
+    }
     // The merged unit identity covers authored prices, limits, prerequisites and effects.
     // Also bind effective research admission and targets after optional bodies were culled.
     if (!result.content.economy.upgrades.empty()) {
@@ -2183,6 +2335,9 @@ core::Result<LandStart> build_bound_land_start(const Fixture& fixture, const Lan
             }
             if (profile.bombard_term || profile.consume_after_bombard) {
                 word(profile.bombard_term); word(profile.bombard_all_allies); word(profile.consume_after_bombard);
+            }
+            if (profile.bombing_term || profile.consume_after_bombing) {
+                word(profile.bombing_term); word(profile.bombing_all_allies); word(profile.consume_after_bombing);
             }
             if (!profile.bounties.empty()) for (const auto& [victim, value] : result.content.economy.bounty_values) {
                 word(victim); word(static_cast<std::uint64_t>(value.raw()));
@@ -2284,6 +2439,24 @@ core::Result<LandStart> build_bound_land_start(const Fixture& fixture, const Lan
         const Fixed one = Fixed::from_raw(Fixed::scale);
         if (player.credit_multiplier != one) rules_identity += ":c" + std::to_string(player.credit_multiplier.raw());
         if (player.ai_build_time_multiplier != one) rules_identity += ":b" + std::to_string(player.ai_build_time_multiplier.raw());
+        rules_identity += ";";
+    }
+    // PU-06: only a battle that pays the losing-team bonus names it and the structures whose loss beats a group, so every other
+    // start keeps its identity.
+    if (const auto bonus = result.content.economy.losing_team_bonus; bonus != Fixed{}) {
+        auto& structures = result.content.economy.ground_structures;
+        for (const auto* table : {inputs.common.tables, &inputs.static_tables, &inputs.pad_tables, extra}) {
+            if (table == nullptr) continue;
+            for (const auto& unit : table->units) if (unit.ground_structure) structures.push_back(type_id(unit.id));
+            for (const auto& row : table->land_static_objects)
+                if (std::any_of(row.behaviors.begin(), row.behaviors.end(),
+                        [](const auto& behavior) { return detail::iequals(behavior, "DUMMY_GROUND_STRUCTURE"); }))
+                    structures.push_back(type_id(row.id));
+        }
+        std::sort(structures.begin(), structures.end());
+        structures.erase(std::unique(structures.begin(), structures.end()), structures.end());
+        rules_identity += "l" + std::to_string(bonus.raw());
+        for (const auto type : structures) rules_identity += "," + std::to_string(type);
         rules_identity += ";";
     }
     {
@@ -2536,6 +2709,76 @@ void bind_land_bombardment(const Fixture& fixture, const LandStartInputs& inputs
     std::sort(rules.players.begin(), rules.players.end(), [](const auto& a, const auto& b) { return a.player < b.player; });
 }
 
+void bind_land_bombing(const Fixture& fixture, const LandStartInputs& inputs, const units::UnitTables& tables,
+    LandStartBindings& bindings) {
+    using sim::math::Fixed;
+    const auto frames = [](const Fixed seconds) -> std::uint32_t {
+        const auto product = seconds.raw() * sim::tactical::logical_frames_per_second;
+        if (product <= 0) return 0;
+        const auto tolerance = sim::tactical::logical_frames_per_second / 2 + 1;
+        return static_cast<std::uint32_t>(std::min<std::int64_t>((product + tolerance) / Fixed::scale, 0xffffffffLL));
+    };
+    // The bomber's speed, lift and turn read the land speed multiplier, as every land object's do.
+    Fixed multiplier = Fixed::from_raw(Fixed::scale);
+    for (const auto& constant : tables.constants.scalars)
+        if (constant.value && detail::iequals(constant.tag, "Object_Max_Speed_Multiplier_Land")) multiplier = *constant.value;
+    const auto scaled = [&](const Fixed value) {
+        Fixed product;
+        return sim::math::try_multiply(value, multiplier, product) ? product : Fixed{};
+    };
+    auto& rules = bindings.land.bombing;
+    rules = {};
+    // LC-60: the run path is clipped to the map's camera bounds. A map without them gets no bombing run: the debug build then
+    // uses its map box less 400, which this land start does not have (WLEN-39).
+    const auto& box = inputs.common.map_bounds.land_camera_box;
+    std::array<Fixed, 6> corners{};
+    bool bounded = box.has_value();
+    for (std::size_t axis = 0; bounded && axis < corners.size(); ++axis) {
+        const auto bits = (*box)[axis];
+        if ((bits & 0x7F800000U) == 0U) continue;
+        const auto magnitude = detail::q24_from_binary32_bits(bits & 0x7FFFFFFFU);
+        if (!magnitude) { bounded = false; break; }
+        corners[axis] = Fixed::from_raw((bits >> 31U) != 0U ? -*magnitude : *magnitude);
+    }
+    if (!bounded) {
+        if (std::any_of(inputs.factions.begin(), inputs.factions.end(), [](const auto& row) { return row.bombing.has_value(); }))
+            bindings.static_notes.push_back("The map has no camera bounds; no bombing run is offered (LC-60).");
+        return;
+    }
+    rules.box_min = {corners[0], corners[1], corners[2]};
+    rules.box_max = {corners[3], corners[4], corners[5]};
+    rules.recharge_frames = frames(inputs.bombing_interval_seconds);
+    for (const auto& [type, radius] : inputs.bombing_prevention_radii) rules.preventions.push_back({type, radius});
+    for (const auto& slot : fixture.slots) {
+        const auto faction = std::find_if(inputs.factions.begin(), inputs.factions.end(),
+            [&](const auto& row) { return detail::iequals(row.faction, slot.faction); });
+        if (faction == inputs.factions.end() || !faction->bombing) continue;
+        const auto& source = *faction->bombing;
+        sim::tactical::LandBombingRules::Player row;
+        row.player = slot.slot;
+        auto& bomber = row.bomber;
+        bomber.type = type_id(source.bomber);
+        bomber.speed = scaled(source.speed);
+        bomber.lift = scaled(source.lift);
+        bomber.turn = scaled(source.turn);
+        bomber.hover = source.hover;
+        bomber.attack_range = source.attack_range;
+        bomber.pulses = source.pulses;
+        bomber.pulse_frames = frames(source.pulse_delay);
+        bomber.recharge_frames = frames(source.recharge);
+        const auto& decoded = inputs.strike_projectiles.projectiles;
+        const auto projectile = std::find_if(decoded.begin(), decoded.end(),
+            [&](const auto& entry) { return detail::iequals(entry.id, source.projectile); });
+        auto shot = projectile == decoded.end() ? core::Result<std::optional<sim::tactical::ShotProfile>>::success(std::nullopt)
+                                                : units::land_strike_shot(tables, *projectile);
+        if (shot && shot.value()) bomber.shot = std::move(*shot.value());
+        else bindings.static_notes.push_back("Faction " + faction->faction + " bomber " + source.bomber + " Projectile_Types "
+            + source.projectile + " names no projectile with a speed; its bombers drop nothing (LC-69).");
+        rules.players.push_back(std::move(row));
+    }
+    std::sort(rules.players.begin(), rules.players.end(), [](const auto& a, const auto& b) { return a.player < b.player; });
+}
+
 namespace {
 core::Result<LandStart> build_authored_land_start(const Fixture& fixture, const LandStartInputs& inputs,
     const LandContentInputs& content, const units::LoadInput* assets, LandDeployedSellers* sellers,
@@ -2550,6 +2793,7 @@ core::Result<LandStart> build_authored_land_start(const Fixture& fixture, const 
             [&](const auto& row) { return core::iequals(row.id, object.id); })) tables.land_static_objects.push_back(object);
     tables.unresolved.insert(tables.unresolved.end(), inputs.static_tables.unresolved.begin(), inputs.static_tables.unresolved.end());
     merge_land_pad_types(tables, inputs.pad_tables); // LE-LOADER: durability, combat and sensor rows of pads and their children
+    merge_land_pad_types(tables, inputs.bomber_tables); // LC-58: the bombers are live objects of the battle
     merge_land_strike_types(tables, inputs.strike_projectiles);
     // LC-16: all three loads share one catalog. The mounted profiles already belong to the faction load.
     for (const auto* mounted_tables : {&inputs.static_tables, &inputs.pad_tables})
@@ -2566,6 +2810,7 @@ core::Result<LandStart> build_authored_land_start(const Fixture& fixture, const 
     auto bindings = build_land_bindings(tables, companies, gates, offered);
     if (!bindings) return core::Result<LandStart>::failure(bindings.error());
     bind_land_bombardment(fixture, inputs, tables, bindings.value());
+    bind_land_bombing(fixture, inputs, tables, bindings.value());
     if (extra) {
         // #10887: structure rows the console extension read carry the authored hard footprint.
         auto& open = bindings.value().land.console_structures;

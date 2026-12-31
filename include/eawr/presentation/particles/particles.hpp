@@ -45,6 +45,9 @@ struct ScalarKey final { float time{}, value{}; };
 struct ScalarTrack final {
     Interpolation interpolation{Interpolation::linear};
     std::vector<ScalarKey> keys;
+    // PS-55: copies of a loaded V1 curve share its samples. Keep the keys for inspection.
+    using Samples = std::array<float, 32>;
+    std::shared_ptr<const Samples> samples{};
 };
 
 enum class Shape : std::uint8_t { point, direction, sphere, range, spherical_range, cylinder, torus, pinched_cylinder };
@@ -237,6 +240,8 @@ struct Particle final {
     float spawn_time{};
     float death_time{};
     // Per-particle plug-in state, public for snapshot/upload adapters only.
+    float elapsed{}; // PS-55: V1 accumulates residual birth age and subsequent steps.
+    float inverse_lifetime{};
     float size_scale{1.0F};
     float rotation_direction{1.0F};
     Color color_offset{};

@@ -396,11 +396,35 @@ void test_named_transports_in_two_battle_sessions() {
         expect(snapshot->instances()[0].contained.size() == 1 && snapshot->instances()[1].contained.size() == 1,
             "both hero identities persist inside their ships");
         ui::HeroRoster roster;
-        ui::collect_heroes({snapshot->instances(), snapshot->players(), local, {}, &table, nullptr, nullptr}, {}, roster);
+        ui::collect_heroes({snapshot->instances(), snapshot->relations(), local, {}, &table, nullptr, nullptr}, {}, roster);
         expect(roster.friendly.size() == 2, "each battle view shows one portrait per hero ship");
         if (local == me) reference = roster;
         else expect(roster == reference, "the two allied battle views publish the same roster");
     }
+}
+
+void test_directed_hero_sides() {
+    tactical::TacticalSetup setup;
+    setup.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 2, 2, tactical::player_flag_commandable}, {3, 3, 3, 0}};
+    tactical::TacticalContent content;
+    content.combat.campaign_relations = {{1, 4, 0, 0}, {2, 4, 0, 4}, {4, 2, 2, 0}};
+    auto battle = tactical::TacticalSession::create(setup, content);
+    expect(static_cast<bool>(battle), "create a three-player battle for the hero tray");
+    if (!battle) return;
+    const auto snapshot = battle.value().snapshot();
+    Fixture f;
+    f.instances = {instance(10, vader, 3), instance(20, tyber, 2)};
+    f.visible = {10, 20};
+    const auto collect = [&](tactical::PlayerId local) {
+        ui::collect_heroes({f.instances, snapshot->relations(), local, f.visible, &f.types_, nullptr, nullptr}, f.policy, f.roster);
+    };
+    collect(1);
+    expect(f.roster.friendly.empty() && f.roster.hostile.size() == 1 && f.roster.hostile.front().hero == 20,
+        "a neutral hero appears on neither side");
+    collect(2);
+    expect(f.roster.friendly.size() == 1 && f.roster.hostile.size() == 1, "an enemy hero has a hostile icon");
+    collect(3);
+    expect(f.roster.friendly.size() == 2 && f.roster.hostile.empty(), "the reverse alliance puts both heroes together");
 }
 
 void test_capacity_and_duplicates() {
@@ -499,6 +523,7 @@ int main() {
     test_generic_hero_heads_and_company_transport();
     test_named_transport_lists_itself_instead_of_its_riders();
     test_named_transports_in_two_battle_sessions();
+    test_directed_hero_sides();
     test_capacity_and_duplicates();
     test_coop_squadron_heroes_share_one_icon();
     test_automatic_highlight();

@@ -94,6 +94,8 @@ public:
         std::vector<scene::HardpointState> hardpoints{};
         // #427: the unit's DEFEND ability runs, so its shield shell shows (BP-22).
         bool defend_active{};
+        // LBS-12: the unit's land base shield is up: its dome shows, true in the upgraded colour. Empty: no dome.
+        std::optional<bool> dome_upgraded{};
         // WST-12: the unit's cloak is on: the STEALTH sub-object shows instead of the hull.
         bool stealth_active{};
         bool blast_charging{};
@@ -126,7 +128,7 @@ public:
         animation::ClipPosition layer_position{};
         // BP-78: an attack clip that also runs the model's proxies on the bones it shows.
         bool effects{};
-        // UA-05: clip_types::power_down or power_up of an object that needs base power, instead of the clips above.
+        // UA-05, LBS-12: power_down, power_up, shield_on or shield_off takes the place of the clips above.
         std::optional<std::size_t> power_type{};
         // Borrowed from the active infantry clone until the joined clip pass returns.
         std::span<const animation::BonePose> last_stance{};
@@ -241,7 +243,7 @@ public:
     // to pose it at; none for a ship without such clips. A variant the model does not have leaves the current clip.
     [[nodiscard]] virtual std::optional<animation::ClipPosition> capture_point_clip(std::size_t, bool /*transition*/,
         std::string_view /*faction*/, std::uint32_t /*pick*/, double /*tick*/) { return std::nullopt; }
-    // UA-05: the ship's power-down or power-up clip (clip_types); null for a ship without base-power clips.
+    // UA-05, LBS-12: the object's power transition or shield clip, null when absent.
     [[nodiscard]] virtual const animation::Player* base_power_clip(std::size_t, std::size_t) const noexcept { return nullptr; }
     // Report only: a capture point ship's clip length and the bones its last pose shows.
     [[nodiscard]] virtual std::string capture_point_state(std::size_t) const { return {}; }
@@ -269,13 +271,15 @@ public:
     [[nodiscard]] virtual std::span<const sim::EntityId> live_hull_entities(std::size_t ship) const = 0;
     [[nodiscard]] virtual std::optional<LiveShipBox> live_ship_box(std::size_t ship) const = 0;
     [[nodiscard]] virtual std::optional<sim::math::Vec3> live_hardpoint_anchor(
-        sim::EntityId, std::size_t, std::uint32_t, const sim::math::Vec3&) const { return std::nullopt; }
+        sim::EntityId, std::size_t, std::uint32_t) const { return std::nullopt; }
     [[nodiscard]] virtual bool live_ship_drawn(std::size_t ship) const noexcept = 0;
     [[nodiscard]] virtual bool live_attachment_bound(std::size_t, std::size_t) const { return false; }
     virtual bool hide_sub_object(sim::EntityId, std::string_view, bool) { return false; }
     [[nodiscard]] virtual std::span<const sim::EntityId> live_ship_entities(std::size_t ship) const = 0;
     [[nodiscard]] virtual std::optional<bool> live_ship_model_present(std::size_t ship) const noexcept = 0;
     [[nodiscard]] virtual bool pose_live(std::span<const LivePose> poses, const particles::StepExecutor* workers = nullptr) = 0;
+    // Publish instances after clip sampling and procedural bone edits have finished.
+    [[nodiscard]] virtual bool compose_live_pieces(const particles::StepExecutor* workers = nullptr) = 0;
     virtual void pose_land_treads(GodotRenderer&) {}
     [[nodiscard]] virtual bool pose_live_clips(GodotRenderer& renderer, std::span<const LiveClipPose> poses,
         const particles::StepExecutor* workers = nullptr) = 0;

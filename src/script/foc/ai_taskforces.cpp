@@ -82,7 +82,32 @@ core::Result<void> Engine::deliver_galactic_space_conflict(std::uint64_t request
     const auto slots = scripts.thread_slots(retained_plan.instance);
     if (!slots || retained_force.thread < 0 || static_cast<std::size_t>(retained_force.thread) >= slots.value().size()
         || !slots.value()[static_cast<std::size_t>(retained_force.thread)]) return core::Result<void>::success();
-    const std::string_view event = begin ? "Space_Conflict_Begin" : "Space_Conflict_End";
+    queue_battle_call(retained_plan, retained_force, begin ? "Space_Conflict_Begin" : "Space_Conflict_End", scripts);
+    return core::Result<void>::success();
+}
+
+void Engine::galactic_assembly_retreat(tactical::PlayerId id, const std::function<bool(sim::EntityId)>& retreated,
+    authoritative::ScriptScheduler& scripts) {
+    auto* player = player_ai(id);
+    if (!player || !player->galactic) return;
+    const auto write = native_record_scope();
+    for (auto& [key, force] : player->taskforces) {
+        if (force.units.empty()) continue;
+        auto fleet = force.galactic_fleet;
+        // An older save can have joined members but no retained fleet until formation.
+        if (!fleet) if (const auto* actions = dynamic_cast<const galactic_ai::NativeActions*>(host_->galactic_execution.get()))
+            fleet = actions->containing_fleet(id, force.units.front()).value_or(0);
+        if (!fleet || !retreated(fleet)) continue;
+        const auto* running = plan(force.plan);
+        if (!running || running->exited || !player->assembling(key)) continue;
+        end_galactic_assembly(*player, force, 0);
+        queue_battle_call(*running, force, "No_Units_Remaining", scripts);
+    }
+}
+
+void Engine::queue_battle_call(const Plan& retained_plan, const TaskForce& retained_force,
+    std::string_view event, authoritative::ScriptScheduler& scripts) {
+    native_records_changed(0, {29});
     const auto defined = [&](const std::string& name) {
         const auto value = scripts.read_global(retained_plan.instance, name);
         return value && !value.value().has_value(); // same authored-handler convention as emit_call
@@ -90,7 +115,7 @@ core::Result<void> Engine::deliver_galactic_space_conflict(std::uint64_t request
     std::string name = retained_force.name + "_" + std::string(event);
     if (!defined(name)) {
         name = "Default_" + std::string(event);
-        if (!defined(name)) return core::Result<void>::success();
+        if (!defined(name)) return;
     }
     ScriptEvent call; call.key = {scripts.completed_tick() + 1, producer_foc_engine, retained_plan.instance, sequence_};
     call.target = retained_plan.instance; call.kind = ScriptEvent::Kind::call; call.name = std::move(name);
@@ -100,7 +125,6 @@ core::Result<void> Engine::deliver_galactic_space_conflict(std::uint64_t request
     events_.push_back(std::move(call));
     mark_native_state_changed(); ++sequence_;
     record(&retained_plan, retained_plan.player, "event", retained_force.name + "_" + std::string(event));
-    return core::Result<void>::success();
 }
 
 // ---- Unit orders (EX-30 stand-ins: the tactical orders the M2 simulation has) -----------------
@@ -195,8 +219,7 @@ void Engine::order_block(Block& block, const TaskForce& taskforce, const Plan& p
     const bool attack = destination != nullptr && block.order == Block::Order::attack;
     const bool checked = attack || (destination != nullptr && block.order == Block::Order::attack_move
         && host_->setup.domain == sim::tactical::BattleDomain::space);
-    const bool hostile = destination != nullptr && destination->owner != 0 && !host_->neutral(destination->owner)
-        && !host_->allied(destination->owner, plan.player);
+    const bool hostile = destination != nullptr && destination->owner != 0 && host_->enemy(plan.player, destination->owner);
     bool refused = false;
     for (const sim::EntityId member : taskforce.units) {
         const ViewUnit* unit = view.find(member);
@@ -349,9 +372,31 @@ void Engine::emit_ability_finished(const Plan& plan, const TaskForce& taskforce,
     emit_call(plan, taskforce, "Unit_Ability_Finished", {Value{authoritative::Handle{handle_game_object, unit}}});
 }
 
-// EX-14: whether a TaskForce has no unit left, none still to come and no pad build on its list.
+// Older saves cleared the vector on ordering. Their tasks still give the production
+// order and the old one-removal-per-failure state. Never replay past notifications.
+void TaskForce::recover_galactic_types(const std::vector<BuildTask>& tasks, const BuildTask* failing) {
+    if (!types.empty()) return;
+    for (const auto& task : tasks) {
+        if (task.taskforce != id || !task.type) continue;
+        const bool released = task.joined && std::find(units.begin(), units.end(), task.object) == units.end();
+        types.push_back(released || (task.failed && &task != failing) ? 0 : task.type);
+    }
+}
+
+void TaskForce::remove_galactic_type(const std::vector<BuildTask>& tasks, sim::EntityId unit) {
+    recover_galactic_types(tasks);
+    if (last_target.contains(unit)) return; // Add_Force contributes no type.
+    for (const auto& task : tasks) if (task.taskforce == id && task.joined && task.object == unit) {
+        const auto slot = std::find(types.begin(), types.end(), task.type);
+        if (slot != types.end()) *slot = 0;
+        return;
+    }
+}
+
+// EX-14: completed purchases stay on the list. Older saves can have members and tasks without entries.
 bool Engine::nothing_left(const TaskForce& taskforce) {
-    if (!taskforce.units.empty() || !taskforce.pooled.empty() || selected_for_pad(taskforce)) return false;
+    if (host_->ai_world && host_->ai_world->goal_mode() == "GALACTIC") return !taskforce.has_types();
+    if (taskforce.has_types() || !taskforce.units.empty() || !taskforce.pooled.empty() || selected_for_pad(taskforce)) return false;
     const Plan* owner = this->plan(taskforce.plan);
     const PlayerAi* player = owner ? player_ai(owner->player) : nullptr;
     return !player || std::none_of(player->tasks.begin(), player->tasks.end(),
@@ -443,7 +488,15 @@ void Engine::fail_galactic_assembly_members(const TaskForce& force, std::optiona
 void Engine::remove_member(TaskForce& taskforce, sim::EntityId unit) {
     const auto native_record_write = native_record_scope();
     native_record_changed(native_all_players, 21, taskforce.id);
-    if (std::find(taskforce.units.begin(), taskforce.units.end(), unit) != taskforce.units.end()) {
+    const auto member = std::find(taskforce.units.begin(), taskforce.units.end(), unit);
+    if (member != taskforce.units.end()) {
+        if (host_->ai_world && host_->ai_world->goal_mode() == "GALACTIC") {
+            if (const auto* running = plan(taskforce.plan))
+                if (const auto* player = player_ai(running->player)) taskforce.remove_galactic_type(player->tasks, unit);
+        } else {
+            const auto index = static_cast<std::size_t>(member - taskforce.units.begin());
+            taskforce.erase_tactical_member(index);
+        }
         fail_galactic_assembly_members(taskforce, unit);
         return_galactic_actor(taskforce, unit);
     }
@@ -520,7 +573,7 @@ sim::EntityId in_range_target(const Host& host, const ViewUnit& unit) {
     }
     const ViewUnit* target = view.find(unit.formation_target);
     if (leader == nullptr || target == nullptr || leader->attack_target != target->id) return sim::invalid_entity_id;
-    if (host.allied(unit.owner, target->owner)) return sim::invalid_entity_id;
+    if (!host.enemy(unit.owner, target->owner)) return sim::invalid_entity_id;
     const AiType* type = host.type(leader->type);
     if (type == nullptr) return sim::invalid_entity_id;
     Real reach = type->max_attack_distance;
@@ -646,7 +699,7 @@ void Engine::service_corrupt_systems() {
         const sim::EntityId deadly = deadly_enemy({source.id});
         std::vector<const ViewUnit*> nearby;
         for (const ViewUnit& enemy : view.units) {
-            if (host_->allied(source.owner, enemy.owner) || host_->neutral(enemy.owner) || enemy.id == source.id
+            if (!host_->enemy(source.owner, enemy.owner) || enemy.id == source.id
                 || (enemy.hull && *enemy.hull <= math::Fixed{})
                 || (enemy.shield <= Real{} && enemy.id != deadly)) continue;
             if (xy_distance_squared(enemy.position, fixed(source.position.x), fixed(source.position.y)) > real(700 * 700)) continue;
@@ -670,12 +723,61 @@ void Engine::service_corrupt_systems() {
     }
 }
 
+void Engine::read_target_owners() {
+    target_owners_.clear();
+    for (const auto& [id, plan] : ordered_runtime(&PlayerAi::running))
+        if (plan->target_object != 0)
+            if (const ViewUnit* unit = host_->view->find(plan->target_object)) target_owners_[id] = unit->owner;
+}
+
+// EX-40: the target of a tactical plan changed owner. Every change of the tick is told in its order, each with its own two owners.
+// Objects that a leaving player hands to an ally change owner without an event of the battle; the last owner seen shows those.
+void Engine::service_target_owners() {
+    std::vector<tactical::Event> changes;
+    if (host_->ai_world) for (const auto& event : host_->ai_world->events())
+        if (event.kind == tactical::EventKind::pad_captured || event.kind == tactical::EventKind::object_owner_changed) changes.push_back(event);
+    for (auto& [plan_id, row] : ordered_runtime(&PlayerAi::running)) {
+        const auto& plan = *row;
+        const auto* owner = plan.target_object != 0 && !plan.exited ? player_ai(plan.player) : nullptr;
+        if (owner == nullptr) continue;
+        const auto seen = target_owners_.find(plan_id);
+        auto last = seen != target_owners_.end() ? std::optional(seen->second) : std::nullopt;
+        const auto change = [&](const tactical::PlayerId before, const tactical::PlayerId now) {
+            last = now;
+            const auto player = [](const tactical::PlayerId id) { return Value{authoritative::Handle{handle_player, id}}; };
+            for (const std::uint64_t tf_id : plan.taskforces)
+                if (const auto found = owner->taskforces.find(tf_id); found != owner->taskforces.end())
+                    emit_call(plan, found->second, "Original_Target_Owner_Changed", {player(before), player(now)});
+        };
+        for (const auto& event : changes) {
+            const auto before = static_cast<tactical::PlayerId>(event.sequence);
+            if (event.unit == plan.target_object && event.player != before && (!last || *last == before)) change(before, event.player);
+        }
+        if (const ViewUnit* unit = host_->view->find(plan.target_object); unit != nullptr && last && *last != unit->owner) change(*last, unit->owner);
+    }
+    read_target_owners();
+}
+
 // EX-42 to EX-45: member deaths, No_Units_Remaining, Target_In_Range and Unit_Damaged, and the
 // plan target's destruction, in plan then TaskForce order.
 void Engine::service_taskforce_events() {
     const auto native_record_write = native_record_scope();
     mark_native_state_changed();
     const WorldView& view = *host_->view;
+    const bool galactic = host_->ai_world && host_->ai_world->goal_mode() == "GALACTIC";
+    std::set<sim::EntityId> transferred;
+    if (!galactic) {
+        service_target_owners();
+        if (host_->ai_world) for (const auto& event : host_->ai_world->events())
+            if (event.kind == tactical::EventKind::object_owner_changed && event.player != event.sequence)
+                transferred.insert(event.unit); // also when it changed back in this tick
+    }
+    // Only a loss discounts these four flags. The Lua hero query may describe a
+    // company's first member instead of the type the plan requested.
+    const auto counts = [&](tactical::TypeId id) {
+        const auto* type = host_->type(id);
+        return id && (!type || !(type->named_hero || type->generic_hero || type->special_weapon_in_space || type->lobbing_superweapon));
+    };
     for (auto& [plan_id, row] : ordered_runtime(&PlayerAi::running)) {
         auto& plan = *row;
         if (galactic_provider_retired(plan.player)) continue;
@@ -690,25 +792,96 @@ void Engine::service_taskforce_events() {
             TaskForce& tf = found->second;
             std::vector<sim::EntityId> dead;
             for (const sim::EntityId unit : tf.units) {
-                if (view.find(unit) == nullptr) dead.push_back(unit);
+                // An object that is listed twice is lost once.
+                const auto* current = view.find(unit);
+                auto expected = plan.player;
+                if (galactic && current) {
+                    if (auto added = tf.last_target.find(unit); added != tf.last_target.end()) {
+                        const auto mark = read_added_mark(unit, added->second);
+                        expected = mark.owner.value_or(current->owner);
+                        if (!mark.owner) { // Older saves establish the baseline on first observation.
+                            added->second = write_added_mark(unit, {mark.fleet, expected});
+                            native_record_changed(plan.player, 21, tf.id);
+                        }
+                    }
+                }
+                if ((!current || current->owner != expected || transferred.contains(unit))
+                    && std::find(dead.begin(), dead.end(), unit) == dead.end()) dead.push_back(unit);
             }
+            // Removing a member can finish the last open assembly task.
+            const bool assembling = !dead.empty() && owner->assembling(tf.id);
+            const auto remaining = [&] {
+                if (galactic) return std::any_of(tf.types.begin(), tf.types.end(), counts);
+                for (std::size_t i = 0; i < tf.types.size(); ++i) {
+                    if (i < tf.sources.size() && tf.sources[i] == 1) continue;
+                    auto type = tf.types[i];
+                    // Older land saves recorded the company even when only a vehicle joined.
+                    if (host_->setup.domain == tactical::BattleDomain::land && type && i >= tf.sources.size()) {
+                        const auto member = tf.untyped_members() + i - tf.sources.size();
+                        if (member < tf.units.size()) {
+                            const auto* unit = view.find(tf.units[member]);
+                            if (unit && unit->purchase_type == type) type = unit->type;
+                        }
+                    }
+                    if (counts(type)) return true;
+                }
+                if (selected_for_pad(tf)) return true;
+                for (const auto& task : owner->tasks)
+                    if (task.taskforce == tf.id && task.source != 1 && !task.finished && counts(task.type)) return true;
+                // Only an issued landing contributes a type while the purchase is still pooled.
+                if (host_->setup.domain == tactical::BattleDomain::land) {
+                    for (const auto& [key, block] : owner->blocks)
+                        if (block.taskforce == tf.id && block.kind == Block::Kind::reinforce
+                            && !block.finished && counts(block.reinforcing)) return true;
+                }
+                for (std::size_t i = 0; i < tf.untyped_members(); ++i) {
+                    const auto id = tf.units[i];
+                    // Older tactical saves carried the pending orders only.
+                    const auto* unit = view.find(id);
+                    if (!unit || counts(host_->setup.domain == tactical::BattleDomain::land || !unit->purchase_type
+                        ? unit->type : unit->purchase_type)) return true;
+                }
+                return false;
+            };
             for (const sim::EntityId unit : dead) {
+                // #11911: a fleet on the list that was destroyed or merged away leaves without an event.
+                const bool fleet = host_->ai_world && host_->ai_world->goal_mode() == "GALACTIC" && added_fleet(tf, unit);
                 remove_member(tf, unit);
+                // Waiting ships still count for this loss, before cancellation consumes their types.
+                const bool no_units = !fleet && !remaining();
+                if (assembling && tf.units.empty()) {
+                    release_claim(*owner, plan.goal, unit);
+                    end_galactic_assembly(*owner, tf, unit);
+                }
+                if (fleet) continue;
                 if (PlayerAi* player = player_ai(plan.player)) {
                     native_records_changed(player->player, {14}); player->assigned.erase(unit);
                 }
                 emit_call(plan, tf, "Unit_Destroyed", {});
+                if (no_units) emit_call(plan, tf, "No_Units_Remaining", {});
             }
-            if (!dead.empty() && tf.units.empty()) {
-                bool pending = selected_for_pad(tf);
-                if (const PlayerAi* player = player_ai(plan.player)) {
-                    for (const BuildTask& task : player->tasks) pending = pending || (task.taskforce == tf.id && !task.finished);
+            // Choose after all casualties so a second ship lost in the same battle cannot take over.
+            // The view of a window's first step lacks what the AI decided and the world has not applied yet: ask the AI's own world.
+            const auto* actions = galactic ? dynamic_cast<const galactic_ai::NativeActions*>(host_->galactic_execution.get()) : nullptr;
+            if (galactic && !tf.units.empty() && tf.galactic_fleet
+                && !(actions ? actions->movement_actor_exists(tf.galactic_fleet) : view.find(tf.galactic_fleet) != nullptr)) {
+                native_record_changed(plan.player, 21, tf.id);
+                tf.galactic_fleet = 0;
+                if (actions) {
+                    for (const auto member : tf.units) {
+                        if (const auto fleet = actions->containing_fleet(plan.player, member)) {
+                            tf.galactic_fleet = *fleet;
+                            break;
+                        }
+                    }
                 }
-                if (!pending) emit_call(plan, tf, "No_Units_Remaining", {});
+                emit_call(plan, tf, "Fleet_Destroyed", {});
             }
             // Galactic roster deaths/no-units above use the completed persistent
             // identities. Tactical target-range and ability signals have no parent analogue.
             if (host_->ai_world && host_->ai_world->goal_mode() == "GALACTIC") continue;
+            // #11911: the only place that sets an attack target. A galactic plan keeps the marks of Add_Force in the same map.
+            if (owner->galactic) throw std::logic_error("a galactic plan has no attack target");
             for (const sim::EntityId member : tf.units) {
                 const ViewUnit* unit = view.find(member);
                 if (unit == nullptr) continue;
@@ -868,8 +1041,7 @@ void Engine::service_attack_positioning() {
         if (target == nullptr || (unit->is_team() && (target->is_team() || target->craft))) continue;
         // U-05/WHZ-51: expose an object only while hostile, without erasing the retained
         // destination. A later ownership change can expose the same live object again.
-        if (target->owner == 0 || host_->neutral(unit->owner) || host_->neutral(target->owner)
-            || host_->allied(unit->owner, target->owner)) {
+        if (target->owner == 0 || !host_->enemy(unit->owner, target->owner)) {
             state.target = target_id;
             continue;
         }
@@ -1005,7 +1177,7 @@ void Engine::service_blocks() {
             continue;
         }
         const bool enemy_object = destination != nullptr && destination->owner != 0 &&
-            !host_->neutral(destination->owner) && !host_->allied(destination->owner, plan->second.player);
+            host_->enemy(plan->second.player, destination->owner);
         if (block.held_owner >= 0) {
             // EX-31 (#3087): every mover was refused; an ownership change to a non-enemy ends the wait.
             if (static_cast<std::int64_t>(destination->owner) != block.held_owner && !enemy_object) block.finished = true;

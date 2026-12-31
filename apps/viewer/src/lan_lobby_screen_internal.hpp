@@ -9,6 +9,7 @@
 #include "skirmish_prepare.hpp"
 #include "galactic_lobby_backend.hpp"
 #include "checkpoint_lobby_model.hpp"
+#include "galactic/seat_offer_words.hpp"
 #include "ui/load_game_view.hpp"
 #include "saved_games.hpp"
 #include <array>
@@ -86,9 +87,20 @@ namespace data = eawr::data::ui;
 // The same, by the level the campaign's own entry stands for (campaign may be null).
 [[nodiscard]] std::string ai_seat_caption(const sim::galactic::MpLobbyCampaign* campaign, std::string_view difficulty);
 static_assert(model::lan_command_seat_limit == sim::max_match_seats);
-// WAR-01: the four auto-resolve values as the room names them, in protocol order: the host's choices and the joiner's line.
-inline constexpr std::array<const char*, net::galactic_lobby_max_auto_resolve + 1> galactic_auto_resolve_captions{
-    "Always", "Never", "Ask", "Overwhelming odds"};
+// WGP-71: a campaign room's two auto-resolve choices, in the drop-down's order; any value but Always shows as Ask.
+struct GalacticAutoResolveChoice { std::uint32_t value; const char* caption; };
+inline constexpr std::array<GalacticAutoResolveChoice, 2> galactic_auto_resolve_choices{{
+    {net::galactic_lobby_auto_resolve_always, "Always"}, {net::galactic_lobby_default_auto_resolve, "Ask"}}};
+[[nodiscard]] constexpr std::size_t galactic_auto_resolve_choice(const std::uint32_t value) noexcept {
+    return value == net::galactic_lobby_auto_resolve_always ? 0U : 1U;
+}
+
+// #14110 / RF-07: the auto-resolve rules a new room opens with and the dialog's Defaults restore: the feature file's values.
+[[nodiscard]] inline sim::galactic::AutoResolveSelection new_room_auto_resolve_rules() {
+    const auto& features = ActiveSettings::features();
+    return net::galactic_lobby_auto_resolve_rules(features.session_value(model::RevisedFeature::modern_auto_resolve) != 0,
+        features.session_value(model::RevisedFeature::auto_resolve_difficulty) != 0);
+}
 
 namespace lan_lobby_detail {
 
@@ -141,6 +153,10 @@ inline constexpr const char* prompt_edit = "EAWR_LOBBY_PROMPT_PASSWORD";
 inline constexpr const char* prompt_title_label = "EAWR_LOBBY_PROMPT_TITLE";
 inline constexpr const char* prompt_error_label = "EAWR_LOBBY_PROMPT_ERROR";
 inline constexpr const char* prompt_ok_button = "EAWR_LOBBY_PROMPT_OK";
+// Hot join: the factions a new person can choose in a running game; the buttons are numbered.
+inline constexpr const char* faction_choice_panel = "EAWR_FACTION_CHOICE";
+inline constexpr const char* faction_choice_button = "EAWR_FACTION_CHOICE_";
+inline constexpr const char* faction_choice_cancel = "EAWR_FACTION_CHOICE_CANCEL";
 inline constexpr const char* prompt_cancel_button = "EAWR_LOBBY_PROMPT_CANCEL";
 
 [[nodiscard]] inline String text(const std::string& value) {
@@ -273,6 +289,7 @@ public:
     struct Row {
         std::array<String, 5> cells;
         Color colour;
+        bool running{};
         bool locked{}; // a password room: a padlock before the name
     };
 
@@ -320,10 +337,13 @@ public:
             }
             for (std::size_t column = 0; column < 5; ++column) {
                 if (style.font.is_null()) continue;
+                // The free-seat line already gives the relevant count. Span type, players and map so the title fits.
+                if (rows_[index].running && (column == 1 || column == 2)) continue;
+                const auto start = rows_[index].running && column == 3 ? 1U : column;
                 const float shift = column == 0 ? lock_width : 0.0F;
-                const float x = pad + 2.0F + columns[column] * (size.x - 2.0F * pad) + shift;
+                const float x = pad + 2.0F + columns[start] * (size.x - 2.0F * pad) + shift;
                 const float width = (column == 4 ? 1.0F : columns[column + 1]) * (size.x - 2.0F * pad)
-                    - columns[column] * (size.x - 2.0F * pad) - 4.0F - shift;
+                    - columns[start] * (size.x - 2.0F * pad) - 4.0F - shift;
                 draw_string(style.font, Vector2(x, y + height * 0.75F), rows_[index].cells[column],
                             HORIZONTAL_ALIGNMENT_LEFT, width, style.size, rows_[index].colour);
             }
@@ -424,10 +444,13 @@ struct EawrLanLobby::PageState final {
     EawrUiEdit *gc_credits{}, *gc_start_tech{}, *gc_max_tech{}, *gc_vote_timeout{};
     EawrUiCombo* gc_difficulty{};
     EawrUiCombo* gc_auto_resolve{};
+    EawrUiCombo* gc_auto_rules{};      // #14110: Original or Modern
+    EawrUiCheck* gc_auto_difficulty{}; // and whether the battle difficulty counts, with Modern only
     EawrUiLabel* gc_error{};
     EawrUiCheck *opt_heroes{}, *opt_units{}, *opt_super{};
     EawrUiCheck* opt_cheats{}; // DC-7 #8374: the "Allow cheats" row (the dialog's space-hidden pre-built-base check, relabelled)
     EawrUiCheck* gc_cheats{};
+    EawrUiCheck* gc_joining{}; // hot join: the host's own setting, not one of the room's options
     EawrUiCheck* gc_pending_retreat{}; // DEV-43: the room's "Allow retreat at the battle prompt" rule
     EawrUiCombo* opt_win{};
     EawrUiButton *opt_accept{}, *opt_cancel{}, *opt_defaults{};
@@ -454,6 +477,9 @@ struct EawrLanLobby::Impl final {
     bool chat_open{};
     model::LobbyJoinSelection join_selection;
     std::string entered_code;
+    std::vector<net::SeatOffer> faction_choices; // on the screen now (refresh_faction_choice)
+    bool newcomer{}; // asks to enter a running game: no player rows, because nothing is known about them yet
+    std::string joined_code; // the code this attempt used; a game that has started already is asked for a seat with it
     model::LobbyFilter filter;
     model::LobbySort sort{model::LobbySort::game_name};
     std::vector<model::LobbyGame> games; // as announced

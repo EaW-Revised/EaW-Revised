@@ -248,6 +248,23 @@ public:
     }
     [[nodiscard]] net::GalacticRecoveryWorker::Restore recovery_factory(
         const net::SetupOffer&, std::size_t workers, net::GalacticClockPolicy = net::GalacticClockPolicy::limited) const;
+    // Hot join C4: what a person who enters a running match starts from. The plan and every content identity are derived from this
+    // machine's own content and compared with the match's offer before the base is restored; of the claims only the start state is the
+    // host's word (nobody new can compute it without a second game). `own` is taken back in the restored game, so the scene can open:
+    // that game never steps and the return replaces it. Slow (one restore); any thread. The result is this backend's agreement().
+    struct EntryCampaign {
+        std::shared_ptr<const campaign::MpAgreement> agreement;
+        net::GalacticLobbyOptions options;
+        std::uint64_t base_tick{};
+        std::vector<checkpoint::SeatName> seat_names; // as the base records them
+    };
+    // What a claim for a seat of a running match names as its content (campaign::mp_content_id). Empty until the content is loaded.
+    [[nodiscard]] std::string content_id() const;
+    // `added`: the seats people took on added rows of the running match, in table order; those the base does not have yet are added to it.
+    [[nodiscard]] core::Result<EntryCampaign> prepare_entry(const net::SetupOffer&, std::span<const std::uint8_t> base, sim::SeatId own,
+        const std::atomic<bool>* cancel = nullptr, std::span<const campaign::MpExtraSeat> added = {});
+    // "easy", "normal" or "hard": what the agreed difficulty stands for in the campaign (#8071); empty when it names none.
+    [[nodiscard]] std::string difficulty_level(const net::GalacticLobbyOptions&) const;
     [[nodiscard]] std::uint64_t initial_tick() const noexcept;
     [[nodiscard]] std::map<sim::SeatId, std::uint64_t> producer_sequences() const;
     [[nodiscard]] core::Result<std::vector<net::SetupSeat>> bind_setup_seats(const net::LobbySnapshot&,

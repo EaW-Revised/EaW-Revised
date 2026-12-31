@@ -30,28 +30,31 @@ inline void release_lost_duels(LandSession& land, const std::vector<LiveUnit>& l
     });
 }
 
-// LDU-04, LR7-18: a participant's death ends the clash with the other one as winner. A pair released for another
-// reason (a changed type, a body that left its squad) or by two deaths in one tick has none.
+// LDU-04, LR7-18. The first destruction ends the duel. Death events are
+// appended in impact order, even when neither hero survives the tick.
 [[nodiscard]] inline std::vector<LandDuelWin> land_duel_wins(const LandSession& land, const std::vector<LiveUnit>& live,
     const std::vector<Event>& events) {
     std::vector<LandDuelWin> wins;
     for (const auto& pair : land.duels) {
-        const auto died = [&](const EntityId body) {
-            return std::any_of(events.begin(), events.end(),
+        const auto death = [&](const EntityId body) {
+            return std::find_if(events.begin(), events.end(),
                 [&](const Event& event) { return event.kind == EventKind::unit_destroyed && event.unit == body; });
         };
-        const std::array<bool, 2> dead{died(pair.bodies[0]), died(pair.bodies[1])};
-        if (dead[0] == dead[1]) continue;
-        const std::size_t winner = dead[0] ? 1 : 0;
+        const auto first = death(pair.bodies[0]);
+        const auto second = death(pair.bodies[1]);
+        if (first == events.end() && second == events.end()) continue;
+        const std::size_t winner = first < second ? 1 : 0;
         const auto& types = land.content.duels[pair.rule].types;
-        const auto* survivor = land_live_unit(live, pair.bodies[winner]);
-        if (!survivor || survivor->state.type_id != types[winner]) continue;
+        if (first == events.end() || second == events.end()) {
+            const auto* survivor = land_live_unit(live, pair.bodies[winner]);
+            if (!survivor || survivor->state.type_id != types[winner]) continue;
+        }
         wins.push_back({pair.bodies[winner], pair.bodies[1 - winner], types[winner], types[1 - winner]});
     }
     return wins;
 }
 
-// LR1-02, LR7-22. U-R7-02: tick zero and ordering against same-frame commands are unverified.
+// LR1-02, LR7-23. U-R7-02: assume the first admission check is at tick zero.
 inline core::Result<void> land_duel_prefix(const auto& session, LandSession& land,
     std::vector<LiveUnit>& live, const PartitionExecutor& executor) {
     using math::Fixed;
@@ -102,7 +105,7 @@ inline core::Result<void> land_duel_prefix(const auto& session, LandSession& lan
                     if (!accepts(left, right) || !accepts(right, left)) continue;
                     const auto* first = land_live_unit(roster, left.body);
                     const auto* second = land_live_unit(roster, right.body);
-                    if (!players_hostile(session.snapshot_players, first->state.owner, second->state.owner)) continue;
+                    if (!session.is_hostile_to(first->state.owner, second->state.owner)) continue;
                     const auto x = duel_body(land, left.body)->position;
                     const auto y = duel_body(land, right.body)->position;
                     const auto distance = calc.length(calc.sub(x.x, y.x), calc.sub(x.y, y.y));
@@ -131,7 +134,7 @@ inline core::Result<void> land_duel_prefix(const auto& session, LandSession& lan
                         land.combat_state.targets.at(id).first = invalid_entity_id;
                         for (auto object : {id, pair.bodies[i]}) land_live_unit(live, object)->state.order = {};
                         auto& request = land.requests.at(id);
-                        request.start = squads[squad].position;
+                        request.start = pair.starts[i];
                         request.end = pair.goals[i];
                         const auto& member = *duel_body(land, pair.bodies[i]);
                         pair.facings[i] = member.facing;
@@ -181,7 +184,8 @@ inline core::Result<void> land_duel_prefix(const auto& session, LandSession& lan
                 pair.travel = pair.correcting ? duel_correction_steps : 1;
             }
             if (pair.advanced < pair.travel) ++pair.advanced;
-            // The three clear approaches have fifteen poses regardless of distance.
+            // The three clear approaches have fifteen even poses regardless of distance: the original starts at full
+            // stride and does not accelerate from rest (LR7-33).
             // A close pair walks first. Its 15 velocity samples rise from 1 to 8
             // and back to 1 (64 increments), then both bodies stop before the slide.
             const bool close_walk = pair.travel == duel_close_ticks;

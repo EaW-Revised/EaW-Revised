@@ -12,13 +12,31 @@
 #include <utility>
 
 namespace eawr::units::unit_tables_detail {
+namespace {
+
+// LC-31: whether the start reads this host's fire permissions (load_land_fire_deployment), so that a session can close each
+// mount by the host's form: it holds the DEPLOY ability, or it unfolds by itself. The mounts load before the abilities.
+bool deployment_gated(Object& host, const UnitType& unit) {
+    for (const auto* list : host.ability_lists("Unit_Abilities_Data")) for (const auto& node : list->children) {
+        if (!iequals(node.name, "Unit_Ability")) continue;
+        for (const auto& child : node.children)
+            if (iequals(child.name, "Type") && iequals(trim(child.raw_text), "DEPLOY")) return true;
+    }
+    const auto walk = number(host.text("Max_Dist_Walk_While_Deployed"));
+    return unit.locomotion && boolean(host.text("Deploys")).value_or(false)
+        && boolean(host.text("Auto_Deploys")).value_or(false) && walk && *walk > Fixed{};
+}
+
+} // namespace
 
 bool Loader::land_mount_ready(const Hardpoint& mount, const Weapon& weapon) {
     // Validate frames against this host. A missing named muzzle must not silently become a hull-origin shot.
     const auto missing = [](const BonePoint& bone) { return !bone.bone.empty() && !bone.position; };
-    if (missing(mount.fire_a) || missing(mount.fire_b) || missing(mount.attachment)) return false;
-    if (mount.manual_is_turret && (!mount.attachment.axes || !mount.manual_turret.axes || missing(mount.manual_barrel)
-        || !mount.manual_rotate_speed || !mount.manual_yaw_extent || !mount.manual_pitch_extent)) return false;
+    const bool placed = !input_.land_mounts_without_bones;
+    if (placed && (missing(mount.fire_a) || missing(mount.fire_b) || missing(mount.attachment))) return false;
+    if (placed && mount.manual_is_turret && (!mount.attachment.axes || !mount.manual_turret.axes || missing(mount.manual_barrel)))
+        return false;
+    if (mount.manual_is_turret && (!mount.manual_rotate_speed || !mount.manual_yaw_extent || !mount.manual_pitch_extent)) return false;
     if (!weapon.pulse_count || *weapon.pulse_count == 0 || !weapon.range || *weapon.range <= Fixed{}
         || weapon.min_range.value_or(Fixed{}) < Fixed{} || weapon.min_range.value_or(Fixed{}) > *weapon.range
         || !weapon.min_recharge_seconds || !weapon.max_recharge_seconds
@@ -69,13 +87,15 @@ void Loader::load_hardpoint(const std::string& id, UnitType& unit, const Frames*
                 || !object->text("Special_Ability_Name").empty()) return false;
             if (object->single("Requires_Manual_Target_Assignment")
                 && flag(*object, "Requires_Manual_Target_Assignment", false) != false) return false;
-            // Do not turn complementary deployed and mobile guns into simultaneous weapons. A mount and
-            // body with the same deployment policy still switch together through the existing attack mode.
+            // Do not turn complementary deployed and mobile guns into simultaneous weapons. A host whose form is known in
+            // the battle opens and closes each mount by itself (the SPMA-T's small guns, the Dark Trooper III's launchers).
+            // On any other host only a mount with the body's own deployment policy fires, together with the body.
             const auto deployed = flag(*object, "Fire_When_Deployed", false);
             const auto mobile = flag(*object, "Fire_When_Undeployed", false);
             if ((!deployed && object->single("Fire_When_Deployed")) || (!mobile && object->single("Fire_When_Undeployed"))) return false;
-            if ((deployed == false || mobile == false)
-                && (!unit.weapon || (deployed == false && mobile == false)
+            if (deployed == false && mobile == false) return false;
+            if ((deployed == false || mobile == false) && !deployment_gated(*land_host, unit)
+                && (!unit.weapon
                     || deployed != flag(*land_host, "Fire_Weapon_When_Deployed", false)
                     || mobile != flag(*land_host, "Fire_Weapon_When_Undeployed", false))) {
                 report_.note(unit.id, "HardPoints", owner_id, "mount requires independent deployment gating");
@@ -331,10 +351,9 @@ void Loader::load_abilities(Object& object, UnitType& unit) {
     // each faction, and what a type costs, takes and counts in a skirmish.
 void Loader::load_production(Object& object, UnitType& unit) {
     core::load_profile::Scope unit_production_scope(core::load_profile::Phase::unit_production);
-        if (input_.campaign_scene || input_.domain == sim::tactical::BattleDomain::land) {
+        if (input_.campaign_scene || input_.domain == sim::tactical::BattleDomain::land)
             unit.bounty_sp = object.fixed("Override_Bounty_SP", report_, false);
-            unit.bounty_mp = object.fixed("Override_Bounty_MP", report_, false);
-        }
+        unit.bounty_mp = object.fixed("Override_Bounty_MP", report_, false);
         auto& production = unit.production;
         const auto list = tokens(object.text("Tactical_Buildable_Objects_Multiplayer"));
         for (const auto& token : list) {

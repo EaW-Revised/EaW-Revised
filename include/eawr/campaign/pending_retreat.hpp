@@ -41,8 +41,9 @@ struct PendingRetreatSide {
     bool own_prevention{}, owns_superweapon{};
     sim::EntityId enemy_source{};
     // #10517 (owner feature, DEV-43): the side holds something a space retreat gives up: its station or a deployed object that is not
-    // in the retreat roster (`pending_retreat_forfeit_assets`). With no unit that can leave, the Retreat is a forfeit of those.
+    // in the retreat roster (`pending_retreat_forfeits`). With no unit that can leave, the Retreat is a forfeit of those.
     bool forfeit_assets{};
+    sim::math::Fixed countdown_seconds{}; // WR-86, before the tactical frame conversion
     friend bool operator==(const PendingRetreatSide&, const PendingRetreatSide&) = default;
 };
 struct PendingRetreatRules {
@@ -69,6 +70,15 @@ struct PendingRetreatRules {
     const sim::galactic::PlayerId player) {
     return conflict.layer == BattleLayer::space && conflict.station && force.id == conflict.station
         && (force.owner == player || conflict.station_owner == player || (!conflict.station_owner && conflict.defender == player));
+}
+// Whether a retreat of `player` gives anything up, which makes it a forfeit for a side with no unit that can leave.
+[[nodiscard]] inline bool pending_retreat_forfeits(const ConflictRecord& conflict, const sim::galactic::PlayerId player) {
+    // #13093: the planet's station counts by its owner and level. Only a chosen Fight makes the force that stands for it.
+    if (conflict.layer == BattleLayer::space && conflict.station_level
+        && (conflict.station_owner ? conflict.station_owner : conflict.defender) == player) return true;
+    return std::any_of(conflict.forces.begin(), conflict.forces.end(), [&](const auto& force) {
+        return pending_retreat_left_behind(conflict, force, player, false) || pending_retreat_station_of(conflict, force, player);
+    });
 }
 
 [[nodiscard]] constexpr const char* to_string(const PendingRetreatRefusal refusal) noexcept {

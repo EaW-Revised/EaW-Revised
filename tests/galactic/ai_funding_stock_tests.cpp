@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 #include "../support/result.hpp"
 // Supporting live-session contracts. The installed stock plan/build/battle/load
 // primary proof waits for the lifecycle, execution and persistence providers.
@@ -665,8 +666,40 @@ void fresh_category_failed_initial_equation() {
     expect(rejected && uninitialized->state().empty(), "maintenance refuses a missing initialized ledger atomically");
 }
 }
+void sentinel_funding_equations() {
+    // The tech-upgrade budget pass once BudgetFractionToBuild returns its 1e18 sentinel (WGA-293).
+    const auto requirement = ai::real(1000000000000000000LL);
+    const std::array sentinel{
+        ai::FundingEquationOutput{1, ai::real(-200000000000000000LL)},
+        ai::FundingEquationOutput{2, requirement},
+        ai::FundingEquationOutput{3, ai::real(-300000000000000000LL)},
+        ai::FundingEquationOutput{4, ai::real(7)},
+        ai::FundingEquationOutput{5, std::nullopt}};
+    const auto pass = ai::funding_equation_weights(nullptr, sentinel);
+    expect(pass && pass.value() == std::vector<Fixed>{Fixed{}, f(1), Fixed{}, Fixed{}, Fixed{}},
+        "WGA-421 a pass beyond the fixed-point range keeps the single-precision ratios: negatives zero, the sentinel takes the whole share");
+    auto manager = std::make_shared<ai::GalacticFunding>();
+    std::vector<ai::EvaluatedFundingWeight> weights;
+    for (std::size_t index = 0; pass && index < sentinel.size(); ++index) weights.push_back({sentinel[index].category, pass.value()[index]});
+    take(manager->initialize(1, std::array{ai::EvaluatedFundingTemplate{1, weights, {}}}, f(100)));
+    const auto ledger = manager->ledger(1);
+    expect(ledger->categories.at(2).share == f(1) && ledger->categories.at(2).cash == f(100)
+        && ledger->categories.at(1).cash == Fixed{} && ledger->categories.at(3).cash == Fixed{} && ledger->categories.at(4).cash == Fixed{},
+        "WGA-421 the sentinel pass initializes a ledger whose whole budget goes to the sentinel category");
+    const std::array ordinary{
+        ai::FundingEquationOutput{1, ai::real(-3)},
+        ai::FundingEquationOutput{2, std::nullopt},
+        ai::FundingEquationOutput{3, ai::real(5) / ai::real(2)}};
+    const auto small = ai::funding_equation_weights(ledger.get(), ordinary);
+    expect(small && small.value() == std::vector<Fixed>{Fixed{}, f(1), Fixed::from_raw(std::int64_t{5} << 23)},
+        "WGA-421 an ordinary pass converts each weight unchanged: a negative one is zero, a failed one keeps its share");
+    const std::array swamped{ai::FundingEquationOutput{2, std::nullopt}, ai::FundingEquationOutput{3, requirement}};
+    const auto large = ai::funding_equation_weights(ledger.get(), swamped);
+    expect(large && large.value() == std::vector<Fixed>{Fixed{}, f(1)},
+        "WGA-421 a failed equation's retained share joins the scaled pass total like any weight");
+}
 int main() {
-    try { live_fiscal(); negative_income_session(); windfalls_and_failure(); zero_income_and_refusal(); retained_transactions(); template_untrigger(); orphan_aggregate(); over_cost_mark(); failed_funding_equations(); fresh_category_failed_initial_equation(); funding_owner_partitions(); frozen_funding_frontiers(); private_native_funding_rows(); ordered_funding_and_native_intents(); funding_phase_rollback(); }
+    try { sentinel_funding_equations(); live_fiscal(); negative_income_session(); windfalls_and_failure(); zero_income_and_refusal(); retained_transactions(); template_untrigger(); orphan_aggregate(); over_cost_mark(); failed_funding_equations(); fresh_category_failed_initial_equation(); funding_owner_partitions(); frozen_funding_frontiers(); private_native_funding_rows(); ordered_funding_and_native_intents(); funding_phase_rollback(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return failures ? 1 : 0;
 }

@@ -273,6 +273,7 @@ private:
     // SND-19: what each wreck's death clip has started, by the destroyed unit. The wreck is no session object, so its
     // sounds cannot be attached; a cue that replaces its object's sounds stops these.
     std::map<sim::EntityId, std::vector<audio::EventQueue::Handle>> wreck_sounds_;
+    std::map<std::string, const audio::SfxEvent*> wreck_start_cues_;
     std::map<std::string, const audio::SfxEvent*> wreck_end_cues_; // UA-17: Death_SFXEvent_End_Die by lowercase wreck type
     std::uint64_t wreck_end_heard_{};
     // The rows one clip span crosses; `ground` is the unit's simulation position, for the footstep surface.
@@ -330,6 +331,7 @@ private:
         const audio::SfxEvent* retreat_jump{};   // SFXEvent_Retreat_Engines_Jump (FC-R05)
         const audio::SfxEvent* death{};
         const audio::SfxEvent* unit_lost{};
+        std::vector<std::string> death_clones;
         const audio::SfxEvent* spin_death{};
         const audio::SfxEvent* asteroid_damage{};
         audio::HealthWarningCues health_warning;
@@ -535,6 +537,7 @@ private:
     std::map<std::string, BuildSounds> build_sounds_;
     std::array<const audio::SfxEvent*, 4> reinforcement_sounds_{};
     const audio::SfxEvent* advisor_urgent_{};
+    const audio::SfxEvent* victory_near_{}; // SND-65
     std::array<const audio::SfxEvent*, static_cast<std::size_t>(audio::CommandCue::count)> command_cues_{};
     std::map<sim::EntityId, audio::EventQueue::Handle> pad_loops_;
     struct AbilityLoop final {

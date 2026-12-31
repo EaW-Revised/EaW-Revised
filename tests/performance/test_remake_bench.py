@@ -23,6 +23,100 @@ sys.path.insert(0, str(ROOT / "tools/performance"))
 import build_toolset  # noqa: E402
 
 
+class CalibrationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("calibration", ROOT / "tools/calibration.py")
+        cls.tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.tool)
+
+    def test_calibration_list_is_order_independent_and_split_by_id(self):
+        types = [dict(name=name, categories=[name], cost=cost, station=False, hero=False, carrier=False)
+                 for name, cost in (("fast", 20), ("heavy", 30))]
+        types.extend(dict(types[0], name=kind, **{kind: True}) for kind in ("station", "hero", "carrier"))
+        fights = self.tool.generate(dict(data="fixture", types=types))
+        self.assertEqual(fights, self.tool.generate(dict(data="fixture", types=types[::-1])))
+        self.assertEqual(len(fights), 800)
+        self.assertEqual([f["id"] for f in fights if f["held_out"]], list(range(3, 800, 4)))
+        self.assertTrue(all(len(set(f["seeds"])) == 3 for f in fights))
+        self.assertEqual({f["categories"] for f in fights if f["categories"]},
+                         {(a, b) for a in ("fast", "heavy") for b in ("fast", "heavy")})
+        self.assertEqual({f["group"] for f in fights},
+                         {"1:1", "1.5:1", "2:1", "4:1", "station", "hero", "carrier", "mixed"})
+        mixed = [f for f in fights if f["group"] == "mixed"]
+        self.assertEqual(len(mixed), 264)
+        self.assertEqual({f["odds"] for f in mixed}, {"1", "3/2", "2", "4"})
+        units = {u["name"]: u for u in types}
+        for fight in mixed:
+            for roster, total in zip(fight["rosters"], fight["value"]):
+                self.assertEqual({units[name]["categories"][0] for name in roster}, {"fast", "heavy"})
+                self.assertEqual(sum(units[name]["cost"] for name in roster), total)
+                self.assertLessEqual(len(roster), 16)
+
+    def test_calibration_excludes_training_variants_and_reconsiders_the_attacker(self):
+        cheap = dict(name="small", cost=1, station=False, hero=False, carrier=False, categories=["light"])
+        heavy = dict(cheap, name="large", cost=40)
+        station = dict(cheap, name="base", cost=80, station=True)
+        variants = [dict(station, name="base_" + suffix) for suffix in ("Tutorial", "training", "Death_Clone", "prop")]
+        variants.append(dict(cheap, name="planet_targeted", categories=["SUPER"]))
+        fights = self.tool.generate(dict(data="fixture", types=[cheap, heavy, station, *variants]))
+        for fight in fights:
+            left, right = fight["rosters"]
+            self.assertTrue(set(left + right) <= {"small", "large", "base"})
+            if fight["group"] == "station":
+                self.assertEqual(right, ["base"])
+                self.assertEqual(set(left), {"large"})
+                self.assertEqual(fight["value"][0] / fight["value"][1],
+                                 {"1": 1, "3/2": 1.5, "2": 2, "4": 4}[fight["odds"]])
+
+    def test_stock_averages_distinct_campaign_seeds(self):
+        calls = []
+
+        def ask(seed, rosters):
+            calls.append((seed, rosters))
+            return dict(winner=1 if seed <= rosters else 2, lost=[seed, 2 * seed])
+
+        fights = [dict(id=0, rosters=12), dict(id=1, rosters=8)]
+        first, second = self.tool.stock_predictions(fights, ask)
+        self.assertEqual(calls, [(seed, n) for seed in range(1, 17) for n in (12, 8)])
+        self.assertEqual(first["win_share"], [0.75, 0.25])
+        self.assertEqual(first["lost"], [8.5, 17])
+        self.assertEqual([first["winner"], second["winner"]], [1, 0])
+
+    def test_calibration_join_and_decisive_threshold(self):
+        row = dict(id=1, mode="fight", version="build", data="fixture", limit=10, list="manifest")
+        self.assertEqual(self.tool.index([row, row], "manifest", "fight"), {1: row})
+        with self.assertRaises(ValueError):
+            self.tool.index([row, dict(row, runs=[])], "manifest", "fight")
+        answer = dict(winner=1, lost=[20, 40])
+        decided = [dict(winner=1, lost=[10, 50])] * 3
+        split = [*decided[:2], dict(decided[2], winner=2)]
+        samples = [(dict(value=[100, 50]), runs, answer) for runs in (decided, split)]
+        self.assertEqual(self.tool.metrics(samples), "2 1/1 100.00% 10.00 20.00")
+
+    def test_calibration_contact_and_timeouts(self):
+        fight = dict(id=0, data="fixture", group="pair", held_out=False, seeds=[1, 2, 3],
+                     rosters=[[0], [1]], value=[100, 50])
+        run = dict(seed=1, winner=1, lost=[0, 50], survivors=[[0], []], state="hash", ticks=20,
+                   first_damage_tick=10, first_loss_tick=20, closest_tick=7, closest_distance_raw=42)
+        timeout = dict(run, seed=3, winner=0, lost=[0, 0], survivors=[[0], [0]],
+                       first_damage_tick=None, first_loss_tick=None)
+        row = dict(id=0, mode="fight", version="build", data="fixture", limit=20, list="manifest",
+                   runs=[run, dict(run, seed=2, first_damage_tick=4), timeout])
+        with self.assertRaisesRegex(ValueError, "mixed"):
+            self.tool.index([row, dict(row, id=1, limit=21)], "manifest", "fight")
+        args = argparse.Namespace(results="results", answers="answers")
+        answer = dict(id=0, list="manifest", winner=1, lost=[0, 50])
+        output = io.StringIO()
+        with mock.patch.object(self.tool, "read", side_effect=[[row], [answer]]), contextlib.redirect_stdout(output):
+            self.tool.score(args, [fight], "manifest")
+        report = output.getvalue()
+        self.assertIn("training pair 1 0/0 n/a 0.00 33.33 13 16", report)
+        self.assertIn("timeouts 1/3", report)
+        self.assertIn("limit id=0 seed=3 closest_tick=7 closest_distance_raw=42 timeout", report)
+        self.assertIn("limit id=0 seed=1 closest_tick=7 closest_distance_raw=42 decided", report)
+
+
 class RemakeBenchTests(unittest.TestCase):
     def test_rejections_match_the_recipes_actual_tick_and_owner(self):
         native = self.native_start()["live_session"]
@@ -252,9 +346,9 @@ class RemakeBenchTests(unittest.TestCase):
             (root / "stock-bespin.csv").write_text("tick,wall_frame_ms,projectiles\n600,20,1\n2300,30,1\n")
             receipt = root / "rig.json"
             # The engine guard needs the run's pins: the shipped patched engine (tools/engine_pins.json default).
-            (root / "engine-pins.json").write_text(json.dumps({"label": "eawr-b6a872469-ltofull", "files": {
-                "Godot_v4.7.2-stable_win64.exe": "c8957f663a24369fa9569851542bb660c7712f73e4d20cc6382c627ac3b53a9d",
-                "Godot_v4.7.2-stable_win64_console.exe": "06b348766487185e7a59fde468c99321ab59040995dcdbb85fb6abac49e4ba42"}}))
+            (root / "engine-pins.json").write_text(json.dumps({"label": "eawr-b664db561-ltofull", "files": {
+                "Godot_v4.7.2-stable_win64.exe": "e3a5e966bb89c1ac6d1c37193e414aa97e2049fec93340105ef4f4dbdd46403c",
+                "Godot_v4.7.2-stable_win64_console.exe": "29af97c70f04c3c07ffb9dc1c95a8b1b59c4ace9aff6663c684bc8b527cba0a0"}}))
             receipt.write_text('{"machine":"fixture", "privateDesktop":false, "timedOut":false}')
             self.assertFalse(bench.analyse(root, {}))
             self.assertIn("private desktop", json.loads((root / "results.json").read_text())["protocol_errors"][0])

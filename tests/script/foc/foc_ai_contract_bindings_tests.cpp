@@ -161,6 +161,13 @@ void random_and_hash() {
     expect(walked == std::vector<std::string>{"DESTROYUNIT", "SCOUT", "DISABLEUNIT", "RETURNTOBASE", "HIDETRANSPORTS",
                "SWEEPAREA", "BOMBUNIT", "ESCORT", "TURBOATTACK", "ARTILLERY"},
         "PL-01: the plan draw walks the definitions in the original's table order");
+    // A reduced fixture for the reported space pair. The ninth name grows both tables.
+    // ROOT74 opens the CRC bucket that BOMBINGRUN joins after growth.
+    const std::vector<std::string> space{"AREASWEEP", "BOMBINGRUN"};
+    expect(ai::plan_walk_order(space) == std::vector<std::size_t>{0, 1}
+        && ai::loaded_plan_walk({"ROOT74", "AREASWEEP", "BOMBINGRUN", "C", "D", "E", "F", "G", "H"}, space)
+            == std::vector<std::size_t>{1, 0},
+        "PL-01: the full registry puts BOMBINGRUN before AREASWEEP despite the space-only walk");
     // PL-01: a draw on a running total picks the entry that total ends; zero picks the first.
     const std::vector<ai::Real> totals{ai::real(1), ai::real(2), ai::real(3)};
     expect(ai::weighted_choice(totals, ai::Real{}) == 0 && ai::weighted_choice(totals, ai::real(1)) == 0
@@ -2032,7 +2039,7 @@ void special_weapon_attachment() {
         return globals;
     };
     const auto publish = [&](bool enabled, std::vector<tactical::Event> events = {}) {
-        tactical::EconomyView account; account.player = 2; account.special_weapons_enabled = enabled;
+        tactical::EconomyView account; account.player = world.view->units.front().owner; account.special_weapons_enabled = enabled;
         world.host->snapshot = std::make_shared<tactical::TacticalSnapshot>(1,
             std::vector<tactical::SnapshotPlayer>{}, std::vector<tactical::TacticalInstance>{}, std::move(events),
             std::vector<tactical::CombatEvent>{}, std::vector<tactical::Projectile>{}, std::nullopt,
@@ -2082,6 +2089,7 @@ void special_weapon_attachment() {
     const eawr::sim::InlineExecutor executor;
     expect(scripts.value().service(executor).has_value(), "WSW-37: online handler definition executes");
     ai::Engine engine(world.host, {}, {ai::PlanDef{}});
+    world.view->units.front().owner = 1; // event_force creates a player 1 plan.
     ai::EngineContractAccess::event_force(engine, scripts.value(), {10});
     publish(false);
     expect(ai::EngineContractAccess::run_events(engine).empty() && engine.taskforce(1)->units == std::vector<eawr::sim::EntityId>{10},
@@ -2109,7 +2117,9 @@ function Base_Definitions()
 end
 )LUA"}};
     std::vector<std::string> notes;
-    const auto plans = foc::tactical_ai_detail::load_plans(world.host, modules, notes);
+    ai::AiData catalog;
+    catalog.goals.try_emplace("SKIRMISH_GENERATE_MAGIC_CASH_DROP_SPACE");
+    const auto plans = foc::tactical_ai_detail::load_plans(world.host, catalog, modules, notes);
     expect(plans && plans.value().size() == 1,
         "L-03a / PL-10: an admitted plan outside SpaceMode loads from its logical path");
     if (!plans || plans.value().size() != 1) return;
@@ -2120,19 +2130,51 @@ end
     expect(std::none_of(notes.begin(), notes.end(), [](const auto& note) {
         return note.starts_with("ai_plan_expansiongeneric_generatemagiccashdrop:");
     }), "L-03a: the cash plan has no module-resolution diagnostic");
+    // A mod gives two plans the same goal. An unrelated root plan opens MODB's CRC bucket first.
+    const std::map<std::string, std::string> mod{
+        {"Data/Scripts/AI/SpaceMode/ModA.lua", modules.at(path)},
+        {"Data/Scripts/AI/SpaceMode/ModB.lua", modules.at(path)},
+        {"Data/Scripts/AI/d.lua", "function Base_Definitions() Category='Other' TaskForce={{'Team'}} end"},
+        {"Data/Scripts/AI/LandMode/L.lua", modules.at(path)},
+        {"Data/Scripts/AI/LandMode/Helper.lua", "return 1"}};
+    const std::set<std::string> selected{plan.goals.front()};
+    std::vector<std::string> registered;
+    catalog.goals.try_emplace("OTHER");
+    const auto kept = foc::tactical_ai_detail::load_plans(world.host, catalog, mod, notes, &selected, nullptr, &registered);
+    const std::vector<std::string> candidates{"MODA", "MODB"};
+    expect(kept && kept.value().size() == 2 && registered == std::vector<std::string>{"D", "MODA", "MODB", "L"}
+        && ai::plan_walk_order(candidates) == std::vector<std::size_t>{0, 1}
+        && ai::loaded_plan_walk(registered, candidates) == std::vector<std::size_t>{1, 0},
+        "PL-01: register across modes before selecting goals and retain the full walk for a shared goal");
     const std::set<std::string> unrelated{"ANOTHER_SPACE_GOAL"};
     notes.clear();
-    const auto filtered = foc::tactical_ai_detail::load_plans(world.host, modules, notes, &unrelated);
+    const auto filtered = foc::tactical_ai_detail::load_plans(world.host, catalog, modules, notes, &unrelated);
     expect(filtered && filtered.value().empty() && notes.size() == 1
         && notes.front() == "AI selected space plan definitions loaded=0, outside selection=1",
         "AI-16: unselected definition categories are counted before force validation");
     // #9246: a caller that publishes `notes` as battle diagnostics takes the count apart, so a clean load publishes nothing.
     notes.clear();
     std::vector<std::string> summary;
-    const auto separated = foc::tactical_ai_detail::load_plans(world.host, modules, notes, &unrelated, &summary);
+    const auto separated = foc::tactical_ai_detail::load_plans(world.host, catalog, modules, notes, &unrelated, &summary);
     expect(separated && notes.empty() && summary.size() == 1
         && summary.front() == "AI selected space plan definitions loaded=0, outside selection=1",
         "AI-16: the selection count is kept apart from the definition faults a caller publishes");
+
+    const std::map<std::string, std::string> unknown{
+        {"Data/Scripts/AI/Absent.lua", R"(function Base_Definitions()
+            Category = "Missing|Absent"
+            TaskForce = { { "Force", "MinimumTotalSize = 0" } }
+        end)"},
+        {"Data/Scripts/AI/Mixed.lua", R"(function Base_Definitions()
+            Category = "Missing|Known"
+            TaskForce = { { "Force", "MinimumTotalSize = 0" } }
+        end)"}};
+    notes.clear();
+    catalog.goals.try_emplace("KNOWN");
+    const auto known_only = foc::tactical_ai_detail::load_plans(world.host, catalog, unknown, notes);
+    expect(known_only && known_only.value().size() == 1 && known_only.value().front().module.ends_with("Mixed.lua")
+        && std::any_of(notes.begin(), notes.end(), [](const auto& note) { return note.starts_with("Absent: no known goal"); }),
+        "PL-02: an unknown-only plan leaves a diagnostic and no slot, a mixed category still registers");
 }
 
 
@@ -2668,16 +2710,18 @@ end
     land.host->setup.domain = BattleDomain::land;
     std::vector<std::string> notes;
     const std::set<std::string> land_goals{"LAND_GOAL"};
-    const auto land_plans = foc::tactical_ai_detail::load_plans(land.host, plan_modules, notes, &land_goals);
+    ai::AiData catalog;
+    catalog.goals.try_emplace("LAND_GOAL");
+    const auto land_plans = foc::tactical_ai_detail::load_plans(land.host, catalog, plan_modules, notes, &land_goals);
     expect(land_plans && land_plans.value().size() == 1 && land_plans.value().front().module == plan_path
         && notes.size() == 1 && notes.front() == "AI selected land plan definitions loaded=1, outside selection=0",
         "#3780: a land closure loads its LandMode plan in a unit test");
     World space;
     notes.clear();
-    const auto space_plans = foc::tactical_ai_detail::load_plans(space.host, plan_modules, notes, &land_goals);
+    const auto space_plans = foc::tactical_ai_detail::load_plans(space.host, catalog, plan_modules, notes, &land_goals);
     expect(space_plans && space_plans.value().empty() && notes.size() == 1
         && notes.front() == "AI selected space plan definitions loaded=0, outside selection=0",
-        "#3780: a space host does not read the land directory");
+        "#3780: a space host does not select land plans");
 }
 
 
@@ -3530,11 +3574,12 @@ void script_spawn_contracts() {
     constexpr t::TypeId craft_type = 101, wing_type = 100, ship_type = 60, weapon_type = 70, large_type = 102, empty_type = 103,
         wing_team_type = 104;
     constexpr std::size_t wing_members = 5, wing_team = 2;
-    std::string reference;
-    for (const auto workers : {1U, 8U}) {
+    std::string reference, raid_reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
         const eawr::platform::ThreadWorkerAdapter executor(workers);
         t::TacticalSetup setup;
         setup.players = {{1, 1, 1, t::player_flag_commandable}, {2, 2, 2, t::player_flag_commandable}};
+        setup.players.push_back({3, 3, 3, 0}); // background owner, no seat or account
         setup.units = {{10, 1, 2}};
         t::EconomyRules economy;
         economy.players = {{1, {}, 0, true}, {2, {}, 0, true}};
@@ -3581,6 +3626,7 @@ void script_spawn_contracts() {
         host->setup.local_player = 2;
         host->setup.perception.campaign_game = false;
         host->setup.special_weapon_source = eawr::sim::math::Vec3{q(300), q(400), q(0)};
+        host->setup.players.push_back({3, "HOSTILE", false, false, ""});
         host->players.clear();
         for (const auto& player : host->setup.players) host->players.emplace(player.player, &player);
         const auto add_type = [&](const t::TypeId id, const char* name) {
@@ -3664,6 +3710,14 @@ function Same()
 end
 function Reinforce_Story()
     story_block = Reinforce_Unit(Find_Object_Type('SHIPX'), {9, 9, 0}, Find_Player('local'), false)
+end
+function Raid()
+    local raider = Find_Player('Hostile')
+    raider.Enable_As_Actor()
+    local vessel = Spawn_Unit(Find_Object_Type('SHIPX'), {600, 600, 0}, raider)[1]
+    if vessel.Get_Owner() == raider and raider.Is_Enemy(Find_Player('Rebel')) and raider.Is_Enemy(Find_Player('Empire')) then
+        members[1].Change_Owner(raider)
+    end
 end
 -- A mod's station script hides the helper ship it spawned in the same step (#10251).
 function Spawn_Hidden()
@@ -3834,6 +3888,43 @@ end
                 && std::count_if(hidden.value().commands.begin(), hidden.value().commands.end(),
                     [](const auth::ScriptCommand& command) { return command.verb == foc::verb_hide; }) == 1,
                 "SSU-08: Hide_Object takes a ship spawned in the same step");
+            story.key = {scripts.value().completed_tick() + 1, foc::producer_foc_engine, 1, 0};
+            story.name = "Raid";
+            host->setup.players.back().profile = true;
+            expect(scripts.value().submit_event(story).has_value(), "SSU-11: submit the raid with an assigned AI type");
+            const auto assigned = scripts.value().service(executor);
+            expect(assigned && assigned.value().removed_instances.empty() && assigned.value().commands.size() == 2
+                && assigned.value().diagnostics.size() == 1 && assigned.value().diagnostics.front().code == auth::codes::unsupported_api,
+                "SSU-11: a profile without a running controller gives the TL-27 note and allows the raid");
+            host->setup.players.back().profile = false;
+            story.key = {scripts.value().completed_tick() + 1, foc::producer_foc_engine, 1, 0};
+            expect(scripts.value().submit_event(story).has_value(), "SSU-11: submit the raid");
+            const auto raid = scripts.value().service(executor);
+            expect(raid && raid.value().removed_instances == std::vector<std::uint64_t>{1}
+                && raid.value().diagnostics.size() == 1 && raid.value().diagnostics.front().code == auth::codes::invalid_request
+                && raid.value().commands.size() == 2, "SSU-11: the missing AI ends the script after the spawn and transfer");
+            if (!raid) return;
+            for (const auto& request : raid.value().commands) {
+                const auto order = foc::tactical_ai_detail::translate_order(request);
+                expect(order && world.submit(t::PlayerCommand{{1, order.value().issuer, sequence++},
+                    order.value().units, order.value().payload}), "SSU-11: submit a background player's order");
+            }
+            expect(world.step(executor).has_value(), "SSU-11: commit the raid");
+            const auto saved = world.save_checkpoint_state();
+            auto loaded = t::TacticalSession::from_replay(world.record(), {}, durability, motion, std::nullopt, {}, {}, {}, economy);
+            expect(saved && loaded && loaded.value().load_checkpoint_state(saved.value())
+                && loaded.value().state_sha256() == world.state_sha256(), "SSU-11: load after spawning for a background player");
+            if (!loaded) return;
+            const auto instances = loaded.value().snapshot()->instances();
+            expect(std::any_of(instances.begin(), instances.end(), [&](const auto& unit) {
+                return unit.type_id == ship_type && unit.owner == 3;
+            }), "SSU-11: the raid ship belongs to Hostile");
+            for (const std::size_t offset : std::array<std::size_t, 3>{0, 1, wing_members}) {
+                const auto unit = loaded.value().unit_state(by_reference.at(wing_base + offset));
+                expect(unit && unit->owner == 3, "SSU-11: both members and their squadron change together");
+            }
+            if (raid_reference.empty()) raid_reference = world.state_sha256();
+            expect(raid_reference == world.state_sha256(), "SSU-11: matching raid on 1, 2, 4 and 8 workers");
         }
     }
 }
@@ -4470,7 +4561,7 @@ void mod_ai_calls() {
             local absent = Find_Player('Underworld')
             campaign_id = absent and absent.Get_ID() or -1
             campaign_objects = absent and table.getn(Find_All_Objects_Of_Type(absent)) or -1
-            unknown_faction = Find_Player('Nobody') == nil
+            background_id = Find_Player('Hostile').Get_ID()
         end
         function AlliedAfterName(object, player)
             -- Exercise the name-to-log-to-alliance path used by Shared/Util.lua.
@@ -4711,18 +4802,18 @@ void mod_ai_calls() {
             "SSU-02: local lookup preserves a human or AI seat's independent control flag");
     }
     world.host->setup.local_player = std::nullopt;
-    world.host->setup.campaign_players = {{"UNDERWORLD", 7}};
+    world.host->setup.campaign_players = {{"UNDERWORLD", 7}, {"HOSTILE", 8}};
     invoke(1, "CampaignPlayerQuery", {});
     {
         const auto id = scripts.value().read_global(1, "campaign_id");
         const auto objects = scripts.value().read_global(1, "campaign_objects");
-        const auto unknown = scripts.value().read_global(1, "unknown_faction");
+        const auto background = scripts.value().read_global(1, "background_id");
         expect(id && id.value() && std::get<Real>(id.value()->data) == ai::real(7),
             "SSU-11: a campaign player with no side in the battle is found by faction");
         expect(objects && objects.value() && std::get<Real>(objects.value()->data) == ai::real(0),
             "SSU-11: such a player owns nothing in the battle (an empty table, not nil)");
-        expect(unknown && unknown.value() && std::get<bool>(unknown.value()->data),
-            "SSU-11: a faction neither in the battle nor in the campaign still answers nil");
+        expect(background && background.value() && std::get<Real>(background.value()->data) == ai::real(8),
+            "SSU-11: an inactive faction also answers its player");
     }
     world.host->setup.campaign_players.clear();
     for (const auto& [id, name, faction] : {std::tuple{2U, "Admiral Test", "EMPIRE"}, std::tuple{3U, "", "ALLY"}}) {
@@ -4819,8 +4910,7 @@ void mod_ai_calls() {
             "RGC-112: sentinel-first replacement and metadata-free owner queries retain live ID matches");
     }
     {
-        // GA-20: a ground type's row says 0 without having read the tag, so a land battle answers from the setup's level table;
-        // without one the call is a named error, never a 0.
+        // GA-20: a land battle answers from the setup's level table; without one the call is a named error, never a 0.
         world.host->setup.domain = tactical::BattleDomain::land;
         const auto ask = [&](const char* name) {
             expect(scripts.value().create_instance(invalid_instance, "CALLS.LUA").has_value(), "GA-20: the land query has its own instance");
@@ -6494,9 +6584,76 @@ void find_target_reach_contract() {
 }
 
 
+void distance_includes_height() {
+    World world;
+    const auto fixed = [](int value) { return eawr::sim::math::Fixed::from_integer(value).value(); };
+    auto& ship = world.view->units.front();
+    ship.position.z = fixed(-80);
+    auto upper = ship;
+    upper.id = 11;
+    upper.position.z = fixed(20);
+    auto outer = ship;
+    outer.id = 12;
+    outer.position.x = fixed(408);
+    world.view->units.push_back(upper);
+    world.view->units.push_back(outer);
+    ai::Engine engine(world.host, {}, {});
+    world.host->engine = &engine;
+    ai::EngineContractAccess::order_fixture(engine, {10, 11}); // Mean z = -30, target 1 wraps the upper ship.
+
+    auth::ModuleManifest modules;
+    expect(modules.add("DISTANCE.LUA", R"LUA(
+function Check(ship, upper, outer, force, target)
+    local point = {0, 0, 0}
+    vertical = ship.Get_Distance(point)
+    diagonal = outer.Get_Distance(point)
+    between = ship.Get_Distance(upper)
+    position = ship.Get_Distance(upper.Get_Position())
+    from_force = force.Get_Distance(point)
+    to_force = ship.Get_Distance(force)
+    from_target = target.Get_Distance(ship)
+    to_target = ship.Get_Distance(target)
+end
+)LUA").has_value(), "EX-51: distance module loads");
+    auth::SessionConfig config;
+    config.tick_duration = {1, 30};
+    auto scripts = auth::ScriptScheduler::create(config, std::move(modules));
+    if (!scripts) { expect(false, "EX-51: distance scheduler starts"); return; }
+    std::vector<eawr::core::Diagnostic> errors;
+    foc::detail::register_plan_bindings(scripts.value(), world.host, errors);
+    foc::tactical_ai_detail::register_methods(scripts.value(), world.host, errors);
+    expect(errors.empty() && scripts.value().create_instance(1, "DISTANCE.LUA").has_value(), "EX-51: distance bindings register");
+    auth::ScriptEvent event;
+    event.key = {1, auth::first_simulation_producer, 1, 0};
+    event.target = 1; event.kind = auth::ScriptEvent::Kind::call; event.name = "Check";
+    event.arguments = {auth::Value{auth::Handle{foc::handle_game_object, 10}}, auth::Value{auth::Handle{foc::handle_game_object, 11}},
+        auth::Value{auth::Handle{foc::handle_game_object, 12}}, auth::Value{auth::Handle{ai::handle_taskforce, 1}},
+        auth::Value{auth::Handle{ai::handle_ai_target, 1}}};
+    expect(scripts.value().submit_event(std::move(event)).has_value(), "EX-51: distance call queues");
+    const eawr::platform::ThreadWorkerAdapter executor(1);
+    const auto report = scripts.value().service(executor);
+    expect(report && report.value().diagnostics.empty(), "EX-51: distance call has no Lua errors");
+    const auto check = [&](const char* name, Real expected, Real tolerance = {}) {
+        const auto value = scripts.value().read_global(1, name);
+        const auto* got = value && value.value() ? std::get_if<Real>(&value.value()->data) : nullptr;
+        expect(got && *got >= expected - tolerance && *got <= expected + tolerance,
+            std::string("EX-51: ") + name + " distance was " + (got ? std::to_string(std::bit_cast<double>(got->repr)) : "nil"));
+    };
+    check("vertical", 80);
+    // sqrt(408^2 + 80^2) is about 415.769, reported as 416 to the nearest unit.
+    check("diagonal", Real(415769) / 1000, Real(1) / 1000);
+    check("between", 100);
+    check("position", 100);
+    check("from_force", 30);
+    check("to_force", 50);
+    check("from_target", 100);
+    check("to_target", 100);
+}
+
 // FT-01/02/03, GA-01: query the real Lua bindings, then pass the reachable
 // answer straight to the stock callers' consumer APIs without converting it.
 void reachable_target_contract() {
+    distance_includes_height();
     for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
         World world;
         auto destination = world.view->units.front();
@@ -7464,6 +7621,7 @@ void layering_object_bindings() {
         function CancelAbilityNone(ship) ship.Cancel_Ability() end
         function CancelAbilityTwo(ship) ship.Cancel_Ability('TURBO', 1) end
         function ResetCounters(ship) ship.Reset_Ability_Counter('ignored') end
+        function ForceRecharge(ship) ship.Force_Ability_Recharge('TURBO', 2.1) end
         function ActivateThenCancel(ship) ship.Activate_Ability('TURBO', true) ship.Cancel_Ability('TURBO') end
         function TeleportNone(ship) ship.Teleport() end
         function TeleportTwo(ship) ship.Teleport(Create_Position(1, 2, 3), 4) end
@@ -7691,6 +7849,15 @@ void layering_object_bindings() {
             const auto translated = foc::tactical_ai_detail::translate_order(outcome.commands.front());
             expect(translated && std::holds_alternative<t::ScriptResetAbilityCounterPayload>(translated.value().payload),
                 "reset counters translates to the script-only command");
+        }
+    }
+    {
+        const auto outcome = call("ForceRecharge", {ship});
+        expect(outcome.diagnostics.empty() && outcome.commands.size() == 1, "TL-23: scripted recharge queues one order");
+        if (outcome.commands.size() == 1) {
+            const auto translated = foc::tactical_ai_detail::translate_order(outcome.commands.front());
+            const auto* timer = translated ? std::get_if<t::ScriptRechargePayload>(&translated.value().payload) : nullptr;
+            expect(timer && !timer->authored && timer->frames == 62, "TC-05: scripted recharge truncates the binary32 product");
         }
     }
     bad("CancelAbilityNone", {ship}, "Cancel_Ability", "ability cancel requires one name");

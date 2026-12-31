@@ -35,15 +35,10 @@ core::Result<void> link_native_movement_orbit(Owner& owner, Visit visit, FleetId
     if (latest == std::numeric_limits<std::uint64_t>::max()) return core::Result<void>::failure(
         detail::diagnostic(diagnostic_codes::invalid_setup, "orbit order exhausted"));
     const auto& planet = owner.registry.template get<PlanetData>(owner.planets.at(destination));
-    auto x = math::add(planet.position.x, math::Fixed::from_raw(18 * math::Fixed::scale));
-    auto y = math::add(planet.position.y, math::Fixed::from_raw(10 * math::Fixed::scale));
-    if (!x) return core::Result<void>::failure(x.error());
-    if (!y) return core::Result<void>::failure(y.error());
     const auto transit = fleet.motion.transit;
+    if (auto placed = place_fleet_in_orbit(fleet.motion, planet.position); !placed) return placed;
     fleet.motion.orbit_entry = latest + 1;
-    fleet.motion.position = {x.value(), y.value(), planet.position.z};
-    fleet.motion.facing = {{}, math::Fixed::from_raw(math::Fixed::scale), {}};
-    fleet.orbit_slot = slot; fleet.orbit = destination; fleet.motion.transit.reset();
+    fleet.orbit_slot = slot; fleet.orbit = destination;
     owner.relocate_actor(id, fleet.owner, destination, destination);
     for (const auto& member : fleet.members) owner.relocate_actor(member.id, fleet.owner, destination, id);
     if (transit) {
@@ -67,7 +62,9 @@ core::Result<void> gather_native_movement_orbit(Owner& owner, Visit visit, Fleet
         if (result && other_id != id && other.motion.transit && other.raid_destination != destination
             && (other.owner == attacker || other.owner == defender)
             && other.motion.transit->path.back() == destination
-            && other.motion.transit->path.at(other.motion.transit->hop + 1) == destination)
+            // WGM-30/36/88: the cursor advances on arrival. The next planet
+            // is still ahead of the fleet, even on a direct route.
+            && other.motion.transit->path.at(other.motion.transit->hop) == destination)
             result = link_native_movement_orbit(owner, visit, other_id, destination, tick, events);
     });
     return result;

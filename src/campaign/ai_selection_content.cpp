@@ -296,6 +296,7 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticSelectionContent>> p
             row.value.channel = units::built_on_ground(source) ? gc::ProductionDomain::ground : gc::ProductionDomain::space;
             row.hyperspace_capable = source.hyperspace_capable.value(); row.initially_locked = flag(object, "Build_Initially_Locked");
             row.cinematic_only = flag(object, "Cinematic_Object_Only");
+            row.space_model = !text(object, "Space_Model_Name").empty();
             row.hyperspace_speed = script::numeric::from_fixed(source.hyperspace_speed.value());
             row.survival_type = row.name; row.movement_class = text(object, "MovementClass"); row.lua_script = text(object, "Lua_Script");
             if (row.company) {
@@ -359,6 +360,11 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticSelectionContent>> p
             if (!tactical_type) throw std::runtime_error("selection type lacks tactical behavior flags");
             type.targeting = tactical_type->targeting; type.unit_ai = tactical_type->unit_ai;
             type.hero = units::builds_hero(all_types, source.name); // WTA-36: the free store script asks Is_Hero
+            type.named_hero = row.named_hero;
+            type.generic_hero = source.generic_hero.value_or(false);
+            type.special_weapon_in_space = row.special_weapon;
+            type.lobbing_superweapon = std::any_of(source.land_behavior.begin(), source.land_behavior.end(),
+                [](const auto& behavior) { return ai::upper_case(behavior) == "LOBBING_SUPERWEAPON"; });
             type.category_bits = type_mask(source, "CategoryMask", out->ai.categories, &object);
             type.property_bits = type_mask(source, "Property_Flags", out->ai.properties, &object);
             type.combat_power = ai::to_single(script::numeric::from_fixed(source.ai_combat_power.value_or(sim::math::Fixed{})));
@@ -370,6 +376,8 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticSelectionContent>> p
         }
         // WGEP-149: ID lookup order cannot decide the first authored next-tech type.
         for (const auto& type : all_types.types) {
+            if (type.named_hero.value_or(false) || type.generic_hero.value_or(false))
+                out->hero_names.insert(ai::upper_case(type.name));
             const auto bound = identities.find(ai::upper_case(type.name));
             if (bound != identities.end()) out->registered_types.push_back(bound->second);
         }

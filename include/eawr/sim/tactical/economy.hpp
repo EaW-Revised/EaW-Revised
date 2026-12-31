@@ -150,6 +150,14 @@ struct UpgradeProfile {
     bool consume_after_bombard{}; // LC-68: removed from its owner when that player's bombardment ends
     bool weatherproof{}; // WLEN-21: the owner's units ignore the land weather
     bool loss_lowers_tech{}; // WPR-87: its destruction costs its owner one tech level
+    // LC-61: a held card's Enable_Bombing_Runs term, for its owner or (all_allies) each ally of the owner.
+    bool bombing_term{}, bombing_all_allies{};
+    bool consume_after_bombing{}; // LC-61: removed from its owner when that player's bombing run ends
+    // SSU-03: a station purchase supplies this effect. Direct creation of the same type has no station.
+    bool purchase_only_bounties{};
+    [[nodiscard]] bool script_creatable() const noexcept {
+        return !level_up && (bounties.empty() || purchase_only_bounties);
+    }
     friend bool operator==(const UpgradeProfile&, const UpgradeProfile&) = default;
 };
 
@@ -330,6 +338,12 @@ struct EconomyRules {
     std::vector<FactionId> campaign_playable_factions; // WGT-116: includes background allies without a command seat
     TypeFlags disabled_types;                 // RG-04: indexed flags, sorted IDs for validation
     std::uint32_t max_queue{5};                // PU-14: human queue limit; 0 denies human purchases
+    // PU-06: the share of the income difference to the leading group that the two other groups get. The binding leaves it zero
+    // in a battle with fewer than three teams and in every campaign battle.
+    math::Fixed losing_team_bonus{};
+    // PU-06: the types with the ground-structure role, strictly ascending. Their loss is what beats a land group. Bound only with
+    // the bonus, so a battle that cannot pay it never marks anybody.
+    std::vector<TypeId> ground_structures{};
     math::Fixed population_allow_fraction{};   // WR-04: Allow_Reinforcement_Percentage_Normalized, in [0, 1]
     bool pay_as_you_go{};                      // PU-15: GameConstants Pay_As_You_Go; bills a human's front entry as it builds
     // PU-31: the playable bounds in the plane, when the map declares them.
@@ -524,6 +538,24 @@ template <typename Counts>
 
 // WPR-12: positive AI changes scale by difficulty; debits floor at zero. Skirmish is uncapped.
 [[nodiscard]] core::Result<void> change_credits(PlayerEconomy& state, const EconomyPlayer& player, math::Fixed amount);
+// PU-06: one account in the losing-team bonus of a frame: its present team, what the income streams paid it, whether it is
+// beaten (land only: it and its allies lost their last ground structure), whether an ally's star base or its own stands, and the credits it gets on top.
+struct TeamIncome {
+    PlayerId player{};
+    TeamId team{};
+    math::Fixed income{};
+    bool beaten{};
+    bool starbase{};
+    math::Fixed bonus{};
+};
+// PU-06, WBF-23: fills in `bonus`. The accounts form groups by alliance, and there must be exactly three: the first player's,
+// the one of the first player outside it, and everybody else, who must be allied. The group with the highest income gets
+// nothing. Each other group has a bonus of its own, (highest income - its income) x `rate`. A player alone in its group gets
+// all of it. Several members each get (1 - own share of the group's income) x bonus, which adds up to more than the bonus for
+// three or more; a group without income shares in equal parts. A beaten player counts in the totals and shares, but its part is
+// paid to nobody. With `needs_starbase` (space) a group is paid only while its first player has an allied star base, its own
+// included. The result does not depend on the order of `accounts`.
+[[nodiscard]] core::Result<void> share_losing_team_bonus(std::span<TeamIncome> accounts, math::Fixed rate, bool needs_starbase);
 // PU-15: the part of `price` due once `built` of `frames` frames are done; all of it at `frames`.
 [[nodiscard]] math::Fixed production_share(math::Fixed price, std::uint32_t built, std::uint32_t frames) noexcept;
 // PU-17: removes entry `index` of `queue` at `frame` and refunds it: a human gets back what the

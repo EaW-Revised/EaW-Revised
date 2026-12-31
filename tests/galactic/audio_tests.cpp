@@ -200,6 +200,19 @@ int main() {
     const MusicEvent ambient{"ambient", {"a.mp3", "b.mp3"}, 0.6, 2, 2, true};
     const MusicEvent win{"win", {"win.mp3"}, 1, 0, 0, false};
     const MusicEvent lose{"lose", {"lose.mp3"}, 1, 0, 0, false};
+    // WST-48: a full-screen movie stopped the music. A silent prompt still owns the screen.
+    assert(movie_music_return({}) == MovieMusicReturn::resume);
+    assert(movie_music_return({.prompt = true}) == MovieMusicReturn::wait);
+    assert(movie_music_return({.loading = true}) == MovieMusicReturn::battle);
+    assert(movie_music_return({.mounted = true}) == MovieMusicReturn::battle);
+    assert(movie_music_return({.prompt_music = true}) == MovieMusicReturn::battle);
+    assert(movie_music_return({.prompt = true, .loading = true}) == MovieMusicReturn::battle);
+    // Retreat or auto-resolution can end a silent prompt without ever mounting a battle.
+    MovieBattleState dialog{.prompt = true};
+    assert(movie_music_return(dialog) == MovieMusicReturn::wait);
+    dialog.prompt = false;
+    assert(movie_music_return(dialog) == MovieMusicReturn::resume);
+
     GalacticMusicDirector music;
     using Mode = GalacticMusicDirector::Mode;
     assert(!music.ambient(&ambient, false, false, true));

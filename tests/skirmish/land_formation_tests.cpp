@@ -6,6 +6,7 @@
 #include "../../src/sim/tactical/session_land_formation.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <iostream>
 #include <map>
@@ -112,6 +113,117 @@ void planner_contracts() {
 
     auto field = make_field(std::vector<std::string>(40, std::string(48, '.')));
     const auto click = at(500, 400);
+    {
+        auto attack = settings;
+        attack.attack_authored = true;
+        attack.arc_coefficient = Fixed::from_ratio(1, 5).value();
+        attack.solo_range = whole(60);
+        attack.short_range_coefficient = Fixed::from_ratio(8, 5).value();
+        std::vector<LandFormationObject> group{object(1, 100, 380), object(2, 100, 400), object(3, 100, 420)};
+        for (auto& unit : group) unit.range = whole(150);
+        const auto plan = [&] { return land_plan_formations(field.occupancy, attack, group, {}, click, nullptr, whole(10)); };
+        const auto far = plan();
+        expect(far && far->size() == 1 && far->front().slots.size() == 3, "a distant attack recruits nearby vehicles");
+        if (far && far->size() == 1) {
+            std::vector<sim::math::Vec2> ends;
+            for (const auto& slot : far->front().slots) {
+                const auto end = land_formation_slot_position(far->front().destination, far->front().heading, slot.offset);
+                expect(end && distance(*end, click) <= whole(150), "the attack slot is in range");
+                if (!end) continue;
+                for (const auto prior : ends) expect(distance(prior, *end) >= whole(12), "attackers have distinct firing positions");
+                ends.push_back(*end);
+            }
+        }
+        for (auto& unit : group) unit.position.x = whole(300);
+        const auto near = plan();
+        expect(near && near->size() == 3, "close attackers approach separately");
+        if (near && near->size() == 3) {
+            std::map<sim::EntityId, sim::math::Vec2> slots;
+            for (const auto& row : *near) slots.emplace(row.lead, row.destination);
+            expect(slots.at(1).y < slots.at(2).y && slots.at(2).y < slots.at(3).y, "attack arc preserves the lateral order");
+            for (const auto& row : *near)
+                expect(std::abs(distance(row.destination, click).raw() - whole(144).raw()) < Fixed::scale / 100,
+                    "the outer radius allows for the attacking body's half depth");
+            std::reverse(group.begin(), group.end());
+            const auto reversed = plan();
+            expect(reversed && reversed->size() == slots.size(), "arc survives reversed input");
+            if (reversed) for (const auto& row : *reversed)
+                expect(slots.at(row.lead) == row.destination, "arc assignment does not depend on input order");
+        }
+        // The bare boxes (half width 6) clear a neighbour 19 away, and so does
+        // padding just one of them by 5. The targeting test widens both boxes.
+        const std::array retry{group[1]};
+        LandFormationObstacle neighbour;
+        neighbour.position = at(356, 419);
+        neighbour.half_forward = neighbour.half_side = whole(6);
+        const std::array occupied{neighbour};
+        const auto around = land_plan_formations(field.occupancy, attack, retry, occupied, click, nullptr, whole(10));
+        expect(around && around->size() == 1 && around->front().destination.y < whole(400)
+            && distance(around->front().destination, click) <= whole(150),
+            "a single remaining attacker moves around a neighbour on the target arc");
+
+        // A wide pair cannot share the first arc. The deeper second body
+        // sets the depth consumed by that trial even though it lands on the next arc.
+        auto narrow_arc = attack;
+        narrow_arc.arc_coefficient = Fixed::from_ratio(3, 5).value();
+        std::array pair{object(1, 300, 400), object(2, 320, 400)};
+        for (auto& unit : pair) {
+            unit.range = whole(150);
+            unit.half_side = whole(100);
+        }
+        pair[1].half_forward = whole(18);
+        const auto split = land_plan_formations(field.occupancy, narrow_arc, pair, {}, click, nullptr, whole(10));
+        expect(split && split->size() == 2
+            && std::abs(distance(split->front().destination, click).raw() - whole(144).raw()) < Fixed::scale / 100
+            && std::abs(distance(split->back().destination, click).raw() - whole(96).raw()) < Fixed::scale / 100,
+            "a rejected deeper body leaves its full depth before the next arc");
+
+        // LC-29: attack uses the same LMF-06 spacing as Move. A firing rank
+        // can occupy more than one row, both for a detachment and a full company.
+        std::array tanks{object(1, 100, 400), object(2, 139, 431), object(3, 179, 462)};
+        const auto target = at(535, 320);
+        for (auto& tank : tanks) {
+            tank.half_forward = whole(20); tank.half_side = whole(10);
+            tank.spacing = whole(30); tank.radius = Fixed::from_ratio(21844, 1000).value();
+            tank.range = whole(210);
+        }
+        const auto tank_rows = [&](const auto& vehicles, std::size_t front) {
+            const auto firing = land_plan_formations(field.occupancy, attack, vehicles, {}, target, nullptr, whole(22));
+            const auto moving = land_plan_formations(field.occupancy, attack, vehicles, {}, target, nullptr);
+            expect(firing && firing->size() == 1 && moving && moving->size() == 1, "tanks keep their formation");
+            if (!firing || firing->size() != 1 || !moving || moving->size() != 1) return;
+            const auto& plan = firing->front();
+            expect(plan.slots.size() == vehicles.size() && plan.slots == moving->front().slots,
+                "attack preserves the normal tank rows and spacing");
+            for (std::size_t i = 0; i < plan.slots.size(); ++i) {
+                const auto offset = plan.slots[i].offset;
+                expect(offset.x == whole(i < front ? 35 : -35), "the tank rows are one cell depth apart");
+                const auto end = land_formation_slot_position(plan.destination, plan.heading, offset);
+                expect(end && distance(*end, target) <= whole(210), "both rows can fire at their planned ends");
+            }
+        };
+        tank_rows(tanks, 2);
+        std::array company{tanks[0], tanks[1], tanks[2], tanks[2], tanks[2]};
+        company[3].id = 4; company[3].position = at(218, 492);
+        company[4].id = 5; company[4].position = at(258, 523);
+        tank_rows(company, 3);
+        const auto staggered = [](const auto& plans) {
+            return plans && plans->size() == 1 && plans->front().slots.size() == 3
+                && plans->front().slots.front().offset.x != plans->front().slots.back().offset.x;
+        };
+        const auto walkers = [&](Fixed forward, Fixed side, Fixed radius, Fixed reach) {
+            auto units = tanks;
+            for (auto& unit : units) {
+                unit.half_forward = forward; unit.half_side = side;
+                unit.spacing = whole(20); unit.radius = radius; unit.range = reach;
+            }
+            return staggered(land_plan_formations(field.occupancy, attack, units, {}, target, nullptr, whole(22)));
+        };
+        expect(walkers(whole(16), whole(12), Fixed::from_ratio(1396, 100).value(), whole(160)),
+            "droidekas keep their two rows");
+        expect(walkers(Fixed::from_ratio(128, 10).value(), Fixed::from_ratio(96, 10).value(),
+            Fixed::from_ratio(112, 10).value(), whole(250)), "AT-STs keep their two rows");
+    }
     // Four vehicles close together are one formation with four distinct slots.
     std::vector<LandFormationObject> vehicles;
     for (sim::EntityId id = 1; id <= 4; ++id) vehicles.push_back(object(id, 100, 300 + static_cast<std::int64_t>(id) * 20));
@@ -477,6 +589,81 @@ void describe(const TacticalSession& session, const std::vector<sim::EntityId>& 
                   << " stopped=" << contact.first_stopped << ',' << contact.second_stopped
                   << " retry=" << static_cast<int>(contact.retry_remaining) << " failed=" << contact.retry_failed
                   << " installed=" << contact.installed << '\n';
+}
+
+void attack_placement_contracts() {
+    using namespace session_detail;
+    auto field = make_field(std::vector<std::string>(30, std::string(40, '.')));
+    LandSessionContent content_input;
+    content_input.formation = settings;
+    content_input.formation.attack_authored = true;
+    content_input.base_shields.push_back({7, whole(60), true});
+    LandSession land(std::move(content_input), std::move(field.occupancy));
+    LandMovement::Checkpoint saved;
+    for (const auto x : {100, 150, 500}) {
+        LandMovingSquad squad;
+        squad.object = static_cast<sim::EntityId>(x);
+        squad.position = at(x, 200);
+        squad.maximum_speed = whole(80);
+        squad.has_formation = false;
+        LandMovingMember member;
+        member.squad = saved.squads.size();
+        member.object = squad.object + 1;
+        member.position = squad.position;
+        member.profile = {whole(80), whole(100), whole(100), whole(1), whole(6), false, units::LandCollisionGroup::vehicle};
+        member.mask = walker;
+        saved.squads.push_back(squad);
+        saved.members.push_back(member);
+        auto& request = land.requests[squad.object];
+        request.entity = squad.object;
+        request.start = squad.position;
+        request.mask = walker;
+    }
+    land.movement = LandMovement::from_checkpoint(std::move(saved)).value();
+    LandAttackPlaces places;
+    const auto retry = [&](sim::EntityId id, sim::EntityId target, int range) {
+        const std::array single{id};
+        return plan_land_group_move(land, single, at(500, 200), {{id, whole(range)}}, 0,
+            LandAttackLayout{whole(9), target, &places});
+    };
+    // Same bearing, same tick, no movement applied between plans.
+    const auto first = retry(100, 500, 120);
+    expect(first && first->size() == 1, "first retry has a place");
+    if (first && !first->empty()) {
+        const auto& plan = first->front();
+        places.emplace(100, LandAttackPlace{plan.destination, plan.heading});
+        const auto second = retry(150, 500, 120);
+        expect(second && second->size() == 1 && distance(plan.destination, second->front().destination) > whole(12),
+            "the second retry clears the first retry's new box");
+    }
+    // A very short arc fits outside the target radius but intersects the padded box.
+    expect(retry(150, 501, 22).has_value() && retry(150, 500, 22).has_value() && !retry(150, 999, 22),
+        "only the target member or its squad is exempt from overlap");
+
+    const std::array players{SnapshotPlayer{1, 1}, SnapshotPlayer{2, 2}};
+    land.base_shields.push_back({700, 0, land_shield_up});
+    std::vector<LiveUnit> live(1);
+    auto& shield = live.front().state;
+    shield.entity_id = 700;
+    shield.type_id = 7;
+    shield.owner = 2;
+    CombatProfile guns;
+    auto& shot = guns.weapons.emplace_back().shot.emplace();
+    const auto blocked = [&](int from, int to) {
+        return land_attack_shield_between(land, live, players, 1, &guns, whole(6),
+            {whole(from), {}, {}}, {whole(to), {}, {}});
+    };
+    expect(blocked(55, 10) && blocked(10, 55) && !blocked(53, 10) && !blocked(70, 80),
+        "the reduced dome must separate shooter and target to hold the rank");
+    shot.shield_damage = false;
+    expect(!blocked(70, 10), "a projectile without shield damage ignores an ordinary dome");
+    land.base_shields.front().upgraded = true;
+    expect(blocked(70, 10), "an upgraded dome also blocks that projectile");
+    shield.owner = 1;
+    expect(!blocked(70, 10), "an allied dome allows the early stop");
+    shield.owner = 2;
+    land.base_shields.front().state = land_shield_down;
+    expect(!blocked(70, 10), "a lowered dome allows the early stop");
 }
 
 void formation_prepass_contracts() {
@@ -1371,7 +1558,7 @@ void digest_contracts() {
 int main() {
     try {
         departure_slots();
-        formation_speed_contracts(); planner_contracts(); squeeze_contracts(); formation_prepass_contracts(); member_ends_stay_apart(); malformed_formation_contracts(); formation_leader_escape_contracts(); mixed_speed_contracts(); mixed_speed_corner_contracts(); mixed_speed_hairpin_contracts(); generic_team_speed_contracts(); session_contracts(); single_squad_blocked_terrain_destination(); single_squad_building_destination(); narrow_gap_contracts(); comparison_contracts(); pending_contracts(); refused_contracts(); reorder_pending_contracts(); digest_contracts();
+        formation_speed_contracts(); planner_contracts(); squeeze_contracts(); attack_placement_contracts(); formation_prepass_contracts(); member_ends_stay_apart(); malformed_formation_contracts(); formation_leader_escape_contracts(); mixed_speed_contracts(); mixed_speed_corner_contracts(); mixed_speed_hairpin_contracts(); generic_team_speed_contracts(); session_contracts(); single_squad_blocked_terrain_destination(); single_squad_building_destination(); narrow_gap_contracts(); comparison_contracts(); pending_contracts(); refused_contracts(); reorder_pending_contracts(); digest_contracts();
         return checks.finish();
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
 }

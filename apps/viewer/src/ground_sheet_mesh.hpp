@@ -20,7 +20,7 @@
 namespace eawr::presentation::godot_backend {
 
 // Replaces what `mesh` holds with the ground under a square of `side` around the source point `centre`, `lift` above it. Its uv
-// spans that square. Returns the height difference across the ground vertices under the square; nothing off the ground (the mesh
+// spans that square. Returns the height difference of the ground under the square; nothing off the ground (the mesh
 // is then empty).
 std::optional<float> set_ground_sheet(godot::RenderingServer& rendering, godot::RID mesh, const sim::tactical::LandTerrain& terrain,
     std::array<float, 2> centre, float side, float lift);

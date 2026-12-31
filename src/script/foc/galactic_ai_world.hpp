@@ -43,6 +43,10 @@ struct GalacticPlayerFacts {
     // The campaign assigns this player an AI player type, so its perception can be asked (WGA-80). `ai` says that the computer gives
     // its orders. Derived from the campaign's data: neither saved nor part of the content identity.
     bool profile{};
+    // WGA-431: the enemy this player's questions read, chosen once at the campaign's start; chosen and empty means it has none.
+    // Derived from the campaign's data and its starting plan, which a save must match, so it is not saved here.
+    bool enemy_chosen{};
+    std::optional<tactical::PlayerId> enemy{};
 };
 struct GalacticIndigenousPotential {
     tactical::TypeId type{};
@@ -645,6 +649,9 @@ public:
     [[nodiscard]] std::vector<Target> new_targets(const Engine&) const override;
     [[nodiscard]] bool target_alive(const Target&) const override;
     [[nodiscard]] std::string_view goal_mode() const noexcept override { return "GALACTIC"; }
+    [[nodiscard]] std::optional<bool> human_controls(tactical::PlayerId id) const override {
+        return bound().snapshot_ ? galactic::human_controls(*bound().snapshot_, id) : std::nullopt;
+    }
     [[nodiscard]] tactical::TypeId script_type(sim::EntityId, tactical::TypeId shown) const override;
     [[nodiscard]] std::span<const tactical::Player> players() const noexcept override { return players_; }
     [[nodiscard]] const tactical::EconomyRules& economy() const noexcept override { return economy_; }
@@ -837,6 +844,8 @@ private:
     };
     [[nodiscard]] const PlanetRow* planet(galactic::PlanetId) const;
     [[nodiscard]] const GalacticPlayerFacts* player(tactical::PlayerId) const;
+    // The human flag the equations read: who controls the faction in the bound world, else the setup's seat.
+    [[nodiscard]] bool human(const GalacticPlayerFacts& who) const { return human_controls(who.player).value_or(who.human); }
     [[nodiscard]] bool allied(tactical::PlayerId, tactical::PlayerId) const;
     [[nodiscard]] tactical::PlayerId perceived_owner(tactical::PlayerId, const PlanetRow&) const;
     enum class ReadMode { ordinary, read_only, archived };

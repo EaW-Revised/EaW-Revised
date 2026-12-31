@@ -11,6 +11,7 @@
 #include "eawr/data/xml.hpp"
 #include "eawr/presentation/ui/battle_messages.hpp"
 #include "eawr/presentation/space/fog_field.hpp"
+#include "eawr/presentation/space/snapshot_index.hpp"
 #include "ui_test_support.hpp"
 #include "minimap_legacy_footprint.hpp"
 #include "../../apps/viewer/src/land_minimap.hpp"
@@ -151,6 +152,74 @@ void test_settings() {
 }
 
 // Legacy #9305, WGUI-187: the simplified-faction-colours resolver and the tactical drag-select box colour.
+void test_third_faction(const ui::MinimapSettings& settings) {
+    namespace t = sim::tactical;
+    const std::vector<t::SnapshotPlayer> players{{1, 1}, {2, 2}, {9, 3}};
+    t::TacticalInstance planet, gun, contact;
+    planet.entity_id = 10;
+    planet.owner = gun.owner = 1;
+    planet.team = gun.team = 1;
+    planet.planetary_weapon.emplace();
+    planet.planetary_weapon->valid_targets = 1;
+    gun.entity_id = 20;
+    gun.target_stealth = true;
+    auto weapon = std::make_shared<t::WeaponProfile>();
+    weapon->hardpoint = 0;
+    weapon->requires_manual_target = true;
+    weapon->range = sim::math::Fixed::from_raw(sim::math::Fixed::scale);
+    weapon->shot.emplace();
+    auto& manual = gun.manual_weapons.emplace_back();
+    manual.available = true;
+    manual.admission_profile = weapon;
+    contact.entity_id = 30;
+    contact.owner = 9;
+    contact.team = 3;
+    contact.category_bits = 1;
+    contact.visible_to = 1;
+    contact.stealth_invisible = true;
+
+    const auto check = [&](bool campaign, bool ally, bool enemy) {
+        t::CombatTable combat;
+        // The third faction always sees us as hostile, even when we consider it an ally.
+        if (campaign) combat.campaign_relations = {{1, 4, ally ? 4U : 0U, enemy ? 4U : 0U}, {2}, {4, 1, 0, 1}};
+        const auto stances = t::TacticalSnapshot::publish_stances(combat, nullptr);
+        auto snapshot = std::make_shared<const t::TacticalSnapshot>(t::TacticalSnapshot{
+            0, players, {planet, gun, contact}, {},
+            {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
+            {{1, 11}, {9, 12}}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, stances});
+        expect(t::TacticalSnapshot::publish_stances(combat, snapshot.get()) == stances,
+            "unchanged published relations share storage");
+        expect(snapshot->relations().hostile(1, 9) == enemy && snapshot->relations().allied(1, 9) == ally
+            && snapshot->relations().hostile(9, 1), "the contact uses the viewer's direction");
+        const auto beacons = snapshot->visible_beacons(1);
+        expect(beacons.size() == (ally ? 2U : 1U) && snapshot->visible_beacons(9).size() == 1,
+            "only the observer who considers the other player allied sees both beacons");
+        presentation::space::SnapshotIndex index;
+        index.refresh(snapshot, 1);
+        const std::vector<sim::EntityId> visible = enemy ? std::vector<sim::EntityId>{} : std::vector<sim::EntityId>{30};
+        expect(snapshot->visible_entities(1) == visible && index.visible() == visible,
+            "only hostile cloaked contacts disappear from both visibility readers");
+        const auto planetary = t::manual_special_fire_admission(*snapshot, 10, 30, false);
+        const auto ordinary = t::manual_special_fire_admission(*snapshot, 20, 30, false);
+        expect(planetary && planetary.value().has_value() == !ally && ordinary && ordinary.value().has_value() == enemy,
+            "the planetary cursor permits neutrals but the manual gun requires hostility");
+
+        ui::TacticalColourInput input{settings, "Empire", "Rebel", campaign, false, true};
+        input.apply_relations(*snapshot, 1, 9);
+        ui::MinimapUnit live;
+        ui::MinimapMemory memory;
+        live.owner_colour = memory.owner_colour = {7, 8, 9, 255};
+        const auto expected = campaign && enemy ? *settings.enemy_colour : live.owner_colour;
+        expect(ui::tactical_radar_unit(live, input).owner_colour == expected
+            && ui::tactical_radar_memory(memory, input).owner_colour == expected,
+            "only a campaign enemy takes the simplified enemy colour on live and remembered radar");
+    };
+    check(true, false, false);
+    check(true, false, true);
+    check(true, true, false);
+    check(false, false, true);
+}
+
 void test_faction_colour_resolver() {
     using Role = ui::FactionColourRole;
     expect(ui::faction_colour_role("Rebel", "Rebel", true, false) == Role::ordinary
@@ -233,6 +302,7 @@ void test_faction_colour_resolver() {
                 "tactical world icon uses its owner's row colour");
         }
     }
+    test_third_faction(read);
     const ui::TacticalColourInput local{read, "Rebel", "Rebel", true, false, true};
     const ui::TacticalColourInput enemy{read, "Empire", "Rebel", true, false, true};
     ui::MinimapUnit changing;

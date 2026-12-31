@@ -1,4 +1,6 @@
 #include "battle_input.hpp"
+#include "eawr/scene/scene.hpp"
+#include "eawr/sim/tactical/fog_cells.hpp"
 #include "eawr/battle/start.hpp"
 #include "eawr/skirmish/start.hpp"
 #include "eawr/presentation/ui/hud_shell.hpp"
@@ -7,7 +9,61 @@
 
 namespace eawr::presentation::godot_backend {
 
+// HCB-46a: both buttons target terrain without inspecting the selection. Only a
+// published ready row can arm one, including when a faction has no support type.
+ui::SpecialWeaponButton BattleInput::strike_button(const LiveSessionView& live, const sim::tactical::LandStrikeKind kind) const {
+    ui::SpecialWeaponButton view;
+    const auto& snapshot = live.battle_frame().latest;
+    if (!snapshot || live.view_only() || live.phase() != LiveSessionView::Phase::running) return view;
+    for (const auto& row : snapshot->land_strikes()) {
+        if (row.player != live.local_player() || row.kind != kind) continue;
+        ui::TacticalIntent request;
+        request.verb = ui::TacticalVerb::land_strike;
+        request.strike = kind;
+        view.permitted = true;
+        view.targeting = strike_target_ == kind;
+        if (row.charged) view.readiness = sim::math::Fixed::from_raw(sim::math::Fixed::scale);
+        view.availability = row.ready && !live.command_pending(request)
+            ? ui::SpecialWeaponAvailability::ready : ui::SpecialWeaponAvailability::unavailable;
+        break;
+    }
+    return view;
+}
+
+bool BattleInput::strike_click(LiveSessionView& live, const sim::tactical::LandStrikeKind kind) {
+    if (strike_target_ == kind) { cancel_special_target("same button"); return true; }
+    if (!strike_button(live, kind).enabled()) return false;
+    cancel_ability_target("land strike");
+    if (placing_) cancel_placement(live);
+    if (auto* orders = live.order_input()) orders->cancel_mode();
+    cancel();
+    strike_target_ = kind;
+    note("land strike: pick a point");
+    return true;
+}
+
+std::optional<BattleInput::StrikePoint> BattleInput::strike_point(const std::array<float, 2> at,
+    const LiveSessionView& live) const {
+    const auto& frame = live.battle_frame();
+    if (!strike_target_ || !frame.latest || surface_at(at) != ui::DropSurface::world) return std::nullopt;
+    const auto aim = ray(at[0], at[1]);
+    const auto ground = aim ? ground_point(*aim) : std::nullopt;
+    if (!ground) return std::nullopt;
+    const auto x = scene::fixed_from_binary32((*ground)[0]);
+    const auto y = scene::fixed_from_binary32((*ground)[1]);
+    const auto z = scene::fixed_from_binary32((*ground)[2]);
+    if (!x || !y || !z) return std::nullopt;
+    const sim::math::Vec3 point{x.value(), y.value(), z.value()};
+    // LC-62/63/65: the reveal switch affects drawing only. LBS-06 includes allied domes.
+    const bool clear = (!frame.fog || frame.fog->revealed_all || sim::tactical::fog_point_revealed(frame.fog->rules, frame.fog->values, point))
+        && std::none_of(frame.latest->land_base_shields().begin(), frame.latest->land_base_shields().end(),
+            [&](const auto& shield) { return shield.covers(point); })
+        && !live.land_strike_prevented({*strike_target_, point});
+    return StrikePoint{point, clear};
+}
+
 ui::SpecialWeaponButton BattleInput::special_weapon_button(const LiveSessionView& live) const {
+    if (live.options().land) return strike_button(live, sim::tactical::LandStrikeKind::bombing_run);
     ui::SpecialWeaponButton view;
     const auto& snapshot = live.battle_frame().latest;
     const auto* economy = live.local_economy();
@@ -102,7 +158,8 @@ bool BattleInput::superweapon_click(LiveSessionView& live, const ui::Superweapon
 }
 
 void BattleInput::cancel_special_target(const char* why) {
-    if (!special_target_source_) return;
+    if (!special_target_source_ && !strike_target_) return;
+    strike_target_.reset();
     special_target_source_.reset();
     ++special_cancels_;
     note(std::string("special weapon targeting cancelled: ") + why);

@@ -56,16 +56,19 @@ template<class Art>
     std::map<sim::galactic::TypeId, HeroMapEntry> unique;
     const auto actors = snapshot.actor_records();
     for (const auto& actor : actors) {
-        if (actor.owner != local || actor.dead || actor.delete_pending || !actor.container
+        if (!local || actor.owner != local || actor.dead || actor.delete_pending || !actor.container
             || !hero(actor.current_type, true)) continue;
         const auto& look = art.at(names.at(actor.current_type));
         if (look.icon.empty()) continue;
         const auto parent = std::lower_bound(actors.begin(), actors.end(), actor.container,
             [](const auto& row, auto id) { return row.id < id; });
         if (parent != actors.end() && parent->id == actor.container && hero(parent->current_type, false)) continue;
-        const auto planet = actor_containing_planet(snapshot, actor.id);
-        if (!planet) continue; // Transit/unresolved containment is not a fabricated destination.
-        unique.try_emplace(actor.current_type, HeroMapEntry{actor.current_type, actor.id, planet, look.hero_rank});
+        const auto location = actor_location(snapshot, actor.id);
+        if (!location.planet && location.transit_owner != local) continue;
+        // WGUI-89-T: retain the first parked representative when a type also travels.
+        const HeroMapEntry entry{actor.current_type, actor.id, location.planet, look.hero_rank};
+        const auto [it, inserted] = unique.try_emplace(actor.current_type, entry);
+        if (!inserted && !it->second.planet && location.planet) it->second = entry;
     }
     for (const auto& row : returns) {
         if (!local || row.owner != local || !hero(row.type, true) || row.start_frame > row.deadline) continue;

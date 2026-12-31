@@ -4,6 +4,7 @@
 #include "relay_prefix_budget.hpp"
 #include "relay_directory.hpp"
 #include "relay_room.hpp"
+#include "relay_claim.hpp"
 #include "relay_menu.hpp"
 #include "relay_hash_worker.hpp"
 #include "relay_cloudflare.hpp"
@@ -140,10 +141,12 @@ struct RelayServer::Impl {
         bool closing{};
         unsigned failure{}; // the typed reason this service closed it with
         bool directory{}, hashing{}, room{}, menu{};
+        bool claim{}; // asked for a seat of a started match, or lists running games
+        std::optional<Clock::time_point> listed;
         std::uint64_t counted{}; // statistics period this connection's address was marked in
         Bytes hash_request;
         // Health probes and unfinished handshakes are not use.
-        bool in_use() const { return !closing && (directory || menu || room || !session.empty()); }
+        bool in_use() const { return !closing && (directory || menu || room || claim || !session.empty()); }
     };
     struct Session {
         std::uint64_t number{}; // for the activity log
@@ -482,23 +485,58 @@ struct RelayServer::Impl {
         if (host == clients.end() || host->second.closing) return false;
         return !passworded || found->second.alias.empty();
     }
+    // Seat claims (relay_claim.hpp): the host's part runs on its room connection, everything else on a connection of its own.
+    void claim_request(std::uint64_t id, Connection& c, Kind kind, Reader reader, const Bytes& bytes) {
+        if (c.room) {
+            if (kind != Kind::claim_allow && kind != Kind::claim_answer) { fail(c, 1521); return; }
+            rooms.request(id, c.ip, bytes, now()); return;
+        }
+        if (kind == Kind::claim_probe && reader.done()) { output(c, claim_numbers_message(Kind::claim_ready, {claim_version})); return; }
+        if (kind == Kind::claim_seat) {
+            c.claim = true;
+            std::optional<PasswordHashInput> pending;
+            rooms.claim(id, c.ip, bytes, now(), &pending);
+            if (!pending) return;
+            if (hashes.submit({id, std::move(*pending)})) { c.hashing = true; c.hash_request = bytes; return; }
+            fail(c, 1549); return;
+        }
+        if (kind == Kind::running_list) {
+            const auto after = reader.string(32); const auto limit = reader.u32();
+            if (!reader.done() || (!after.empty() && !code_valid(after)) || limit == 0 || limit > 50) { fail(c, 1521); return; }
+            c.claim = true;
+            if (c.listed && now() - *c.listed < std::chrono::seconds(1)) { auto reply = message(Kind::error); u32(reply, 1542); output(c, std::move(reply)); return; }
+            c.listed = now();
+            auto reply = rooms.running_page(after, limit);
+            if (!ips.at(c.ip).claim.add_bytes(reply.size(), claim_bytes_per_minute)) { fail(c, 1525); return; }
+            output(c, std::move(reply)); return;
+        }
+        fail(c, 1521);
+    }
     void request(std::uint64_t id, Connection& c, const Bytes& bytes) {
         if (bytes.size() < 2 || bytes[0] != 2) { fail(c, 1521); return; }
         const auto kind = static_cast<Kind>(bytes[1]);
         Reader reader{std::span(bytes).subspan(2)};
         if (room_kind(static_cast<unsigned>(kind))) {
             // Room scope: a member connection of its own, never a directory or legacy session connection.
-            if (c.directory || !c.session.empty()) { fail(c, 1540); return; }
+            if (c.directory || c.claim || !c.session.empty()) { fail(c, 1540); return; }
             c.room = true;
             rooms.request(id, c.ip, bytes, now()); return;
         }
         if (menu_kind(static_cast<unsigned>(kind))) {
             // Menu channel (#3758): a connection of its own, never a directory, room or legacy session connection.
-            if (c.directory || c.room || !c.session.empty() || (!c.menu && kind != Kind::menu_open)) { fail(c, 1540); return; }
+            if (c.directory || c.room || c.claim || !c.session.empty() || (!c.menu && kind != Kind::menu_open)) { fail(c, 1540); return; }
             auto reply = menu.request(id, bytes, now());
             if (kind == Kind::menu_open && reply.size() > 1 && reply[1] == static_cast<std::uint8_t>(Kind::menu_page)) c.menu = true;
             if (!ips.at(c.ip).menu.add_bytes(reply.size(), options.menu_bytes_per_minute)) { fail(c, 1525); return; }
             output(c, std::move(reply)); return;
+        }
+        if (claim_kind(static_cast<unsigned>(kind))) {
+            if (c.directory || c.menu || !c.session.empty()) { fail(c, 1540); return; }
+            claim_request(id, c, kind, reader, bytes); return;
+        }
+        if (c.claim) {
+            if (kind == Kind::ping && reader.done()) return;
+            fail(c, 1521); return;
         }
         if (c.menu) {
             if (kind == Kind::ping && reader.done()) return;
@@ -659,6 +697,10 @@ struct RelayServer::Impl {
             const auto found = clients.find(completed->job.client);
             if (found == clients.end() || found->second.closing || !found->second.hashing) continue;
             auto& client = found->second; client.hashing = false;
+            if (client.claim) {
+                const auto request = std::exchange(client.hash_request, {});
+                rooms.claim(completed->job.client, client.ip, request, time, nullptr, &completed->output); continue;
+            }
             auto reply = directory.request(completed->job.client, client.ip, client.hash_request, time, ips, nullptr, &completed->output);
             client.hash_request.clear();
             count_refused_seat(reply);
@@ -719,31 +761,34 @@ struct RelayServer::Impl {
                 if (c.tls->ready() && c.tls->drained() && !c.tls->finish_writes()) dead.push_back(id);
             }
             auto& budget = ips.at(c.ip);
-            auto& traffic = c.directory ? budget.directory : c.menu ? budget.menu : c.room ? budget.room : static_cast<Budget&>(budget);
+            auto& traffic = c.directory ? budget.directory : c.menu ? budget.menu : c.claim ? budget.claim : c.room ? budget.room : static_cast<Budget&>(budget);
             traffic.refresh(time);
             // A prefix may carry up to connections_per_ip member connections of the per-member room limits.
             const auto byte_limit = c.directory ? options.directory_bytes_per_minute
                 : c.menu ? options.menu_bytes_per_minute
+                : c.claim ? claim_bytes_per_minute
                 : c.room ? options.room_bytes_per_member_per_minute * options.connections_per_ip : options.bytes_per_minute;
             if (!traffic.add_bytes(c.tls->take_read_bytes(), byte_limit)) fail(c, 1525);
             if (!c.closing && !c.hashing) if (auto bytes = c.tls->receive()) {
                 c.last_read = time;
                 const bool directory_request = bytes->size() >= 2 && (*bytes)[1] >= 20 && (*bytes)[1] <= 29;
                 const bool menu_request = c.menu || (bytes->size() >= 2 && menu_kind((*bytes)[1]));
+                const bool claiming = c.claim || (!c.room && bytes->size() >= 2 && claim_kind((*bytes)[1]));
                 const bool room_request = c.room || (bytes->size() >= 2 && room_kind((*bytes)[1]));
-                auto& operations = directory_request ? budget.directory : menu_request ? budget.menu : room_request ? budget.room : static_cast<Budget&>(budget);
+                auto& operations = directory_request ? budget.directory : menu_request ? budget.menu : claiming ? budget.claim : room_request ? budget.room : static_cast<Budget&>(budget);
                 operations.refresh(time);
                 const auto limit = directory_request ? options.directory_operations_per_minute
                     : menu_request ? options.menu_operations_per_minute
+                    : claiming ? claim_operations_per_minute
                     : room_request ? options.room_operations_per_member_per_minute * options.connections_per_ip : options.operations_per_minute;
                 if (++operations.operations > limit) fail(c, 1525);
                 else request(id, c, *bytes);
             }
             const auto session = sessions.find(c.session);
             const bool paired = session != sessions.end() && session->second.paired;
-            if (!c.closing && !c.directory && !c.room && !c.menu && !paired && c.session.empty() && time - c.created >= options.admission_timeout) fail(c, 1528);
+            if (!c.closing && !c.directory && !c.room && !c.menu && !c.claim && !paired && c.session.empty() && time - c.created >= options.admission_timeout) fail(c, 1528);
             if (!c.closing && session != sessions.end() && !paired && time >= session->second.expires) fail(c, 1522);
-            if (!c.closing && (c.directory || c.room || c.menu || !c.session.empty()) && time - c.last_read >= options.idle_timeout) fail(c, 1528);
+            if (!c.closing && (c.directory || c.room || c.menu || c.claim || !c.session.empty()) && time - c.last_read >= options.idle_timeout) fail(c, 1528);
             if (!c.closing && paired && time >= lease_end(session->second))
                 fail(c, lease_end(session->second) >= lease_hard_end(session->second) ? lease_ended_at_maximum : lease_not_renewed);
             if (c.tls->failed() || (c.closing && time >= c.closing_at)) dead.push_back(id);

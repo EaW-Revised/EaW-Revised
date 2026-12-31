@@ -670,3 +670,70 @@ never removes a member from the room. A guest must keep its `NetworkOnlineLobby`
 reservation ends with the directory admission. `accepts_per_minute` stays at 30 per
 prefix: nine members forming a room use 18 accepts, so a reconnect burst of a whole NAT
 can exceed it; raise it together with `connections_per_ip` on busy home-NAT communities.
+
+## Seat claims (hot join)
+
+A person who was not in a started match can ask for one of its seats, and the host decides. The service parks the request,
+asks the host and, only on a yes, moves the seat. Layouts and limits: `src/net/relay_claim.hpp`. Client API:
+`include/eawr/net/seat_claim.hpp` and the claim calls of `NetworkGnsRoom`. The game calls them from
+`src/platform/net/galactic_seat_door.cpp` (host) and `src/platform/net/newcomer_match.cpp` (newcomer). Checked by
+`net_relay_claim_contracts` and, against the real program and the Dockerfile's inputs, `net_relay_claim_process` and
+`net_relay_dockerfile_stage`.
+
+1. The host's client sends **claim_probe** (58) on a connection of its own. A service without claims closes that connection with
+   1521, and a client that reads another claim version than its own (now 3) does not use claims. The host's room connection never carries
+   a message the service might not know. The service is deployed apart from the game, so every change of a layout raises the version.
+2. The host turns claims on for its room with **claim_allow** (60) and names the number of free seats and the factions a new person can
+   play now (at most 24: number, name in the game files, and whether a player left it, players share it or the computer plays it). The
+   host sends it again when that changes. The message starts with the claim version; to another version the service answers that nobody is
+   let in (61 with 0, 0) and keeps the room. The setting lasts for the room's life. Without it nothing below happens and no member of the
+   room receives a message of this range.
+   The host includes the campaign display name, build and content ID with the factions. Each field is limited to 128 UTF-8 bytes.
+   The running page starts with list version `0x484a0001` and uses these fields as its map, build and content. Its host field stays anonymous.
+3. The newcomer probes once before looking. With a matching claim version it sends **claim_seat** (62) on a connection of its own: room ID or code, password, identity, name, build, content and a
+   faction with its kind (left, shared or the computer's). With faction 0 it only looks: after the checks below it gets the host's list (**claim_offers**, 70), and nobody is asked.
+   This reply starts with the claim version and the same three fields. The newcomer compares build and content before offering a choice.
+   With a faction from that list it is parked (63) and the host gets a **claim_notice** (64). A faction that is not on the list, or
+   not with that kind any more, is refused with 1825 before the host hears of it; the host's game checks it again, on arrival and at the host's yes.
+4. The host answers (65) within 60 seconds with yes and a seat, or no and a reason. Every claim the host was told of ends with
+   one **claim_closed** (66).
+5. On a yes the seat gets the new identity and a fresh member capability, every member gets the roster, and the newcomer gets
+   the room ID, seat and capability (67). It attaches with the ordinary **room_reattach** within 30 seconds, and gets its relay
+   credentials only then. If it does not come, the seat is vacant again.
+
+| Kind | Name | Direction |
+| --- | --- | --- |
+| 58, 59 | claim_probe, claim_ready | any client and back; ready carries the claim version (3) |
+| 60, 61 | claim_allow, claim_allowed | host and back |
+| 62, 63 | claim_seat, claim_parked | newcomer and back |
+| 64, 65, 66 | claim_notice, claim_answer, claim_closed | to the host, from the host, to the host |
+| 67 | claim_result | to the newcomer; the connection closes after it |
+| 68, 69 | running_list, running_page | any client and back |
+| 70 | claim_offers | to the newcomer; the connection closes after it |
+
+* **Which seats move.** One that is vacant, left, or held and named by the host. Never the host's, never one somebody is attached or
+  attaching to: a player who returns first keeps the seat (1825). The former player's capability and relay credentials end at
+  the handover (coturn has no revocation, see above). Signals sent to the seat before the newcomer attaches are dropped.
+* **Who is refused without asking the host.** A kicked identity (1776), an identity that is in the room or on one of its
+  seats (1774), a wrong password (1546), an address that was refused by the host, got no answer, or withdrew its claim
+  (also by losing its connection) in the last minute (1547); a look is refused then too. When the host's game says that the faction was
+  taken meanwhile (1825) the address does not wait, so the newcomer can choose again. A new claim needs a fresh identity. Names and identities are what
+  the newcomer says; the host's yes is the gate.
+* **Limits.** One open claim per room, ten a minute per room (1821), two open per address prefix (1527), 1 KiB per claim. Unknown
+  rooms, unknown codes and wrong passwords spend the prefix's failed-guess budget, codes also the global one. A look opens no
+  claim and is not one of the ten; looks and claims for something that is not on offer are limited to ten a minute per address prefix (1547). Password checks share the directory's hash limits (four a minute per address); a look and the claim after
+  it are two of them. Claim connections have a traffic budget of their own (512 operations and 4 MiB per minute
+  and prefix), so asking for a seat never spends what players need. A host whose queue is full loses the claim, not its connection.
+* **What is kept.** Per room: the setting, one open claim (identity and address prefix), up to 16 refused prefixes for a minute, the
+  salt and hash of the password and the public text of the directory row as it was at Start. The last two are kept because the
+  row may expire after Start. The password itself is never kept. Every kept copy of salt and hash (room and directory row) is
+  overwritten when its room or row ends and when the relay stops; the short-lived copies of a running password check are only
+  freed, as for a normal join. The host is never told an address or a password. A claim writes no log line; the seat it moves shows
+  in the activity log like any other, by room and seat number (attached, lost).
+* **Running games.** The list has only started rooms whose host turned claims on, is attached and has a free seat. A row holds the text
+  the host published before Start without the host's name, how many players are attached now, the password flag and the free seats: no
+  player's name, address or identity, and nothing of the password. The old list (21) still
+  hides started rooms, because released clients refuse a page that contains one.
+* **Host away.** Claims are refused (1824) while the host is not attached, and an open one ends when its connection goes.
+* **Statistics.** A newcomer's first attach is a join, a later one a reconnect. A waiting claim counts as a connection in use.
+* **Build and content** are passed on, never compared. The host's game refuses with 1826 or 1827.

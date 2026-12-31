@@ -23,6 +23,21 @@
 
 namespace eawr::presentation::godot_backend::detail {
 
+// GM-04: limit the additional work between submits even when a whole fleet
+// arrives together. Count each new stream job at full size, before mip drops.
+// Running out only postpones a request until the ordinary visibility pass.
+struct ArrivalTextureWindow final {
+    unsigned jobs_left{8};
+    std::uint64_t bytes_left{128ULL << 20U};
+
+    [[nodiscard]] bool admit(const std::uint64_t bytes) {
+        if (!jobs_left || !bytes || bytes > bytes_left) return false;
+        --jobs_left;
+        bytes_left -= bytes;
+        return true;
+    }
+};
+
 // The loader's captured content owner must outlive this recipe. A generated or
 // transformed texture keeps its snapshot unless the loader reproduces it exactly.
 // A texture whose mip chain was generated after loading (assets::Source::authored_levels, #5989) is released too. What the
@@ -133,6 +148,14 @@ public:
         if (state_->restore.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
         take_restored();
         return true;
+    }
+
+    // GM-01: starting a live hull's stream must not wait for verification of its
+    // reload recipe. Share the immutable upload while that verdict is pending.
+    // Once released, only a normal identity-checked read may supply the pixels.
+    [[nodiscard]] std::function<std::shared_ptr<const assets::Texture>()> arrival_reader() const {
+        if (state_->verify.valid() && state_->retained) return [kept = state_->retained] { return kept; };
+        return reader();
     }
 
     // Frame thread: what a worker needs to read this texture, after any pending verification; empty when it can no

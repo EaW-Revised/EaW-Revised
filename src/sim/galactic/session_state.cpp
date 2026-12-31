@@ -1,5 +1,6 @@
 #include "eawr/sim/galactic/session.hpp"
 #include "session_impl.hpp"
+#include "eawr/sim/galactic/movement.hpp"
 #include "session_diagnostic.hpp"
 #include "encoding.hpp"
 #include "../replay_internal.hpp"
@@ -126,8 +127,12 @@ void GalacticSession::Impl::insert(const Route& route) {
     routes.emplace(route.id, handle);
 }
 
-void GalacticSession::Impl::insert(const Fleet& fleet) {
+void GalacticSession::Impl::insert(const Fleet& fleet, FleetSource source) {
     auto motion = fleet.motion;
+    if (setup.movement && source == FleetSource::created && fleet.orbit) {
+        place_fleet_in_orbit(motion, registry.get<PlanetData>(planets.at(fleet.orbit)).position).value();
+        dirty[static_cast<std::size_t>(StateSection::movement)] = true;
+    }
     if (setup.movement && motion.orbit_entry == 0) {
         std::uint64_t latest = 0;
         for (const auto& [id, existing] : fleets) {
@@ -154,14 +159,14 @@ void GalacticSession::Impl::rebuild(const bool reverse) {
         std::reverse(route_rows.begin(), route_rows.end());
         std::reverse(fleet_rows.begin(), fleet_rows.end());
         // Interleave the kinds the other way round too, so no storage keeps its old order.
-        for (const auto& fleet : fleet_rows) insert(fleet);
+        for (const auto& fleet : fleet_rows) insert(fleet, FleetSource::stored);
         for (const auto& route : route_rows) insert(route);
         for (const auto& planet : planet_rows) insert(planet);
         return;
     }
     for (const auto& planet : planet_rows) insert(planet);
     for (const auto& route : route_rows) insert(route);
-    for (const auto& fleet : fleet_rows) insert(fleet);
+    for (const auto& fleet : fleet_rows) insert(fleet, FleetSource::stored);
 }
 
 std::vector<Planet> GalacticSession::Impl::sorted_planets() const {
@@ -275,6 +280,14 @@ void GalacticSession::Impl::encode_section_into(const StateSection section, std:
         if (setup.pending_retreat_allowed) detail::put_u16(bytes, 7);
         if (setup.untagged_story_events) detail::put_u16(bytes, 8); // WST-D1, likewise only when on
         if (setup.space_fleet_grouping) detail::put_u16(bytes, 9);
+        if (setup.auto_resolve_always) detail::put_u16(bytes, 10); // WAR-01, likewise only when on
+        if (setup.auto_resolve_selection != AutoResolveSelection{}) { // #3148, likewise only when not the default
+            detail::put_u16(bytes, 11);
+            detail::put_u8(bytes, static_cast<std::uint8_t>(setup.auto_resolve_selection.solver));
+            detail::put_u32(bytes, setup.auto_resolve_selection.version);
+            detail::put_u64(bytes, setup.auto_resolve_selection.fingerprint);
+            detail::put_u8(bytes, setup.auto_resolve_selection.difficulty_modifiers ? 1U : 0U);
+        }
         break;
     case StateSection::players:
         detail::encode_players(bytes, setup.players);
@@ -938,7 +951,7 @@ core::Result<GalacticSession> GalacticSession::create(const GalacticSetup& setup
     impl->clock.fiscal_end = setup.rules.fiscal_cycle_frames;
     for (const auto& planet : setup.planets) impl->insert(planet);
     for (const auto& route : setup.routes) impl->insert(route);
-    for (const auto& fleet : setup.fleets) impl->insert(fleet);
+    for (const auto& fleet : setup.fleets) impl->insert(fleet, Impl::FleetSource::stored);
     impl->live_object_count = setup.planets.size() + setup.routes.size() + setup.fleets.size();
     for (const auto& fleet : setup.fleets) impl->live_object_count += fleet.members.size();
     // WGUI-19/101: the ability actors were refreshed before the planets existed, so automatic spies apply here, in actor order.
@@ -1014,13 +1027,19 @@ core::Result<GalacticSession> GalacticSession::create(const GalacticSetup& setup
                 if (!landed) return core::Result<void>::failure(landed.error());
                 result = core::Result<NativeFleetReceipt>::success(landed.value().event);
             }
-            else if (effect.kind == NativeEffectKind::orbit_recheck && !pending) {
-                // A target is the orbit planet of a recheck whose conflict the next step starts with.
+            else if (effect.kind == NativeEffectKind::orbit_recheck && (target || !pending)) {
+                // A target is the orbit planet of a recheck whose conflict the next step starts with; `pending` then says that it was
+                // decided from the access rows as they stood.
                 const auto at = world.impl_->fleets.find(actor);
                 if (target && (at == world.impl_->fleets.end()
                     || world.impl_->registry.get<session_detail::FleetData>(at->second).orbit != target))
                     return fail<void>(diagnostic_codes::invalid_setup, "carried orbit recheck differs from its recorded planet");
-                auto checked = target ? world.recheck_native_orbit_for_next_step(player, actor, executor) : world.recheck_native_orbit(player, actor);
+                if ((!target || pending) && at != world.impl_->fleets.end()
+                    && world.impl_->registry.get<session_detail::FleetData>(at->second).owner != player)
+                    return fail<void>(diagnostic_codes::invalid_setup, "orbit recheck differs from its recorded owner");
+                using Mode = Impl::OrbitRecheck;
+                auto checked = target && !pending ? world.recheck_native_orbit_for_next_step(player, actor, executor)
+                    : world.impl_->recheck_live_orbit(world, player, actor, target ? Mode::carried_rows_kept : Mode::unheard);
                 if (!checked) return checked;
                 result = core::Result<NativeFleetReceipt>::success({true, actor});
             } else return fail<void>(diagnostic_codes::invalid_setup, "invalid native fleet journal owner");
@@ -1183,7 +1202,8 @@ core::Result<GalacticSession> GalacticSession::from_replay(const GalacticReplay&
             return core::Result<GalacticSession>::failure(submitted.error());
         }
     }
-    if (auto staged = created.value().stage_native_replay(replay.native_effects, replay.final_tick_count); !staged)
+    if (auto staged = created.value().stage_native_replay(replay.native_effects, replay.final_tick_count, 0,
+            replay.native_authors); !staged)
         return core::Result<GalacticSession>::failure(staged.error());
     return created;
 }

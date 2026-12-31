@@ -247,6 +247,10 @@ core::Result<void> DesyncMonitor::on_reconnect(std::uint64_t tick, std::string_v
     return core::Result<void>::success();
 }
 
+std::size_t DesyncMonitor::active_peers() const noexcept {
+    return static_cast<std::size_t>(std::count(active_peers_.begin(), active_peers_.end(), true));
+}
+
 std::size_t DesyncMonitor::active_remote_count() const noexcept {
     std::size_t count = 0;
     for (PeerIndex peer = 0; peer < active_peers_.size(); ++peer) count += peer != transport_.self() && voter(peer) ? 1U : 0U;
@@ -425,6 +429,15 @@ core::Result<void> DesyncMonitor::on_departure(PeerIndex peer, std::uint64_t tic
     frozen_ = false;
     if (auto result = evaluate_previous(); !result) return result;
     return evaluate();
+}
+
+core::Result<void> DesyncMonitor::on_vacant_peer(PeerIndex peer, std::uint64_t since) {
+    // Also on a frozen or failed monitor: a player whose match is over keeps its table in step for its return.
+    if (!valid_ || peer != active_peers_.size() || peer >= max_match_seats || transport_.peer_count() != peer + 1)
+        return core::Result<void>::failure(diagnostic("invalid new peer of a running match"));
+    active_peers_.push_back(false);
+    departure_ticks_.push_back(since);
+    return core::Result<void>::success();
 }
 
 core::Result<void> DesyncMonitor::on_link_repair(PeerIndex peer, std::function<bool(PeerIndex)> ownership) {

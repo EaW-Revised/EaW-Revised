@@ -69,6 +69,10 @@ struct Loaded final {
 [[nodiscard]] Loaded<WindowStyle> load_window_style(const vfs::Vfs& files);
 
 // What the window reads: the local viewer's already-filtered lines (net::ChatSnapshot, adapted by the viewer).
+struct SeatIn final {
+    std::string name;
+    std::uint32_t colour_index{};
+};
 struct LineIn final {
     std::uint64_t sequence{};  // 0 for a local system line
     std::uint32_t sender{};
@@ -76,13 +80,11 @@ struct LineIn final {
     bool spectator{};          // the sender is a bystander: shown with the spectator tag
     bool system{};             // "<name> has left the game"
     std::string text;
-    // DC-7 #8374: a system line that announces an executed cheat, "<name> used <text>"; `announcement` is its identity.
+    // DC-7 #8374: a system line that announces an executed cheat, "<name> used <text>"; `announcement` is its identity
+    // (a departure line counts its own).
     bool cheat{};
     std::uint64_t announcement{};
-};
-struct SeatIn final {
-    std::string name;
-    std::uint32_t colour_index{};
+    std::optional<SeatIn> former{}; // hot join: who said it, when somebody else plays the seat now
 };
 struct SnapshotIn final {
     std::vector<LineIn> lines;   // oldest first
@@ -179,7 +181,7 @@ private:
     WindowStyle style_;
     std::deque<Row> rows_;
     std::vector<std::uint64_t> shown_;   // sequences already shown (bounded by the snapshot's history)
-    std::vector<std::uint32_t> shown_system_;
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> shown_system_; // sender and which departure of that seat
     std::vector<std::uint64_t> shown_cheats_; // DC-7 #8374: cheat announcements already shown
     bool dirty_{};
 };

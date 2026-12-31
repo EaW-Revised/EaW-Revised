@@ -9,6 +9,7 @@
 #include "eawr/net/galactic_lobby.hpp"
 #include "eawr/net/lobby_session.hpp"
 #include "eawr/net/online_lobby.hpp"
+#include "eawr/net/seat_claim.hpp"
 #include "eawr/presentation/ui/lan_lobby.hpp"
 #include "eawr/presentation/ui/net_perf.hpp"
 
@@ -124,6 +125,12 @@ struct LanView {
     std::string reconnect_warning;
     // Curated, secret-free warnings about the online service session and the match length (EAWR-NET-1730..1738).
     std::string service_notice;
+    // Hot join, the new person only: what can be played in the running game. Not empty while choose_faction() is waited for.
+    // `seat_offer_taken`: the last choice was taken by somebody else meanwhile.
+    std::vector<net::SeatOffer> seat_offers;
+    std::string seat_campaign{};
+    bool seat_offer_taken{};
+    bool newcomer{}; // asks to enter a running game: it has no room, so there is no roster to show
     // Online: the least direct route among this seat's open room pairs (relayed beats direct beats unknown), sampled about once
     // a second. Carries no address.
     net::GnsRoute online_route{net::GnsRoute::unknown};
@@ -417,6 +424,15 @@ public:
     // Host: stop waiting for the pending campaign preparation (#6045). The derivation itself cannot be interrupted; it runs
     // on and its result is kept for a Start with unchanged choices.
     virtual void cancel_galactic_start() {}
+    // Host, before Start: whether people outside the room may ask to join the campaign once it runs (the host still accepts each one).
+    // Host-local, off by default; nobody else is told.
+    virtual void set_joining_after_start(bool) {}
+    [[nodiscard]] virtual bool joining_after_start() const { return false; }
+    [[nodiscard]] virtual bool offers_joining_after_start() const { return false; }
+    // Hot join, the new person: the faction to ask the host for, one of view().seat_offers. False when nothing is waited for or it is not one.
+    virtual bool choose_faction(std::uint32_t /*faction*/) { return false; }
+    // Host, before Start: both routes use the display name. LAN discovery also needs the game and port.
+    virtual void set_running_presence(const presentation::ui::LobbyPresence&) {}
     // Available once the local tick-zero barrier and host commitment both complete. Taken once.
     virtual std::shared_ptr<GalacticLaunch> take_galactic_launch() { return {}; }
     // Stable transport seat order; shared entries control the same faction owner.

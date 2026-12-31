@@ -1,6 +1,7 @@
 #include "../support/result.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "galactic_support.hpp"
+#include "eawr/campaign/ai_perception_content.hpp"
 #include "eawr/campaign/setup.hpp"
 #include "eawr/checkpoint/game.hpp"
 #include "eawr/platform/sim_workers.hpp"
@@ -16,6 +17,7 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -566,11 +568,61 @@ void persistence(const std::filesystem::path& fixtures) {
         expect(production_count >= 3, "all three production fixtures checked");
     }
 }
+// WGA-431 (#13521): the enemy of a player's galactic questions comes from the campaign's start.
+void starting_enemy_choice() {
+    using Choices = std::map<gc::PlayerId, gc::PlayerId>;
+    const auto chosen = [](const dg::GalacticData& d, const cp::CampaignSetupOptions& opts) {
+        const auto plan = cp::plan_campaign_setup(d, types(), "Ordinary", opts);
+        if (!plan) throw std::runtime_error(plan.error().message);
+        return cp::starting_enemies(d, plan.value()).value();
+    };
+    auto d = data();
+    for (auto& faction : d.factions) faction.is_playable = !*faction.is_neutral;
+    d.factions[0].enemies = {"EMPIRE", "Underworld"}; // authored names match without case
+    d.factions[1].enemies = {"REBEL", "UNDERWORLD"};
+    d.factions[2].enemies = {"REBEL", "EMPIRE", "NEUTRAL"};
+    auto& forces = d.campaigns[0].starting_forces;
+    forces = {{"REBEL", "P", "Ship"}, {"EMPIRE", "P", "Ship"}, {"UNDERWORLD", "P", "Ship"}, {"NEUTRAL", "P", "Ship"}};
+    // Humans 1 and 3; the hostile computer player 2 stands before the second human.
+    auto opts = options(1);
+    opts.seats[2].kind = gc::SeatKind::human; opts.seats[2].human_side_id = 3;
+    expect(chosen(d, opts) == Choices{{1, 3}, {2, 1}, {3, 1}},
+        "WGA-431: a hostile human comes before an earlier hostile computer player, for humans and computer players alike");
+    expect(chosen(d, options(1)) == Choices{{1, 3}, {2, 1}, {3, 1}}, "WGA-431: without a hostile human the last hostile player is taken");
+    // A player that owns nothing at the start is passed over, a human one too.
+    auto bare = d;
+    bare.campaigns[0].starting_forces = {{"REBEL", "P", "Ship"}, {"EMPIRE", "P", "Ship"}};
+    expect(chosen(bare, opts) == Choices{{1, 2}, {2, 1}, {3, 1}}, "WGA-431: a hostile human without anything is not chosen");
+    // A human who is no enemy does not count.
+    auto friendly = d;
+    friendly.factions[0].enemies.clear();
+    friendly.factions[1].enemies = {"UNDERWORLD"};
+    expect(chosen(friendly, options(1)) == Choices{{1, 3}, {2, 3}, {3, 2}}, "WGA-431: a human who is not hostile is not chosen");
+    // Rogue: neither playable nor neutral. It is passed over, unless a human plays it.
+    auto rogue = d;
+    rogue.factions[2].is_playable = false;
+    expect(chosen(rogue, options(1)) == Choices{{1, 2}, {2, 1}, {3, 1}}, "WGA-431: a rogue player does not replace an ordinary one before it");
+    expect(chosen(rogue, opts) == Choices{{1, 3}, {2, 1}, {3, 1}}, "WGA-431: a human who plays a rogue faction is chosen");
+    rogue.factions[2].is_playable.reset();
+    expect(chosen(rogue, options(1)) == Choices{{1, 2}, {2, 1}, {3, 1}}, "WGA-431: a faction that leaves out Is_Playable counts as rogue");
+    rogue.factions[1].is_playable = false;
+    expect(chosen(rogue, options(1)) == Choices{{2, 1}, {3, 1}}, "WGA-431: with only rogue players there is no enemy");
+    // The candidate's list decides, not the asking player's.
+    auto listed = d;
+    for (auto& faction : listed.factions) faction.enemies.clear();
+    listed.factions[1].enemies = {"REBEL"};
+    expect(chosen(listed, options(1)) == Choices{{1, 2}}, "WGA-431: a player whose faction lists the asking one is its enemy, not the reverse");
+    listed.factions[1].allies = {"REBEL"};
+    expect(chosen(listed, options(1)) == Choices{{1, 2}}, "WGA-431: a faction in both lists counts as an enemy");
+    listed.factions[1].allies.clear(); listed.factions[1].enemies.clear();
+    listed.factions[0].enemies = {"EMPIRE"};
+    expect(chosen(listed, options(1)) == Choices{{2, 1}}, "WGA-431: the same list read from the other side");
+}
 } // namespace
 int case_galactic_campaign_economy_tests(int argc, const char* const argv[]) {
     try {
         authored_and_custom(); heroes(); fiscal_inputs(); live_fiscal_inputs();
-        starting_levels();
+        starting_levels(); starting_enemy_choice();
         expect(argc == 2, "legacy fixture directory supplied"); if (argc == 2) persistence(argv[1]);
     } catch (const std::exception& error) {
         std::cerr << "campaign economy contract: " << error.what() << '\n';

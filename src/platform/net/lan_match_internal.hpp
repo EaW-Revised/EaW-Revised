@@ -117,7 +117,7 @@ core::Result<skirmish::FixtureOptions> fixture_options(const net::SetupOffer& of
 // polled by the simulation thread, including during loading, stalls and results.
 class BufferedTransport final : public net::MessageTransport {
 public:
-    std::unique_ptr<MatchTransport> tcp;
+    std::shared_ptr<MatchTransport> tcp; // the running host's door holds it weakly
     std::deque<net::Received> pending;
     std::size_t pending_bytes{};
     std::uint64_t sent{}, received{}, batches_sent{}, batches_received{};
@@ -427,6 +427,7 @@ public:
         return monitor ? monitor->on_activated_input_delay(delay, retained) : core::Result<void>::success();
     }
     core::Result<void> on_departure(net::PeerIndex peer, std::uint64_t tick) override { return monitor->on_departure(peer, tick); }
+    core::Result<void> on_vacant_peer(net::PeerIndex peer, std::uint64_t since) override { return monitor->on_vacant_peer(peer, since); }
     bool ready_for_resync() const override { return monitor->ready_for_resync(); }
     std::optional<std::uint64_t> deferred_resync_frontier() const override { return monitor->deferred_resync_frontier(); }
     core::Result<void> on_resync(std::uint64_t tick, std::string_view hash) override { return monitor->on_resync(tick, hash); }
@@ -535,13 +536,21 @@ public:
         }
         pause_before_ = clock.paused;
         trace_commands_.clear(); clock_refused.reset();
-        tick_inputs_.assign(canonical.begin(), canonical.end());
+        tick_inputs_.clear();
         clock.limiter.expire(clock.completed);
         for (const auto& input : canonical) {
             if (input.key.tick != clock.completed) return fail<void>("Input is not stamped for this session tick.");
             const auto* bound = binding(input.key.seat);
             if (!bound || !bound->active || bound->observer) return fail<void>("Inactive human seat.");
             if (departed_.contains(bound->seat)) continue;
+            // Decide before applying even clock controls, so replay sees exactly
+            // what drove the match. Playback already has the admitted stream.
+            if (record_journal && !journal_budgets_[bound->seat].admit(input, net::match_pause_replay_limit,
+                    bindings_.size(), [&] { return is_departure(input); })) {
+                ++orders_dropped[bound->seat];
+                continue;
+            }
+            tick_inputs_.push_back(input);
             if (net::is_match_pause(input.bytes)) {
                 auto pause = net::decode_match_pause(input.bytes);
                 if (!pause) return core::Result<void>::failure(pause.error());
@@ -692,6 +701,7 @@ private:
     bool pause_before_{};
     std::vector<net::SeatInput> pending_, tick_inputs_;
     std::map<sim::SeatId, std::size_t> pending_bytes_; // of pending_, by seat
+    std::map<sim::SeatId, net::SeatHistoryBudget> journal_budgets_;
     std::size_t recording_bytes_{};
     std::vector<tactical::SeatBinding> bindings_;
     std::set<sim::SeatId> departed_;
@@ -778,6 +788,10 @@ public:
     std::optional<GalacticLobbyStart> galactic_start() const override;
     void cancel_galactic_start() override;
     std::shared_ptr<GalacticLaunch> take_galactic_launch() override;
+    void set_joining_after_start(bool on) override { joining_after_start_ = on; }
+    bool joining_after_start() const override { return offers_joining_after_start() && joining_after_start_; }
+    bool offers_joining_after_start() const override { return online_options_ || capacity_staging_; }
+    void set_running_presence(const presentation::ui::LobbyPresence& presence) override { running_presence_ = presence; }
 private:
     bool lobby_mutable() const;
     bool identity_pending(const net::LobbySelection& choice) const;
@@ -826,6 +840,7 @@ private:
     std::shared_ptr<net::LobbySession> lobby_;
     std::shared_ptr<net::LobbyResult> lobby_result_;
     net::MessageTransport* lobby_stream_{};
+    std::shared_ptr<std::vector<net::PeerIndex>> mesh_slots_; // online: the room peer of each seat, as the pair-loss hooks read it
     std::optional<tactical::TacticalSetup> prepared_setup_;
     std::future<core::Result<tactical::TacticalSetup>> preparing_;
     std::uint64_t lobby_clock_{};
@@ -874,6 +889,8 @@ public:
     void configure_online(OnlineMatchOptions options);
 private:
     std::optional<OnlineMatchOptions> online_options_;
+    bool joining_after_start_{};
+    presentation::ui::LobbyPresence running_presence_;
     std::shared_ptr<OnlineAdmission> online_admission_, online_retiring_;
     std::optional<net::TcpRejoinAuth> mesh_repair_auth_; // Native room-slot keys, I/O owner only; never published.
     std::optional<std::uint64_t> mesh_material_revision_;

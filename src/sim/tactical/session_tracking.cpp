@@ -103,6 +103,11 @@ namespace session_detail {
     TrackingLayerView view;
     view.start_frame = rebuilt[index] ? tracking.frame : tracking.current_start[index];
     view.windows.resize(tracking.windows);
+    const std::size_t hint = std::max<std::size_t>(16, staged.size() / 8);
+    for (auto& w : view.windows) w.reserve(hint);
+    const auto same_pred = [](const Prediction& a, const Prediction& b) noexcept {
+        return a.position == b.position && a.yaw == b.yaw;
+    };
     for (const auto& [id, unit] : staged) {
         if (tracking.suspended.contains(id)) continue;
         const auto* footprint = held_footprint(table, unit.state.type_id);
@@ -116,12 +121,32 @@ namespace session_detail {
         auto yaw = yaw_degrees(unit.state.rotation);
         if (!yaw) return core::Result<void>::failure(yaw.error());
         const Prediction still{unit.state.position, yaw.value()};
-        for (std::uint32_t window = 0; window < tracking.windows; ++window) {
-            const auto& from = samples != nullptr ? (*samples)[window] : still;
-            const auto& to = samples != nullptr ? (*samples)[window + 1U] : still;
-            auto leaf = tracking_leaf(id, *footprint, from, to);
+        if (samples == nullptr) {
+            if (tracking.windows == 0) continue;
+            auto leaf = tracking_leaf(id, *footprint, still, still);
             if (!leaf) return core::Result<void>::failure(leaf.error());
-            view.windows[window].push_back(leaf.value());
+            const TrackedLeaf value = leaf.value();
+            for (std::uint32_t window = 0; window < tracking.windows; ++window)
+                view.windows[window].push_back(value);
+            continue;
+        }
+        TrackedLeaf last_leaf{};
+        for (std::uint32_t window = 0; window < tracking.windows; ++window) {
+            const auto& from = (*samples)[window];
+            const auto& to = (*samples)[window + 1U];
+            if (window == 0 || !same_pred(from, (*samples)[window - 1U]) || !same_pred(to, (*samples)[window])) {
+                auto leaf = tracking_leaf(id, *footprint, from, to);
+                if (!leaf) return core::Result<void>::failure(leaf.error());
+                last_leaf = leaf.value();
+                // The path sample stops before the arrival turn. Reserve its final
+                // facing at the predicted stop without changing the route leaf.
+                if (last_leaf.parking_room.raw() && unit.state.order.final_yaw && to.position != unit.state.position) {
+                    motion_detail::Calc calc;
+                    const auto axis = motion_detail::heading(calc, *unit.state.order.final_yaw);
+                    last_leaf.parking_facing = {axis.x, axis.y};
+                }
+            }
+            view.windows[window].push_back(last_leaf);
         }
     }
     tracking.views[index] = std::move(view);
@@ -307,9 +332,9 @@ core::Result<MotionProfile> TacticalSession::Impl::limits_of(const LiveUnit& uni
             factor = max_speed_factor(*health_profile(unit), durability.rules, *unit.durability);
         }
         // AB-24: an active ability's speed multiplier scales them the same way.
-        const auto speed = ability_factor(unit, AbilityModifier::speed);
-        if (speed.raw() != math::Fixed::scale) {
-            auto scaled = math::multiply(factor, speed);
+        const auto ability_speed = ability_factor(unit, AbilityModifier::speed);
+        if (ability_speed.raw() != math::Fixed::scale) {
+            auto scaled = math::multiply(factor, ability_speed);
             if (!scaled) return core::Result<MotionProfile>::failure(scaled.error());
             factor = scaled.value();
         }
@@ -429,6 +454,8 @@ core::Result<bool> TacticalSession::Impl::plan_path_within(LiveUnit& unit, const
             // WHZ-08a: slot placement may move a formation destination out of a
             // hazard; filtering still tests the original point order endpoint.
             const auto& order = unit.state.order;
+            auto endpoint = *footprint;
+            if (endpoint.parking_room.raw()) endpoint.parking_yaw = order.final_yaw;
             // OR-29: a detour's point is a point endpoint too.
             const std::optional<math::Vec3> filter_destination = order.detour
                 ? std::optional<math::Vec3>{clamp_move_destination(*order.detour, map_box)}
@@ -438,7 +465,7 @@ core::Result<bool> TacticalSession::Impl::plan_path_within(LiveUnit& unit, const
                 ? std::optional<math::Vec3>{clamp_move_destination(order.destination, map_box)} : std::nullopt;
             if (budget) {
                 bool exhausted = false;
-                auto within = SpacePathService::plan_within(motion, in.limits, *footprint, *world, unit.state.entity_id, start,
+                auto within = SpacePathService::plan_within(motion, in.limits, endpoint, *world, unit.state.entity_id, start,
                     in.position, in.yaw, in.speed, target, *budget, stats, order.through_hazards, filter_destination, &exhausted);
                 if (!within) return core::Result<bool>::failure(within.error());
                 if (!within.value()) return core::Result<bool>::success(false);
@@ -452,7 +479,7 @@ core::Result<bool> TacticalSession::Impl::plan_path_within(LiveUnit& unit, const
             }
             bool exhausted = false;
             auto plan = SpacePathService::plan(
-                motion, in.limits, *footprint, *world, unit.state.entity_id, start, in.position, in.yaw, in.speed, target, stats,
+                motion, in.limits, endpoint, *world, unit.state.entity_id, start, in.position, in.yaw, in.speed, target, stats,
                 PathSearchMode::bounded, order.through_hazards, filter_destination, &exhausted);
             if (!plan) return core::Result<bool>::failure(plan.error());
             if (exhausted) {
@@ -495,7 +522,9 @@ core::Result<TacticalSession::Impl::SlicedSearch> TacticalSession::Impl::start_s
             || ((order.kind == OrderKind::attack_move || order.kind == OrderKind::guard)
                 && order.target == invalid_entity_id)
             ? std::optional<math::Vec3>{clamp_move_destination(order.destination, map_box)} : std::nullopt;
-        auto search = SpacePathService::begin(motion, in.limits, *footprint, world, unit.state.entity_id, frame, in.position, in.yaw,
+        auto endpoint = *footprint;
+        if (endpoint.parking_room.raw()) endpoint.parking_yaw = order.final_yaw;
+        auto search = SpacePathService::begin(motion, in.limits, endpoint, world, unit.state.entity_id, frame, in.position, in.yaw,
             in.speed, target, order.through_hazards, filter_destination);
         return core::Result<SlicedSearch>::success(SlicedSearch{std::move(search), frame, target, max_speed, in, std::nullopt});
     }
@@ -713,6 +742,13 @@ std::vector<TrackedFootprint> TacticalSession::tracked_footprints() const {
             if (!calc.ok()) continue;
         }
         if (ship) {
+            result.parking_side = footprint->parking_side;
+            result.parking_facing = {motion_detail::whole(1), {}};
+            if (footprint->parking_side.raw() && footprint->parking_side < footprint->parking_room) {
+                motion_detail::Calc calc;
+                const auto facing = motion_detail::heading(calc, yaw.value());
+                result.parking_facing = {facing.x, facing.y};
+            }
             // The planners' own slot radius: the group mapping's inputs. FM-09a: a ship with no speed gets no slot.
             const auto limits = impl_->limits_of(unit);
             if (limits && limits.value().max_speed.raw() > 0 && limits.value().rate_of_turn.raw() > 0)

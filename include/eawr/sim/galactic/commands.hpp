@@ -48,7 +48,8 @@ inline constexpr std::uint16_t seat_admit = 19; // #7869: a human seat joins a l
 inline constexpr std::uint16_t debug_console = 20; // DC-3 #8377: one typed debug envelope {verb, version, args}; replaces one-opcode-per-cheat
 inline constexpr std::uint16_t battle_view_ready = 21; // #8449: the issuing seat's battle scene is loaded (all-peers-ready gate)
 inline constexpr std::uint16_t pending_battle_retreat = 22; // DEV-43
-inline constexpr std::uint16_t first_reserved = 23;
+inline constexpr std::uint16_t set_auto_resolve = 23;
+inline constexpr std::uint16_t first_reserved = 24;
 inline constexpr std::uint16_t last_reserved = 61;
 inline constexpr std::uint16_t debug_set_planet_owner = 62;
 inline constexpr std::uint16_t debug_set_fleet_orbit = 63;
@@ -125,11 +126,11 @@ struct SeatKick {
     SeatId seat{};
     friend constexpr bool operator==(const SeatKick&, const SeatKick&) noexcept = default;
 };
-// WGS-P10 (project rule, legacy #7869): a human seat that joins a loaded multiplayer save. Part of the load
-// prologue only (like PostLoadFixup), never admitted from a peer: the envelope's seat is the NEW seat id
+// WGS-P10 (project rule, legacy #7869): a human seat that joins a loaded multiplayer save, or (WGS-P12) a running game at an
+// agreed tick. Part of the load prologue only (like PostLoadFixup), never admitted from a peer: the envelope's seat is the NEW seat id
 // (above every existing id), the payload names the faction it plays, its lobby slot and its human side.
 // A faction that already has a human seat keeps its side; a faction without one (an AI or passive
-// faction taken over) starts the next side, and a third side is refused. The faction's controller turns
+// faction taken over) starts the next side, up to galactic_max_human_seats humans in all. The faction's controller turns
 // human and its AI issuer stops acting; its AI configuration and state stay in the saved state.
 struct SeatAdmit {
     PlayerId player{};
@@ -327,6 +328,10 @@ struct BattleChoice {
     friend bool operator==(const BattleChoice&, const BattleChoice&) = default;
 };
 // DEV-43: the issuing seat requests withdrawal from the pending conflict.
+struct SetAutoResolve {
+    AutoResolveSelection selection{};
+    friend bool operator==(const SetAutoResolve&, const SetAutoResolve&) = default;
+};
 struct PendingBattleRetreat {
     EntityId conflict{};
     friend bool operator==(const PendingBattleRetreat&, const PendingBattleRetreat&) = default;
@@ -484,7 +489,7 @@ using CommandPayload =
         ProductionCommand, SellObject, SeatLeave, SeatRejoin, JoinBattleSide, BattleViewReady, RecheckOrbit, MoveFleet, LandFleet, BattleChoice, AutoResolveWithdraw, ObserverCommand,
         PrepareBlackMarket, BuyBlackMarket, PrepareGalacticAbility, ExecutePreparedAbility, CancelGalacticAbility,
         LaunchFromSurface, LaunchFleet, TransferSurface, SetFleetPathfinder, TransferFleetMembers, BattleSummaryAcknowledge, InvasionAccept, DeployGroundAbility, SetGroundLayout, LandUnits, GuiClick, CorruptionDialogOpened, DebugConsoleCommand,
-        StorySpeechDone, ConflictZoomDone, PendingBattleRetreat, StoryBattleSpeechDone, StoryEscape, StoryLandMissionBegin,
+        StorySpeechDone, ConflictZoomDone, PendingBattleRetreat, SetAutoResolve, StoryBattleSpeechDone, StoryEscape, StoryLandMissionBegin,
         TrayRefresh, SeatKick, StoryMovieDone>;
 
 struct CommandOrderKey {
@@ -505,7 +510,7 @@ struct GameCommand {
 // checkpoint restored and that ordered list, so every peer derives the same commands: new seat ids count up from
 // one above the highest existing id, the slot is the faction's own lobby slot, the side is the faction's human side,
 // or, for a faction without a human seat, the next free side (repeats of that faction share it). Nothing here
-// judges the roster: the session refuses a third side or a ninth human when the commands are applied.
+// judges the roster: the session refuses a ninth human when the commands are applied.
 [[nodiscard]] std::vector<GameCommand> plan_seat_admissions(
     std::span<const Seat> seats, std::span<const PlayerId> extra_players, std::uint64_t tick);
 

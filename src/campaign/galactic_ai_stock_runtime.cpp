@@ -39,7 +39,8 @@ template<class T> core::Result<T> with_path(core::Result<T> result, std::string_
 }
 const sim::galactic::CensusObject* actor_record(const sim::galactic::GalacticSnapshot& snapshot,
     sim::EntityId actor, const sim::galactic::GalacticSession::NativeActionShadow* shadow = nullptr) {
-    if (shadow) if (const auto* created = shadow->created_object(actor)) return created;
+    // As the batch holds it now: an Assemble_Fleet after the creation moves the actor.
+    if (shadow && shadow->created_object(actor)) return shadow->actor(actor);
     const auto records = snapshot.actor_records();
     const auto found = std::lower_bound(records.begin(), records.end(), actor,
         [](const auto& row, auto id) { return row.id < id; });
@@ -596,10 +597,12 @@ core::Result<GalacticAiRuntimeProviderFactory> stock_galactic_ai_providers(
             actions.bind_planet_corruption([](const auto& snapshot, auto planet) {
                 return read_stock_galactic_ai_planet_corruption(snapshot, planet);
             });
-            actions.bind_freestore_births([content, members](auto& retained, const auto& snapshot, const auto& shadow,
+            // The changes of an Assemble_Fleet come this way too, with the same tolerance for a missing birth as the world's deliveries.
+            actions.bind_freestore_births([content, members, native = &actions](auto& retained, const auto& snapshot, const auto& shadow,
                 auto changes, const auto& workers) {
                 return with_path(apply_galactic_ai_actor_changes(retained, changes,
-                    [&snapshot, &shadow, content, members](auto actor) { return stock_actor_facts(*content, members, snapshot, actor, &shadow); }, workers),
+                    [&snapshot, &shadow, content, members](auto actor) { return stock_actor_facts(*content, members, snapshot, actor, &shadow); }, workers,
+                    native->async_lane_enabled()),
                     "window freestore births");
             });
             bind_galactic_ai_actor_changes(actions, actor_facts, executor);

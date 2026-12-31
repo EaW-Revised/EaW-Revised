@@ -73,9 +73,8 @@ public:
     struct Drop {
         std::string component, reason;
     };
-    // Presses the named controls in order. An absent, hidden or disabled control has no effect (a project choice: the
-    // reward has no such gate in the debug build's reward function, and the slot's own check was not read); presses beyond
-    // `budget` are dropped. A press that asks for another drain gets none. Never an abort.
+    // SGC-18: a hidden tab (including a hidden parent) must not change its group's selection.
+    // Drop absent, hidden, disabled and over-budget presses. A nested drain gets none.
     template <class Report>
     std::size_t drain(std::span<const std::string> components, Surface& surface, unsigned budget, Report&& report) {
         if (busy_) return 0;

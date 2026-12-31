@@ -150,7 +150,7 @@ core::Result<RejectReason> session_detail::Tick::CommandHandlers::apply_corrupt_
         {axis(point.x, radius), axis(point.y, radius), math::Fixed::from_raw(std::numeric_limits<std::int64_t>::max())}};
     std::vector<EntityId> candidates;
     for (const auto& player : phase.impl_->snapshot_players) {
-        if (!players_hostile(phase.impl_->snapshot_players, source.state.owner, player.player_id)) continue;
+        if (!phase.impl_->is_hostile_to(source.state.owner, player.player_id)) continue;
         const auto found = phase.targets_->collection->collect(player.player_id, box);
         candidates.insert(candidates.end(), found.begin(), found.end());
     }
@@ -174,7 +174,7 @@ core::Result<RejectReason> session_detail::Tick::CommandHandlers::apply_corrupt_
             const auto found = staged.find(candidates[i]);
             if (found == staged.end() || candidates[i] == unit_id) continue;
             const auto& recipient = found->second;
-            if (!players_hostile(phase.impl_->snapshot_players, source.state.owner, recipient.state.owner)) continue;
+            if (!phase.impl_->is_hostile_to(source.state.owner, recipient.state.owner)) continue;
             const auto* combat = phase.impl_->combat.find(recipient.state.type_id);
             if (!combat || !combat->living_projectile_collision
                 || (!phase.impl_->motion.find(recipient.state.type_id) && !phase.impl_->motion.squadrons.find_craft(recipient.state.type_id))
@@ -523,7 +523,7 @@ core::Result<RejectReason> session_detail::Tick::CommandHandlers::apply_concentr
     }
     const auto target = staged.find(payload.target);
     if (target == staged.end()) return core::Result<RejectReason>::success(RejectReason::target_not_live);
-    if (!players_hostile(phase.impl_->snapshot_players, source.state.owner, target->second.state.owner)) {
+    if (!phase.impl_->is_hostile_to(source.state.owner, target->second.state.owner)) {
         return core::Result<RejectReason>::success(RejectReason::target_not_hostile);
     }
     const auto* target_profile = phase.impl_->combat.find(target->second.state.type_id);
@@ -909,8 +909,7 @@ core::Result<RejectReason> session_detail::Tick::CommandHandlers::apply_ordinary
                 auto& team = minds.at(container_id);
                 const auto escort = staged.find(team.escorted);
                 preserve_escort = payload.ability == AbilityKind::stealth && team.mode == SquadronMode::escort
-                    && escort != staged.end() && !players_hostile(phase.impl_->snapshot_players,
-                        container.state.owner, escort->second.state.owner);
+                    && escort != staged.end() && !phase.impl_->is_hostile_to(container.state.owner, escort->second.state.owner);
                 if (payload.ability == AbilityKind::stealth && !preserve_escort
                     && (team.target != invalid_entity_id || team.escorted != invalid_entity_id
                         || (team.formation && team.formation->attack_target != invalid_entity_id))) {

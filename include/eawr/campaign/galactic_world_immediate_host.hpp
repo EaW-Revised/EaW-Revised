@@ -42,6 +42,7 @@ struct GalacticScriptOrder {
 //   answer is decided from world data (the actor exists; its owner is one of the campaign's AI players);
 // - Give_Money (`galactic.give_money`) credits the world account and notifies the windfall like any other credit write (on the
 //   async schedule the billing view logs it and the AI applies it at its next window start).
+// `galactic.credits` and `galactic.tech_level` answer a player's balance and level with what the batch has paid and set itself (#13530).
 // Binding seam (#6385): a caller adds verbs and queries of its own (for example `galactic.object_despawn`) in `verbs` and
 // `queries`; they run on the same batch and may schedule world writes for the batch's publication. The host needs no change.
 // #6819: how `player` stands toward `other` in a published world. Neither flag: neutral. A player is its own ally.
@@ -90,8 +91,11 @@ public:
     using FleetReceipt = sim::galactic::GalacticSession::NativeFleetReceipt;
     [[nodiscard]] virtual core::Result<FleetReceipt> lift(sim::galactic::PlayerId, sim::EntityId, sim::galactic::FleetId target) = 0;
     [[nodiscard]] virtual core::Result<FleetReceipt> order_fleet(sim::galactic::PlayerId, const sim::galactic::CommandPayload&) = 0;
-    // What the recording next has a script's movement block do with this fleet: the planet of its hop, or 0 for the orbit test of a
-    // block that ends. Nothing in a live step.
+    // Includes finished orders of this batch whose orbit tests have not published yet.
+    [[nodiscard]] virtual bool movement_conflict_pending() const = 0;
+    virtual void hold_movement() = 0;
+    // What the recording next has a script's movement block do with this fleet: the planet of a hop straight to it, or 0 for a run
+    // through held planets and for the orbit test of a block that ends. Nothing in a live step.
     [[nodiscard]] virtual std::optional<sim::galactic::PlanetId> repeated_hop(sim::galactic::FleetId) const = 0;
     // The completed world as this batch's service found it, which the scripts' searches and reads start from. In a live step that is the
     // published one; see galactic_world_as_found.

@@ -310,7 +310,8 @@ core::Result<void> session_detail::Tick::prepare_capture_jobs(std::vector<Captur
             if (tick < impl_->economy.pads.capture_countdown_frames
                 && found->state.owner != impl_->economy.pads.neutral) continue;
             const auto* profile = impl_->economy.pads.point(found->state.type_id);
-            if (profile != nullptr) capture_jobs.push_back({id, static_cast<std::size_t>(found - inputs.begin()),
+            // LC-92: a build pad that is no capture point has no capture service.
+            if (profile != nullptr && profile->captures) capture_jobs.push_back({id, static_cast<std::size_t>(found - inputs.begin()),
                 profile, state, found->state.owner, found->state.owner, 0});
         }
     }

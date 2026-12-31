@@ -1173,7 +1173,8 @@ void synthetic_tables() {
                         }
                         const auto trial = eawr::units::motion_table(sample);
                         const auto* shape = trial ? trial.value().footprint(footprint->type_id) : nullptr;
-                        expect(shape && shape->hull_sweep.raw() > raw(63) && shape->hull_sweep.raw() < raw(64),
+                        expect(shape && shape->hull_side.raw() == raw(20)
+                            && shape->hull_sweep.raw() > raw(63) && shape->hull_sweep.raw() < raw(64),
                             "a twice scaled asymmetric hull sweeps from the pivot");
                         if (!shape) continue;
                         if (mode == eawr::units::RouteBoxMode::off) original_room = shape->parking_room;
@@ -3588,6 +3589,67 @@ void synthetic_tables() {
             expect(eawr::units::content_identity(*omitted.tables) != eawr::units::content_identity(*off.tables),
                 "PU-15: the billing rule is part of the content identity");
     }
+    // PU-06 (legacy #11881): the losing-team bonus is read by skirmish loads and stays out of the content identity.
+    {
+        TempTree bonus_tree;
+        write_fixture(bonus_tree.root, units_xml("3600", "Unit_Select_Test"));
+        const auto path = bonus_tree.root / "XML" / "GameConstants.xml";
+        const auto omitted = load(bonus_tree.root, models(-40.0F));
+        expect(omitted.tables && omitted.tables->constants.losing_team_bonus == Fixed{}, "PU-06: an omitted bonus is zero");
+        std::string authored;
+        {
+            std::ifstream in(path, std::ios::binary);
+            authored.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        const auto end = authored.rfind("</GameConstants>");
+        expect(end != std::string::npos, "PU-06: the fixture has a GameConstants root");
+        if (end != std::string::npos) authored.insert(end,
+            "<Multiplayer_Losing_Team_Bonus_Credit_Percentage>0.125</Multiplayer_Losing_Team_Bonus_Credit_Percentage>\n");
+        {
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            out << authored;
+        }
+        const auto on = load(bonus_tree.root, models(-40.0F));
+        expect(on.tables && on.tables->constants.losing_team_bonus == Fixed::from_decimal("0.125").value(),
+            "PU-06: the authored bonus reaches the table");
+        if (omitted.tables && on.tables)
+            expect(eawr::units::content_identity(*omitted.tables) == eawr::units::content_identity(*on.tables),
+                "PU-06: the bonus does not change the content identity of battles that never pay it");
+        const auto campaign = load(bonus_tree.root, models(-40.0F), "Normal_Default",
+            eawr::sim::tactical::BattleDomain::space, {}, true);
+        expect(campaign.tables && campaign.tables->constants.losing_team_bonus == Fixed{}, "PU-06: a campaign load does not read it");
+    }
+    // WGT-30 (legacy #11880): the overwhelming-odds values reach the table and stay out of the content identity.
+    {
+        TempTree odds_tree;
+        write_fixture(odds_tree.root, units_xml("3600", "Unit_Select_Test"));
+        const auto path = odds_tree.root / "XML" / "GameConstants.xml";
+        const auto omitted = load(odds_tree.root, models(-40.0F));
+        expect(omitted.tables && !omitted.tables->constants.overrun_multiple && !omitted.tables->constants.overrun_seconds,
+            "WGT-30: omitted odds values stay absent");
+        expect(omitted.tables && has_row(omitted.tables->notes, "GameConstants", "Minimum_Tactical_Overrun_Time_In_Secs"),
+            "WGT-30: the loader notes when the battle will use the built-in overrun time");
+        std::string authored;
+        {
+            std::ifstream in(path, std::ios::binary);
+            authored.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        const auto end = authored.rfind("</GameConstants>");
+        expect(end != std::string::npos, "WGT-30: the fixture has a GameConstants root");
+        if (end != std::string::npos) authored.insert(end, "<Tactical_Overrun_Multiple>999.0f</Tactical_Overrun_Multiple>\n"
+            "<Minimum_Tactical_Overrun_Time_In_Secs> 12.5 </Minimum_Tactical_Overrun_Time_In_Secs>\n");
+        {
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            out << authored;
+        }
+        const auto on = load(odds_tree.root, models(-40.0F));
+        expect(on.tables && on.tables->constants.overrun_multiple == Fixed::from_integer(999).value()
+                && on.tables->constants.overrun_seconds == Fixed::from_decimal("12.5").value(),
+            "WGT-30: the authored odds values are read as written, a large multiple included");
+        if (omitted.tables && on.tables)
+            expect(eawr::units::content_identity(*omitted.tables) == eawr::units::content_identity(*on.tables),
+                "WGT-30: the odds values do not change the content identity of local battles");
+    }
     // WHZ-40: only a campaign space load reads the capture countdown.
     {
         TempTree countdown_tree;
@@ -4013,6 +4075,143 @@ local built = prefix .. "_Built"
 }
 
 void script_named_lookup_types() {
+    // CSQ-01: a carrier selects names in a data module, then looks them up in its spawn callback.
+    // The ordinary fleet, literal lookup scan and spawner's local strings contain none of these wings.
+    {
+        TempTree tree;
+        auto xml = units_xml("3600", "Unit_Select_Test");
+        for (const auto* name : {"Patrol", "Patrol_Half", "Patrol_Double", "Escort", "Commented", "StoryWing"}) {
+            xml.insert(xml.rfind("</Objects>"), std::string("<Squadron Name=\"") + name
+                + "\"><Variant_Of_Existing_Type>Test_Squadron</Variant_Of_Existing_Type></Squadron>\n");
+        }
+        write_fixture(tree.root, xml);
+        write(tree.root / "Scripts" / "Library" / "loadout.lua",
+            "return {standard='patrol', groups={['ESCORT']=1}, other='Test_Frigate'} -- 'Commented'\n");
+        write(tree.root / "Scripts" / "Story" / "unused.lua", "return 'StoryWing'\n");
+        const auto run = [&](const bool campaign) -> std::optional<eawr::units::UnitTables> {
+            const std::array mounts{eawr::vfs::MountSpec{"base", tree.root, "data", {}}};
+            auto mounted = eawr::vfs::Vfs::mount(mounts);
+            if (!mounted) return {};
+            auto catalog = eawr::data::load_catalog(mounted.value(), eawr::data::Profile::foc);
+            if (!catalog) return {};
+            const auto assets = models(-40.0F);
+            eawr::units::LoadInput input;
+            input.catalog = &catalog.value().catalog;
+            input.filesystem = &mounted.value();
+            input.campaign_scene = campaign;
+            input.types = {"Test_Squadron"};
+            input.model = [&](std::string_view path) -> const eawr::assets::Model* {
+                const auto found = assets.find(std::string(path));
+                return found == assets.end() ? nullptr : &found->second;
+            };
+            auto loaded = eawr::units::load_unit_tables(input);
+            if (!loaded) return {};
+            return std::move(loaded).value();
+        };
+        const auto plain = run(true);
+        expect(plain && !plain->find("Patrol"), "carrier lookup: data alone never registers a squadron");
+        write(tree.root / "Scripts" / "GameObject" / "carrier.lua",
+            "local size = '_half'\nfunction launch(name, p, owner)\n"
+            "  return Spawn_Unit(Find_Object_Type(name), p, owner)\nend\n");
+        const auto skirmish = run(false);
+        expect(skirmish && !skirmish->find("Patrol") && !skirmish->find("Escort"),
+            "carrier lookup: the same scripts keep the skirmish roster unchanged");
+        const auto battle = run(true);
+        expect(battle && battle->is_script_named("Patrol") && battle->is_script_named("Patrol_Half")
+            && battle->is_script_named("Escort") && !battle->is_script_named("Test_Squadron"),
+            "carrier lookup: loadout name, assembled variant and group are lookup-only, existing wing stays ordinary");
+        expect(battle && !battle->find("Test_Frigate") && !battle->find("Patrol_Double")
+            && !battle->find("Commented") && !battle->find("StoryWing"),
+            "carrier lookup excludes non-squadrons, unauthored suffixes, comments and unrelated script roots");
+        if (battle) {
+            const auto setup = eawr::skirmish::ai_setup({}, {}, *battle);
+            const auto motion = eawr::units::motion_table(*battle);
+            const auto wing = std::find_if(setup.content.types.begin(), setup.content.types.end(),
+                [](const auto& type) { return type.name == "PATROL_HALF"; });
+            expect(wing != setup.content.types.end() && wing->lookup_only && wing->squadron
+                && motion && motion.value().squadrons.find_squadron(wing->type_id),
+                "carrier lookup: the scripted variant has a type handle and a flyable profile");
+        }
+    }
+    // SSU-09: the station obtains both ships and squadrons from a separate loadout module.
+    {
+        TempTree tree;
+        auto xml = units_xml("3600", "Unit_Select_Test");
+        xml.insert(xml.rfind("</Objects>"), R"xml(
+<SkirmishSpaceUnit Name="Guard"><Variant_Of_Existing_Type>Test_Frigate</Variant_Of_Existing_Type></SkirmishSpaceUnit>
+<SpaceUnit Name="Local_Guard"><Variant_Of_Existing_Type>Test_Frigate</Variant_Of_Existing_Type></SpaceUnit>
+<SpaceUnit Name="Story_Guard"><Variant_Of_Existing_Type>Test_Frigate</Variant_Of_Existing_Type></SpaceUnit>
+<Squadron Name="Patrol"><Variant_Of_Existing_Type>Test_Squadron</Variant_Of_Existing_Type></Squadron>
+)xml");
+        write_fixture(tree.root, xml);
+        write(tree.root / "Scripts" / "Library" / "station.lua", R"lua(
+return {
+    ['guard'] = { north = { count = 1 } },
+    [ "Patrol" ] = { north = { count = 2 } },
+    ['Test_Frigate'] = { price = 3 },
+    ['Team'] = { north = { count = 1 } },
+    -- ['Test_Frigate'] = { north = { count = 4 } },
+    other = 'Test_Frigate',
+    ['Unknown_Guard'] = { north = { count = 1 } }
+}
+)lua");
+        write(tree.root / "Scripts" / "Library" / "region.lua",
+            "return { [ \"LOCAL_guard\" ] =\n { south = { count = 1 } } }\n");
+        write(tree.root / "Scripts" / "Story" / "unused.lua",
+            "return { ['Story_Guard'] = { north = { count = 1 } } }\n");
+        const auto run = [&](const bool campaign) -> std::optional<eawr::units::UnitTables> {
+            const std::array mounts{eawr::vfs::MountSpec{"base", tree.root, "data", {}}};
+            auto mounted = eawr::vfs::Vfs::mount(mounts);
+            if (!mounted) return {};
+            auto catalog = eawr::data::load_catalog(mounted.value(), eawr::data::Profile::foc);
+            if (!catalog) return {};
+            const auto assets = models(-40.0F);
+            eawr::units::LoadInput input;
+            input.catalog = &catalog.value().catalog;
+            input.filesystem = &mounted.value();
+            input.campaign_scene = campaign;
+            input.types = {"Test_Squadron"};
+            input.model = [&](std::string_view path) -> const eawr::assets::Model* {
+                const auto found = assets.find(std::string(path));
+                return found == assets.end() ? nullptr : &found->second;
+            };
+            auto loaded = eawr::units::load_unit_tables(input);
+            if (!loaded) return {};
+            return std::move(loaded).value();
+        };
+        const auto script = tree.root / "Scripts" / "GameObject" / "dispatch.lua";
+        write(tree.root / "Scripts" / "GameObject" / "inspect.lua",
+            "function inspect(name) return Find_Object_Type(name) end\n");
+        write(script, "function launch(t, p, owner) return Spawn_Unit(t, p, owner) end\n");
+        const auto plain = run(true);
+        expect(plain && !plain->find("Patrol") && !plain->find("Guard") && !plain->find("Local_Guard"),
+            "SSU-09: lookups and spawns in separate scripts do not pull in other modules' keys");
+        write(script, "function launch(name, p, owner) return Spawn_Unit(Find_Object_Type(name), p, owner) end\n");
+        const auto skirmish = run(false);
+        expect(skirmish && !skirmish->find("Patrol") && !skirmish->find("Guard") && !skirmish->find("Local_Guard"),
+            "SSU-09: the same scripts keep the skirmish roster unchanged");
+        const auto battle = run(true);
+        expect(battle && battle->is_script_named("Guard") && battle->is_script_named("Local_Guard")
+            && battle->is_script_named("Patrol") && !battle->is_script_named("Test_Squadron"),
+            "SSU-09: a loadout registers escorts and a wing as lookups and leaves the ordinary squadron alone");
+        expect(battle && !battle->find("Test_Frigate") && !battle->find("Story_Guard")
+            && !battle->find("Unknown_Guard") && !battle->find("Team"),
+            "SSU-09: flat values, comments, plain literals, story scripts and unknown or non-ship keys stay out");
+        if (battle) {
+            const auto setup = eawr::skirmish::ai_setup({}, {}, *battle);
+            const auto motion = eawr::units::motion_table(*battle);
+            const auto wing = std::find_if(setup.content.types.begin(), setup.content.types.end(),
+                [](const auto& type) { return type.name == "PATROL"; });
+            expect(wing != setup.content.types.end() && wing->lookup_only && wing->squadron
+                && motion && motion.value().squadrons.find_squadron(wing->type_id),
+                "SSU-09: the station wing resolves to a squadron with a flight profile");
+            for (const auto* name : {"GUARD", "LOCAL_GUARD"}) {
+                expect(std::any_of(setup.content.types.begin(), setup.content.types.end(), [&](const auto& type) {
+                    return type.name == name && type.lookup_only && !type.squadron && !type.craft;
+                }), "SSU-09: the escort resolves to an individual ship in the tactical host");
+            }
+        }
+    }
     // SSU-09: the scan sees string-literal arguments only, outside comments and other strings.
     {
         eawr::units::ScriptTypeNames scan;

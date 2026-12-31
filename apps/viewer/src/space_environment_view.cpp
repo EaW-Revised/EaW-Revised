@@ -60,6 +60,10 @@ constexpr std::string_view effect_clock_rule =
     }
     const presentation::camera::Constants& constants = loaded.value().constants;
     result.constants = constants;
+    // The movie and free-flight views use the mounted Unlocked definition, independent of Space_Mode.
+    if (const auto unlocked = tactical::load_constants({tactical_bytes.value(), tactical_path, tactical_sha},
+            {constants_bytes.value(), constants_path, constants_sha}, tactical::Mode::unlocked))
+        result.fade = viewer::SpaceCameraFade(unlocked.value().constants);
     result.values.distance = constants.distance_default;
     result.values.pitch_degrees = constants.pitch_default;
     result.values.fov_degrees = constants.fov_default;
@@ -1394,6 +1398,11 @@ std::optional<int> EnvironmentView::process(const double delta) {
     ++frame_;
     const auto submit_start = SubmitClock::now();
     // #8472: one snapshot per frame, after the camera passes and the live step have changed what it holds.
+    // Use the final eye, including a subject-attached camera's second pass. Only the population
+    // receives this fade. Sky, planets and nebulae are owned by the environment.
+    tactical_.fade.update(movie_ || (bridge_ && bridge_->free_active()), camera_.eye, [&](const auto& fade) {
+        if (populate_result_ && populate_result_->camera_fade) populate_result_->camera_fade(*renderer_, fade);
+    });
     if (refresh_far_records()) snapshot_stale_ = true;
     if (snapshot_stale_) {
         const auto snapshot_start = renderer_->submit_timing_enabled() ? SubmitClock::now() : SubmitClock::time_point{};

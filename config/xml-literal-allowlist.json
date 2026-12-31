@@ -109,12 +109,6 @@
    "reason": "milliseconds-to-seconds divisor for the loaded XML value, not an XML default"
   },
   {
-   "file": "apps/viewer/src/battle_effects_prepare.cpp",
-   "text": "look.bolts = static_cast<std::uint32_t>(std::clamp(scalar(\"Number_Bolts\"), 0.0F, 128.0F));",
-   "ticket": "false-positive",
-   "reason": "upper safety bound on the loaded bolt count, not an XML default"
-  },
-  {
    "file": "include/eawr/presentation/ui/retreat_presentation.hpp",
    "text": "std::array<std::uint8_t, 4> colour{255, 255, 255, 255}; // Space_Retreat_Countdown_Color_RGBA",
    "ticket": 3305,

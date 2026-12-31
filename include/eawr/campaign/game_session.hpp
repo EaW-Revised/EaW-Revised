@@ -45,6 +45,7 @@
 namespace eawr::script::foc { class CampaignGlobals; struct StoryPlotLink; }
 
 namespace eawr::campaign {
+class AutoResolverInputs;
 
 // WST-55: the battle presentation verb of a story battle's text, speech and objective rewards (GameTick::battle_presentation):
 // the reward type, then its fourteen parameters as text. It never reaches the world; the viewer shows it.
@@ -77,6 +78,7 @@ struct BattleChoiceResponse {
     sim::EntityId conflict{};
     sim::SeatId seat{};
     std::string refusal;
+    std::string refusal_key{};
 };
 // GCMP-04: the executed outcome of an InvasionAccept command, in execution order. `summary_closed` is
 // true when the accepting seat's own battle-summary hold ended with the acceptance.
@@ -276,7 +278,8 @@ public:
     [[nodiscard]] static core::Result<GameSession> create(const sim::galactic::GalacticSetup& setup);
     // Flat command-envelope replay for a galaxy-only session. With conflict entries or load prologues, use
     // from_recording: the command envelope alone does not recreate the entry service.
-    [[nodiscard]] static core::Result<GameSession> from_replay(const sim::galactic::GalacticReplay& replay);
+    [[nodiscard]] static core::Result<GameSession> from_replay(const sim::galactic::GalacticReplay& replay,
+        std::uint64_t local_auto_resolve_fingerprint = 0);
     using ContentResolver = std::function<core::Result<sim::tactical::TacticalContent>(const ConflictRecord&)>;
     using EntryResolver = std::function<core::Result<ResolvedConflictEntry>(
         const ConflictRecord&, const sim::galactic::GalacticSnapshot&, sim::EntityId)>;
@@ -296,6 +299,9 @@ public:
     using LayerInstaller = std::function<core::Result<void>(GameSession&)>;
     [[nodiscard]] static core::Result<GameSession> from_recording(const GameRecording& recording,
         ContentResolver content, ScriptFactory scripts, ScriptRequirement requirement, LayerInstaller install_layers);
+    // Checkpoint reconstruction binds the current rules after loading the saved session state.
+    [[nodiscard]] static core::Result<GameSession> from_checkpoint_recording(const GameRecording& recording,
+        ContentResolver content, ScriptFactory scripts, ScriptRequirement requirement);
     // With an offer pool the galaxy's production offer tables are pool indices (the checkpoint stores them once);
     // loading needs the same form the bytes were saved in.
     [[nodiscard]] core::Result<std::vector<std::uint8_t>> save_checkpoint_state(sim::galactic::OfferPool* pool = nullptr) const;
@@ -304,6 +310,18 @@ public:
     using AutoResolveStateReader = std::function<core::Result<void>(std::span<const std::uint8_t>,
         const ConflictRecord&, const sim::galactic::GalacticSnapshot&)>;
     // Stateful resolver adapters provide their own bounded owner codec; pure callbacks need none.
+    [[nodiscard]] sim::galactic::AutoResolveSelection auto_resolve_selection() const;
+    [[nodiscard]] bool saved_auto_resolve_rules_differ(std::uint64_t local_fingerprint) const;
+    void set_auto_resolver_inputs(std::shared_ptr<const AutoResolverInputs>);
+    // #14030: the auto-resolver's load notes of this session, each handed out once. At the end of a load: with the modern
+    // rules the profiles are prepared on `workers` and everything is returned, else what reading the settings file
+    // reported and nothing is built. After a tick: what the profiles added once a switch during play has prepared them;
+    // empty until then, and never waits.
+    [[nodiscard]] std::vector<core::LoadNote> report_auto_resolver_notes(const sim::PartitionExecutor& workers);
+    [[nodiscard]] std::vector<core::LoadNote> take_late_auto_resolver_notes();
+    [[nodiscard]] const AutoResolverInputs* auto_resolver_inputs() const;
+    // After checkpoint restore, include the solo override and outstanding conflict pins.
+    [[nodiscard]] const AutoResolverInputs* modern_auto_resolver_inputs() const;
     void set_auto_resolve_checkpoint_services(AutoResolveStateWriter, AutoResolveStateReader);
 
     // Install fresh pinned schedulers, or restore their barrier save after galaxy reconstruction.
@@ -328,7 +346,7 @@ public:
 
     // Every player, AI, script and test input enters here (ADR-015). Session and galactic layers
     // go to the galaxy; a tactical command needs a running battle, so without one it is refused.
-    [[nodiscard]] core::Result<void> submit(const sim::galactic::GameCommand& command);
+    [[nodiscard]] core::Result<void> submit(const sim::galactic::GameCommand& command, ForecastTicket forecast = {});
     // #10201 (docs/behaviour/tactical-time-controls.md TP-03a): a reinforcement call-in of a solo player, made while the battle is
     // paused, runs between two session ticks in the child's paused frame: the objects exist and count to the population at once,
     // the child's tick and every other state stay (battle()->snapshot() is the new frame of the same tick). `command` is a
@@ -396,6 +414,11 @@ public:
     using StoryRewardApplier = std::function<core::Result<StoryRewardOutcome>(
         sim::galactic::GalacticSession&, const sim::galactic::story::Triggered&, const sim::PartitionExecutor&)>;
     void set_story_rewards(StoryRewardApplier);
+    // WST-20/32: direct planet rewards run after control. Hold their ownership broadcasts until the reward reports its losses.
+    using RewardConquestHandler = std::function<void(std::uint64_t, const sim::galactic::PoliticalControlEffect&)>;
+    [[nodiscard]] RewardConquestHandler reward_conquest_handler();
+    // Replay reaches the end of the reward's journal group after any capture payment.
+    [[nodiscard]] std::function<void(std::uint64_t)> reward_group_end_handler();
     // DC-5 #8378: the applier of the campaign-effect debug verbs (money, spawn, kill, tech). It runs once per admitted envelope
     // at the agreed tick, after the gate and the latch, inside the tick executor; it applies through the trusted writers, which
     // journal what applied. A step that replays the native journal does not call it. A refusal is a diagnostic, never a failure
@@ -408,6 +431,11 @@ public:
     // (bound when the session starts) and the AI runtime meet in either order; empty when no native AI is installed.
     using AiControlSwitch = std::function<core::Result<std::string>(sim::galactic::PlayerId, std::string_view)>;
     [[nodiscard]] std::shared_ptr<AiControlSwitch> ai_control_switch_slot();
+    using BattleAiTypes = std::map<sim::galactic::PlayerId, std::string>;
+    void set_battle_ai_types(std::function<BattleAiTypes()> read);
+    [[nodiscard]] std::function<BattleAiTypes()> battle_ai_type_provider() const;
+    // Supply the saved campaign profiles while a checkpoint rebuilds its child, before native AI installation.
+    [[nodiscard]] core::Result<void> prepare_saved_battle_ai_types(const GalacticAiSave&);
     // LOAD_CAMPAIGN (WST-95): the request the last such reward recorded, until the host settles it (starting the named
     // campaign, or refusing the target and keeping this session). While it is pending the session cannot be saved
     // (checkpoint_recording refuses): it is about to be replaced, and a save would carry a request no restore acts on.
@@ -430,7 +458,7 @@ public:
     void set_auto_resolve_outcome_services(AutoResolveOutcomeServices services);
     // WAR-54/63: chronological runtime history, never checkpointed or hashed.
     [[nodiscard]] std::vector<AutoResolveOutcomeApplication> auto_resolve_history() const;
-    void clear_auto_resolve_history() noexcept;
+    void clear_auto_resolve_history(bool keep_recorded = false) noexcept;
     [[nodiscard]] std::shared_ptr<const AutoResolveOutcomeApplication> latest_auto_resolve_outcome() const noexcept;
     using AutoResolveProgressReader = std::function<std::optional<AutoResolveProgress>()>;
     void set_auto_resolve_progress_reader(AutoResolveProgressReader reader);
@@ -547,6 +575,9 @@ public:
         // Empty for a tactical provider. Otherwise ordinary choices use auto-resolve,
         // and forced/direct child construction returns this provider's named refusal.
         std::string tactical_refusal;
+        // The campaign's own "Always" (CampaignSetupPlan::auto_resolve): no conflict of this layer waits for a choice (#14112). Every
+        // reader of a land prompt asks for it here; a room's "Always" is part of the agreed setup.
+        bool auto_resolve_always{};
         // CGS-28: this one conflict can never be entered (its map file is absent). The prompt keeps its Auto-Resolve choice;
         // where there is none (a forced battle, or a direct tactical route) the conflict is auto-resolved instead.
         std::function<bool(const ConflictRecord&)> map_absent;
@@ -589,11 +620,12 @@ public:
     void set_story_battle_service(StoryBattleService);
     [[nodiscard]] const PendingLandMission* pending_land_mission() const noexcept;
     // WST-45/55: what a story battle's child needs to run its mission plot: the plot link for Get_Story_Plot and the hook that
-    // wraps the battle host's engine. None for a battle the session runs no plot for (no story, a multiplayer game, a plot
-    // that is not loaded). Called when the child is made, fresh or restored.
+    // wraps the battle host's engine. Without a plot only campaign controller changes are supplied, if any.
+    // Called when the child is made, fresh or restored.
     struct StoryBattleHooks {
         std::shared_ptr<const script::foc::StoryPlotLink> link;
-        std::vector<std::pair<std::string, std::string>> control_switches; // WGS-136: (faction, AI player type) the plot names
+        BattleAiTypes switched_types; // WGS-136: campaign rewards before the battle
+        bool switches_control{}; // the plot can change controllers, even with runtime parameters
         std::function<core::Result<std::shared_ptr<script::authoritative::ScriptEngine>>(script::authoritative::ScriptedTacticalSession&,
             std::shared_ptr<script::authoritative::ScriptEngine>)> wrap;
         // The battle's object types by upper-case name (sorted), for the plot rewards that name one (CHANGE_OWNER).
@@ -619,6 +651,29 @@ public:
     // the route (dialog delay, WAR-06/51) and the overrun loser (WAR-04/50).
     using AutoResolver = std::function<core::Result<std::optional<AutoResolveOutcomeApplication>>(
         const ConflictRecord&, const sim::galactic::GalacticSnapshot&, const sim::PartitionExecutor&, const Arbitration&)>;
+    using ForecastService = std::function<ForecastPoll(const ConflictRecord&,
+        std::shared_ptr<const sim::galactic::GalacticSnapshot>, const sim::galactic::AutoResolveSelection&,
+        sim::galactic::PlayerId, const ForecastTicket&)>;
+    void set_forecast_service(ForecastService service);
+    // #14121: one local background solve of a networked game's open battle, shared by the cards of both sides. It is
+    // presentation only: nothing of it is sent, recorded or hashed, and no vote asks it.
+    class RoomForecast {
+    public:
+        virtual ~RoomForecast() = default;
+        [[nodiscard]] virtual bool finished() const = 0; // never waits
+        // After finished(): one side's card, never null. `view` is that player's own map view, the only source of its enemy part.
+        [[nodiscard]] virtual ForecastTicket card(sim::galactic::PlayerId,
+            std::shared_ptr<const sim::galactic::GalacticSnapshot> view) const = 0;
+        // After finished(): whether the battle ended as the cards said. True when no card could be shown.
+        [[nodiscard]] virtual bool agrees(const AutoResolveOutcomeApplication&) const = 0;
+    };
+    using RoomForecastService = std::function<std::shared_ptr<const RoomForecast>(const ConflictRecord&,
+        std::shared_ptr<const sim::galactic::GalacticSnapshot>, const sim::galactic::AutoResolveSelection&)>;
+    void set_room_forecast_service(RoomForecastService service);
+    // Debug and test builds compare the shared result with the forecast shown here and report a difference. Nothing acts on
+    // it. A debug build reports to stderr by default; empty turns the comparison off.
+    void set_room_forecast_check(std::function<void(const std::string&)> report);
+    [[nodiscard]] bool validate_forecast(sim::EntityId conflict, const ForecastTicket&) const;
     void set_auto_resolver(AutoResolver resolve);
     // #9636 follow-up (WAR-18): the resolver's own initiate check as a question, without starting a solve: `contested` is true when
     // the live gather (WAR-13/14: orbit fleets at the conflict planet and landed objects) finds a combatant on both sides. Begin asks it
@@ -726,10 +781,20 @@ public:
     [[nodiscard]] core::Result<void> append_recording_window(const GameRecording& window);
     [[nodiscard]] core::Result<void> apply_load_fixup(const sim::galactic::GameCommand& command);
     // #7869: seat extra humans in a just-restored multiplayer save, one on each listed faction, in order, at the
-    // current frontier (a faction may repeat; the session refuses a third human side or a ninth human). A pure
+    // current frontier (a faction may repeat; the session refuses a ninth human). A pure
     // function of the restored seat table and `extra_players`: the same list gives every peer the same seats and
     // the same state hash. Recorded as load-prologue commands, so a later save and a replay reproduce it.
-    [[nodiscard]] core::Result<void> admit_human_seats(std::span<const sim::galactic::PlayerId> extra_players);
+    // `seats`, when given, names the seat of each (rows of a running match's table that stayed empty are skipped).
+    [[nodiscard]] core::Result<void> admit_human_seats(std::span<const sim::galactic::PlayerId> extra_players, std::span<const sim::SeatId> seats = {});
+    // WGS-P12 (#11147): a new human seat joins the RUNNING game at its current frontier. plan_seat_admission is the one command
+    // every peer builds from the agreed seat table; validate_seat_admission accepts nothing else, and nothing while a battle is
+    // pending, staged, running or returning. stage_seat_admission queues it as a prologue command of this tick: step()
+    // applies it before the tick's commands, exactly as a restored recording does, so a save, a replay and a returning player's log all
+    // reproduce it. Staging changes no state; at most one admission per tick.
+    // `seat` is the row of the agreed table; zero: the next id. A higher one skips rows whose person never came in.
+    [[nodiscard]] core::Result<sim::galactic::GameCommand> plan_seat_admission(sim::galactic::PlayerId player, sim::SeatId seat = {}) const;
+    [[nodiscard]] core::Result<void> validate_seat_admission(const sim::galactic::GameCommand& command) const;
+    [[nodiscard]] core::Result<void> stage_seat_admission(const sim::galactic::GameCommand& command);
     // #7876: re-seat departed human seats of a just-restored save, in order, as recorded SeatRejoin load-prologue commands
     // (a returning or new player takes the seat a dropped player left). Each seat must be an inactive human seat.
     [[nodiscard]] core::Result<void> reseat_human_seats(std::span<const sim::SeatId> seats);
@@ -739,6 +804,9 @@ public:
     [[nodiscard]] core::Result<void> apply_restore_prologue();
     [[nodiscard]] const ConflictRecord* conflict() const noexcept;
     [[nodiscard]] const sim::tactical::TacticalSession* battle() const noexcept;
+    // A battle is being chosen, prepared, fought or returned: from its admission until its result is in the galaxy, however it ends
+    // (won, retreated from or auto-resolved). battle() names the fought part alone.
+    [[nodiscard]] bool battle_unsettled() const noexcept;
     [[nodiscard]] core::Result<SeatBattleView> battle_view(sim::SeatId seat) const;
     [[nodiscard]] sim::galactic::FactionControl battle_controller(sim::galactic::PlayerId player) const noexcept;
     // Non-owning teardown observation; never serialized or hashed.
@@ -770,9 +838,10 @@ private:
     [[nodiscard]] core::Result<void> step_galaxy(StepContext&, const sim::PartitionExecutor&);
     [[nodiscard]] core::Result<void> apply_pending_returns(StepContext&, const sim::PartitionExecutor&);
     [[nodiscard]] core::Result<GameTick> finish_step(StepContext&);
+    [[nodiscard]] core::Result<void> check_replay_rules(const sim::galactic::GalacticReplay&, std::uint64_t) const;
     class Impl;
     std::unique_ptr<Impl> impl_;
-    [[nodiscard]] core::Result<void> select_pending_battle(bool tactical, const sim::PartitionExecutor& executor);
+    [[nodiscard]] core::Result<void> select_pending_battle(bool tactical, const sim::PartitionExecutor& executor, ForecastTicket ticket = {});
     // DEV-43 (#9634): executes an admitted PendingBattleRetreat. Called only from process_session_commands.
     [[nodiscard]] core::Result<void> execute_pending_retreat(sim::galactic::SeatId, const sim::PartitionExecutor&);
 };

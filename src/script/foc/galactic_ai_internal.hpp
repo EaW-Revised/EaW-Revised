@@ -17,6 +17,11 @@ struct Manager::Impl {
     std::vector<PlanInput> plans;
     Capabilities capabilities;
     LifecycleState state;
+    // GFS-A01/02: human profiles have a place in the first sweep but no service chain.
+    // Only the in-progress sweep needs a cursor. Saves are between sweeps.
+    std::optional<gc::PlayerId> startup_cursor;
+    [[nodiscard]] bool before_first_sweep() const noexcept;
+    [[nodiscard]] bool human_pending(gc::PlayerId) const noexcept;
     AsyncSchedule schedule{synchronous_reference_schedule};
     std::uint32_t virtual_tick{1}; // batch driver: the 1-based virtual tick before_service serves next
     std::atomic<std::uint64_t> last_served_tick{}; // diagnostic tick only; never saved, hashed, or used to publish AI state

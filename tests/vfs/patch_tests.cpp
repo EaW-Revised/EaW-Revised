@@ -170,7 +170,37 @@ void scripts() {
     refuses("the text is gone", {path, script, "<edit><find>return 3</find><put>return 4</put></edit>"}, "the text 'return 3': expected 1, found 0");
     refuses("a function that is gone", {path, script, "<append replaces=\"Ghost\">function Ghost() end</append>"}, "the function to replace is gone: Ghost");
     refuses("a local function", {path, script, "<append replaces=\"Hidden\">function Hidden() end</append>"}, "is gone: Hidden");
-    refuses("a function that exists", {path, script, "<append adds=\"Score\">function Score() end</append>"}, "already exists: Score");
+    refuses("a function that exists with different code", {path, script, "<append adds=\"Score\">function Score() end</append>"},
+        "exists with different code: Score");
+    const std::string score = "function Score(player) return 1 end";
+    const std::string same = "<append adds=\"Score\">" + score + "</append>";
+    const std::string commented = "-- old\r" + score + "\n";
+    gives("a lone CR does not end a Lua comment", {path, commented, same}, commented + "do\n" + score + "\nend\n");
+    gives("the last definition matches despite comments and spacing", {path, "function Score() end\n" + script, same},
+        "function Score() end\n" + script);
+    refuses("the last definition differs", {path, script + "function Score() end", same}, "different code");
+    refuses("two definitions in the append", {path, script, "<append adds=\"Score\">" + score + " " + score + "</append>"}, "already exists");
+    refuses("only one exists", {path, script, "<append adds=\"Score New\">" + score + " function New() end</append>"}, "already exists");
+    refuses("also runs code", {path, script, "<append adds=\"Score\">" + score + " run()</append>"}, "already exists");
+    refuses("also replaces", {path, script, "<append adds=\"Score\" replaces=\"Score\">" + score + "</append>"}, "already exists");
+    refuses("file local", {path, "local x, player = 1, 2\nfunction F() return player end",
+        "<append adds=\"F\">function F() return player end</append>"}, "different code");
+    refuses("string delimiters matter", {path, "function F() return [[\\n]] end",
+        "<append adds=\"F\">function F() return \"\\n\" end</append>"}, "different code");
+    refuses("short quotes differ", {path, "function F() return 'a' end",
+        "<append adds=\"F\">function F() return \"a\" end</append>"}, "different code");
+    const std::string both = "<append adds=\"Flush Helper\">function Flush() end --[[gap]] Helper=function() end</append>";
+    const std::string other = "Scripts/Other/Shared.lua";
+    const std::string flush = "<append adds=\"Flush\">function Flush() end</append>";
+    const Mods hidden({{"stronger", {{shared[0].first, "function Other() end\n"}}},
+                       {"submod", {{"EAWR/Patches/one.eawpatch", patch(path, flush)}}},
+                       {"base", {{path, script}, shared[0]}}});
+    expect(hidden.feature().state == vfs::PatchState::applied && !hidden.feature().identical_append
+        && hidden.text(path) == script + "do\nfunction Flush() end\nend\n", "a hidden library cannot supply Flush");
+    gives("both libraries match", {path, script, both, {shared[0], {other, shared[0].second}}}, script);
+    refuses("one library differs", {path, script, both, {shared[0], {other, "function Flush() return 1 end\nHelper=function() end"}}},
+        "different code: Flush");
+    refuses("one library lacks a function", {path, script, both, {shared[0], {other, "function Flush() end"}}}, "different code: Helper");
     refuses("a silent replacement", {path, script, "<append>function Score() end</append>"}, "without listing it: Score");
     refuses("a name that is not in the code", {path, script, "<append adds=\"New\">x = 1</append>"}, "listed but not in the added code: New");
     refuses("code after a return", {path, "local t = {}\nreturn t\n", "<append>x = 1</append>"}, "ends with a return");

@@ -22,6 +22,15 @@ Handle connect(const Address& address);
 std::string numeric_host(const Address& address);
 // True when `text` is a literal IPv4 (or IPv6) address as inet_pton parses it; never DNS.
 bool numeric_ip(std::string_view text, bool ipv6);
+// EAWR_NET_LOOPBACK=1 in the environment: this process takes network traffic from this machine only. Lab and suite runs set
+// it (tools/rig), because on Windows a socket another machine can reach raises the firewall prompt once per executable path.
+// listen() and udp_open() then bind 127.0.0.1 where a caller asks for every address. cmake/EawrGnsLoopback.cmake reads the
+// same variable for the online transport. Players never have it set: their hosted games stay reachable.
+bool loopback_only();
+// The address to bind for a caller that asked for `address`: 127.0.0.1 instead of 0.0.0.0 while loopback_only().
+inline std::string_view bind_address(std::string_view address) {
+    return address == "0.0.0.0" && loopback_only() ? std::string_view("127.0.0.1") : address;
+}
 // Numeric listen/connect helpers never perform DNS.
 Open listen(std::string_view address, std::uint16_t port);
 Handle connect(std::string_view address, std::uint16_t port);

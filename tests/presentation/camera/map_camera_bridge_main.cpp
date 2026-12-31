@@ -8,6 +8,7 @@
 
 #include "../../support/check.hpp"
 #include "map_camera.hpp"
+#include "space_camera_fade.hpp"
 #include "eawr/battle/start.hpp"
 #include "eawr/sim/math/fixed.hpp"
 #include "map_camera_test_support.hpp"
@@ -178,6 +179,37 @@ void activate_land(Land& land, const std::string_view overrides,
 
 int main() {
     using namespace eawr_map_camera_test;
+    {
+        const auto xml = replaced(std::string(tactical_xml), R"(<TacticalCamera Name="Space_Mode">)",
+            R"(<TacticalCamera Name="Unlocked">
+                <Object_Fade_Begin>4</Object_Fade_Begin><Object_Fade_End>6</Object_Fade_End>)");
+        const auto loaded = load(camera::Mode::unlocked, xml);
+        expect(loaded.has_value(), "synthetic Unlocked fade loads");
+        if (loaded) {
+            using eawr::viewer::SpaceCameraFade;
+            SpaceCameraFade fade(loaded->constants);
+            // Render eye (1, 3, -2) is source (1, 2, 3). The object is five units away in 3D.
+            const std::array<float, 3> eye{1, 3, -2};
+            int visits = 0;
+            const auto draw = [&](const SpaceCameraFade& frame) {
+                ++visits;
+                close(frame.opacity({1, 2, 7}, false), 1, "full at the authored begin");
+                close(frame.opacity({4, 2, 7}, false), visits == 1 ? 0.5F : 1.0F, "linear fade and camera exit");
+                close(frame.opacity({1, 2, 9}, false), visits == 1 ? 0.0F : 1.0F, "gone at the authored end");
+                close(frame.opacity({1, 2, 30}, true), 1, "background stays visible");
+            };
+            fade.update(false, eye, draw);
+            expect(visits == 0, "ordinary battle skips the population");
+            fade.update(true, eye, draw);
+            expect(visits == 1, "free camera fades the population");
+            fade.update(false, eye, draw);
+            fade.update(false, eye, draw);
+            expect(visits == 2, "leaving the camera restores opacity once");
+            SpaceCameraFade absent(camera::Constants{});
+            absent.update(true, eye, draw);
+            expect(visits == 2, "missing range leaves objects alone");
+        }
+    }
     {
         const auto config = space_config(read("space-map-camera.xml"));
         const auto constants = load(camera::Mode::space);

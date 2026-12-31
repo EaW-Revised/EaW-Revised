@@ -39,6 +39,14 @@ class GalacticBackdropRoutes(unittest.TestCase):
         self.assertIn("Approximated, unverified", self.plan)
         self.assertIn("WGP-02a", self.plan)
 
+    def test_a_mounted_aldefault_is_drawn_by_its_adapter(self):
+        # CEM-30: only without the file is the name a missing effect, which gets the placeholder.
+        self.assertRegex(self.plan, r"al_default::family\.program\s*&& \(defaults\.mounted == nullptr \|\| "
+                                    r"missing_effect\(\*defaults\.mounted, surface\.shader\)\)\) selector = nullptr;")
+        self.assertIn("!missing_effect(filesystem, surface.shader)) return std::nullopt;", self.scene)
+        # The checked version of the mounted file decides the form, as in battle (CEM-17, CEM-33).
+        self.assertIn("scene::mounted_effect_alias(*defaults.mounted, surface.shader)", self.plan)
+
     def test_only_the_star_sphere_is_ordered_behind_its_layer(self):
         match = re.search(r"if \(surface\.route == space::SceneRoute::skydome\) \{.*?set_material_priority\(item\.asset, -128\)",
                           self.scene, re.S)

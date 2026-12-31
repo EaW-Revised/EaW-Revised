@@ -84,6 +84,7 @@ void unit_name_index_contracts();
 void decode_crew_contracts();
 void compare_decode_threads(eawr::units::LoadInput input, std::string_view label);
 int unit_name_index_installed(bool mod);
+int unit_fleet_reversal(bool mod);
 int unit_ability_lists_installed(bool mod);
 int unit_script_named_installed(bool mod);
 int unit_name_index_gc_start(bool mod);

@@ -18,6 +18,12 @@
 
 namespace eawr::sim::tactical {
 namespace {
+// A map script releases these buildings' starting units, and a console copy runs no script.
+bool scripted_garrison(const LandSessionContent& land, TypeId type) {
+    return std::any_of(land.starting_garrisons.begin(), land.starting_garrisons.end(),
+        [type](const auto& entry) { return entry.type == type; });
+}
+
 using math::Fixed;
 
 // LR5-07: do two landing transports' oriented boxes (half extents from the transports' own collision data) intersect in the plane?
@@ -120,7 +126,7 @@ const LandCompanyBinding* TacticalSession::land_company_binding(const TypeId typ
     return impl_->land ? company_binding(impl_->land->content, type) : nullptr;
 }
 
-// LC-48 (#5894): the Update_Tactical_Population_Cap query. The faction base capacity plus the capacity of every live object
+// LC-48 (#5894): the population cap query. The faction base capacity plus the capacity of every live object
 // the player owns; multiplayer adds the live objects of its allies. The retail refresh cadence is not located, so the value
 // is taken at the moment a reinforcement is asked for.
 std::int64_t TacticalSession::Impl::land_capacity(const PlayerId owner, const UnitStage* staged) const {
@@ -143,7 +149,7 @@ std::int64_t TacticalSession::Impl::land_capacity(const PlayerId owner, const Un
     return total;
 }
 
-// LC-46/47: Get_Max_Company_Count. An unknown player has no cap (0).
+// LC-46/47: the company cap. An unknown player has no cap (0).
 std::int64_t TacticalSession::Impl::land_company_cap(const PlayerId owner, const std::int64_t capacity) const {
     const auto& rules = land->content.reinforcement;
     if (rules.multiplayer) {
@@ -156,7 +162,7 @@ std::int64_t TacticalSession::Impl::land_company_cap(const PlayerId owner, const
     return maximum;
 }
 
-// LC-48/50: Get_Current_Company_Count. Population shares of the owner's objects plus a whole company value for each of its
+// LC-48/50: the company count in use. Population shares of the owner's objects plus a whole company value for each of its
 // companies still in flight; floor, plus one when the fraction exceeds Allow_Reinforcement_Percentage_Normalized.
 std::int64_t TacticalSession::Impl::land_company_count(const PlayerId owner, const std::map<EntityId, PopulationShare>& owner_shares,
     const UnitStage* staged) const {
@@ -224,8 +230,9 @@ bool land_console_company(const LandSessionContent& land, const LandCompanyBindi
         if (std::any_of(economy.pads.construction.begin(), economy.pads.construction.end(),
                 [type](const auto& row) { return row.constructed == type; })) return true;
         for (const auto& menu : economy.menus) {
+            // An offer that cannot be bought (no price or build time) only closes its card, never the console.
             const auto* option = menu.find(type);
-            if (option && (!option->available || option->kind != BuildKind::unit)) return true;
+            if (option && option->kind != BuildKind::unit) return true;
         }
         return false;
     };
@@ -245,7 +252,7 @@ bool land_console_company(const LandSessionContent& land, const LandCompanyBindi
 }
 
 const LandSessionContent::PadBodyBinding* land_console_structure(const LandSessionContent& land,
-    const EconomyRules& economy, const DurabilityTable& durability, const AbilityTable& abilities,
+    const EconomyRules& economy, const DurabilityTable& durability, const AbilityTable&,
     TypeId station, FactionId faction, TypeId type) {
     const auto* pad = economy.pads.point(station);
     const auto* menu = economy.menu(station, faction);
@@ -254,21 +261,13 @@ const LandSessionContent::PadBodyBinding* land_console_structure(const LandSessi
         || std::find(land.static_objects.begin(), land.static_objects.end(), station) == land.static_objects.end()
         || economy.campaign || economy.disabled_types.contains(station) || economy.disabled_types.contains(type)
         || economy.pads.point(type) || economy.pads.child(type) || economy.upgrade(type) || company_binding(land, type)
-        || land.reinforcement.capacity(type) || land.reinforcement.point(type) || economy.stream(type)
+        || land.reinforcement.point(type) || scripted_garrison(land, type)
         || economy.pads.replacement(type) || economy.pads.replacement(station)) return nullptr;
     for (const auto& binding : land.companies) {
         for (const auto& body : binding.members) if (body.type == type) return nullptr;
         for (const auto& member : binding.company.members)
             if (!member.unique_ground_unit.empty() && core::object_type_crc(member.type) == type) return nullptr;
     }
-    // No implicit default actions, garrison rewards or income from a debug creation.
-    const auto* actions = abilities.find(type);
-    if ((actions && (!actions->abilities.empty() || std::any_of(actions->special.begin(), actions->special.end(),
-                [](const auto& handler) { return !takes_blaster_damage(handler.kind); })
-            || !actions->income_defaults.empty()
-            || actions->dispatch_defaults_to_members || !actions->default_member_abilities.empty()))
-        || std::any_of(land.starting_garrisons.begin(), land.starting_garrisons.end(),
-            [type](const auto& entry) { return entry.type == type; })) return nullptr;
     const auto body = std::lower_bound(land.pad_bodies.begin(), land.pad_bodies.end(), station,
         [](const auto& row, TypeId key) { return row.type < key; });
     if (body == land.pad_bodies.end() || body->type != station) return nullptr;
@@ -281,10 +280,11 @@ const LandSessionContent::PadBodyBinding* land_console_structure(const LandSessi
     return nullptr;
 }
 
-// The original places any structure as a single object. Ours leaves out those whose services a free-standing debug copy
-// would have to run: build pads, income, population or reinforcement points, commands and garrisons.
+// The original places any structure as a single object, and it works like a bought one: income, healing, abilities and
+// population room included. Ours leaves out what only a map places: build pads, reinforcement points, buildings that
+// respawn and those whose starting units a map script releases.
 const LandSessionContent::PadBodyBinding* land_console_freestanding(const LandSessionContent& land,
-    const EconomyRules& economy, const DurabilityTable& durability, const AbilityTable& abilities, TypeId type) {
+    const EconomyRules& economy, const DurabilityTable& durability, const AbilityTable&, TypeId type) {
     const auto body = std::lower_bound(land.console_structures.begin(), land.console_structures.end(), type,
         [](const auto& row, TypeId key) { return row.type < key; });
     if (body == land.console_structures.end() || body->type != type) return nullptr;
@@ -292,21 +292,8 @@ const LandSessionContent::PadBodyBinding* land_console_freestanding(const LandSe
     // A producing structure has a menu row and is placed like any other; its console copy cannot produce.
     const auto* point = economy.pads.point(type);
     if (!health || health->max_hull.raw() <= 0 || economy.campaign || economy.disabled_types.contains(type)
-        || (point && point->build_pad) || economy.upgrade(type) || company_binding(land, type) || economy.stream(type)
-        || economy.pads.replacement(type) || land.reinforcement.capacity(type) || land.reinforcement.point(type)) return nullptr;
-    const auto* actions = abilities.find(type);
-    // new_unit initializes automatic healing. Zero range services only the structure itself.
-    const auto needs_service = [](const auto& handler) {
-        // A block acts only when a shot lands (WRB-02).
-        if (takes_blaster_damage(handler.kind)) return false;
-        return handler.kind != SpecialAbilityKind::force_healing || handler.heal_range.raw() != 0
-            || handler.heal_amount.raw() < 0 || !automatic_ability_style(handler.style, BattleDomain::land, true);
-    };
-    if ((actions && (!actions->abilities.empty() || std::any_of(actions->special.begin(), actions->special.end(), needs_service)
-            || !actions->income_defaults.empty()
-            || actions->dispatch_defaults_to_members || !actions->default_member_abilities.empty()))
-        || std::any_of(land.starting_garrisons.begin(), land.starting_garrisons.end(),
-            [type](const auto& entry) { return entry.type == type; })) return nullptr;
+        || (point && point->build_pad) || economy.upgrade(type) || company_binding(land, type)
+        || economy.pads.replacement(type) || land.reinforcement.point(type) || scripted_garrison(land, type)) return nullptr;
     return &*body;
 }
 
@@ -424,6 +411,9 @@ RejectReason TacticalSession::Impl::execute_land_spawn(const PlayerCommand& comm
         auto unit = new_unit(entry, command.key.tick);
         if (!unit.durability) return RejectReason::cannot_produce;
         unit.script_view.emplace().identity = create.identity;
+
+        // PU-02: like a bought building it pays its owner from now on. The income step drops it when it dies.
+        if (economy.earner_stream(entry.type_id)) stage.earners.emplace_back(entry.entity_id, entry.owner);
 
         // Same link as a completed paid child. Capture, collision and both death
         // paths consume this link. No debit, production event or sale entitlement.
@@ -567,7 +557,7 @@ core::Result<void> TacticalSession::Impl::execute_land_reinforcement(const Playe
     if (pooled == ledger.pool.end()) return finish(RejectReason::not_in_pool);
     const auto pool_index = static_cast<std::size_t>(pooled - ledger.pool.begin());
     const auto pool_token = pool_index < ledger.pool_tokens.size() ? ledger.pool_tokens[pool_index] : std::uint64_t{0};
-    // LC-46..48: Is_Room_For_Reinforcements. The company's population rounds to a whole number.
+    // LC-46..48: the room check. The company's population rounds to a whole number.
     const std::int64_t population = binding->company.population_value.value_or(0);
     if (population > land_company_room(issuer, stage.shares, &staged)) {
         stage.cues.push_back({issuer, reinforce.type, tick, BattleEconomyCue::Kind::unit_cap});
@@ -575,7 +565,7 @@ core::Result<void> TacticalSession::Impl::execute_land_reinforcement(const Playe
     }
     // LC-42/43: the whole company or nothing. The landing point is on the plane; terrain height is read where members stand.
     const math::Vec3 point{reinforce.position.x, reinforce.position.y, Fixed{}};
-    // Can_Land_Reinforcements always uses the player's reinforcement facing; the command's own facing is not read (LR-FACING).
+    // The landing check always uses the player's reinforcement facing; the command's own facing is not read (LR-FACING).
     const auto yaw = player.reinforcement_yaw;
     const auto admitted = land_company_admission(*binding, issuer, point, yaw, staged);
     if (!admitted) return Void::failure(admitted.error());

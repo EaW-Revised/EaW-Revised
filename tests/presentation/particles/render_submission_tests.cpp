@@ -506,6 +506,16 @@ void test_authored_effect_admission() {
         unsupported_only->emitters.push_back(parent);
         expect(mixed_registry.spawn_authored(unsupported_only, 42).refusal == Registry::Refusal::definition_failure,
             "effect without any drawable plan is still refused explicitly");
+        for (unsigned attempt = 1; attempt < 100; ++attempt)
+            expect(mixed_registry.spawn_authored(unsupported_only, attempt).refusal == Registry::Refusal::definition_failure,
+                "repeated unsupported render plans stay refused");
+        const auto& stats = mixed_registry.admission_stats();
+        expect(stats.no_drawable_plan == 100 && stats.cached_refusals == 99 && stats.refused == 100
+            && stats.eligible == 100 && !stats.requested_bytes && !mixed_backend.created,
+            "one preflight, every attempt counted, no backend allocations");
+        std::weak_ptr<const particles::SystemDefinition> released = unsupported_only;
+        unsupported_only.reset();
+        expect(released.expired(), "a refusal cannot retain a discarded definition");
         const auto admitted = mixed_registry.spawn_authored(mixed, 42);
         expect(bool(admitted), "unsupported render plan does not refuse drawable siblings");
         if (!admitted) continue;
@@ -681,6 +691,11 @@ void test_authored_effect_capacity_and_reset() {
     expect(bool(vertices) && vertices.value().emitters[0].requested == 27000, "every-vertex demand includes actual parent multiplicity");
     auto mesh = std::make_shared<particles::SystemDefinition>(mesh_system(particles::MeshSpawnMode::every_vertex));
     mesh->emitters[0].bursting = true; mesh->emitters[0].particles_per_interval = 6000;
+    for (unsigned attempt = 0; attempt < 2; ++attempt)
+        expect(registry.spawn_authored(mesh, attempt).refusal == Registry::Refusal::definition_failure,
+            "missing binding is refused even on a repeated request");
+    expect(registry.admission_stats().missing_mesh == 2 && registry.admission_stats().cached_refusals == 1,
+        "only unbound requests reuse the missing binding refusal");
     const auto mesh_effect = registry.spawn_authored(mesh, 17, test_mesh_binding());
     expect(bool(mesh_effect) && registry.reserved_particles(mesh_effect.handle) == 10006,
         "real every-vertex binding multiplies the per-emitter 5003 bound without aggregate clipping");
@@ -705,6 +720,13 @@ void test_authored_effect_capacity_and_reset() {
     auto unsupported = std::make_shared<particles::SystemDefinition>(*definition);
     unsupported->emitters[0].cpu_ready = false;
     expect(registry.spawn_authored(unsupported, 1).refusal == Registry::Refusal::definition_failure, "unsupported emitter never becomes successful partial effect");
+    expect(registry.spawn_authored(cycle, 2).refusal == Registry::Refusal::definition_failure
+        && registry.spawn_authored(unsupported, 2).refusal == Registry::Refusal::definition_failure,
+        "interleaved immutable failures reuse their own preflight");
+    std::ostringstream failures_report;
+    registry.write_admission_report(failures_report);
+    expect(failures_report.str().find("\"invalid_capacity\":4,\"no_drawable_plan\":0,\"cached_refusals\":3") != std::string::npos,
+        "reports separate definition causes from the number of avoided retries");
     expect(bool(registry.release(admitted.handle)), "dense ownership released");
 
     auto spray = std::make_shared<particles::SystemDefinition>(); spray->emitters.push_back(spray_emitter());

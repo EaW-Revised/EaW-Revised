@@ -50,9 +50,8 @@ class GalacticCommandBarRuntime(unittest.TestCase):
         self.assertEqual(data["live_session"]["galactic_frame"], 0)
         return data, capture
 
-    def test_paused_selected_view_does_not_rebuild_per_render_frame(self):
-        # Screenshot mode does not service the interactive HUD on every frame. Keep an interactive paused
-        # campaign open for a fixed number of frames so this would reject an unconditional view rebuild.
+    def paused_report(self, campaign, *extra):
+        # Screenshot mode does not service the interactive HUD on every frame.
         directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-gc-command-view-work-"))
         report = directory / "report.json"
         driver = directory / "paused.gd"
@@ -73,13 +72,25 @@ func _process(_delta):
 ''', encoding="utf-8")
         result = subprocess.run([os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "1280x720",
             "--fixed-fps", "60", "--path", str(ROOT / "apps/viewer/project"), "--script", str(driver), "--",
-            "--eawr-galactic", "Sandbox_Equal_Footing_Underworld", "--eawr-game-root", GAME_ROOT,
+            "--eawr-galactic", campaign, *extra, "--eawr-game-root", GAME_ROOT,
             "--eawr-galactic-paused", "yes", "--eawr-galactic-hud-verify", "yes",
             "--eawr-report", str(report)], cwd=ROOT, capture_output=True, text=True, timeout=300, check=False)
         (directory / "viewer.log").write_text(result.stdout + result.stderr, encoding="utf-8")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        data = json.loads(report.read_text(encoding="utf-8"))
+        return json.loads(report.read_text(encoding="utf-8"))
+
+    def test_clearing_selection_releases_the_previous_income_width(self):
+        """GCLW-01: the first empty readout already has its final size."""
+        data = self.paused_report("synthetic", "--eawr-galactic-hud-fixture", "income-clear")
+        self.assertEqual(data["map_input"]["selected"], 0)
+        self.assertEqual(data["hud"]["selected_income"], "")
         work = data["hud_work"]
+        self.assertGreater(work["command_updates"], 1)
+        self.assertGreater(work["verify_checks"], 0)
+        self.assertEqual(work["verify_mismatches"], 0, work.get("verify_detail"))
+
+    def test_paused_selected_view_does_not_rebuild_per_render_frame(self):
+        work = self.paused_report("Sandbox_Equal_Footing_Underworld")["hud_work"]
         self.assertGreaterEqual(work["updates"], 120)
         self.assertGreater(work["verify_checks"], 0)
         self.assertEqual(work["verify_mismatches"], 0, work.get("verify_detail"))

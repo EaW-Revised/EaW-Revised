@@ -622,6 +622,16 @@ void advisor_hints() {
     page::set_all_hints(entries, false);
     require(!page::any_hints_enabled(entries) && entries[2].deadline == 7 && entries[2].index == 4,
         "WGP-125 the checkbox sets all three flags and keeps deadline and index");
+    page::HintEntries scripted;
+    scripted[0].deadline = 7; scripted[0].index = 4;
+    require(page::set_mode_hints(scripted, "Galactic", false) && !scripted[0].enabled && scripted[1].enabled && scripted[2].enabled
+        && scripted[0].deadline == 7 && scripted[0].index == 4 && !page::due_hint(scripted[0], 500, 5, 2),
+        "WGUI-104 a script switches one mode's hints off: that flag alone, and no hint is due");
+    require(page::set_mode_hints(scripted, "Land", false) && page::set_mode_hints(scripted, "Space", false)
+        && !page::any_hints_enabled(scripted), "WGUI-104 each mode by its own name; the Droid Log checkbox then starts empty");
+    require(page::set_mode_hints(scripted, "Galactic", true) && page::due_hint(scripted[0], 500, 5, 2) == 4U,
+        "GFSC-21 switched on again, the overdue hint is due at once");
+    require(!page::set_mode_hints(scripted, "Nowhere", false) && scripted[0].enabled, "a name that is no mode changes nothing");
 
     std::vector<page::ArchiveEntry> archive;
     page::archive_submission(archive, "Day 3", {255, 0, 0, 255}, "Hint", {0, 193, 91, 255}, "____", {128, 128, 128, 255});

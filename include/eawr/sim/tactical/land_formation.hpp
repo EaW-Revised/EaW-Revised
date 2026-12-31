@@ -22,6 +22,8 @@ struct LandFormationSettings {
     math::Fixed max_area{}, vehicle_recruit{}, infantry_recruit{}, between_spacing{}, query_extension{};
     bool speed_authored{};
     math::Fixed minimum_side_error{}, maximum_side_error{};
+    bool attack_authored{};
+    math::Fixed arc_coefficient{}, solo_range{}, short_range_coefficient{};
     friend bool operator==(const LandFormationSettings&, const LandFormationSettings&) = default;
 };
 
@@ -36,6 +38,7 @@ struct LandFormationObject {
     units::LandFormationGrouping grouping{units::LandFormationGrouping::standard};
     bool hero{}, infantry_class{}, giant{}, formation_team{};
     std::uint32_t occupation_width{};
+    std::uint64_t type{};
 };
 
 // A body outside the order that a formation box may not overlap (LMF-05): its box at the end slot of its walk.
@@ -87,10 +90,12 @@ struct LandFormationObservation {
     std::uint32_t segment, std::uint32_t limit, math::Vec2 position);
 
 // LMF-01..LMF-06: groups `objects` (any order; sorted by id here) into formations and places them around `click`.
-// nullopt on arithmetic overflow or no objects; the caller keeps the per-squad rule then.
+// For Attack, click is the target centre and target_radius is its hard radius. Only the squads which
+// have to approach participate. nullopt keeps the per-squad rule.
 [[nodiscard]] std::optional<std::vector<LandFormationPlan>> land_plan_formations(const LandOccupancy& occupancy,
     const LandFormationSettings& settings, std::span<const LandFormationObject> objects,
-    std::span<const LandFormationObstacle> obstacles, math::Vec2 click, LandFormationWork* work = nullptr);
+    std::span<const LandFormationObstacle> obstacles, math::Vec2 click, LandFormationWork* work = nullptr,
+    std::optional<math::Fixed> target_radius = {});
 
 // LMF-07: the path one object walks along `centre` (the formation's centre path, first node at its start) at its slot,
 // starting where it stands. The centre path is sampled every cell; each sample is offset in the local heading frame,

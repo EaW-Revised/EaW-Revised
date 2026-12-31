@@ -244,11 +244,16 @@ BA-10 presentation policy: the stock numbers are authored values, with no source
 |---|---|---|
 | BA-14 | A shot plays at the new projectile's position: a hardpoint's `Fire_SFXEvent`, else its parent type's `SFXEvent_Fire`, when `Projectile_Appearance_Delay_Frames` is below 1; a unit's own weapon plays the type's `SFXEvent_Fire`. With a delay of 1 or more the cue is stored and plays when the projectile appears (WPJ-07): in the shipped data the Krayt's damage gun (30 frames, WAD-37) and the Underworld station's main cannon (15). The shot still counts for the battle music when it is fired. The firer's visibility decides BA-07, for a stored cue on the tick it plays; a firer destroyed before then leaves the cue silent (viewer rule, unverified). A land battle drops the stored cue instead (BA-L-01). | AU-14, AU-15; WPJ-07 |
 | BA-15 | A projectile hit plays at the contact point: `Projectile_SFXEvent_Detonate_Reduced_By_Armor` when the hull armor multiplier was at most 0.75 and the projectile names one, else `Projectile_SFXEvent_Detonate`. A hit the shield took whole counts as multiplier 1 (BP-13) and plays the plain detonation. | AU-16 |
-| BA-16 | A destroyed unit plays its `Death_SFXEvent_Start_Die` at its position. A craft that spins away instead plays `Spin_Away_On_Death_SFXEvent_Start_Die` attached to the moving dead copy; any remaining attached sound stops before the ordinary death cue plays at its final position when the spin ends (SP-03, SP-08). The attached voice's current position drives its falloff and voice culling. | AU-18; debug build |
+| BA-16 | In space the wreck's type supplies `Death_SFXEvent_Start_Die` at the destroyed unit's position (UA-17). A craft that spins away instead plays `Spin_Away_On_Death_SFXEvent_Start_Die` attached to the moving dead copy; any remaining attached sound stops before the ordinary death cue plays at its final position when the spin ends (SP-03, SP-08). The attached voice's current position drives its falloff and voice culling. | AU-18; debug build |
 | BA-17 | A destroyed hardpoint plays its `Death_Explosion_SFXEvent` at the hardpoint's world position, else the `Death_SFXEvent_Start_Die` of its `Death_Breakoff_Prop` type. | AU-17 |
 | BA-18 | Battle sounds are heard when the local player sees the unit, as the battle effects are drawn (BP rules of `battle-presentation.md`); an event fires on the first frame whose presented tick reaches its tick minus one. | viewer rule, mirrors live space-battle presentation |
 
 BA-16 distinguishes the start of death from the end of a persistent death copy.
+The Coruscant weapons captures confirmed the visual choice for the Star Destroyer,
+Rebel level 1 station and a corvette without a clone (BP-14). They recorded no sound.
+The original game's audible start cue remains open, including the Nebulon-B whose
+hull and wreck name different sounds. The viewer requests the wreck's
+`Unit_Star_Destroyer_Death_SFX` for that frigate.
 The debug build requests `Death_SFXEvent_End_Die` when that copy shuts down, after
 detaching its attached sounds. The field supplies an event, not a duration: a
 persistent copy waits for its death animation to finish and then for
@@ -259,7 +264,7 @@ The effective FoC XML authors no nonempty `Death_SFXEvent_End_Die` for a
 belong to land death copies. The Krayt and Vengeance space death copies author
 only `Death_SFXEvent_Start_Die` and `Remove_Upon_Death`; they have no end cue.
 M2 therefore has no stock end-of-death event to schedule on this route.
-A land battle plays the cue of the wreck's type when the wreck leaves
+Both space and land battles play the cue of the wreck's type when the wreck leaves
 ([unit-animation](unit-animation.md) UA-17).
 
 ### Moving ambience

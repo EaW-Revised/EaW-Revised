@@ -488,7 +488,6 @@ void GnsTransport::Impl::pump() {
         std::optional<double> loss;
         if (valid_ping && status.m_flConnectionQualityLocal >= 0.0F)
             loss.emplace(std::clamp(1.0 - static_cast<double>(status.m_flConnectionQualityLocal), 0.0, 1.0) * 100.0);
-        stats.observe(now, valid_ping ? std::optional<int>(status.m_nPing) : std::nullopt, loss);
         if (valid_ping) {
             gns_log_push(static_cast<int>(local_slot), static_cast<int>(peer_slot),
                 "out_pps=" + std::to_string(status.m_flOutPacketsPerSec)
@@ -527,6 +526,9 @@ void GnsTransport::Impl::pump() {
         const auto previous_provider = relay_provider;
         route = classify_gns_route(connected, (info.m_nFlags & k_nSteamNetworkConnectionInfoFlags_Relayed) != 0,
             !info.m_addrRemote.IsIPv6AllZeros(), info.m_idPOPRelay != 0 || info.m_idPOPRemote != 0);
+        // GNS marks a direct pair of host ICE candidates Fast even when the room used a signalling relay.
+        stats.observe(now, valid_ping ? std::optional<int>(status.m_nPing) : std::nullopt, loss,
+            route == GnsRoute::direct && (info.m_nFlags & k_nSteamNetworkConnectionInfoFlags_Fast) != 0);
         relay_provider = classify_relay_provider(route, route == GnsRoute::relayed ? gns_recent_turn_servers() : std::string{}, own_turn,
             turn ? std::string_view(turn->uri) : std::string_view{});
         if (loss_hint.observe(now, route == GnsRoute::relayed, loss))

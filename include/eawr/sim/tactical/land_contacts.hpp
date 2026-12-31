@@ -23,6 +23,12 @@ enum class LandContactState : std::uint8_t {
 enum class LandContactSearch : std::uint8_t { none, quota_denied, no_route, found, install_rejected, installed };
 enum class LandContactRoute : std::uint8_t { ordinary, pass, escape_aligned, escape_opposed };
 
+// WLPA-57: the route a push must clear. Discovery has its own look-ahead.
+// Derived from the current content and actor type, never part of a saved contact.
+struct LandPushPrediction {
+    math::Fixed seconds{}, minimum_distance{};
+};
+
 struct LandContactSettings {
     std::uint64_t complexity_quota{};
     std::uint32_t reset_interval{};

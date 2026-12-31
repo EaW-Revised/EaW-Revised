@@ -107,7 +107,7 @@ bool TransferPacer::on_tick(std::uint64_t now_ms) {
 }
 
 namespace {
-constexpr std::uint32_t queue_ping_ms = 8;
+constexpr std::uint32_t hold_ping_ms = 8, queue_ping_ms = 12;
 constexpr double step_queue_ms = 16.0, ping_filter_ms = 300.0;
 constexpr std::uint64_t retry_ms = 4000, longer_path_ms = 8000;
 }
@@ -137,6 +137,9 @@ bool MatchTransferPacer::observe(const Sample& sample, std::uint64_t now_ms) {
         silent_ms_ = delivered != last_delivered_ || sample.queued_bytes + sample.unacked_bytes == 0 ? 0
             : silent_ms_ + std::min<std::uint64_t>(gap, 250);
     }
+    // As after running dry, the first flight needs a round trip and a GNS ACK interval.
+    // Starting the delivery clock at send time can turn an empty pipe into a 60% deficit.
+    if (!started_) wait_until_ = now_ms + sample.ping_ms + 60;
     started_ = true; last_ms_ = now_ms; last_delivered_ = delivered;
     while (!pings_.empty() && pings_.back().second >= sample.ping_ms) pings_.pop_back();
     pings_.emplace_back(now_ms, sample.ping_ms);
@@ -163,9 +166,11 @@ bool MatchTransferPacer::observe(const Sample& sample, std::uint64_t now_ms) {
         measure_from(delivered, now_ms);
         return false;
     }
-    // Acknowledgements come up to 50 ms late, so a shorter interval says too little about what arrives.
+    // ACKs can bunch even after the first flight. Confirm a moderate deficit over a full
+    // filter interval. A large capacity drop or rising ping still needs a fast response.
     // Nothing at all is the silent link's case above, not a measured rate.
-    const bool missing = elapsed >= 150 && arriving > 0.0 && arriving < 0.6 * rate;
+    const bool missing = elapsed >= 150 && arriving > 0.0 && arriving < 0.6 * rate
+        && (queue >= hold_ping_ms || arriving < 0.4 * rate || elapsed >= 300);
     if (queue >= queue_ping_ms || missing) {
         if (elapsed < 150) return false;
         goodput_ = static_cast<std::uint32_t>(arriving);
@@ -186,6 +191,9 @@ bool MatchTransferPacer::observe(const Sample& sample, std::uint64_t now_ms) {
     if (static_cast<double>(elapsed) < reaction) return false;
     goodput_ = static_cast<std::uint32_t>(arriving);
     measure_from(delivered, now_ms);
+    // A TURN path can vary by 8-11 ms even while delivering the whole rate. Stop
+    // probing as soon as the ping rises, but don't ratchet the rate down on jitter.
+    if (queue >= hold_ping_ms) return false;
     double next = rate * (1.0 + step_queue_ms / reaction);
     if (limit_ > 0.0 && now_ms - limited_at_ < retry_ms) next = std::min(next, limit_);
     return set_rate(next, PacerAction::up);

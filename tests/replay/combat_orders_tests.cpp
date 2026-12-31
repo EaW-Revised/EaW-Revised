@@ -39,6 +39,13 @@ void test_order_without_attack_distance() {
 
 // --- Orders: closing on a target, attack-move and guard (#452, docs/behaviour/space-orders.md) ---
 
+// T-08: both attackers have speed and turn profiles. Only the shooter has a locomotor for OR-12.
+[[nodiscard]] tactical::MotionTable orders_motion() {
+    auto motion = turning_motion_all();
+    motion.hyperspace_cancel_types = {shooter_type};
+    return motion;
+}
+
 // The shooter (top speed 3, attack distance `attack`) and the bomber and gunship with motion; the
 // sensors reach 5000 so a far target stays visible (T-01 drops a fogged one, OR-08).
 [[nodiscard]] tactical::TacticalSession orders_session(
@@ -46,7 +53,7 @@ void test_order_without_attack_distance() {
     const std::optional<std::int64_t> guard_range = std::nullopt) {
     auto combat = table();
     combat.profiles[0].max_attack_distance = units(attack);
-    auto motion = turning_motion_all();
+    auto motion = orders_motion();
     if (guard_range) motion.rules.guard_range = units(*guard_range);
     auto created = tactical::TacticalSession::create(value, sensors(sensor_range), {}, motion, std::nullopt, combat);
     expect(static_cast<bool>(created), "orders session is created");
@@ -189,6 +196,25 @@ void test_orders_approach() {
         const auto kept = tactical::detail::open_approach_slot(east_slot, centre, centre, position, units(120), avoidance, footprint, world, 1, 1,
             false, &candidates);
         expect(kept && kept.value() && *kept.value() == east_slot, "OR-28: without bounds the clear slot is kept");
+
+        world.map_bounds = tactical::MoveBounds{units(-1), units(-1), units(998), units(80)};
+        world.layers[0] = &layer;
+        layer.windows.front().front() = {2, {}, {}, {units(1), {}}, units(800), units(800),
+            units(800), tactical::collision_static, units(800), units(800)};
+        footprint.parking_room = units(120);
+        for (const int side : {90, 120}) {
+            footprint.parking_side = units(side);
+            const auto slit = tactical::detail::open_approach_slot(east_slot, centre, centre, position,
+                units(120), avoidance, footprint, world, 1, 1, false, &candidates);
+            expect(slit && slit.value() && slit.value()->x > units(997) && slit.value()->y > units(69)
+                && slit.value()->y < units(70), "the original four-degree opening survives a finer arc");
+            world.map_bounds = tactical::MoveBounds{units(-1), units(84), units(997), units(90)};
+            const auto inner = tactical::detail::open_approach_slot(east_slot, centre, centre, position,
+                units(120), avoidance, footprint, world, 1, 1, false, &candidates);
+            expect(inner && inner.value() && inner.value()->x > units(996) && inner.value()->y > units(87)
+                && inner.value()->y < units(88), "the inner five-degree opening also survives");
+            world.map_bounds = tactical::MoveBounds{units(-1), units(-1), units(998), units(80)};
+        }
     }
 
     // OR-28: a ring without room gives way to one nearer the target by the occupation radius plus 200 and that radius
@@ -1091,6 +1117,58 @@ void test_orders_unseen_target() {
         }
     }
 
+    // T-08/OR-12: the gunship has speed and turn tags but no locomotor or base power requirement.
+    // The spotter leaves while the order still has an approach. POF-02 rules out an independent scan.
+    std::optional<tactical::TacticalReplay> fog_record;
+    std::string fog_hash;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        const auto advance = [&](tactical::TacticalSession& battle, int ticks) {
+            while (ticks-- > 0) expect(static_cast<bool>(battle.step(executor)), "T-08: fog encounter steps");
+        };
+        auto gunship = orders_session(setup({unit(1, gunship_type, 1, at(0, 0)), unit(2, bomber_type, 2, at(2000, 0), true),
+            unit(3, fighter_type, 1, at(2000, 200))}), 1000, 1200);
+        expect(static_cast<bool>(gunship.submit({{0, 1, 0}, {1}, tactical::AttackPayload{2}})), "T-08: attack is queued");
+        expect(static_cast<bool>(gunship.submit({{0, 1, 1}, {1}, tactical::ScriptPreventOpportunityFirePayload{true}})),
+            "T-08: the gunship's scan is disabled");
+        advance(gunship, 2);
+        expect(gunship.combat_state(1)->direct && gunship.combat_state(1)->attack_target == 2,
+            "T-08: the gunship holds the visible ordered target outside its reach");
+        expect(static_cast<bool>(gunship.stage_remove(3)), "T-08: the spotter leaves");
+        advance(gunship, 2);
+        expect(gunship.combat_state(1)->attack_target == 0, "T-01: fog drops the ordered target");
+        advance(gunship, 600);
+        const auto arrived = state_of(gunship, 1);
+        expect(arrived.order.kind == tactical::OrderKind::attack && arrived.order.target == 2
+                && planar(arrived.position, at(2000, 0)) <= 1000.0,
+            "T-08: the target is back in sight and reach while the order still names it");
+        expect(!gunship.combat_state(1)->direct && gunship.combat_state(1)->attack_target == 0,
+            "T-08: without a formation the lost target is not locked again");
+
+        if (!fog_record) {
+            fog_record = gunship.record();
+            fog_hash = gunship.state_sha256();
+        }
+        expect(gunship.state_sha256() == fog_hash, "T-08: fog state matches on 1/2/4/8 workers");
+        expect(gunship.record() == *fog_record, "T-08: identical recording across worker counts");
+        const auto bytes = tactical::write_replay(*fog_record);
+        expect(static_cast<bool>(bytes), "T-08: fog recording writes");
+        if (!bytes) return;
+        const auto parsed = tactical::parse_replay(bytes.value());
+        expect(static_cast<bool>(parsed), "T-08: fog recording reads");
+        if (!parsed) return;
+        auto combat = table();
+        combat.profiles[0].max_attack_distance = units(1000);
+        auto replay = tactical::TacticalSession::from_replay(parsed.value(), sensors(1200), {}, orders_motion(), std::nullopt, combat);
+        expect(static_cast<bool>(replay), "T-08: fog replay loads");
+        if (!replay) return;
+        advance(replay.value(), 2);
+        // The scenario removes the spotter outside the player command stream.
+        expect(static_cast<bool>(replay.value().stage_remove(3)), "T-08: replay spotter leaves");
+        advance(replay.value(), 602);
+        expect(replay.value().state_sha256() == gunship.state_sha256(), "T-08: fog replay matches live state");
+    }
+
     // WMV-13: the shooter holds 900 from the bomber (attack distance 1000). The bomber flies (0, 400) in sight and in range,
     // then a shorter sight hides it. The shooter's place moved with the bomber: it flies to its old offset, (0, 400), and
     // not to the bomber's own position.
@@ -1139,7 +1217,8 @@ void test_orders_regained_target() {
             expect(static_cast<bool>(continued), "regained target: the restored session steps");
             if (!continued) break;
         }
-        if (!lost && tick > 1 && value.combat_state(1)->attack_target == 0) {
+        // A-01: the ship also has no lock before it reaches the bomber. Check sight itself.
+        if (!lost && tick > 1 && (stepped.value().snapshot->instances().back().visible_to & 1U) == 0U) {
             lost = tick;
             expect(state_of(value, 1).order.kind == tactical::OrderKind::attack, "OR-08: losing sight drops the lock, not the order");
             const auto saved = value.save_checkpoint_state();
@@ -1157,7 +1236,7 @@ void test_orders_regained_target() {
     }
     const auto combat = value.combat_state(1);
     const auto distance = planar(state_of(value, 1).position, state_of(value, 2).position);
-    expect(lost.has_value(), "regained target: the shooter loses sight of the bomber and its lock");
+    expect(lost.has_value(), "regained target: the shooter loses sight of the bomber");
     expect(combat && combat->direct && combat->attack_target == 2 && distance > 400.0 && distance <= 601.0
             && state_of(value, 1).order.kind == tactical::OrderKind::attack,
         "OR-12: the shooter closes in and locks the target again (distance " + std::to_string(distance) + ")");
@@ -1199,7 +1278,7 @@ void test_orders_workers_and_replay() {
     if (!parsed) return;
     auto combat = table();
     combat.profiles[0].max_attack_distance = units(1000);
-    auto replayed = tactical::TacticalSession::from_replay(parsed.value(), sensors(5000), {}, turning_motion_all(), std::nullopt, combat);
+    auto replayed = tactical::TacticalSession::from_replay(parsed.value(), sensors(5000), {}, orders_motion(), std::nullopt, combat);
     expect(static_cast<bool>(replayed), "orders: the recording replays");
     if (!replayed) return;
     static_cast<void>(run(replayed.value(), 700));

@@ -124,6 +124,9 @@ public:
         sim::EntityId host, sim::tactical::OrderKind order, std::span<const sim::EntityId> selected) const {
         return session_->land_garrison_units(player, host, order, selected);
     }
+    [[nodiscard]] bool land_passenger_exit_open(sim::EntityId host, sim::EntityId occupant) const {
+        return session_->land_passenger_exit_open(host, occupant);
+    }
     [[nodiscard]] std::optional<sim::tactical::LandGarrisonPointer> land_garrison_pointer(sim::tactical::PlayerId player,
         sim::EntityId host, std::span<const sim::EntityId> selected) const {
         return session_->land_garrison_pointer(player, host, selected);

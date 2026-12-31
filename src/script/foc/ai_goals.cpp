@@ -257,7 +257,7 @@ std::optional<tactical::PlayerId> Engine::first_enemy(const tactical::PlayerId p
     for (const AiPlayer& other : host_->setup.players) others.push_back(&other);
     std::sort(others.begin(), others.end(), [](const AiPlayer* a, const AiPlayer* b) { return a->player < b->player; });
     for (const AiPlayer* other : others) {
-        if (other->player == player || other->neutral || host_->allied(other->player, player)) continue;
+        if (other->player == player || !host_->enemy(player, other->player)) continue;
         if (std::none_of(host_->view->units.begin(), host_->view->units.end(),
                 [&](const ViewUnit& unit) { return unit.owner == other->player; })) continue;
         if (!enemy || other->player == perception.campaign_defender || other->player == perception.campaign_attacker)
@@ -773,6 +773,11 @@ void Engine::maintain(PlayerAi& player) {
         ~ReleasedPass() { goals.clear(); }
     } pass{released_goals_};
     released_goals_.clear();
+    struct HeldPass {
+        std::optional<PassProduction>& held;
+        ~HeldPass() { held.reset(); }
+    } held_pass{pass_production_};
+    if (player.galactic) pass_production_.emplace();
     if (!player.galactic) for (const Goal& goal : player.active) released_goals_.insert(goal.id);
     for (const auto& [budget, category] : ordered) maintain_category(player, category, kept);
     player.proposed.clear();
@@ -865,7 +870,7 @@ void Engine::maintain_category(PlayerAi& player, const std::string& category, st
         const Plan* running = goal.plan != 0 ? plan(goal.plan) : nullptr;
         return running == nullptr || running->removable || running->exited;
     };
-    const auto budget_running = [&](Goal& goal) {
+    const auto budget_running = [&](Goal& goal, bool kept) {
         // WGA-495 / GS-31: trimming applies without proposals too; protection
         // prevents desire culling while independent funding/contrast still apply.
         if (!(Real{} < goal.desire) && cullable(goal)) {
@@ -877,6 +882,10 @@ void Engine::maintain_category(PlayerAi& player, const std::string& category, st
             && !plans_[goal.potential->plan].magic && !test_target_contrast(player, goal)) {
             finish(goal, "target_contrast");
             return false;
+        }
+        // WGA-527: only goals kept from the last pass; a replaceable one whose production would outlast it ends.
+        if (kept && goal.plan != 0 && cullable(goal) && production_overdue(player, goal)) {
+            finish(goal, "production_time"); return false;
         }
         // WGA-12/22/75: maintenance cleared every old budget's capital and
         // income reservation. A running galactic plan must be budgeted again
@@ -908,9 +917,10 @@ void Engine::maintain_category(PlayerAi& player, const std::string& category, st
                 // GS-31: an earlier category's activation may have claimed a released unit.
                 if (!player.galactic && !test_valid(player, goal)) { finish(goal, "reservation"); continue; }
                 reserve(player, goal);
+                hold_pass_production(player, goal);
             }
             released_goals_.erase(goal.id);
-            if (budget_running(goal)) kept_all.push_back(goal);
+            if (budget_running(goal, true)) kept_all.push_back(goal);
         }
         return;
     }
@@ -942,6 +952,7 @@ void Engine::maintain_category(PlayerAi& player, const std::string& category, st
                         register_activation(player, goal, false); finish(goal); continue;
                     }
                     reserve(player, goal);
+                    hold_pass_production(player, goal);
                 }
                 released_goals_.erase(goal.id);
                 keep.push_back(goal);
@@ -960,7 +971,7 @@ void Engine::maintain_category(PlayerAi& player, const std::string& category, st
     std::stable_sort(keep.begin(), keep.end(), by_desire);
     std::stable_sort(abandon.begin(), abandon.end(), by_desire);
     // WGA-75: retained active plans consume their budget before proposals.
-    std::erase_if(keep, [&](Goal& goal) { return !budget_running(goal); });
+    std::erase_if(keep, [&](Goal& goal) { return !budget_running(goal, true); });
     std::optional<Goal> first_abandon;
     if (!abandon.empty()) first_abandon = abandon.front();
     std::vector<Goal> pool = abandon;
@@ -976,8 +987,8 @@ void Engine::maintain_category(PlayerAi& player, const std::string& category, st
         return false;
     };
     const auto activate = [&](Goal& goal) {
-        if (!budget_running(goal)) return false;
-        if (goal.plan == 0) reserve(player, goal);
+        if (!budget_running(goal, false)) return false;
+        if (goal.plan == 0) { reserve(player, goal); hold_pass_production(player, goal); }
         if (!goal.active) {
             goal.active = true;
             register_activation(player, goal, true);
@@ -1077,7 +1088,7 @@ void Engine::maintain_category(PlayerAi& player, const std::string& category, st
                 describe(goal) + " " + name + (kept ? "/kept" : "/dropped") + common}, true);
         }
     }
-    for (Goal& goal : keep) if (budget_running(goal)) kept_all.push_back(goal);
+    for (Goal& goal : keep) if (budget_running(goal, false)) kept_all.push_back(goal);
 }
 
 // ---- Planning (PL-40 to PL-44) --------------------------------------------------------------
@@ -1114,6 +1125,8 @@ core::Result<void> Engine::attach_plan(PlayerAi& player, Goal& goal, authoritati
     plan.player = player.player;
     plan.target = goal.target;
     if (const Target* target = this->target(goal.target)) plan.target_object = target->object;
+    if (!player.galactic && plan.target_object != 0 && host_->view)
+        if (const auto* unit = host_->view->find(plan.target_object)) target_owners_[plan.id] = unit->owner;
     plan.start_tick = static_cast<std::uint64_t>(frame_);
     // SAE-04: retail's answer is "some unit slot has no live free-store object yet". A slot filled from the pool (source 1)
     // stays empty until its entry is reinforced in, as a slot waiting for a purchase (source 2) does, so the library's
@@ -1348,7 +1361,8 @@ void Engine::finish_plan(PlayerAi& player, std::uint64_t plan_id, authoritative:
                 if (!retired) throw std::runtime_error(retired.error().message);
                 task.galactic_assembly_request = 0;
             }
-            if (task.object && !task.joined) {
+            if (task.object && !task.joined && player.assigned.contains(task.object)
+                && player.assigned.at(task.object) == task.taskforce) {
                 if (const auto* tf = taskforce(task.taskforce)) return_galactic_actor(*tf, task.object);
                 player.assigned.erase(task.object);
             }

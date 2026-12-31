@@ -110,7 +110,8 @@ std::string perf_context_fields() {
             << ",\"fps_limit\":" << video.frame_rate_limit << ",\"detail_level\":" << video.detail_level
             << ",\"mip_drop\":" << video.texture_mip_drop << ",\"supersampling\":" << video.supersampling
             << ",\"render_profile\":" << static_cast<int>(video.render_profile) << ",\"depth_prepass\":"
-            << (video.depth_prepass ? "true" : "false") << ",\"widescreen\":" << (video.widescreen ? "true" : "false")
+            << (video.depth_prepass ? "true" : "false") << ",\"system_memory_textures\":"
+            << (video.system_memory_textures ? "true" : "false") << ",\"widescreen\":" << (video.widescreen ? "true" : "false")
             << ",\"detail\":[";
         for (std::size_t i = 0; i < video.detail.size(); ++i) out << (i != 0 ? "," : "") << video.detail[i];
         out << "]}";

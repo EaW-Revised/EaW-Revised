@@ -60,7 +60,7 @@ core::Result<RejectReason> session_detail::Tick::CommandHandlers::apply_area_abi
         return core::Result<RejectReason>::success(RejectReason::ability_unavailable);
     }
     const auto enemy = std::find_if(phase.impl_->setup.players.begin(), phase.impl_->setup.players.end(), [&](const Player& player) {
-        return players_hostile(phase.impl_->snapshot_players, before.state.owner, player.player_id);
+        return phase.impl_->is_hostile_to(before.state.owner, player.player_id);
     });
     if (enemy == phase.impl_->setup.players.end()) return core::Result<RejectReason>::success(RejectReason::target_not_hostile);
     const auto own = std::lower_bound(phase.impl_->setup.players.begin(), phase.impl_->setup.players.end(), before.state.owner,
@@ -161,7 +161,7 @@ core::Result<RejectReason> session_detail::Tick::CommandHandlers::apply_manual_t
     auto enemy = phase.impl_->instance_for(target->second, enemy_transform.value(), command_tick, &phase.special_weapons_);
     enemy.visible_to = target_view->visible_to;
     if (const auto arrival = arrivals.find(unit_id); arrival != arrivals.end()) own.arrival = arrival->second.frame;
-    auto admitted = manual_special_fire_admission(phase.impl_->snapshot_players, own, enemy, !player_clock, payload.hardpoint);
+    auto admitted = manual_special_fire_admission(phase.impl_->snapshot_players, own, enemy, !player_clock, payload.hardpoint, &phase.impl_->combat);
     if (!admitted) return core::Result<RejectReason>::failure(admitted.error());
     if (!admitted.value()) return core::Result<RejectReason>::success(RejectReason::ability_unavailable);
     const auto weapon = std::find_if(own_view->profile->weapons.begin(), own_view->profile->weapons.end(),
@@ -222,7 +222,7 @@ core::Result<void> session_detail::Tick::CommandHandlers::special_fire(const Pla
                     if (!enemy_transform) return core::Result<void>::failure(enemy_transform.error());
                     const auto own = phase.impl_->instance_for(source->second, own_transform.value(), command_tick, &phase.special_weapons_);
                     const auto enemy = phase.impl_->instance_for(target->second, enemy_transform.value(), command_tick, &phase.special_weapons_);
-                    reason = planetary_special_fire_target_admission(phase.impl_->snapshot_players, own, enemy);
+                    reason = planetary_special_fire_target_admission(phase.impl_->snapshot_players, own, enemy, &phase.impl_->combat);
                     if (reason == RejectReason::none && (!view.find(source_id) || !view.find(special->target)))
                         reason = RejectReason::ability_unavailable;
                 }

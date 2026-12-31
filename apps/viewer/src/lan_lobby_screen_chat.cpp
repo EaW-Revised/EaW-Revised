@@ -173,6 +173,7 @@ void EawrLanLobby::announce() {
         presence.passworded = impl_->join_selection.source() == model::LobbySourceKind::online
             && !impl_->host_password.empty();
         presence.locked = impl_->locked;
+        match_->set_running_presence(presence); // hot join: for the host's door
     } else if (page_ == Page::staging && match_->view().phase != LanPhase::ended) {
         presence.place = model::LobbyPlace::joining;
         presence.game = impl_->game;

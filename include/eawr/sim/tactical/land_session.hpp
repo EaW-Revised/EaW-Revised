@@ -112,6 +112,49 @@ struct LandBombardmentRules {
     friend bool operator==(const LandBombardmentRules&, const LandBombardmentRules&) = default;
 };
 
+// LC-58..63: the bombing runs a land battle offers: each lobby player's Skirmish_Land_Bomber (a faction without one has no
+// run), the recharge, the run path's box and the prevention radii. All of it is authored data.
+struct LandBombingRules {
+    struct Bomber {
+        TypeId type{};                 // Skirmish_Land_Bomber
+        math::Fixed speed{};           // Max_Speed times the land speed multiplier, units per frame
+        math::Fixed lift{};            // Max_Lift times the land speed multiplier, degrees of pitch per frame
+        math::Fixed turn{};            // Max_Rate_Of_Turn times the land speed multiplier; zero never turns
+        math::Fixed hover{};           // Hover_Offset
+        math::Fixed attack_range{};    // Targeting_Max_Attack_Distance
+        std::optional<ShotProfile> shot; // the first Projectile_Types entry; none drops no bomb
+        std::uint32_t pulses{1}, pulse_frames{}, recharge_frames{}; // Projectile_Fire_Pulse_Count, _Delay_Seconds, _Recharge_Seconds
+        friend bool operator==(const Bomber&, const Bomber&) = default;
+    };
+    struct Player {
+        PlayerId player{};
+        Bomber bomber;
+        friend bool operator==(const Player&, const Player&) = default;
+    };
+    struct Prevention {
+        TypeId type{};
+        math::Fixed radius{}; // Bombing_Run_Prevention_Radius > 0
+        friend bool operator==(const Prevention&, const Prevention&) = default;
+    };
+    std::vector<Player> players;         // strictly increasing player
+    std::uint32_t recharge_frames{};     // Max_Bombing_Run_Interval_Seconds
+    math::Vec3 box_min{}, box_max{};     // LC-60: the map's camera bounds, which the run path is clipped to
+    std::vector<Prevention> preventions; // strictly increasing type
+    [[nodiscard]] const Player* row(PlayerId player) const noexcept {
+        const auto found = std::lower_bound(players.begin(), players.end(), player,
+            [](const Player& entry, const PlayerId key) { return entry.player < key; });
+        return found != players.end() && found->player == player ? &*found : nullptr;
+    }
+    [[nodiscard]] math::Fixed prevention(TypeId type) const noexcept {
+        const auto found = std::lower_bound(preventions.begin(), preventions.end(), type,
+            [](const Prevention& entry, const TypeId key) { return entry.type < key; });
+        return found != preventions.end() && found->type == type ? found->radius : math::Fixed{};
+    }
+    // LC-63: preview the command's prevention test against the last published roster.
+    [[nodiscard]] bool prevents_strike(const TacticalSnapshot& snapshot, PlayerId issuer, const LandStrikePayload& strike) const;
+    friend bool operator==(const LandBombingRules&, const LandBombingRules&) = default;
+};
+
 // LC-44..51 (#5894): the rules a land battle's reinforcement runs on. All of it is authored or supplied data; no type is
 // named here and nothing is derived from a stock value. `enabled == false` keeps the step exactly as it was.
 struct LandReinforcementRules {
@@ -230,9 +273,10 @@ struct LandSessionContent {
     // widened (the land_ability_inputs query then reports 1).
     std::optional<math::Fixed> spread_out_spacing;
     math::Fixed fleeing_speed{math::Fixed::from_raw(math::Fixed::scale)}; // LC-112: Fleeing_Infantry_Speed_Bonus; unauthored: one
-    // LC-110: MinLandPredictionDistance, for crusher pairs only. The other contact rules keep `contacts`; an unauthored value
-    // leaves them for these pairs too.
+    // LC-110 and WLPA-57 use the same authored minimum with different time limits.
     math::Fixed crusher_prediction_distance{};
+    LandPushPrediction push_prediction{};
+    std::map<TypeId, math::Fixed> prediction_intervals;
     // WLAB-16 (#3239): the land types that use more than one locomotor (a secondary one different from the primary), ascending.
     // JET_PACK switches such a unit to its secondary locomotor; one with a single locomotor keeps it.
     struct VehicleThief {
@@ -251,8 +295,22 @@ struct LandSessionContent {
         std::vector<TypeId> targets;
         std::uint64_t categories{};
         math::Fixed minimum{}, maximum{}, chance{}, length_fraction{}, end_speed_fraction{};
-        std::uint32_t travel{}, duration{}, drop{}, pull{};
+        math::Fixed travel_seconds{};
+        std::uint32_t duration{}, drop{}, pull{};
         bool cancel_on_move{};
+
+        // First frame whose elapsed seconds / travel seconds reaches the
+        // target's fraction of full range. Round elapsed seconds to Q24.
+        [[nodiscard]] std::uint64_t arrival_delay(math::Fixed fraction) const noexcept {
+            math::Fixed arrival;
+            if (!math::try_multiply(travel_seconds, fraction, arrival) || arrival.raw() <= 0) return 0;
+            constexpr auto rate = logical_frames_per_second;
+            constexpr auto scale = math::Fixed::scale;
+            const auto steps = (arrival.raw() / scale) * rate
+                + ((arrival.raw() % scale) * rate + scale - 1 - rate / 2) / scale;
+            // The first step runs in the frame of the cast.
+            return steps > 0 ? steps - 1 : 0;
+        }
     };
     std::map<TypeId, CrowdControl> confusion, cables;
     std::map<TypeId, ConversionBlast> conversion_blasts;
@@ -291,8 +349,9 @@ struct LandSessionContent {
     std::uint32_t force_disable_frames{3};
     // LBS-01..03: the land BASE_SHIELD types that can rise (Base_Shield_Always_Off types never do), strictly increasing
     // type, and the wait before a lowered shield rises again: logical FPS x Base_Shield_Delay_Time (engine default 10 s).
-    // `dome`: the type's model has the "shield" mesh a raised shield stops projectiles with.
-    struct BaseShield { TypeId type{}; math::Fixed radius{}; bool dome{}; };
+    // `dome`: the type's model has the "shield" mesh a raised shield stops projectiles with. `requires_power`:
+    // Shield_Requires_Base_Power, so the shield stands only while its owner has base power (BP-01).
+    struct BaseShield { TypeId type{}; math::Fixed radius{}; bool dome{}; bool requires_power{}; };
     std::vector<BaseShield> base_shields;
     math::Fixed base_shield_delay_frames{math::Fixed::from_raw(300 * math::Fixed::scale)};
     [[nodiscard]] const BaseShield* base_shield(const TypeId type) const noexcept {
@@ -357,6 +416,7 @@ struct LandSessionContent {
     std::map<TypeId, LandBurnRule> burning; // LR11-38: combustible physical types
     std::map<TypeId, LandWanderRule> wanderers; // WLEN-46: physical types with INDIGENOUS_UNIT
     std::map<TypeId, LandDeathBlast> death_blasts; // WLEN-48: physical types whose death can scare indigenous units
+    std::map<TypeId, std::uint32_t> lightning_bodies; // WLAB-42: frames until a struck body leaves; absent: it outlasts every cast
     std::vector<TypeId> flame_models; // LR11-25: resolved physical models, sorted by type
     [[nodiscard]] const LandAttackProfile* attack(TypeId type, AbilityKind kind, bool charged = false) const {
         const auto found = attacks.find(type);
@@ -370,6 +430,7 @@ struct LandSessionContent {
     // LC-71: an authored zero arms a hold. An unbound start cannot arm one.
     std::optional<std::int64_t> domination_services{};
     LandBombardmentRules bombardment; // LC-64..68
+    LandBombingRules bombing;         // LC-58..63
     // WLEN-01/02: the map's environment records in map order. Empty: the battle has no environment and saves none.
     std::vector<LandEnvironment> environments;
     // WLEN-06/07: the weather scenarios those records name. A record naming none of them has no weather.

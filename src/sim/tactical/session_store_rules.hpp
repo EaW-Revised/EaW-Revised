@@ -21,6 +21,12 @@ struct SessionStoreRules {
     std::vector<OwnerProfiles> owner_profiles;
     MotionTable motion;
     std::map<TypeId, math::Vec2> initial_sensor_boxes;
+    // Retain the old archive and hash until the first step after a restore.
+    bool circle_layout{};
+    bool upgrade_on_step{};
+    std::optional<std::uint64_t> turn_transition{};
+    std::optional<std::uint64_t> parking_transition{};
+    void bind_parking(std::optional<std::uint64_t> transition);
     SpaceMovementRules initial_movement{};
     SpaceMovementRules movement_rules{};
     void apply_movement_rules(const SpaceMovementRules& rules);

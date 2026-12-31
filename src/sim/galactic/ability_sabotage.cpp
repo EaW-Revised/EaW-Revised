@@ -58,12 +58,23 @@ void GalacticSession::Impl::capture_saboteur(const CensusObject& actor, const Pl
     if (!captured || !ability_consumption_handler) {
         event.reason = GalacticRejectReason::unknown_value; events.push_back(event); return;
     }
+    // The return skips the check for living companions (WGM-79). It is set here, not asked for above, because the preparation would then
+    // also remove the transport with everyone aboard.
+    captured->bypass_companions = true;
     if (movement_inputs && actor.container) {
         const auto* contents = find(movement_inputs->contents, actor.container, [](const auto& r) { return r.container; });
         const auto parent = actor_records.find(actor.container);
         if (contents && contents->children.size() == 1 && contents->children.front().id == actor.id
             && parent != actor_records.end() && parent->second.combat_role == ActorCombatRole::transport)
             captured->removed_objects.push_back(actor.container);
+    }
+    // WGCH-31: the capture counts as a success, so the return is scheduled as after a direct sabotage (WGCH-77), for a human's saboteur
+    // too: after the ability's own time, and zero or less, as without the tags, selects the default time.
+    const auto* profile = find(setup.ability_host->profiles, actor.current_type, [](const auto& r) { return r.type; });
+    if (profile && profile->sabotage) {
+        const auto absence = draw_ability_absence(profile->sabotage->respawn_minimum, profile->sabotage->respawn_maximum);
+        if (!absence) return stop(absence.error());
+        captured->seconds = absence.value();
     }
     if (auto lost = ability_consumption_handler(*captured); !lost) return stop(lost.error());
     if (auto* retained = find(ability_host->preparations, actor.id, [](const auto& p) { return p.actor; })) retained->open = false;
@@ -222,8 +233,18 @@ void GalacticSession::Impl::execute_sabotage(const GameCommand& command, const C
     if (planet_captures(actor, prepared.planet)) return capture_saboteur(actor, prepared.planet, prepared.preparation, event, events);
     const auto* history = find(ability_host->sabotage_history, prepared.planet, [](const auto& r) { return r.planet; });
     if (history && history->count == std::numeric_limits<std::uint32_t>::max()) return reject();
+    // WGCH-30/77: a human's prepared choice has the menu's absence of zero. WGCH-70/77: after a computer player's direct sabotage the
+    // ability's own pair decides. Zero or less selects the default absence when the return is scheduled.
+    const auto* profile = paid_route ? nullptr : find(setup.ability_host->profiles, actor.current_type, [](const auto& r) { return r.type; });
+    const auto* own = profile && profile->sabotage ? &*profile->sabotage : nullptr;
     auto defeat = prepare_ability_defeat(actor, prepared.absence, true);
     if (!defeat) return reject();
+    if (own) {
+        // The structure is drawn before the absence: the consumption follows the action.
+        const auto absence = draw_ability_absence(own->respawn_minimum, own->respawn_maximum);
+        if (!absence) return stop(absence.error());
+        defeat->seconds = absence.value();
+    }
     auto balance = math::subtract(account->credits, prepared.price), delta = math::negate(prepared.price);
     if (!balance || !delta) return stop(balance ? delta.error() : balance.error());
     const auto structure_type = found->type; // the removal below frees the row

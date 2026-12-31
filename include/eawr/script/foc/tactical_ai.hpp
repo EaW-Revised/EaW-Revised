@@ -69,9 +69,11 @@ inline constexpr std::string_view verb_guard = "foc.guard";
 inline constexpr std::string_view verb_buy = "foc.buy";
 inline constexpr std::string_view verb_create_object = "foc.create_object"; // SSU-03: issuer, type, position, owner, identity
 inline constexpr std::string_view verb_pad_build = "foc.pad_build";
+inline constexpr std::string_view verb_pad_sell = "foc.pad_sell"; // issuer, unit (WBP-30: Lua Sell)
 inline constexpr std::string_view verb_credit_grant = "foc.credit_grant";
 inline constexpr std::string_view verb_reservation_debit = "foc.reservation_debit";
 inline constexpr std::string_view verb_script_debit = "foc.script_debit"; // WGA-100 (#10169): a script debit, not the AI's own
+inline constexpr std::string_view verb_campaign_credit_release = "foc.campaign_credit_release"; // issuer, credits; negative: all (WGA-54)
 inline constexpr std::string_view verb_reinforce = "foc.reinforce";
 inline constexpr std::string_view verb_ability = "foc.ability"; // issuer, unit, AbilityKind, AbilityAction (#76)
 inline constexpr std::string_view verb_reveal_all = "foc.reveal_all"; // issuer, player (V-20)
@@ -209,7 +211,7 @@ struct AiType {
     bool locomotor{};                 // BEHAVIOR_LOCO: it has a motion profile or is a squadron
     bool moves{};                     // TL-16/22, MV-50: it has a locomotor at all (a craft too); the Lua locomotor calls ask this
     bool cancels_hyperspace{};        // TL-17: fighter or simple space locomotor
-    bool star_base{};                 // BEHAVIOR_DUMMY_STAR_BASE
+    bool star_base{};                 // DUMMY_STAR_BASE behaviour
     bool dummy{};                     // DCL-01: current runtime type's Is_Dummy
     bool selectable{};                // WSU-21: SELECTABLE behaviour in the battle domain (Is_Selectable)
     bool space_special_weapon{};     // WSW-47: existing planetary source, available for attachment
@@ -224,6 +226,8 @@ struct AiType {
     // itself, is a named hero or a special weapon in space.
     bool hero{};
     bool named_hero{}; // PE-39: the type's own Is_Named_Hero (ContainsHero), not the company-derived `hero`
+    // The requested type itself, independent of member scripts and planetary weapon attachments.
+    bool generic_hero{}, special_weapon_in_space{}, lobbing_superweapon{};
     numeric::LuaNumber max_speed{};           // Max_Speed
     numeric::LuaNumber soft_radius{};         // Custom_Soft_Footprint_Radius (0 when absent)
     numeric::LuaNumber reveal_range{};        // Space_FOW_Reveal_Range (0 when absent)
@@ -244,6 +248,8 @@ struct AiType {
     bool community_property{};              // PE-34: allied ownership counts
     sim::tactical::TypeId constructed_type{}; // PE-34: unfinished representation's completed type
     bool capture_point{};                    // CAPTURE_POINT ownership behavior
+    bool ground_structure{};                 // land DUMMY_GROUND_STRUCTURE behavior: a skirmish BaseLevel counts it (PE-21a)
+    bool reinforcement_point{};              // GS-11a: positive Reinforcement_Enabling_Radius, a reinforcement point goal target
     bool spawns_squadrons{};                 // SPAWN_SQUADRON behavior (Set_Garrison_Spawn); skirmish and battle tables only
     bool build_pad{};                        // GS-11: type identity, independent of enabled economy
     bool initial_state_visible_under_fow{};  // WNO-13: authored object-goal fog exception
@@ -285,6 +291,8 @@ struct AiContent {
     // WTA-21: upper-case Priority_Set name -> its index in the combat table (the unit tables' index): the sets a plan's
     // or object's Set_Targeting_Priorities can name.
     std::map<std::string, std::uint32_t, std::less<>> priority_sets;
+    // PE-22a: type -> authored Additional_Population_Capacity, the nonzero rows of the battle's land reinforcement rules (LC-48).
+    std::map<sim::tactical::TypeId, std::int64_t> population_capacities;
     // RGC-112: canonical name -> existing TypeId, sorted and shared across fresh sessions.
     std::shared_ptr<const std::vector<std::pair<std::string, sim::tactical::TypeId>>> catalog_types{};
     // GA-20: TypeId -> effective Tech_Level (0 without the tag) of every registered type, sorted by id: a script also holds
@@ -344,7 +352,7 @@ struct AiPlayer {
     bool profile{};
 };
 
-// SSU-11: a player of the campaign that holds no side in the battle.
+// SSU-11: a campaign faction and its battle player ID.
 struct AiCampaignPlayer {
     std::string faction; // upper case
     sim::tactical::PlayerId player{};
@@ -359,11 +367,34 @@ struct AiBounds {
     numeric::LuaNumber bottom{};
 };
 
+// WLAI-05 (legacy #3208): one authored AI hint zone of a land map, in map order. Its centre is the map's binary32 value
+// widened exactly; its cells are land cells (row << 16) + column, ascending.
+struct AiZone {
+    std::string name;
+    numeric::LuaNumber x{}, y{};
+    std::vector<std::uint32_t> cells;
+};
+
+// The land map's hint zones with the cell-to-zone lookup of the land grid (cell centres at index times the pitch,
+// LR3-16). Immutable, built once per setup and never saved: a restored AI finds a zone target's zone by its index again.
+struct AiLandZones {
+    sim::math::Fixed spacing{};
+    std::uint32_t width{}, height{};
+    std::vector<AiZone> zones;
+    // Per land cell (row-major), the first zone in map order that holds it, -1 when none (LR10-16).
+    std::vector<std::int32_t> cell_zone;
+    // The zone of the land cell under (x, y); none outside the grid or outside every zone.
+    [[nodiscard]] std::optional<std::size_t> zone_at(sim::math::Fixed x, sim::math::Fixed y) const noexcept;
+};
+[[nodiscard]] std::shared_ptr<const AiLandZones> make_land_zones(std::vector<AiZone> zones, sim::math::Fixed spacing,
+    std::uint32_t width, std::uint32_t height);
+
 // The GC tactical perception inputs of the M2 fixture (m2-skirmish.md SK-41 to SK-45).
 struct AiPerception {
     bool campaign_game{true}; // Game.IsCampaignGame (SK-41)
     bool defender{false};     // Variable_Self.IsDefender (SK-43)
     int base_level{1};        // Variable_Self.BaseLevel (SK-44)
+    bool land_control_game{false}; // Game.IsLandControlGame: the capture-control-points land skirmish (PE-20a)
     std::optional<sim::tactical::PlayerId> campaign_defender;
     std::optional<sim::tactical::PlayerId> campaign_attacker; // PE-06: the conflict's attacking player
 };
@@ -617,7 +648,7 @@ public:
     virtual void publish(Values battle) = 0;
 };
 
-// The field kinds Find_Nearest_Space_Field selects: the bits of retail's SpaceCollisionType for an asteroid field, an ion storm and
+// The field kinds Find_Nearest_Space_Field selects: the bits of retail's space obstacle kind for an asteroid field, an ion storm and
 // a nebula. A type's kinds come from its footprint, the table the simulation's contact damage and avoidance read.
 inline constexpr std::uint8_t ai_space_field_asteroid = 0x04;
 inline constexpr std::uint8_t ai_space_field_ion_storm = 0x08;
@@ -675,14 +706,19 @@ struct AiSetup {
     // or nebula, from the same unit tables the simulation reads for hazards. The objects are the live ones of the world view, so a
     // field the start admits (or a script spawns) is found whatever its path in. Never saved, hashed or a replay input.
     std::map<sim::tactical::TypeId, std::uint8_t> space_field_kinds;
+    // WLAI-04/05 (legacy #3208): a land battle's goal targets. The types whose Has_Land_Evaluator is set, ascending, from
+    // every table the land start binds (forces, pads, the map's static objects); and the map's hint zones, null when the
+    // battle is not on land. Rebuilt from the content with the setup; never saved.
+    std::vector<sim::tactical::TypeId> land_evaluator_types;
+    std::shared_ptr<const AiLandZones> land_zones;
     // #10843: spawned ability projectile type -> the Spawn_Effect object type its recipients get, from the unit tables.
     std::map<sim::tactical::TypeId, sim::tactical::TypeId> status_particle_types;
     // The galactic planets of the campaign this battle belongs to, ascending (FindPlanet.Get_All_Planets reads the first game
     // mode, the galaxy, in a campaign battle). Rebuilt from the campaign plan whenever the child is prepared; never saved, never
     // part of the closure hash or a replay input. Empty in a skirmish, which has no planet objects.
     std::vector<std::uint64_t> galactic_planets;
-    // SSU-11: the campaign's players that hold no side in this battle. Find_Player answers them by faction;
-    // they own nothing here. Rebuilt from the campaign plan whenever the child is prepared, like galactic_planets.
+    // SSU-11: rebuilt from recorded battle players and the campaign plan, including background owners.
+    // Older battles may have lookup-only entries for factions missing from their recorded roster.
     std::vector<AiCampaignPlayer> campaign_players;
     // WST-92: every faction the content defines, upper case, whether or not it plays here. Find_Player ends the script for a
     // name outside it. Empty when the host does not know them: an unknown name then answers nil without a log line.
@@ -700,6 +736,9 @@ struct AiSetup {
     // WGS-136: sides a plot's SWITCH_CONTROL may give an AI player during the battle. Their `players` rows already carry the
     // named type, so scripts and goals are prepared; the AI stays dormant until ScriptEngine::admit_battle_ai.
     std::vector<sim::tactical::PlayerId> switch_players;
+    // WGS-136: a story can name any mounted type at service time.
+    bool switches_control{};
+    std::function<sim::tactical::StoryDifficulty(const AiPlayer&)> switch_difficulty{};
     // MP-37: human sides, ascending, that get basic AI control when their human leaves a multiplayer battle that goes on. Their
     // `players` rows carry the AI type (ai set, human clear); the AI holds still until the world lists the side in
     // TacticalSession::basic_ai_players, which the replay and the checkpoint restore, so nothing here is saved.

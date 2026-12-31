@@ -8,7 +8,10 @@
 #include "galactic/galaxy_view.hpp"
 #include "galactic/fleet_projection_cache.hpp"
 #include "eawr/platform/sim_workers.hpp"
+#include "eawr/presentation/ui/fleet_pathfinder.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <map>
@@ -126,8 +129,36 @@ void incremental_fleet_projection_matches_full(const std::string_view fixture) {
     order(gc::TransferFleetMembers{{{apart->id, 7003}}, 602, 0}, "hero join");
     if (!step("hero join")) return;
     galactic_test::expect(carrier(7003) && carrier(7003)->id == 602, label + "the hero is in the fleet it joined");
+    // GHUD-S105: the two fleets remember different grid cells for ships of type 1000.
+    if (fixture == "fleet-contents") {
+        indices = {{7001, 2}, {7002, 2}, {7004, 7}};
+        check("positions before merge");
+    }
     order(gc::MergeFleets{602, 601}, "merge");
     if (!step("merge")) return;
+    if (fixture == "fleet-contents") {
+        namespace ui = eawr::presentation::ui;
+        const auto check_stack = [&](const eawr::sim::EntityId boxed, const std::size_t count) {
+            const auto& cards = cache.result().cards;
+            const auto it = std::find_if(cards.begin(), cards.end(), [](const auto& card) { return card.fleet == 601; });
+            if (it == cards.end()) { galactic_test::expect(false, label + "missing merged fleet"); return; }
+            auto panel = *it;
+            const std::array<std::uint8_t, 1> slots{0};
+            const auto picked = ui::fleet_pathfinder(*session.snapshot(), 1, 101, slots);
+            galactic_test::expect((picked ? picked->member.id : 0) == boxed, label + "single-ship box selection");
+            if (picked) ui::separate_pathfinder(panel, *session.snapshot(), picked->member.id, slots);
+            galactic_test::expect(panel.count == 4 && panel.groups.size() == 2 && panel.groups[0].type == 1000
+                && panel.groups[0].count == count && panel.groups[0].representative == (boxed ? 7002U : 7001U),
+                label + "one ordinary stack excludes exactly the boxed ship");
+        };
+        check_stack(0, 3);
+        order(gc::SetFleetPathfinder{601, 7001}, "box one ship");
+        if (!step("box one ship")) return;
+        check_stack(7001, 2);
+        order(gc::SetFleetPathfinder{601, 0}, "clear box");
+        if (!step("clear box")) return;
+        check_stack(0, 3);
+    }
     if (setup.census) {
         // One member goes over to player 2 in a fleet of its own, then the rest of its old fleet stays local.
         const auto changed = session.set_script_object_owner(7003, 2);

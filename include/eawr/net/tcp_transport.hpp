@@ -15,8 +15,18 @@ enum class TcpMessage : std::uint8_t {
     mesh_join = 9, mesh_assign = 10, mesh_roster = 11, mesh_pair = 12,
     mesh_ready = 13, mesh_open = 14,
     // GNS room mesh only (N-peer slice N2); the TCP mesh refuses these.
-    mesh_grant = 15, mesh_vacated = 16, mesh_report = 17, mesh_ready_mask = 18
+    mesh_grant = 15, mesh_vacated = 16, mesh_report = 17, mesh_ready_mask = 18,
+    // Hot join on a LAN: a seat of a started match (src/net/tcp_transport_claims.inc).
+    seat_claim = 19, seat_parked = 20, seat_grant = 21, seat_moved = 22, seat_offers = 23
 };
+struct SeatClaimNotice; // seat_claim.hpp
+struct SeatClaimClosed;
+struct SeatOfferList;
+enum class SeatOfferKind : std::uint8_t;
+enum class SeatClaimRefusal : std::uint8_t;
+// What somebody says who asks a LAN host for a seat of the running match. A fresh identity for every request.
+// `faction`: one of the host's offers, or 0 to ask only what can be played (seat_offers), which asks nobody.
+struct TcpSeatClaim { std::string identity, name, content; std::uint32_t faction{}; SeatOfferKind kind{}; };
 
 struct TcpOptions {
     static constexpr std::uint16_t default_port = 47624;
@@ -48,6 +58,8 @@ struct TcpRejoinAuth {
     ReconnectTokens seat_tokens;
     std::uint64_t epoch{};
 };
+// The seat's pair belongs to `identity` from now on, with a key and an epoch of its own (GnsSeatHandover on a LAN).
+struct TcpSeatHandover { PeerIndex seat{}; std::string identity; RejoinNonce key{}; std::uint64_t epoch{}; };
 struct JoinEndpoint { std::string host; std::uint16_t port{TcpOptions::default_port}; };
 // Typed join syntax: host, host:port, [IPv6], [IPv6]:port. Bare IPv6 is also accepted.
 core::Result<JoinEndpoint> parse_join_endpoint(std::string_view text);
@@ -70,6 +82,23 @@ public:
         std::string address = "0.0.0.0", std::uint16_t port = TcpOptions::default_port, TcpOptions options = {});
     static core::Result<std::unique_ptr<TcpTransport>> connect(
         std::string address, std::uint16_t port = TcpOptions::default_port, TcpOptions options = {});
+    // Hot join: asks the host of a started staging room for a seat instead of joining it. The host's yes makes this an ordinary member
+    // whose only link is the host's; enter_match opens the others. A refusal is the diagnostic, with the relay's numbers.
+    static core::Result<std::unique_ptr<TcpTransport>> claim_seat(std::string address, std::uint16_t port, TcpOptions, TcpSeatClaim);
+    [[nodiscard]] std::optional<SeatOfferList> seat_offers() const; // the answer to a claim without a faction
+    [[nodiscard]] bool seat_parked() const;  // the host has been asked
+    [[nodiscard]] bool seat_granted() const; // the host said yes
+    [[nodiscard]] core::Result<void> enter_match(TcpRejoinAuth keys, std::uint64_t pair_epoch, std::vector<std::string> identities);
+    // Host of a started staging room: as NetworkGnsRoom does it over the relay. Off until allow_claims.
+    void allow_claims(bool on, std::uint32_t free_seats, const SeatOfferList& offers);
+    [[nodiscard]] std::optional<SeatClaimNotice> next_claim();
+    [[nodiscard]] std::optional<SeatClaimClosed> next_claim_closed();
+    void accept_claim(std::uint32_t number, PeerIndex seat);
+    void refuse_claim(std::uint32_t number, SeatClaimRefusal);
+    // Every member: whom the room shows on a seat, whom its pair was handed to, and the handover itself. Empty: nobody.
+    [[nodiscard]] std::string roster_identity(PeerIndex seat) const;
+    [[nodiscard]] std::string seat_identity(PeerIndex seat) const;
+    [[nodiscard]] core::Result<void> hand_over_seat(const TcpSeatHandover&);
     ~TcpTransport() override;
     core::Result<void> send(PeerIndex to, std::span<const std::uint8_t> frame) override;
     core::Result<void> send_busy(PeerIndex to, std::span<const std::uint8_t> frame) override;

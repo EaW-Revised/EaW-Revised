@@ -2,10 +2,10 @@
 
 #include "eawr/units/domain_tags.hpp"
 #include "eawr/data/xml.hpp"
+#include "eawr/sim/tactical/frame_time.hpp"
 #include "eawr/units/unit_tables.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <cstdint>
 #include <initializer_list>
 #include <map>
@@ -18,7 +18,7 @@
 #include <utility>
 #include <vector>
 
-namespace eawr::assets { struct Animation; }
+namespace eawr::assets { struct Animation; struct AnimationSample; }
 
 namespace eawr::units::detail {
 
@@ -122,31 +122,7 @@ struct Report final {
 [[nodiscard]] Fixed ability_distance(Report& report, std::string_view owner, std::string_view tag, std::string_view text,
     Fixed value, bool positive = false);
 
-// AB-04, IS-01, TC-05: trunc(seconds x 30) with the seconds and the product in binary32, as the original computes it, so
-// 0.7 s is 21 frames although its Q24 value times 30 is just below. Integer steps only; capped at `limit`, and a negative
-// duration is 0.
-[[nodiscard]] constexpr std::uint32_t truncated_frames(const Fixed seconds, const std::uint32_t limit) noexcept {
-    if (seconds.raw() <= 0) return 0;
-    const auto raw = static_cast<std::uint64_t>(seconds.raw());
-    constexpr auto scale = static_cast<std::uint64_t>(Fixed::scale);
-    if (raw / scale > limit) return limit; // also keeps the product far inside 64 bits
-    // Below half a second a binary32 value holds more binary places than Q24 kept (0.2 s is stored just low), so half a Q24
-    // step is given back before the truncation; 0.2 s is 6 frames and 0.4 s is 12.
-    if (raw < scale / 2) {
-        constexpr std::uint64_t rate = sim::tactical::logical_frames_per_second;
-        return static_cast<std::uint32_t>(std::min<std::uint64_t>((raw * rate + rate / 2) / scale, limit));
-    }
-    // Keeps the 24 leading bits a binary32 significand holds, ties to even.
-    const auto single = [](const std::uint64_t value) {
-        const auto bits = std::bit_width(value);
-        if (bits <= 24) return value;
-        const auto shift = bits - 24;
-        const auto kept = value >> shift, rest = value & ((std::uint64_t{1} << shift) - 1), half = std::uint64_t{1} << (shift - 1);
-        return (kept + (rest > half || (rest == half && (kept & 1U) != 0) ? 1U : 0U)) << shift;
-    };
-    const auto product = single(single(raw) * sim::tactical::logical_frames_per_second);
-    return static_cast<std::uint32_t>(std::min<std::uint64_t>(product / scale, limit));
-}
+using sim::tactical::truncated_frames;
 
 // WPJ-08: Projectile_Acceleration_Per_Frame. The flight clamps speed to [0, max_mesh_extent], so a larger magnitude
 // acts like this bound; it is held there to keep the table valid.
@@ -215,6 +191,8 @@ struct Object final {
 // One value of a bone's local frame (row * 4 + column; column 3 is the position) in Q24. For a rounded model the directions
 // go to the nearest 1/8192 and the positions to the nearest 1/512.
 [[nodiscard]] core::Result<Fixed> bone_value(const assets::Bone& bone, std::size_t row, std::size_t column, bool rounded);
+// One clip sample's local transform in Q24, its rotation normalized; empty when a value does not convert.
+[[nodiscard]] std::optional<sim::tactical::LandWeaponAnimation::Key> animation_key(const assets::AnimationSample& sample);
 
 // Bone-name lookup, ASCII case-insensitive, first match in bone order.
 [[nodiscard]] std::optional<std::size_t> bone_index(const assets::Model& model, std::string_view bone);

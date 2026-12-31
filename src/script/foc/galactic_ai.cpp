@@ -200,6 +200,7 @@ core::Result<void> Manager::service_window(Clocks snapshot, std::span<const Admi
             world = impl.capabilities.queries->copy_world();
             if (!world || world->clocks != snapshot) return abort(lifecycle_error("galactic manager requires a copied view at its two clocks"));
         }
+        if (impl.before_first_sweep()) impl.startup_cursor = 0;
         impl.state.clocks = clocks; impl.update_record();
         if (auto served = impl.serve_tick(clocks, admission, world, scripts); !served) return abort(served.error());
     }
@@ -217,6 +218,7 @@ core::Result<void> Manager::Impl::serve_tick(const Clocks& clocks, const Admissi
     struct Settle {
         Impl& owner; std::vector<gc::PlayerId>& players;
         ~Settle() {
+            owner.startup_cursor.reset();
             const gc_profile::WindowPhaseTimer merge_timer(gc_profile::WindowPhase::merge); // diagnostics only: the ordered merge of one virtual tick
             std::optional<gc::PlayerId> faulted;
             for (const auto player : players) {
@@ -230,6 +232,7 @@ core::Result<void> Manager::Impl::serve_tick(const Clocks& clocks, const Admissi
     } settle{*this, visited};
     for (auto& player : state.players) {
         if (state.retired_providers.contains(player.selected.player) || state.stood_down.contains(player.selected.player)) continue;
+        if (startup_cursor) startup_cursor = player.selected.player;
         visited.push_back(player.selected.player);
         if (auto served = serve_player(player, clocks, admission, world, scripts); !served) return served;
     }
@@ -325,12 +328,22 @@ bool Manager::service_due(gc::PlayerId player, Service service, std::uint64_t sy
     return found != impl_->state.players.end() && found->initialized
         && found->deadlines[static_cast<std::size_t>(service)] <= synchronization;
 }
+bool Manager::Impl::before_first_sweep() const noexcept {
+    return !capabilities.human_profiles.empty() && state.clocks == Clocks{}
+        && std::none_of(state.players.begin(), state.players.end(), [](const auto& row) { return row.initialized; });
+}
+bool Manager::Impl::human_pending(gc::PlayerId player) const noexcept {
+    return startup_cursor ? player > *startup_cursor : before_first_sweep();
+}
 bool Manager::ai_pending(gc::PlayerId player) const noexcept {
+    if (impl_->capabilities.human_profiles.contains(player)) return impl_->human_pending(player);
     return player_served(player) && std::any_of(impl_->state.players.begin(), impl_->state.players.end(),
         [&](const auto& entry) { return entry.selected.player == player && !entry.initialized; });
 }
 std::size_t Manager::ai_pending_count() const noexcept {
-    return static_cast<std::size_t>(std::count_if(impl_->state.players.begin(), impl_->state.players.end(),
+    const auto& humans = impl_->capabilities.human_profiles;
+    const auto waiting = std::count_if(humans.begin(), humans.end(), [&](auto id) { return impl_->human_pending(id); });
+    return static_cast<std::size_t>(waiting + std::count_if(impl_->state.players.begin(), impl_->state.players.end(),
         [&](const auto& entry) { return !entry.initialized && player_served(entry.selected.player); }));
 }
 ServicePeriods Manager::service_periods() const noexcept { return impl_->state.service_periods; }

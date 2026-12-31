@@ -98,4 +98,12 @@ struct UvMap final {
 // no triangle holds it or each that does is degenerate.
 [[nodiscard]] std::optional<UvMap> uv_map_at(std::span<const data::ui::ShellTriangle> triangles, double x, double y) noexcept;
 
+// GBT-10, GBT-18, GBT-23: the draw index of picture `layer` of `layers` that lie on one control, back to front. Each has an
+// index of its own, below every child node of the control (a node's draw index is its child index, from 0): the engine sorts
+// siblings by that index alone and, above 16 of them, leaves equal ones in any order (HCB-09a in
+// docs/behaviour/hud-command-bar.md). A mod's bar decides how many layers there are.
+[[nodiscard]] constexpr int layer_draw_index(const std::size_t layer, const std::size_t layers) noexcept {
+    return static_cast<int>(layer) - static_cast<int>(layers);
+}
+
 } // namespace eawr::presentation::ui::build_tray

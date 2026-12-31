@@ -153,7 +153,9 @@ void build_command_buttons(HudState& state, const vfs::Vfs& filesystem, EawrTact
         auto* control = memnew(EawrHudButton);
         control->set_name("b_special_weapon");
         std::string origin;
-        state.special_icon = model::special_weapon_icon(button, state.options.faction);
+        // HCB-46a: land uses the fourth alternate irrespective of the local faction.
+        if (state.options.land_radar) state.special_icon = button.alternates.size() > 3 ? button.alternates[3] : button.normal;
+        else state.special_icon = model::special_weapon_icon(button, state.options.faction);
         const auto icon = button_texture(button.name, state.special_icon, origin);
         // WSW-28: the state art overlays the faction icon, as in the ability bar.
         layered_button(control, button, icon);
@@ -201,16 +203,21 @@ void build_command_buttons(HudState& state, const vfs::Vfs& filesystem, EawrTact
     }
     // HCB-46/63: the ordinary switch panel, with an independent card-slot version
     // when the planet-destruction lever is present. Neither depends on selection.
-    // The land skirmish panel keeps the uncharged bombardment art even
-    // without an orbital source. It offers no targeting action.
-    if (state.options.land_radar && state.shell.bombardment_switch) {
+    // HCB-46a: only a valid local orbital source occupies the first column.
+    if (state.options.bombardment && state.shell.bombardment_switch) {
+        // HCB-46a: the orbital panel moves in depth. Its art, hit box and
+        // meter keep the authored shell coordinates in the 2D overlay.
         const auto& look = *state.shell.bombardment_switch;
         std::string origin;
         const auto icon = button_texture(look.name, look.normal, origin);
+        state.pb_base = icon;
+        state.pb_ready = look.alternates.empty() ? icon : button_texture(look.name, look.alternates.front(), origin);
         auto* control = memnew(EawrHudButton);
         control->set_name("pb_switch");
         layered_button(control, look, icon);
         control->set_special_disabled(true);
+        control->set_action([&state] { if (state.pb_handler) state.pb_handler(); state.clicked("pb_switch"); });
+        state.pb_button = control;
         const auto panel = quad(look, icon);
         setup.time_buttons.push_back({control, panel, look.rect});
         // The land panel occupies the first two-card column on the stock shell.
@@ -263,13 +270,12 @@ void build_command_buttons(HudState& state, const vfs::Vfs& filesystem, EawrTact
             state.sl_dial = dial;
         }
     }
-    if (state.shell.superlaser_recharge) {
-        const auto& look = *state.shell.superlaser_recharge;
+    const auto make_recharge = [&](const model::HudBar& look, const char* name, bool visible, float offset_y) {
         std::string origin;
         auto* bar = memnew(EawrSuperlaserBar);
-        bar->set_name("sl_switch_recharge");
+        bar->set_name(name);
         bar->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
-        bar->set_visible(false);
+        bar->set_visible(visible);
         for (const auto& texture : look.back) bar->backs.push_back(button_texture(look.name, texture, origin));
         for (const auto& texture : look.overlay) bar->overlays.push_back(button_texture(look.name, texture, origin));
         bar->max_level = look.max_level;
@@ -279,10 +285,14 @@ void build_command_buttons(HudState& state, const vfs::Vfs& filesystem, EawrTact
         bar->reference_size = texture.is_valid() ? texture->get_size() : Vector2();
         const Vector2 size = bar->reference_size * look.scale;
         const data::ui::ReferenceRect rect{look.origin.x + look.offset.x - size.x / 2.0F,
-            look.origin.y + look.offset.y + 8.0F - size.y / 2.0F, size.x, size.y};
+            look.origin.y + look.offset.y + offset_y - size.y / 2.0F, size.x, size.y};
         setup.time_buttons.push_back({bar, rect, {}});
-        state.sl_bar = bar;
-    }
+        return bar;
+    };
+    if (state.shell.superlaser_recharge)
+        state.sl_bar = make_recharge(*state.shell.superlaser_recharge, "sl_switch_recharge", false, 8.0F);
+    if (state.pb_button && state.shell.bombardment_recharge)
+        state.pb_bar = make_recharge(*state.shell.bombardment_recharge, "pb_switch_recharge", true, 0.0F);
     // HCB-47: the Death Star switch. Hidden until a super weapon object exists; its icons are the base art and the five
     // click-animation alternates, swapped by the presenter's view; the tooltip keys follow the view's state.
     if (state.shell.deathstar_switch) {
@@ -484,7 +494,7 @@ void build_production_panel(HudState& state, const vfs::Vfs& filesystem, const d
             }};
         };
         for (const model::HudQueueSlot& slot : production.queue)
-            production.queue_fonts.push_back(slot.text ? text_font(slot.face, slot.point_size) : EawrProductionPanel::TextFont{});
+            production.queue_fonts.push_back(slot.text ? text_font(slot.face, slot.point_size) : text_font({}, 11));
         if (production.credits) {
             const auto& label = production.credits->text;
             const auto credits_face = state.fonts->resolve({label.face, label.point_size}, state.options.language);
@@ -1249,7 +1259,7 @@ TacticalHud::BuildTask TacticalHud::build_task(const vfs::Vfs& filesystem, const
         const Vector2 point(static_cast<float>(x), static_cast<float>(y));
         if (state.gift_button && state.gift_button->is_visible_in_tree() && state.gift_button->get_rect().has_point(point)) return true;
         if (state.gift_scroll && state.gift_scroll->is_visible_in_tree() && state.gift_scroll->get_rect().has_point(point)) return true;
-        for (auto* button : {state.sl_button, state.sl_card})
+        for (auto* button : {state.pb_button, state.sl_button, state.sl_card})
             if (button && button->is_visible_in_tree()
                 && Rect2(button->get_global_position() + button->hit_rect().position, button->hit_rect().size).has_point(point)) return true;
         if (state.ds_button && state.ds_button->is_visible_in_tree()

@@ -46,7 +46,12 @@ struct ResultType {
 };
 
 [[nodiscard]] BattleResults battle_results(const sim::tactical::TacticalSnapshot& snapshot,
+    sim::tactical::SnapshotRelations relations,
     sim::tactical::PlayerId local_player, const std::function<ResultType(sim::tactical::TypeId)>& type_info);
+[[nodiscard]] inline BattleResults battle_results(const sim::tactical::TacticalSnapshot& snapshot,
+    sim::tactical::PlayerId local_player, const std::function<ResultType(sim::tactical::TypeId)>& type_info) {
+    return battle_results(snapshot, snapshot.relations(), local_player, type_info);
+}
 [[nodiscard]] std::size_t loss_scroll_max(std::size_t count) noexcept;
 [[nodiscard]] PixelRect battle_result_status_rect(PixelRect header, double losses_top) noexcept;
 [[nodiscard]] std::string battle_time_text(std::uint64_t milliseconds);

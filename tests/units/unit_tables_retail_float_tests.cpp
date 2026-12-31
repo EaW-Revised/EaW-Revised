@@ -568,6 +568,7 @@ void laser_defence_ability_table() {
     const std::int64_t edge = eawr::sim::tactical::max_combat_distance * Fixed::scale;
     const Row rows[] = {
         {"999999999999999", "100", 100 * Fixed::scale, false}, // a 1e15 s shield: up for good (WLD-02a)
+        {"2.1", "100", 100 * Fixed::scale, false},
         {"100000", "100", 100 * Fixed::scale, false},          // past an hour and in range: counted as authored
         {"30", "0", 1, true}, {"30", "-3.5", 1, true}, {"30", "999999999999999", edge, true},
     };
@@ -578,7 +579,7 @@ void laser_defence_ability_table() {
             "<Unit_Ability><Type>LASER_DEFENSE</Type><Recharge_Seconds>20</Recharge_Seconds>"
             "<GUI_Activated_Ability_Name>Test_Defence</GUI_Activated_Ability_Name></Unit_Ability>",
             "<Laser_Defense_Ability Name=\"Test_Defence\"><Activation_Style>User_Input</Activation_Style>"
-            + tag_xml("Defense_Duration_In_Secs", row.duration) + tag_xml("Recharge_Time_In_Secs", "10")
+            + tag_xml("Defense_Duration_In_Secs", row.duration) + tag_xml("Recharge_Time_In_Secs", "0.7")
             + tag_xml("Protection_Radius", row.radius) + tag_xml("Projectile_Dist_Travelled", "100")
             + tag_xml("Laser_Beam_Width", "1") + tag_xml("Laser_Beam_Frames", "5")
             + tag_xml("Projectile_Types_Targeted", "MISSILE") + "</Laser_Defense_Ability>");
@@ -604,6 +605,9 @@ void laser_defence_ability_table() {
         if (row.duration == "999999999999999")
             expect(ability.expiration_frames == eawr::sim::tactical::max_defence_frames,
                 label + "a 1e15 s defence is a shield that stays up");
+        if (row.duration == "2.1")
+            expect(handler != profile->special.end() && handler->defence_duration_frames == 62 && handler->defence_look_frames == 21,
+                label + "TC-05: both defence clocks truncate binary32 products");
         if (row.duration == "100000") expect(ability.expiration_frames == 3000000U, label + "a long run is not cut to an hour");
         expect(has_row(loaded.tables->notes, "Test_Frigate", "Protection_Radius") == row.noted,
             label + "exactly an edge value leaves a note");
@@ -629,7 +633,7 @@ void corrupt_systems_ability_table() {
             "<Area_Effect_Decal_Distance>100</Area_Effect_Decal_Distance></Unit_Ability>",
             "<Corrupt_Systems_Ability Name=\"Test_Corrupt\"><Activation_Style>User_Input</Activation_Style>"
             + tag_xml("Activation_Min_Range", row.min_range) + tag_xml("Activation_Max_Range", row.max_range)
-            + tag_xml("Duration_In_Seconds", "5") + tag_xml("Shield_Drain_Per_Second", row.drain)
+            + tag_xml("Duration_In_Seconds", "2.1") + tag_xml("Shield_Drain_Per_Second", row.drain)
             + tag_xml("Inaccuracy_Radius", "10") + "</Corrupt_Systems_Ability>");
         write_fixture(tree.root, xml);
         const auto loaded = load(tree.root, models(-40.0F));
@@ -647,7 +651,8 @@ void corrupt_systems_ability_table() {
         const auto handler = std::find_if(profile->special.begin(), profile->special.end(), [](const auto& entry) {
             return entry.kind == eawr::sim::tactical::SpecialAbilityKind::corrupt_systems;
         });
-        expect(handler != profile->special.end() && handler->corrupt_min_range.raw() == row.min_raw
+        expect(handler != profile->special.end() && handler->corrupt_duration_frames == 62
+                && handler->corrupt_min_range.raw() == row.min_raw
                 && handler->corrupt_max_range.raw() == row.max_raw && handler->corrupt_drain_per_frame.raw() >= 0,
             label + "the ranges are kept at the edges the table holds");
         expect(has_row(loaded.tables->notes, "Test_Frigate", "Activation_Min_Range")
@@ -657,7 +662,7 @@ void corrupt_systems_ability_table() {
     }
 }
 
-// WAB-70: FoC's Validate_Data resets negative buzz-droid values to 0 and swaps the radii when the damage radius is the larger.
+// WAB-70: FoC's load check resets negative buzz-droid values to 0 and swaps the radii when the damage radius is the larger.
 void buzz_droids_ability_table() {
     struct Row { std::string_view min_range, max_range, chase, damage, seconds; std::int64_t min, max, chase_units, damage_units;
         std::uint32_t frames; std::string_view noted; };

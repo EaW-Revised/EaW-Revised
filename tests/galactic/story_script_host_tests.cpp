@@ -2023,7 +2023,7 @@ end
         expect(hash == reference, "type lock reads agree across worker counts");
     }
 }
-void advisor_hints_stub(const std::filesystem::path& root) {
+void advisor_hints_switch(const std::filesystem::path& root) {
     cpn::GalacticStoryPlayers players{}; players.factions = {"Copper"}; players.players = {{1, "Copper", "Normal"}};
     std::string reference;
     for (const auto workers : {1U, 2U, 4U, 8U}) {
@@ -2033,15 +2033,27 @@ function main()
     local player = Find_Player("Copper")
     player.Enable_Advisor_Hints("Space", false)
     player.Enable_Advisor_Hints("Land", false)
+    player.Enable_Advisor_Hints("Galactic", true)
+    player.Enable_Advisor_Hints("Nowhere", false)
     Continued = true
     coroutine.yield(true)
 end
 )LUA", true, 4242, executor, players);
         expect(flag_global(run, "Continued") && run.scripts.retired_instances().empty()
-            && count_code(run.first, auth::codes::unsupported_api) == 2 && run.first.load_notes.empty(),
-            "warned advisor presentation stub preserves co-op story script instead of retiring it on a nil method");
+            && count_code(run.first, auth::codes::unsupported_api) == 1 && run.first.load_notes.empty(),
+            "Enable_Advisor_Hints keeps the story script running; only a name that is no mode is reported");
+        std::vector<std::pair<std::string, bool>> requests;
+        for (const auto& command : run.first.presentation) {
+            if (command.verb != cpn::verb_advisor_hints || command.arguments.size() != 3) continue;
+            const auto* who = std::get_if<auth::Handle>(&command.arguments[0].data);
+            const auto* mode = std::get_if<std::string>(&command.arguments[1].data);
+            const auto* on = std::get_if<bool>(&command.arguments[2].data);
+            if (who && who->id == 1 && mode && on) requests.emplace_back(*mode, *on);
+        }
+        expect(requests == std::vector<std::pair<std::string, bool>>{{"Space", false}, {"Land", false}, {"Galactic", true}} && run.first.commands.empty(),
+            "WGUI-104 each mode's switch is published for the player's HUD, in call order, and is no world command");
         const auto hash = take(run.scripts.state_hash());
-        if (workers == 1) reference = hash; else expect(hash == reference, "advisor presentation degradation is equal on 1/2/4/8");
+        if (workers == 1) reference = hash; else expect(hash == reference, "advisor hint switches are equal on 1/2/4/8");
     }
 }
 
@@ -4269,7 +4281,7 @@ struct TargetGalaxy {
     std::shared_ptr<const eawr::sim::galactic::GalacticSnapshot> snapshot;
     cpn::GalacticStoryPlayers players;
 };
-TargetGalaxy target_galaxy(const std::filesystem::path& root, eawr::sim::galactic::PlanetId restricted = 6) {
+TargetGalaxy target_galaxy(const std::filesystem::path& root, eawr::sim::galactic::PlanetId restricted = 6, bool with_height = false) {
     namespace gc = eawr::sim::galactic;
     namespace ai = eawr::script::foc::ai;
     using Number = eawr::script::numeric::LuaNumber;
@@ -4303,6 +4315,11 @@ TargetGalaxy target_galaxy(const std::filesystem::path& root, eawr::sim::galacti
     for (std::size_t index = 0; index < at.size(); ++index) {
         const gc::PlanetId id = index + 1;
         planets.push_back({id, {f(at[index].first), f(at[index].second), f(0)}, owners[index]});
+        if (with_height) {
+            // Probe_Ship orbits planet 2 directly below the preferred enemy target, planet 3.
+            if (id == 3) planets.back().position = {f(100), f(0), f(80)};
+            if (id == 4) planets.back().position = {f(508), f(0), f(80)};
+        }
         players.planets.push_back({"Planet_" + std::to_string(id), id});
         players.planet_types.emplace(id, std::pair<std::string, gc::TypeId>{"Planet_" + std::to_string(id), 90 + id});
         players.planet_base_income.emplace(id, Number::from_repr(std::bit_cast<std::uint64_t>(values[index])));
@@ -4358,7 +4375,67 @@ function Best(...)
     return -1
 end
 )LUA";
+void story_orbit_distance(const std::filesystem::path& root) {
+    namespace gc = eawr::sim::galactic;
+    const auto f = [](int n) { return take(Fixed::from_integer(n)); };
+    gc::GalacticSetup s;
+    s.players = {{1, 1, 0}, {2, 2, 0}};
+    s.seats = {{{1}, 1, gc::SeatKind::human, 0, true, 1}, {{2}, 2, gc::SeatKind::ai, 1, true, 0}};
+    s.planets = {{1, {f(30), {}, {}}, 1}, {2, {f(48), f(10), {}}, 2}};
+    s.rules.maximum_fleet_movement_distance = f(30);
+    s.fleet_control.emplace();
+    s.fleet_control->types = {{1, false, true, false}};
+    s.fleet_control->detached_units = {{{10, 1}, 1, 1}};
+    auto& m = s.movement.emplace();
+    m.mode_modifier = f(1);
+    m.types = {{1, f(2), f(100), 0, true, false, false, false}};
+    m.players = {{1, f(1), f(1), false}, {2, f(1), f(1), false}};
+    m.planets = {{1, f(1), false}, {2, f(1), false}};
+    for (const auto& p : s.players) for (const auto& q : s.planets) m.access.push_back({p.player_id, q.id, true, false});
+    auto world = take(gc::GalacticSession::create(s));
+    const auto id = world.next_entity_id();
+    take(world.submit({{0, {1}, 1}, gc::CreateFleet{1, {10}, 1}}));
+    const auto tick = take(world.step(eawr::sim::InlineExecutor{}));
+    // Give the synthetic shell a searchable type. The fleet and its motion come from the live command.
+    gc::CensusObject shell;
+    shell.id = id; shell.owner = 1; shell.planet = 1; shell.original_type = shell.current_type = 70;
+    gc::NativeSnapshotChanges changes;
+    changes.actors = std::make_shared<const std::vector<gc::CensusObject>>(std::vector{shell});
+    const auto view = gc::GalacticSnapshot::native_view(tick.snapshot, std::move(changes));
+    cpn::GalacticStoryPlayers players;
+    players.factions = {"Copper", "Indigo"};
+    players.players = {{1, "Copper", "Normal"}, {2, "Indigo", "Normal"}};
+    players.types = {{"Probe_Fleet", 70}};
+    players.planets = {{"Home", 1}, {"Marker", 2}};
+    auto run = run_scripted(root, "orbit_distance", R"LUA(
+function main()
+    local fleet = Find_First_Object("Probe_Fleet")
+    AtMarker = fleet.Get_Distance(FindPlanet("Marker")) == 0 and fleet.Get_Distance(FindPlanet("Home")) > 0
+end
+)LUA", false, 4242, eawr::sim::InlineExecutor{}, players, [&] { return view; });
+    expect(flag_global(run, "AtMarker"), "story distance reads the new fleet at the offset from its planet");
+}
+
 void story_find_target(const std::filesystem::path& root) {
+    {
+        const auto raised = target_galaxy(root / "height", 6, true);
+        const eawr::platform::ThreadWorkerAdapter executor(1);
+        auto run = run_scripted(root, "target_height", R"LUA(
+function main()
+    local ship = Find_First_Object("Probe_Ship")
+    local target = FindTarget.Reachable_Target(Find_Player("Copper"), "Worth", "Enemy", "Any", 1)
+    Vertical = ship.Get_Distance(FindPlanet("Planet_3"))
+    ToTarget = ship.Get_Distance(target)
+    Diagonal = ship.Get_Distance(FindPlanet("Planet_4"))
+end
+)LUA", false, 4242, executor, raised.players, [&] { return raised.snapshot; });
+        for (const auto& row : run.first.diagnostics) expect(false, "Galactic Get_Distance: " + row.message);
+        expect(number_global(run, "Vertical") == 80, "Galactic Get_Distance includes height between a ship and a planet");
+        expect(number_global(run, "ToTarget") == 80, "Galactic Get_Distance uses the AI target planet's height");
+        const auto diagonal = number_global(run, "Diagonal");
+        expect(diagonal && *diagonal * 1000 > 415768 && *diagonal * 1000 < 415770,
+            "Galactic Get_Distance for 408 across and 80 below rounds to 416");
+    }
     const auto galaxy = target_galaxy(root);
     const std::string body = std::string(target_helpers) + R"LUA(
 function main()
@@ -4662,7 +4739,7 @@ int case_galactic_story_script_host_tests(int argc, char** argv) {
         player_economy_and_effects(root / "effects");
         next_starbase_type(root / "next-base");
         type_lock_and_affiliation_reads(root / "type-lock");
-        advisor_hints_stub(root / "hints");
+        advisor_hints_switch(root / "hints");
         tutorial_flags(root / "tutorial-flags");
         spawn_bindings(root / "spawn");
         plot_parameter_handles(root / "plot-parameters");
@@ -4690,6 +4767,7 @@ int case_galactic_story_script_host_tests(int argc, char** argv) {
         story_long_finite_pump(root / "long-finite");
         story_fleet_moves(root / "fleet-moves");
         invade_keeps_the_script_order(root / "invade-order");
+        story_orbit_distance(root);
         story_find_target(root / "find-target");
         story_many_calls(root / "many-calls");
         story_many_warnings(root / "many-warnings");

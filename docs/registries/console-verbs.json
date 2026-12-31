@@ -256,7 +256,7 @@
           "text": "How many entries."
         }
       ],
-      "summary": "Shows your last commands.",
+      "summary": "Shows your last commands. Consecutive identical lines appear once (since 0.3.16).",
       "example": "history 5",
       "record": "Local command: nothing is sent to the game, so nothing is recorded or saved.",
       "limits": ""
@@ -289,7 +289,7 @@
       ],
       "verb": null,
       "args": [],
-      "summary": "Shows the game version.",
+      "summary": "Shows the game version and loaded content.",
       "example": "version",
       "record": "Local command: nothing is sent to the game, so nothing is recorded or saved.",
       "limits": ""
@@ -365,8 +365,8 @@
           "text": "A planet name, or `here` for the selected planet."
         }
       ],
-      "summary": "Creates objects of a type in orbit around a planet.",
-      "example": "spawn Victory_Star_Destroyer 2 p2 Corellia",
+      "summary": "Creates objects in orbit. Enemy forces there can trigger a battle.",
+      "example": "spawn <type> 2 p2 here",
       "record": "One journaled entry per object; replays and saves repeat it exactly.",
       "limits": "At most 50 per command. Only types the campaign knows how to create are offered."
     },
@@ -412,9 +412,9 @@
         }
       ],
       "summary": "Gives a planet to a faction.",
-      "example": "owner Kuat me",
+      "example": "owner here me",
       "record": "Journaled as a cheat command; replays and saves repeat it exactly.",
-      "limits": "Known limit: it changes the owner of the planet but does not yet run a full capture."
+      "limits": "On planets with political control, the new owner gains full control. The previous owner's starbase, special structures, ground units and orbiting fleets leave. Otherwise only ownership changes."
     },
     {
       "scope": "galactic",
@@ -461,7 +461,7 @@
       "summary": "Sets the galactic game speed through the same order the clock bar sends.",
       "example": "speed 2",
       "record": "Recorded like any speed change from the clock bar; it is not a cheat and does not mark the game.",
-      "limits": "The game applies its own speed limits."
+      "limits": "With multiple human players the maximum factor is 2."
     },
     {
       "scope": "galactic",
@@ -511,7 +511,7 @@
           "text": "`on` or `off`."
         }
       ],
-      "summary": "Shows the whole galaxy on your screen. With no argument it toggles.",
+      "summary": "Shows the whole galaxy on your screen. With no argument it toggles. `RevealAll` always turns it on.",
       "example": "reveal on",
       "record": "Draw-only and local to your screen: the game, saves and replays never see it.",
       "limits": "In multiplayer it needs the host's Allow cheats and changes only your screen."
@@ -576,10 +576,10 @@
           "text": "Where: two numbers `x y`, `cursor` or `camera`."
         }
       ],
-      "summary": "Places one eligible company in a single-player land skirmish. In space, places units on a grid 250 world units apart.",
-      "example": "spawn X-wing 4 p2 cursor",
+      "summary": "Places one eligible company or fixed-pad structure in a single-player land skirmish. In space, places units on a centred grid 250 world units apart.",
+      "example": "spawn <type> 4 p2 cursor",
       "record": "Journaled as a cheat command; replays repeat it exactly.",
-      "limits": "In space, up to 50 units of any faction for any faction. On land, use Tab to find a company. The owner needs population room and free, passable, revealed ground for every member. Wait for pending landings to finish. No pool entry is spent. Console-created units cannot enter garrisons."
+      "limits": "In space, up to 50 units of any faction for any faction. On land, use Tab to find eligible types. Companies need population room and free, passable ground for every member. Structures need a clear build pad. Wait for pending landings to finish. No pool entry is spent. Console-created units cannot enter garrisons."
     },
     {
       "scope": "battle",
@@ -617,7 +617,7 @@
           "name": "part",
           "optional": true,
           "default": "",
-          "text": "A rule name or `reset`."
+          "text": "A rule name or `reset`. Use `sides` for the share of parking room across a ship, from 0.5 to 1. The default is two thirds and 1 restores circles."
         },
         {
           "name": "value",
@@ -644,10 +644,10 @@
           "text": "`sel` (the current selection) or the numeric id of a unit you can see."
         }
       ],
-      "summary": "Restores the selected or named unit to full hull and shields, with every hardpoint, a destroyed one too.",
+      "summary": "Fully restores hull, shields and all hardpoints of the selected units or a unit named by ID.",
       "example": "heal sel",
       "record": "Journaled as a cheat command; replays repeat it exactly.",
-      "limits": "Any unit you can see, whoever owns it. A squad or squadron is healed as a whole. A destroyed hardpoint stands and works again at full health; this is a deliberate difference from the original, where no healing brings one back. Space battles and single-player land skirmishes."
+      "limits": "Any unit you can see, whoever owns it. A squad or squadron is healed as a whole. Restoring destroyed hardpoints is a deliberate difference from the original game. Each restored hardpoint works again and reappears on the model. Space battles and single-player land skirmishes."
     },
     {
       "scope": "battle",
@@ -673,8 +673,8 @@
       ],
       "summary": "Reveals the whole map to a faction until `reveal off` puts its own fog back.",
       "example": "reveal p2 off",
-      "record": "Journaled as a cheat command (one replay command with a reveal or restore mode); replays repeat it exactly.",
-      "limits": "Space and land battles both take it. In multiplayer it needs the host's Allow cheats, takes only your own faction, sends nothing and changes only your screen."
+      "record": "Recorded as a cheat in single player. Local to your screen in multiplayer.",
+      "limits": "Available in space battles and single-player land skirmishes. Also available in multiplayer land battles. In multiplayer it needs the host's Allow cheats, takes only your own faction, sends nothing and changes only your screen."
     },
     {
       "scope": "battle",
@@ -750,7 +750,7 @@
       "summary": "Ends the battle at once in favour of a faction; nothing is removed.",
       "example": "endbattle p2",
       "record": "Journaled as a cheat command; replays repeat it exactly.",
-      "limits": "Space battles and single-player land skirmishes. Choose a player who can take orders. A running countdown is replaced. The original campaign command takes a numeric result slot and defaults to 0."
+      "limits": "Space battles and single-player land skirmishes. Choose a player who can take orders. A running countdown is replaced."
     },
     {
       "scope": "battle",
@@ -768,7 +768,7 @@
         }
       ],
       "summary": "Removes the first object of a type, whoever owns it and whether or not you can see it, with no death. One object per command.",
-      "example": "remove stormtrooper",
+      "example": "remove <type>",
       "record": "Journaled as a cheat command; replays repeat it exactly.",
       "limits": "Space battles only. Lowest unit id first, by the object's original type (a deployed variant counts as the type it was bought as); a squadron goes with all its craft, a carrier with its passengers, and the last craft of a squadron takes its container. Only types you can also spawn are named."
     },
@@ -978,7 +978,7 @@
           "name": "shape",
           "optional": true,
           "default": "",
-          "text": "`hull` (what a shot hits), `route` (what the movement planner keeps clear of) or `parking` (space: the circle a group slot or an attack position keeps free); all three when left out."
+          "text": "`hull` (what a shot hits), `route` (what the movement planner keeps clear of) or `parking` (space: the room a ship keeps free at its destination); all three when left out."
         },
         {
           "name": "shown",
@@ -1014,7 +1014,7 @@
       "summary": "Draws where the last selected unit can walk, by the cells the land path search uses: green open, yellow too tight for the unit, orange closed by an object, red closed by the map. It follows your selection, and buildings as they come and go.",
       "example": "navmesh",
       "record": "Draw-only and local to your screen: the game, saves and replays never see it. The switch itself is not saved.",
-      "limits": "Land battles only, where cheats are permitted. Every battle starts with it off."
+      "limits": "Single-player land skirmishes only. Every battle starts with it off."
     }
   ],
   "retail_aliases": [

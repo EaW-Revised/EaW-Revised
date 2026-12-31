@@ -1,6 +1,7 @@
 #include "eawr/sim/galactic/ability_host.hpp"
 #include "session_impl.hpp"
 #include "encoding.hpp"
+#include "eawr/sim/galactic/economy_corruption.hpp"
 #include "eawr/sim/galactic/observer.hpp"
 
 #include <algorithm>
@@ -337,15 +338,17 @@ core::Result<void> validate_ability_host(const GalacticSetup& setup) {
         if (!t.type || t.type <= previous) return bad();
         previous = t.type;
     }
-    if (host.generic_hero_types.size() > galactic_max_objects) return bad();
-    previous = 0;
-    for (const auto type : host.generic_hero_types) {
-        if (!type || type <= previous) return bad();
-        previous = type;
+    for (const auto* list : {&host.generic_hero_types, &host.siphon_preventing_types}) {
+        if (list->size() > galactic_max_objects) return bad();
+        previous = 0;
+        for (const auto type : *list) {
+            if (!type || type <= previous) return bad();
+            previous = type;
+        }
     }
     for (const auto& p : host.profiles) {
         if (p.sabotage && (p.sabotage->name.empty() || p.sabotage->name.size() > 4096 || p.sabotage->name.find('\0') != std::string::npos
-            || p.sabotage->cost_factor.raw() < 0 || !setup.control || !setup.production || !setup.economy_corruption)) return bad();
+            || p.sabotage->cost_factor.raw() < 0 || p.sabotage->respawn_minimum > p.sabotage->respawn_maximum || !setup.control || !setup.production || !setup.economy_corruption)) return bad();
         if (p.neutralize) {
             const auto& n = *p.neutralize;
             if (n.name.empty() || n.name.size() > 4096 || n.name.find('\0') != std::string::npos || !setup.control || !setup.production
@@ -534,6 +537,16 @@ bool GalacticSession::Impl::generic_hero(const TypeId type) const {
 bool GalacticSession::Impl::planet_captures(const CensusObject& actor, const PlanetId planet) const {
     const auto* content = find(setup.ability_host->theft_planets, planet, [](const auto& row) { return row.planet; });
     return content && content->auto_capture_minor.value_or(false) && generic_hero(actor.current_type);
+}
+core::Result<math::Fixed> GalacticSession::Impl::draw_ability_absence(const math::Fixed minimum, const math::Fixed maximum) {
+    if (minimum == maximum || maximum <= math::Fixed{}) return core::Result<math::Fixed>::success(minimum);
+    const auto draw = economy_draw(*economy_corruption, setup.seed);
+    if (!draw) return draw;
+    dirty[static_cast<std::size_t>(StateSection::economy_corruption)] = true;
+    const auto span = math::subtract(maximum, minimum);
+    if (!span) return span;
+    const auto scaled = math::multiply(span.value(), draw.value());
+    return scaled ? math::add(minimum, scaled.value()) : scaled;
 }
 std::optional<HeroDefeat> GalacticSession::Impl::prepare_ability_defeat(const CensusObject& actor_value, math::Fixed absence, bool bypass) {
     HeroDefeat defeat; defeat.bypass_companions = bypass;

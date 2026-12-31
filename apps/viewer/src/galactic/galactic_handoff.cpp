@@ -236,8 +236,9 @@ void GalacticMode::State::keep_battle_tally() {
     if (local == players.end()) return;
     galactic_view::BattleTally tally;
     tally.conflict = conflict; tally.local = viewer;
-    for (const auto& player : players)
-        if (!player.neutral && player.team_id != local->team_id) tally.enemies.push_back(player.player_id);
+    const auto relations = latest->relations();
+    for (const auto& player : relations)
+        if (relations.hostile(viewer, player.player_id)) tally.enemies.push_back(player.player_id);
     for (const auto& loss : latest->losses()) {
         const auto type = battle_tactical_types.find(loss.type);
         if (type == battle_tactical_types.end()) continue;
@@ -435,7 +436,10 @@ bool GalacticMode::State::service_space_cycle_proof() {
         }
     }
     const bool prompt_save = options.space_cycle_proof == "prompt-save";
-    if (!proof_fight_enabled && frame.pending_conflict && frame.pending_conflict->choice_ready && battle_dialog
+    // #14112: a waiting land conflict has no Begin; the proof lets it resolve and waits for its space battle.
+    if (battle_dialog && battle_dialog->view().phase == galactic_view::BattleDialogPhase::choice && battle_dialog->view().land_prompt) {
+        if (battle_dialog->view().auto_allowed) battle_dialog->activate(galactic_view::BattleChoice::auto_resolve);
+    } else if (!proof_fight_enabled && frame.pending_conflict && frame.pending_conflict->choice_ready && battle_dialog
         && battle_dialog->view().phase == galactic_view::BattleDialogPhase::choice
         && battle_dialog->view().choice_ready
         && battle_dialog->view().conflict == frame.pending_conflict->conflict.id) {
@@ -525,7 +529,7 @@ bool GalacticMode::State::service_space_cycle_proof() {
             for (const auto& unit : frame.battle->instances()) {
                 if (!commandable(unit)) continue;
                 if (unit.owner == binding->player) own.push_back(unit.entity_id);
-                else if (sim::tactical::players_hostile(frame.battle->players(), binding->player, unit.owner)) {
+                else if (frame.battle->relations().hostile(binding->player, unit.owner)) {
                     if (!approach) approach = &unit;
                     if (std::find(visible.begin(), visible.end(), unit.entity_id) != visible.end()
                         && (!target || unit.entity_id == proof_attack_target)) target = &unit;
@@ -929,7 +933,7 @@ bool GalacticMode::State::process_battle_transition(double delta) {
     // empty space. Aim it at the fight once; the watcher moves the camera from there.
     if (watch_focus_due && frame.battle && tactical->test_battle_input_live()) {
         watch_focus_due = false;
-        if (const auto focus = viewer::galactic::battle_watch_focus(frame.battle->instances(), frame.battle->players(), battle_view_player)) {
+        if (const auto focus = viewer::galactic::battle_watch_focus(frame.battle->instances(), frame.battle->relations(), battle_view_player)) {
             tactical->focus_battle((*focus)[0], (*focus)[1]);
             UtilityFunctions::print("EAWR campaign battle: watch camera conflict=", conflict, " x=", (*focus)[0], " y=", (*focus)[1]);
         }

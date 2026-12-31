@@ -87,6 +87,8 @@ struct Production final {
     std::vector<CombatBonus> combat_bonuses;
     std::vector<StealthDurationBonus> stealth_duration_bonuses;
     std::vector<BattlefieldBonus> battlefield_bonuses;
+    // Campaign metadata retained by generic loads, outside skirmish rules and identity.
+    std::vector<BattlefieldBonus> campaign_defence;
     std::vector<RetreatPrevention> retreat_prevention; // WRP-01: automatic tactical bearer sources
     std::vector<AbilityEnable> ability_enables; // WRB-05
     bool weatherproof{}; // WLEN-21: a held land upgrade with a Ground_Automatic Weatherproof_Ability

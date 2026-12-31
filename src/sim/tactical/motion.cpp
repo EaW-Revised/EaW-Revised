@@ -615,6 +615,7 @@ void normalize_motion(MotionTable& table, core::LoadNoteBuffer& notes) {
         extent(footprint.x_extent, "Custom_Hard_XExtent");
         extent(footprint.y_extent, "Custom_Hard_YExtent");
         extent(footprint.hull_sweep, "Scale_Factor");
+        extent(footprint.hull_side, "Scale_Factor");
         extent(footprint.radius, "Custom_Soft_Footprint_Radius");
         for (auto* value : {&footprint.obstacle_offset.x, &footprint.obstacle_offset.y})
             clamp(*value, -coordinate_limit_raw, coordinate_limit_raw, "EAWR-LOAD-0157", "Space_Obstacle_Offset",

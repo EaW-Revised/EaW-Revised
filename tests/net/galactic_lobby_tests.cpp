@@ -9,6 +9,9 @@
 #include "galactic_lobby_backend.hpp"
 #include "match_transport.hpp"
 #include "galactic_lan_match.hpp"
+#include "galactic_newcomer.hpp"
+#include "galactic_seat_door.hpp"
+#include "online_match.hpp"
 #include "lan_match.hpp"
 #include "lan_match_internal.hpp"
 #include "galactic_launch_options.hpp"
@@ -75,6 +78,7 @@
 #include <stdexcept>
 #include <system_error>
 #include <thread>
+#include <tuple>
 #include <variant>
 
 namespace {
@@ -270,15 +274,15 @@ void codec_and_mode() {
     expect(game.map == "Multiplayer", "the campaign is the room's map string");
     const std::string text(game.options.begin(), game.options.end());
     // The agreed bytes, pinned: any change to this text is a new version.
-    expect(text == "gc6 3 4242 2 15 0 0 0 0 0 0 0 0 1 \"Normal_Default\" 4 1 1 0 \"REBEL\" 1 2 2 2 0 \"EMPIRE\" 1 2 3 3 0 \"UNDERWORLD\" 0 2 4 4 0 \"NEUTRAL\" 0 2",
-        "gc6 options bytes: " + text);
+    expect(text == "gc7 3 4242 2 15 0 0 0 0 0 1 0 1 0 0 0 0 1 \"Normal_Default\" 4 1 1 0 \"REBEL\" 1 2 2 2 0 \"EMPIRE\" 1 2 3 3 0 \"UNDERWORLD\" 0 2 4 4 0 \"NEUTRAL\" 0 2",
+        "gc7 options bytes: " + text);
     {   // DC-7 #8374: the host's cheats flag. A new room has it off; it rides the agreed bytes after the vote timeout and
         // the roster every peer derives, and an older gc2 text (no flag) is refused by name.
         expect(!options.cheats_permitted, "a new GC room starts with cheats off");
         auto cheats = options; cheats.cheats_permitted = true;
         const auto bytes = require(net::encode_galactic_lobby_game(cheats));
         const std::string cheat_text(bytes.options.begin(), bytes.options.end());
-        expect(cheat_text.rfind("gc6 3 4242 2 15 1 0 0 ", 0) == 0, "the cheats flag follows the vote timeout: " + cheat_text);
+        expect(cheat_text.rfind("gc7 3 4242 2 15 1 0 0 ", 0) == 0, "the cheats flag follows the vote timeout: " + cheat_text);
         expect(require(net::decode_galactic_lobby_game(bytes)).cheats_permitted, "every peer decodes the host's cheats flag");
         auto old = game; old.options[2] = '2';
         const auto refused = net::decode_galactic_lobby_game(old);
@@ -338,9 +342,9 @@ void codec_and_mode() {
 
     // Versioning: a newer tag is refused by name, never read as the current one.
     auto future = game;
-    future.options[2] = '7'; // gc6 is the WST-D1 story-event text since this build
+    future.options[2] = '8'; // gc7 is this build's text
     const auto refused = net::decode_galactic_lobby_game(future);
-    expect(!refused && refused.error().message.find("version 7") != std::string::npos, "an unknown version is refused by name");
+    expect(!refused && refused.error().message.find("version 8") != std::string::npos, "an unknown version is refused by name");
     auto previous = game;
     previous.options[2] = '1';
     const auto old_refused = net::decode_galactic_lobby_game(previous);
@@ -2251,7 +2255,7 @@ void cheats_flag_gc_room() {
 }
 
 // DEV-43 (#9634): the host's ONE "allow retreat at the battle prompt" rule in a GC room. Default from the project's single constant;
-// only the host sets it; every peer sees it before Ready; a room with it OFF writes the flag as 0 in the one gc6 text and the one setup offer v9 (one format per build, no version depends on the
+// only the host sets it; every peer sees it before Ready; a room with it OFF writes the flag as 0 in the one gc7 text and the one setup offer (one format per build, no version depends on the
 // setting); ON writes 1; it rides the agreed roster into every
 // peer's GalacticSetup::pending_retreat_allowed; a change after Start is refused; a save keeps it and a resume offer cannot flip it.
 void pending_retreat_room_rule() {
@@ -2267,34 +2271,34 @@ void pending_retreat_room_rule() {
         expect(opened.pending_retreat == camp::pending_retreat_default_on, "a NEW room opens with the project's one default");
         const auto text = require(net::encode_galactic_lobby_game(opened));
         const std::string opened_text(text.options.begin(), text.options.end());
-        expect(opened_text.rfind("gc6 ", 0) == 0, "every room text is gc6: " + opened_text);
+        expect(opened_text.rfind("gc7 ", 0) == 0, "every room text is gc7: " + opened_text);
         expect(require(net::decode_galactic_lobby_game(text)).pending_retreat == camp::pending_retreat_default_on, "every peer reads the opened room's value");
         auto old_game = text; old_game.options[2] = '3';
         const auto old_refused = net::decode_galactic_lobby_game(old_game);
         expect(!old_refused && old_refused.error().message.find("version 3") != std::string::npos, "a gc3 text is refused by name");
     }
-    // Codec: one gc6 format, the rule's word after the cheats word (0 off, 1 on).
+    // Codec: one gc7 format, the rule's word after the cheats word (0 off, 1 on).
     options.pending_retreat = false;
     const auto off_game = require(net::encode_galactic_lobby_game(options));
     const std::string off_text(off_game.options.begin(), off_game.options.end());
-    expect(off_text.rfind("gc6 3 ", 0) == 0, "a room with the rule off writes gc6 with the word 0: " + off_text);
+    expect(off_text.rfind("gc7 3 ", 0) == 0, "a room with the rule off writes gc7 with the word 0: " + off_text);
     auto on_options = options; on_options.pending_retreat = true;
     const auto on_game = require(net::encode_galactic_lobby_game(on_options));
     const std::string on_text(on_game.options.begin(), on_game.options.end());
-    expect(on_text.rfind("gc6 3 ", 0) == 0, "a room with the rule on writes gc6: " + on_text);
+    expect(on_text.rfind("gc7 3 ", 0) == 0, "a room with the rule on writes gc7: " + on_text);
     {
         std::istringstream words(on_text); std::string tag, delay, seed, auto_resolve, vote, cheats, retreat;
         words >> tag >> delay >> seed >> auto_resolve >> vote >> cheats >> retreat;
         expect(cheats == "0" && retreat == "1", "the rule's word follows the cheats word: " + on_text);
     }
     expect(require(net::decode_galactic_lobby_game(on_game)).pending_retreat, "every peer decodes the host's rule");
-    expect(!require(net::decode_galactic_lobby_game(off_game)).pending_retreat, "a gc6 text with the word 0 decodes with the rule off");
+    expect(!require(net::decode_galactic_lobby_game(off_game)).pending_retreat, "a gc7 text with the word 0 decodes with the rule off");
     auto forged = on_game; // the word is a flag: anything but 0 or 1 is not canonical
     forged.options[on_text.find(" 0 1 ") + 3] = '2';
     expect(!net::decode_galactic_lobby_game(forged), "a rule word of 2 is refused as non-canonical");
-    auto future = on_game; future.options[2] = '7';
+    auto future = on_game; future.options[2] = '8';
     const auto refused = net::decode_galactic_lobby_game(future);
-    expect(!refused && refused.error().message.find("version 7") != std::string::npos, "a version this build does not know is refused by name");
+    expect(!refused && refused.error().message.find("version 8") != std::string::npos, "a version this build does not know is refused by name");
     // A room: only the host sets it, every peer sees it, it cannot change after Start.
     GcRoom room(locals, options, 1);
     room.admit(1, 1, "human1");
@@ -2414,6 +2418,129 @@ void untagged_story_events_host_value() {
         "a resume offer cannot change a save's story-event value: " + (flipped ? std::string{} : flipped.error().message));
 }
 
+// WAR-01 / WGP-71 (#11872): the host's Auto-resolve choice rides the roster and the setup offer into every peer's GalacticSetup. Only
+// 0 is Always; every other value asks. A save keeps the choice, one made without it asks, and a resume offer cannot flip it.
+void auto_resolve_room_choice() {
+    auto locals = locals_of(2);
+    cp::MpSessionTerms terms; terms.seed = match_seed;
+    terms.command_quota = static_cast<std::uint32_t>(net::max_batch_commands); terms.byte_quota = static_cast<std::uint32_t>(net::max_batch_bytes);
+    std::optional<gc::MpRoster> asking;
+    for (const std::uint32_t choice : {3U, 1U, 2U, 0U}) {
+        const bool always = choice == 0;
+        auto options = two_side_options(*locals[0]);
+        expect(options.auto_resolve == net::galactic_lobby_default_auto_resolve, "a new room asks");
+        options.auto_resolve = choice;
+        GcRoom room(locals, options, 1);
+        room.admit(1, 2, "guest");
+        room.commit();
+        std::vector<net::LobbyResult> results;
+        for (auto& session : room.sessions) results.push_back(require(session.take_result()));
+        const auto payload = require(net::decode_galactic_setup(results.front().setup().offer().setup));
+        expect(payload.roster.auto_resolve_always == always, "the committed offer carries the choice " + std::to_string(choice));
+        expect(require(net::encode_galactic_setup(payload)) == results.front().setup().offer().setup, "the offer re-encodes to its own bytes");
+        for (unsigned peer = 0; peer < results.size(); ++peer)
+            expect(room.peers[peer].agreement()->plan->galaxy().auto_resolve_always == always, "every peer sets up the choice");
+        if (!always) { asking = payload.roster; continue; }
+        auto roster = payload.roster;
+        auto source = require(cp::seal_mp_agreement(locals[0]->content, roster, terms));
+        auto plain_roster = *asking;
+        const auto plain_source = require(cp::seal_mp_agreement(locals[0]->content, plain_roster, terms));
+        expect(plain_source.session->state_sha256() != source.session->state_sha256(), "Always is part of the hashed state");
+        const auto save = [](const auto& agreement) {
+            return require(eawr::checkpoint::save_game_checkpoint(*agreement.session,
+                eawr::checkpoint::game_identities(agreement.session->galaxy().setup())));
+        };
+        const auto bytes = save(source), plain_bytes = save(plain_source);
+        const auto parsed = require(eawr::checkpoint::parse_checkpoint(bytes));
+        const auto plain_parsed = require(eawr::checkpoint::parse_checkpoint(plain_bytes));
+        expect(require(eawr::checkpoint::inspect_game_setup(parsed)).auto_resolve_always, "the save records Always");
+        expect(!require(eawr::checkpoint::inspect_game_setup(plain_parsed)).auto_resolve_always, "a save without the flag asks");
+        const auto refused_with = [&](const gc::MpRoster& offered, const Bytes& saved, const auto& checkpoint) {
+            const auto resumed = cp::restore_mp_agreement(locals[1]->content, offered, terms, saved,
+                require(eawr::checkpoint::inspect_game_resume(checkpoint)));
+            return !resumed && resumed.error().message.find("saved_auto_resolve_mismatch") != std::string::npos;
+        };
+        expect(refused_with(plain_roster, bytes, parsed), "a resume offer cannot turn a save's Always off");
+        expect(refused_with(roster, plain_bytes, plain_parsed), "a resume offer cannot turn Always on for a save that asks");
+    }
+}
+
+// #3148: the host's auto-resolve rules ride the offer to every peer. A peer that cannot run them refuses and names what differs; a
+// save without the field reads as the original with difficulty modifiers on.
+void auto_resolve_room_rules() {
+    auto locals = locals_of(2);
+    cp::MpSessionTerms terms; terms.seed = match_seed;
+    terms.command_quota = static_cast<std::uint32_t>(net::max_batch_commands); terms.byte_quota = static_cast<std::uint32_t>(net::max_batch_bytes);
+    auto options = two_side_options(*locals[0]);
+    expect(options.auto_resolve_selection == gc::AutoResolveSelection{}, "a new room has the original with difficulty modifiers on");
+    options.auto_resolve_selection.solver = gc::AutoResolveSolverId::modern;
+    options.auto_resolve_selection.difficulty_modifiers = false;
+    GcRoom room(locals, options, 1);
+    room.admit(1, 2, "guest");
+    room.commit();
+    std::vector<net::LobbyResult> results;
+    for (auto& session : room.sessions) results.push_back(require(session.take_result()));
+    const auto payload = require(net::decode_galactic_setup(results.front().setup().offer().setup));
+    expect(payload.roster.auto_resolve_selection == options.auto_resolve_selection, "the committed offer carries the host's rules");
+    for (unsigned peer = 0; peer < results.size(); ++peer)
+        expect(room.peers[peer].agreement()->plan->galaxy().auto_resolve_selection == options.auto_resolve_selection, "every peer sets them up");
+    struct Case { gc::AutoResolveSelection value; const char* named; };
+    for (const auto& item : {Case{{static_cast<gc::AutoResolveSolverId>(2), 1, 0, true}, "auto_resolve_solver_mismatch"},
+            Case{{gc::AutoResolveSolverId::original, 2, 0, true}, "auto_resolve_version_mismatch"},
+            Case{{gc::AutoResolveSolverId::original, 1, 7, true}, "auto_resolve_fingerprint_mismatch"}}) {
+        auto roster = payload.roster;
+        roster.auto_resolve_selection = item.value;
+        const auto refused = cp::seal_mp_agreement(locals[1]->content, roster, terms);
+        expect(!refused && refused.error().message.find(item.named) != std::string::npos, std::string("refused by name: ") + item.named);
+    }
+    auto other_settings = locals[1]->content;
+    other_settings.auto_resolve_fingerprint = [] { return std::uint64_t{42}; };
+    const auto mismatch = cp::derive_mp_agreement(other_settings, payload.roster, terms);
+    expect(!mismatch && mismatch.error().message.find("RevisedAutoResolve.xml") != std::string::npos,
+        "different modern tuning is refused by file name");
+    auto plain = payload.roster;
+    plain.auto_resolve_selection = {};
+    auto ignored = plain;
+    expect(cp::seal_mp_agreement(other_settings, ignored, terms).has_value(), "original ignores modern tuning");
+    const auto source = require(cp::seal_mp_agreement(locals[0]->content, plain, terms));
+    const auto bytes = require(eawr::checkpoint::save_game_checkpoint(*source.session,
+        eawr::checkpoint::game_identities(source.session->galaxy().setup())));
+    const auto parsed = require(eawr::checkpoint::parse_checkpoint(bytes));
+    expect(require(eawr::checkpoint::inspect_game_setup(parsed)).auto_resolve_selection == gc::AutoResolveSelection{},
+        "a save without the field reads as the original");
+    const auto flipped = cp::restore_mp_agreement(locals[1]->content, payload.roster, terms, bytes,
+        require(eawr::checkpoint::inspect_game_resume(parsed)));
+    expect(!flipped && flipped.error().message.find("saved_auto_resolve_rules_mismatch") != std::string::npos,
+        "a resume offer cannot change a save's rules");
+}
+
+// #14110: the host's choice in a room: Original by default, only the host changes it, every peer reads it, and it is fixed after Start.
+void auto_resolve_rules_host_choice() {
+    const auto original = net::galactic_lobby_auto_resolve_rules(false, false), modern = net::galactic_lobby_auto_resolve_rules(true, true),
+        plain_modern = net::galactic_lobby_auto_resolve_rules(true, false);
+    expect(original == gc::AutoResolveSelection{}, "Original has no difficulty switch, so it equals a room from before the choice");
+    expect(modern.solver == gc::AutoResolveSolverId::modern && modern.version == gc::auto_resolve_modern_version && modern.difficulty_modifiers
+        && modern.fingerprint == 0 && !plain_modern.difficulty_modifiers, "Modern carries its version and the difficulty choice; Start stamps the file");
+    auto locals = locals_of(2);
+    auto options = two_side_options(*locals[0]);
+    net::apply_new_room_defaults(options, options.pending_retreat, options.untagged_story_events);
+    expect(options.auto_resolve_selection == original, "a new room opens with the original rules");
+    auto on_options = options; on_options.auto_resolve_selection = plain_modern;
+    const auto on_game = require(net::encode_galactic_lobby_game(on_options)), off_game = require(net::encode_galactic_lobby_game(options));
+    GcRoom room(locals, options, 1);
+    room.admit(1, 2, "guest");
+    const auto rules = [](const net::LobbySession& session) {
+        return require(net::decode_galactic_lobby_game(session.snapshot().game)).auto_resolve_selection;
+    };
+    expect(!room.sessions[1].set_game(on_game, room.revision()), "a guest cannot choose the rules");
+    room.rounds(3);
+    for (auto& session : room.sessions) expect(rules(session) == original, "a refused guest change leaves the original rules");
+    require(room.host().set_game(on_game, room.revision())); room.rounds(3);
+    for (auto& session : room.sessions) expect(rules(session) == plain_modern, "every peer sees the host's rules and its difficulty choice");
+    room.propose();
+    expect(!room.host().set_game(off_game, room.revision()), "the host cannot change the rules after Start");
+}
+
 // The setup offer of a committed room: the rule's version byte and the extra flag, decoded by every peer.
 void pending_retreat_setup_offer() {
     auto locals = locals_of(2);
@@ -2451,7 +2578,7 @@ void pending_retreat_setup_offer() {
         std::size_t at = 0; while (at < shorter.size() && shorter[at] == longer[at]) ++at;
         std::size_t differing = 0; for (std::size_t i = 0; i < shorter.size(); ++i) differing += shorter[i] != longer[i] ? 1U : 0U;
         expect(at < shorter.size() && shorter[at] == 0 && longer[at] == 1 && differing == 1, "off writes flag byte 0, on writes 1, nothing else differs");
-        expect(shorter[4] == 11 && longer[4] == 11, "both are offer version 11");
+        expect(shorter[4] == 13 && longer[4] == 13, "both are offer version 13");
         for (unsigned peer = 0; peer < results.size(); ++peer) {
             expect(room.peers[peer].agreement()->plan->galaxy().pending_retreat_allowed == on, "every peer's setup carries the agreed rule");
             expect(results[peer].setup().adapter().state_hash() == hex(payload.roster.tick_zero), "every peer reached the agreed tick zero");
@@ -2742,7 +2869,7 @@ std::string checkpoint_room_resume(unsigned workers, unsigned count, bool relay,
     }
     bool selected_by_commit = false;
     // Backend-level cases of a joining human (#7869), taken on copies so the flow below is unchanged: a joiner on a faction the
-    // save had no human on takes it from its AI (a second human side); a third human side is refused; two joiners claiming one
+    // save had no human on takes it from its AI (a second human side), and another joiner takes a third side; two joiners claiming one
     // departed seat are refused.
     if (!relay && !lobby_failure && !single_player_rules && joiners) {
         const auto claim = [&](const std::vector<gc::PlayerId>& factions, const bool one_seat) {
@@ -2769,9 +2896,18 @@ std::string checkpoint_room_resume(unsigned workers, unsigned count, bool relay,
                 "a joiner on a faction without humans takes it from its AI, as a second human side");
         }
         if (!departed && joiners == 2) {
-            const auto third = claim({2, 3}, false);
-            expect(!third && third.error().message.find("third_human_side") != std::string::npos,
-                "a third human side is refused by the backend");
+            const auto taken = require(claim({2, 3}, false));
+            const auto& session = *taken.agreement->session;
+            const auto seats = session.galaxy().seats();
+            std::set<gc::HumanSideId> sides;
+            for (const auto& row : seats) if (row.kind == sim::SeatKind::human && row.active) sides.insert(row.human_side_id);
+            expect(sides == std::set<gc::HumanSideId>{1, 2, 3} && session.galaxy().seat_control()->control.teams.size() == 3,
+                "two joiners on two AI factions make a second and a third human side");
+            expect(std::none_of(seats.begin(), seats.end(), [](const auto& row) {
+                       return (row.player == 2 || row.player == 3) && row.kind == sim::SeatKind::ai && row.active; }),
+                "both factions' AI stops acting");
+            expect(session.state_sha256() == require(claim({2, 3}, false)).agreement->session->state_sha256(),
+                "a second restore of the three-sided room gives the same game");
         }
         if (departed && joiners == 2) {
             const auto twice = claim({1, 1}, true);
@@ -3631,6 +3767,7 @@ std::string five_saved_players_rejoin(unsigned workers, const bool three_sides) 
             expect(opens(sim::SeatId{id}) && !humans_in(prepared.agreement->plan->galaxy().seats).contains(id),
                 "the joiner's seat opens on the live table, which the plan's starting table lacks");
         hashes += prepared.agreement->session->state_sha256() + "\n"; // every load is compared across worker counts, not only the last
+        return std::tuple{prepared, snapshot, joined};
     };
     load({"p1", "p2", "p3", "p4", "p5"}, true, {11, 12, 13, 14, 15});   // the save's own order
     if (three_sides) {
@@ -3648,7 +3785,31 @@ std::string five_saved_players_rejoin(unsigned workers, const bool three_sides) 
     load({"p3", "p2", "p1", "p4", "p5"}, true, {13, 12, 11, 14, 15});   // two players of one faction swap
     load({"p2", "p1", "p3", "p4", "p5"}, true, {12, 11, 13, 14, 15});   // two players of different factions swap
     load({"p4", "p5", "p1", "p3", "p2"}, true, {14, 15, 11, 13, 12});   // a shuffle across both factions
-    load({"p4", "p6", "p5", "p1", "p3", "p2"}, true, {14, 0, 15, 11, 13, 12}); // a sixth player joins the loaded game
+    const auto [six, six_room, six_joined] = load({"p4", "p6", "p5", "p1", "p3", "p2"}, true, {14, 0, 15, 11, 13, 12}); // a sixth player joins the loaded game
+    {   // That game is saved again. The joiner's seat is in the new save's own seat table, not in the table of the campaign's start, and it
+        // loads with the joiner seated. A seat that neither table has is still refused.
+        auto& game = *six.agreement->session;
+        const auto seat = sim::SeatId{*six_joined.begin()};
+        net::GalacticSessionAdapter playing(game, *room.resumed_workers, clock_options);
+        for (std::uint64_t tick = 0; tick < 3; ++tick) require(playing.step());
+        require(game.retain_network_resume_state(playing.checkpoint_network_state()));
+        auto again = require(eawr::checkpoint::parse_checkpoint(require(eawr::checkpoint::save_game_checkpoint(game,
+            eawr::checkpoint::game_identities(game.galaxy().setup())))));
+        again.sections.push_back(eawr::platform::save_detail::encode_campaign(description));
+        const auto file = std::make_shared<const Bytes>(require(eawr::checkpoint::write_checkpoint(again)));
+        const auto resaved = require(room.peers[0].backend->inspect_checkpoint(*file));
+        expect(humans_in(resaved.saved.seats).contains(seat.value) && !humans_in(resaved.original_roster.seats).contains(seat.value),
+            "only the new save's own seat table holds the joiner's seat");
+        std::vector<net::SetupSeat> bindings;
+        for (const auto id : {14U, seat.value, 15U, 11U, 13U, 12U})
+            bindings.push_back({static_cast<net::PeerIndex>(bindings.size()), sim::SeatId{id}, six_room.seats[bindings.size()].player});
+        const auto reloaded = require(room.peers[0].backend->prepare_checkpoint(six_room, resaved.original_roster, bindings, file, 2));
+        expect(reloaded.manifest.offer.seats == bindings && reloaded.agreement->session->state_sha256() == game.state_sha256()
+            && humans_in(reloaded.agreement->session->galaxy().seats()).size() == 6, "a game saved after a player joined loads with that player seated");
+        bindings[1].seat = sim::SeatId{seat.value + 1};
+        const auto unknown = room.peers[0].backend->prepare_checkpoint(six_room, resaved.original_roster, bindings, file, 3);
+        expect(!unknown && unknown.error().message.find("unknown_saved_human_seat") != std::string::npos, "a seat that neither seat table has is refused");
+    }
     // A save made before the record (the 12-06 event save) seats by place in the room, and still opens the galaxy for all five.
     load({"p5", "p4", "p3", "p2", "p1"}, false, {11, 12, 13, 14, 15});
     return hashes;
@@ -4352,6 +4513,8 @@ void campaign_edits_and_acceptance() {
     }
     static_cast<void>(host_edit("another vote timeout", true, [](auto& value) { value.vote_timeout = value.vote_timeout == 30 ? 31 : 30; }));
     static_cast<void>(host_edit("the retreat rule", true, [](auto& value) { value.pending_retreat = !value.pending_retreat; }));
+    // #14110: the auto-resolve rules follow the same ready rule as the retreat rule (DEV-59).
+    static_cast<void>(host_edit("the auto-resolve rules", true, [](auto& value) { value.auto_resolve_selection = net::galactic_lobby_auto_resolve_rules(true, true); }));
     {
         const auto room = host_edit("switching cheats on", false, [](auto& value) { value.cheats_permitted = true; });
         expect(!room->host().start(room->revision()), "Start waits until the guest accepts a game with cheats");
@@ -5169,6 +5332,28 @@ void refused_start_is_diagnosed() {
         const auto text = text_of(notice);
         expect(text.find("online service") == std::string::npos && text.ends_with(tail), "any other refusal gets the curated sentence: " + notice.message);
     }
+    // #14110: another RevisedAutoResolve.xml. A new campaign's players compare their preparation first (concurrent), before an offer exists;
+    // there the file has to be named too, on both sides, because the lobby screen shows this very notice.
+    for (const bool concurrent : {false, true}) {
+        auto locals = locals_of(2);
+        for (std::size_t peer = 0; peer < 2; ++peer)
+            locals[peer]->content.auto_resolve_fingerprint = [value = std::uint64_t{41} + peer] { return value; };
+        auto options = two_side_options(*locals[0]);
+        options.auto_resolve_selection = net::galactic_lobby_auto_resolve_rules(true, true);
+        GcRoom room(locals, options, 1, 0, concurrent);
+        const auto notice = refused(room);
+        const std::string named = "host offer differs from frozen room choices: RevisedAutoResolve.xml";
+        expect(notice.message.find(named) != std::string::npos, "the host reads which file differs: " + notice.message);
+        const auto& guest = room.sessions[1].notice();
+        expect(guest && guest->message.find("RevisedAutoResolve.xml") != std::string::npos, "the guest reads which file differs");
+        if (!concurrent) expect(text_of(notice).find("The auto-resolve settings in RevisedAutoResolve.xml differ between your games.") != std::string::npos,
+            "the refusal is worded with the file's name: " + text_of(notice));
+        // The original rules read no such file, so the same two players can play an Original room.
+        options.auto_resolve_selection = {};
+        GcRoom plain(locals, options, 1, 0, concurrent);
+        plain.admit(1, 2, "guest");
+        plain.commit();
+    }
     // The room's own reason survives (a withdrawn guest used to read as a setup failure).
     auto locals = locals_of(2);
     const auto options = two_side_options(*locals[0]);
@@ -5573,9 +5758,9 @@ void wire_identity_and_preparation_keys() {
     misses([](auto& value) { value.domain += "-other"; }, "changed domain independently derives");
 
     const auto payload = require(net::decode_galactic_setup(offer.setup));
-    // GCSU v9: magic/version, two length-prefixed texts, custom, three i64 options, heroes, the u32 vote timeout, the u8 cheats
-    // flag (DC-7), the u8 pause-orders flag (#8956), the u8 retreat-rule flag (DEV-43), the u8 story-event flag (WST-D1), the u8 fleet-grouping flag, then two u32 quotas.
-    const auto quota_offset = 8U + 4U + payload.roster.campaign.size() + 4U + payload.roster.difficulty.size() + 1U + 24U + 1U + 4U + 5U;
+    // GCSU: magic/version, two length-prefixed texts, custom, three i64 options, heroes, the u32 vote timeout, the u8 cheats
+    // flag (DC-7), the u8 pause-orders flag (#8956), the u8 retreat-rule flag (DEV-43), the u8 story-event flag (WST-D1), the u8 fleet-grouping flag, the u8 auto-resolve flag (WAR-01), the auto-resolve rules (u8 solver, u32 version, u64 fingerprint, u8 difficulty), then two u32 quotas.
+    const auto quota_offset = 8U + 4U + payload.roster.campaign.size() + 4U + payload.roster.difficulty.size() + 1U + 24U + 1U + 4U + 6U + 14U; // 14: the auto-resolve rules (#3148)
     for (const auto offset : {quota_offset, quota_offset + 4U}) {
         auto changed = offer;
         changed.setup.at(offset) ^= 1U; // Invalid quotas cannot be produced by the canonical encoder.
@@ -5681,6 +5866,27 @@ void preparation_content_manifest() {
         return require(viewer::load_galactic_lobby_content(*files, catalog.catalog, files));
     };
     auto first = load(false), second = load(true);
+    {
+        // load() independently pins read_data_identity, both without a file and with these layers.
+        write("base/xml/RevisedAutoResolve.xml", "<RevisedAutoResolve/>");
+        const auto defaults = load(false);
+        expect(defaults.local.xml_digest == first.local.xml_digest && defaults.local.auto_resolve_fingerprint
+            && defaults.local.auto_resolve_fingerprint() == 0, "an empty rules file matches no file");
+        write("base/xml/RevisedAutoResolve.xml", R"(<RevisedAutoResolve><Rules medium=".4"/></RevisedAutoResolve>)");
+        auto locals = locals_of(2);
+        for (auto& local : locals) local->content.auto_resolve_fingerprint = load(false).local.auto_resolve_fingerprint;
+        const auto expected = locals[0]->content.auto_resolve_fingerprint();
+        expect(expected != 0, "the mounted lobby callback retains and reads the rules file");
+        auto options = two_side_options(*locals[0]);
+        options.auto_resolve_selection.solver = gc::AutoResolveSolverId::modern;
+        GcRoom room(locals, options, 1);
+        room.admit(1, 2, "guest");
+        room.commit();
+        auto result = require(room.sessions.front().take_result());
+        expect(require(net::decode_galactic_setup(result.setup().offer().setup)).roster.auto_resolve_selection.fingerprint == expected,
+            "the host seals the mounted fingerprint into the offer");
+        std::filesystem::remove(root / "base/xml/RevisedAutoResolve.xml");
+    }
     expect(first.local.xml_digest == second.local.xml_digest
         && first.local.script_manifest_digest == second.local.script_manifest_digest
         && first.local.mounted_chain_digest != second.local.mounted_chain_digest,
@@ -6005,8 +6211,10 @@ void acceptance_final_tick_agrees() {
 // The same projection used by ViewerHost, compiled without Godot.
 struct LaunchOptions {
     std::shared_ptr<viewer::GalacticLanMatch> lan_match;
+    std::shared_ptr<viewer::GalacticSeatDoor> lan_door;
     std::shared_ptr<viewer::GalacticLaunch> lan_start;
     std::vector<eawr::viewer::galactic::LanPlayer> lan_players;
+    std::vector<eawr::viewer::galactic::LanFaction> lan_factions;
     std::string campaign;
     std::uint32_t seat{};
 };
@@ -6945,7 +7153,8 @@ void installed_stock_native_ai_agreement(const cp::MpLocalContent& local,
 }
 
 // WGS-P10 in a stock campaign, through the real lobby backend: two humans share one faction, the native AI plays the others, the game
-// is saved, and a third player joins the loaded save on a faction the AI played. Every seat of the room must open its campaign view.
+// is saved, and new players join the loaded save on factions the AI played: one faction at a time, then two at once, which makes three human
+// sides. Every seat of the room must open its campaign view.
 void installed_stock_loaded_join() {
     constexpr std::uint64_t saved_at = 60, tail = 60;
     const auto root = eawr::testing::game_root();
@@ -7003,10 +7212,15 @@ void installed_stock_loaded_join() {
     run(*first->session, saved_at, wide);
     const auto bytes = save(*first, wide);
 
-    for (const auto& faction : entry->factions) {
-        if (!faction.playable || faction.neutral || faction.player == shared) continue;
-        const auto taken = faction.player;
-        const std::vector<net::SetupSeat> bindings{{0, {1}, shared}, {1, {2}, shared}, {2, {}, taken}};
+    // Each AI faction joined alone (the second human side), then two of them at once (the second and the third side, DEV-54).
+    std::vector<std::vector<gc::PlayerId>> groups; std::vector<gc::PlayerId> played_by_ai;
+    for (const auto& faction : entry->factions)
+        if (faction.playable && !faction.neutral && faction.player != shared) { groups.push_back({faction.player}); played_by_ai.push_back(faction.player); }
+    expect(played_by_ai.size() >= 2, "the campaign has two AI factions, so a third human side can join");
+    if (played_by_ai.size() >= 2) groups.push_back({played_by_ai[0], played_by_ai[1]});
+    for (const auto& group : groups) {
+        std::vector<net::SetupSeat> bindings{{0, {1}, shared}, {1, {2}, shared}};
+        for (const auto taken : group) bindings.push_back({static_cast<net::PeerIndex>(bindings.size()), {}, taken});
         viewer::GalacticLobbyBackend host(loaded.local), guest(loaded.local);
         const auto host_game = resume(host, bytes, bindings), guest_game = resume(guest, bytes, bindings);
         auto& game = *host_game.agreement->session;
@@ -7024,7 +7238,13 @@ void installed_stock_loaded_join() {
         const auto orders = [&] {
             std::set<sim::EntityId> ids;
             for (const auto& planet : game.galaxy().snapshot()->production()->planets) for (const auto& queue : planet.queues)
-                for (const auto& row : queue) if (row.builder == taken) ids.insert(row.build_id);
+                for (const auto& row : queue) if (std::find(group.begin(), group.end(), row.builder) != group.end()) ids.insert(row.build_id);
+            return ids;
+        };
+        const auto orders_of = [&](const gc::PlayerId player) {
+            std::set<sim::EntityId> ids;
+            for (const auto& planet : game.galaxy().snapshot()->production()->planets) for (const auto& queue : planet.queues)
+                for (const auto& row : queue) if (row.builder == player) ids.insert(row.build_id);
             return ids;
         };
         const auto new_orders = [&](const std::set<sim::EntityId>& before) {
@@ -7034,79 +7254,245 @@ void installed_stock_loaded_join() {
         const auto under_way = orders();
         play(saved_at + tail);
         expect(game.state_sha256() == other.state_sha256(), "the peers hash the same on 8 workers and on 1");
-        expect(ai_failures == 0 && new_orders(under_way) == 0, "the AI of the taken faction orders nothing and does not fail");
-        const auto view = game.galaxy().view_snapshot({taken});
-        expect(view != nullptr, "the joiner has a campaign view");
-        if (!view) continue;
-        std::size_t owned{}, seen{};
-        for (const auto& row : view->observations())
-            for (const auto& planet : view->planets()) if (planet.id == row.planet && planet.owner == taken) { ++owned; seen += row.discovered ? 1 : 0; }
-        std::cout << "stock loaded join: player " << taken << " sees " << seen << " of its " << owned << " planets\n";
-        expect(owned > 0 && seen == owned, "the joiner sees every planet of the faction");
-        // The faction began under the AI, which has no unit cap (0 of 0) and may not buy the way a human does.
-        const auto& accounts = view->production()->players;
-        const auto account = std::find_if(accounts.begin(), accounts.end(), [&](const auto& row) { return row.player == taken; });
-        const auto offers = view->production_offers();
-        const auto allowed = std::count_if(offers.begin(), offers.end(), [&](const auto& row) {
-            return row.player == taken && row.admission == gc::ProductionAdmission::allowed; });
-        expect(account != accounts.end() && account->human && account->population_capacity.raw() > 0, "the joiner has a human's unit cap");
-        std::cout << "stock loaded join: player " << taken << " may buy " << allowed << " offers\n";
-        expect(allowed > 0, "the joiner can buy");
-        // The joiner leaves: the same AI plays the faction again.
-        const auto seats = game.galaxy().seats();
-        const auto joiner = std::find_if(seats.begin(), seats.end(), [&](const auto& row) { return row.kind == sim::SeatKind::human && row.player == taken; });
-        expect(joiner != seats.end(), "the joiner has a seat");
-        if (joiner == seats.end()) continue;
-        const gc::GameCommand leave{{game.completed_tick(), joiner->seat_id, 1}, gc::SeatLeave{}};
+        expect(ai_failures == 0 && new_orders(under_way) == 0, "the AI of a taken faction orders nothing and does not fail");
+        std::set<decltype(gc::Seat::human_side_id)> sides; std::size_t humans{};
+        for (const auto& seat : game.galaxy().seats()) if (seat.kind == sim::SeatKind::human && seat.active) { ++humans; sides.insert(seat.human_side_id); }
+        std::cout << "stock loaded join: " << humans << " players on " << sides.size() << " human sides\n";
+        expect(humans == bindings.size() && sides.size() == group.size() + 1, "every joined faction is a human side of its own");
+        for (const auto taken : group) {
+            const auto view = game.galaxy().view_snapshot({taken});
+            expect(view != nullptr, "the joiner has a campaign view");
+            if (!view) continue;
+            std::size_t owned{}, seen{};
+            for (const auto& row : view->observations())
+                for (const auto& planet : view->planets()) if (planet.id == row.planet && planet.owner == taken) { ++owned; seen += row.discovered ? 1 : 0; }
+            std::cout << "stock loaded join: player " << taken << " sees " << seen << " of its " << owned << " planets\n";
+            expect(owned > 0 && seen == owned, "the joiner sees every planet of the faction");
+            // The faction began under the AI, which has no unit cap (0 of 0) and may not buy the way a human does.
+            const auto& accounts = view->production()->players;
+            const auto account = std::find_if(accounts.begin(), accounts.end(), [&](const auto& row) { return row.player == taken; });
+            const auto offers = view->production_offers();
+            const auto allowed = std::count_if(offers.begin(), offers.end(), [&](const auto& row) {
+                return row.player == taken && row.admission == gc::ProductionAdmission::allowed; });
+            expect(account != accounts.end() && account->human && account->population_capacity.raw() > 0, "the joiner has a human's unit cap");
+            std::cout << "stock loaded join: player " << taken << " may buy " << allowed << " offers\n";
+            expect(allowed > 0, "the joiner can buy");
+        }
+        // The joiners leave: the same AI plays each faction again.
         const auto left_behind = orders();
-        require(game.submit(leave)); require(other.submit(leave));
+        for (const auto taken : group) {
+            const auto seats = game.galaxy().seats();
+            const auto joiner = std::find_if(seats.begin(), seats.end(), [&](const auto& row) { return row.kind == sim::SeatKind::human && row.player == taken; });
+            expect(joiner != seats.end(), "the joiner has a seat");
+            if (joiner == seats.end()) continue;
+            const gc::GameCommand leave{{game.completed_tick(), joiner->seat_id, 1}, gc::SeatLeave{}};
+            require(game.submit(leave)); require(other.submit(leave));
+        }
         play(saved_at + 4 * tail);
-        expect(game.state_sha256() == other.state_sha256(), "the peers hash the same after the joiner has left");
+        expect(game.state_sha256() == other.state_sha256(), "the peers hash the same after the joiners have left");
         const auto after = game.galaxy().seats();
-        expect(ai_failures == 0 && std::any_of(after.begin(), after.end(), [&](const auto& row) {
-            return row.kind == sim::SeatKind::ai && row.player == taken && row.active; }), "the AI plays the faction again and does not fail");
-        std::cout << "stock loaded join: the AI of player " << taken << " has " << new_orders(left_behind) << " new orders after the joiner left\n";
+        for (const auto taken : group)
+            expect(ai_failures == 0 && std::any_of(after.begin(), after.end(), [&](const auto& row) {
+                return row.kind == sim::SeatKind::ai && row.player == taken && row.active; }), "the AI plays the faction again and does not fail");
+        std::cout << "stock loaded join: the AI has " << new_orders(left_behind) << " new orders after " << group.size() << " joiners left\n";
         // #13153: the player comes back for a moment. What the AI had decided before that is void, although the AI plays the faction again
         // when it falls due. A window reserves the identities of its orders at its cut, so an order from before is one below the counter of
         // the return. Two turns: one between two ticks, one of a few ticks.
-        std::uint64_t sequence = 1;
-        for (const std::uint64_t stay : {std::uint64_t{0}, std::uint64_t{4}}) {
-            const auto before = orders();
-            const auto send = [&](const gc::CommandPayload& payload) {
-                const gc::GameCommand command{{game.completed_tick(), joiner->seat_id, ++sequence}, payload};
-                require(game.submit(command)); require(other.submit(command));
-            };
-            send(gc::SeatRejoin{});
-            const auto decided_before = game.galaxy().next_entity_id();
-            if (stay) play(game.completed_tick() + stay);
-            send(gc::SeatLeave{});
-            std::set<sim::EntityId> old_orders;
-            for (const auto until = game.completed_tick() + 90; game.completed_tick() < until;) {
-                play(game.completed_tick() + 1);
-                for (const auto id : orders()) if (id < decided_before && !before.contains(id)) old_orders.insert(id);
+        // With two joiners each takes its turn alone: the other faction's AI plays on, so only the orders of the taken faction count.
+        for (const auto taken : group) {
+            const auto rows = game.galaxy().seats();
+            const auto joiner = std::find_if(rows.begin(), rows.end(), [&](const auto& row) { return row.kind == sim::SeatKind::human && row.player == taken; });
+            expect(joiner != rows.end(), "the joiner keeps its seat");
+            if (joiner == rows.end()) continue;
+            const auto seat_id = joiner->seat_id;
+            std::uint64_t sequence = 1;
+            for (const std::uint64_t stay : {std::uint64_t{0}, std::uint64_t{4}}) {
+                const auto before = orders_of(taken);
+                const auto send = [&](const gc::CommandPayload& payload) {
+                    const gc::GameCommand command{{game.completed_tick(), seat_id, ++sequence}, payload};
+                    require(game.submit(command)); require(other.submit(command));
+                };
+                send(gc::SeatRejoin{});
+                const auto decided_before = game.galaxy().next_entity_id();
+                if (stay) play(game.completed_tick() + stay);
+                send(gc::SeatLeave{});
+                std::set<sim::EntityId> old_orders;
+                for (const auto until = game.completed_tick() + 90; game.completed_tick() < until;) {
+                    play(game.completed_tick() + 1);
+                    for (const auto id : orders_of(taken)) if (id < decided_before && !before.contains(id)) old_orders.insert(id);
+                }
+                expect(old_orders.empty(), "no order from before a player's turn of " + std::to_string(stay) + " ticks comes back after it");
+                expect(ai_failures == 0 && game.state_sha256() == other.state_sha256(), "the AI does not fail and the peers hash the same after a short turn");
             }
-            expect(old_orders.empty(), "no order from before a player's turn of " + std::to_string(stay) + " ticks comes back after it");
-            expect(ai_failures == 0 && game.state_sha256() == other.state_sha256(), "the AI does not fail and the peers hash the same after a short turn");
+            // The same with a save while the player is there: the player leaves the loaded game, and nothing from before the return comes back.
+            // Each faction is joined alone in a group of its own, so the group of two needs no save.
+            if (group.size() != 1) continue;
+            const auto before = orders_of(taken);
+            const gc::GameCommand back{{game.completed_tick(), seat_id, ++sequence}, gc::SeatRejoin{}};
+            require(game.submit(back));
+            const auto decided_before = game.galaxy().next_entity_id();
+            run(game, game.completed_tick() + 2, wide);
+            const auto during = save(*host_game.agreement, wide);
+            viewer::GalacticLobbyBackend later(loaded.local);
+            const auto later_game = resume(later, during, {{0, {1}, shared}, {1, {2}, shared}, {2, seat_id, taken}});
+            auto& again = *later_game.agreement->session;
+            require(again.submit({{again.completed_tick(), seat_id, ++sequence}, gc::SeatLeave{}}));
+            std::set<sim::EntityId> old_orders;
+            for (const auto until = again.completed_tick() + 90; again.completed_tick() < until;) {
+                run(again, again.completed_tick() + 1, wide);
+                for (const auto& planet : again.galaxy().snapshot()->production()->planets) for (const auto& queue : planet.queues) for (const auto& row : queue)
+                    if (row.builder == taken && row.build_id < decided_before && !before.contains(row.build_id)) old_orders.insert(row.build_id);
+            }
+            expect(old_orders.empty(), "nor does one after a save during the player's turn");
         }
-        // The same with a save while the player is there: the player leaves the loaded game, and nothing from before the return comes back.
-        const auto before = orders();
-        const gc::GameCommand back{{game.completed_tick(), joiner->seat_id, ++sequence}, gc::SeatRejoin{}};
-        require(game.submit(back));
-        const auto decided_before = game.galaxy().next_entity_id();
-        run(game, game.completed_tick() + 2, wide);
-        const auto during = save(*host_game.agreement, wide);
-        viewer::GalacticLobbyBackend later(loaded.local);
-        const auto later_game = resume(later, during, {{0, {1}, shared}, {1, {2}, shared}, {2, joiner->seat_id, taken}});
-        auto& again = *later_game.agreement->session;
-        require(again.submit({{again.completed_tick(), joiner->seat_id, ++sequence}, gc::SeatLeave{}}));
-        std::set<sim::EntityId> old_orders;
-        for (const auto until = again.completed_tick() + 90; again.completed_tick() < until;) {
-            run(again, again.completed_tick() + 1, wide);
-            for (const auto& planet : again.galaxy().snapshot()->production()->planets) for (const auto& queue : planet.queues) for (const auto& row : queue)
-                if (row.builder == taken && row.build_id < decided_before && !before.contains(row.build_id)) old_orders.insert(row.build_id);
-        }
-        expect(old_orders.empty(), "nor does one after a save during the player's turn");
     }
+}
+
+// The orders the native galactic AI gave, per player: the entries of the session's native-effect journal that name the player who acts
+// (fleet, launch, land, actor landing, invasion, paid production). Every one of them is a decision of the AI scripts.
+class NativeOrders {
+public:
+    // Call after every step, with the tick that step executed.
+    void collect(const cp::GameSession& game, const std::uint64_t executed) {
+        for (const auto& effect : game.galaxy().native_effects()) {
+            if (effect.frontier < executed || !seen_.emplace(effect.frontier, effect.sequence).second) continue;
+            if (const auto player = player_of(effect)) ++orders_[player];
+        }
+        while (!seen_.empty() && seen_.begin()->first < executed) seen_.erase(seen_.begin());
+    }
+    [[nodiscard]] std::size_t of(const gc::PlayerId player) const { const auto at = orders_.find(player); return at == orders_.end() ? 0 : at->second; }
+    [[nodiscard]] std::string text() const {
+        std::string out;
+        for (const auto& [player, count] : orders_) out += " p" + std::to_string(player) + "=" + std::to_string(count);
+        return out.empty() ? " none" : out;
+    }
+private:
+    static gc::PlayerId player_of(const gc::NativeEffect& effect) {
+        const auto word = [&](const std::size_t at, const unsigned width) {
+            std::uint64_t value{};
+            if (effect.payload.size() < at + width) return value;
+            for (unsigned i = 0; i < width; ++i) value |= std::uint64_t{effect.payload[at + i]} << (8U * i);
+            return value;
+        };
+        switch (effect.kind) {
+        case gc::NativeEffectKind::fleet: case gc::NativeEffectKind::launch: case gc::NativeEffectKind::land: case gc::NativeEffectKind::actor_land:
+            return static_cast<gc::PlayerId>(word(0, 4));
+        case gc::NativeEffectKind::production: return static_cast<gc::PlayerId>(word(8, 8));
+        case gc::NativeEffectKind::invasion: return word(8, 8) == 1 || word(8, 8) == 4 ? static_cast<gc::PlayerId>(word(16, 8)) : gc::PlayerId{};
+        default: return {};
+        }
+    }
+    std::set<std::pair<std::uint64_t, std::uint64_t>> seen_;
+    std::map<gc::PlayerId, std::size_t> orders_;
+};
+
+// WGS-P04, WGS-P10: a human who joins a loaded save on a faction the stock galactic AI played takes it from that AI. Two humans
+// share one faction of a stock multiplayer campaign and the native AI plays the others. The game is saved, then restored twice by the
+// real lobby backend: once as it was, once with a third player on an AI faction. In the second game that faction's AI must give no order
+// from the load on, the other AI factions must go on, and when the human leaves the same AI must play again.
+void installed_stock_ai_takeover() {
+    constexpr std::uint64_t saved_at = 900, tail = 1800;
+    const auto root = eawr::testing::game_root();
+    if (!root) { std::cout << "SKIPPED: stock multiplayer AI installed data not requested\n"; return; }
+    std::vector<eawr::vfs::MountSpec> mounts;
+    for (const auto& [id, folder] : {std::pair{"expansion", "corruption"}, std::pair{"base", "GameData"}})
+        mounts.push_back(require(eawr::vfs::resolve_manifest_mount(id, std::filesystem::path(*root) / folder / "Data")).mount);
+    const auto files = std::make_shared<const eawr::vfs::Vfs>(require(eawr::vfs::Vfs::mount(mounts)));
+    const auto catalog = require(eawr::data::load_catalog(*files, eawr::data::Profile::foc));
+    auto loaded = require(viewer::load_galactic_lobby_content(*files, catalog.catalog, files));
+    loaded.local.data = loaded.data.get(); loaded.local.types = loaded.types.get();
+    const auto campaigns = cp::list_mp_lobby_campaigns(*loaded.data, loaded.local.ai_levels);
+    const auto* entry = cp::find_mp_lobby_campaign(campaigns, "Multiplayer_Sandbox_Equal_Footing");
+    if (!entry) throw std::runtime_error("the stock multiplayer campaign is missing");
+    const eawr::platform::ThreadWorkerAdapter executor(8);
+    // Steps the game and lets its players answer a battle prompt with auto-resolve: a prompt no player answers holds the galaxy.
+    using Sequences = std::map<sim::SeatId, std::uint64_t>;
+    const auto run = [&](cp::GameSession& game, const std::uint64_t until, Sequences& sequence, const std::string& what) {
+        NativeOrders orders;
+        std::uint64_t held{}; std::set<sim::EntityId> prompts;
+        while (game.completed_tick() < until) {
+            const auto tick = game.completed_tick();
+            if (const auto* conflict = game.pending_conflict()) {
+                ++held; prompts.insert(conflict->id);
+                const auto view = game.pending_conflict_view();
+                if (tick % 15 == 0 && view) for (const auto& seat : std::vector<gc::Seat>(game.galaxy().seats().begin(), game.galaxy().seats().end())) {
+                    const bool voted = std::any_of(view->votes.begin(), view->votes.end(), [&](const auto& row) { return row.first == seat.player; });
+                    if (!seat.active || seat.kind != sim::SeatKind::human || voted || (seat.player != conflict->invader && seat.player != conflict->defender)) continue;
+                    if (game.submit({{tick, seat.seat_id, sequence[seat.seat_id] + 1}, gc::BattleChoice{conflict->id, view->arbitration.forced_tactical}}))
+                        ++sequence[seat.seat_id];
+                }
+            } else if (game.battle()) ++held;
+            require(game.step(executor));
+            orders.collect(game, tick);
+        }
+        std::cout << "stock AI takeover: " << what << ", orders to tick " << until << ':' << orders.text() << " (battle prompts " << prompts.size()
+            << ", ticks held by a battle " << held << ")\n";
+        return orders;
+    };
+    auto options = require(net::default_galactic_lobby_options(*entry, difficulty, match_seed, 3, 1));
+    options.custom = true; options.credits = 10000; options.allow_heroes = false; options.starting_tech = 2; options.maximum_tech = 5;
+    const auto host_row = std::find_if(options.rows.begin(), options.rows.end(), [](const auto& row) { return row.human; });
+    const auto shared = host_row->player;
+    auto snapshot = snapshot_of(options, {seat_of(0, 1, options, shared, "host"), seat_of(1, 2, options, shared, "guest")});
+    for (auto& seat : snapshot.seats) seat.ready = true;
+    viewer::GalacticLobbyBackend source(loaded.local);
+    require(source.identify(require(source.offer(snapshot, {{0, {1}, shared}, {1, {2}, shared}}))));
+    const auto first = source.agreement();
+    expect(first && first->session, "the lobby prepares the campaign"); expect(first->session->native_ai_installed(), "the campaign runs the stock galactic AI");
+    Sequences played;
+    const auto before = run(*first->session, saved_at, played, "the source game");
+
+    net::GalacticSessionAdapter network(*first->session, executor);
+    require(first->session->retain_network_resume_state(network.checkpoint_network_state()));
+    auto saved = require(eawr::checkpoint::parse_checkpoint(require(eawr::checkpoint::save_game_checkpoint(*first->session,
+        eawr::checkpoint::game_identities(first->session->galaxy().setup())))));
+    eawr::platform::LiveSaveCampaign description;
+    description.campaign = entry->name; description.difficulty = options.difficulty; description.multiplayer = true;
+    description.faction = host_row->faction; description.seat = 1;
+    description.custom = cp::CampaignCustomOptions{options.credits, options.starting_tech, options.maximum_tech, options.allow_heroes};
+    for (const auto& player : first->plan->player_bindings()) description.player_names.emplace_back(player.player.player_id, player.display_name);
+    saved.sections.push_back(eawr::platform::save_detail::encode_campaign(description));
+    const auto bytes = std::make_shared<const Bytes>(require(eawr::checkpoint::write_checkpoint(saved)));
+    // The playable AI faction that acted most in the source game: the one the human takes.
+    gc::PlayerId taken{};
+    for (const auto& faction : entry->factions)
+        if (faction.playable && !faction.neutral && faction.player != shared && (taken == 0 || before.of(faction.player) > before.of(taken))) taken = faction.player;
+    expect(taken != 0, "the campaign has a playable AI faction");
+    const auto resume = [&](const bool joiner) {
+        auto backend = std::make_unique<viewer::GalacticLobbyBackend>(loaded.local);
+        const auto candidate = require(backend->inspect_checkpoint(*bytes));
+        auto roster = candidate.original_roster; roster.seats = candidate.saved.seats;
+        const auto humans = eawr::viewer::checkpoint_humans(roster);
+        std::vector<net::SetupSeat> bindings{{0, {1}, shared}, {1, {2}, shared}};
+        const std::set<sim::SeatId> assigned{sim::SeatId{1}, sim::SeatId{2}}; std::set<gc::PlayerId> joined;
+        if (joiner) { bindings.push_back({2, {}, taken}); joined.insert(taken); }
+        const auto room_options = eawr::viewer::checkpoint_room_options(options, roster, humans, candidate.seed, assigned, joined);
+        std::vector<net::LobbySeat> seats;
+        for (std::uint32_t peer = 0; peer < bindings.size(); ++peer)
+            seats.push_back(seat_of(peer, peer + 1, room_options, bindings[peer].player, "player" + std::to_string(peer)));
+        auto prepared = backend->prepare_checkpoint(snapshot_of(room_options, seats), candidate.original_roster, bindings, bytes, 1);
+        return std::pair{std::move(backend), std::move(prepared)};
+    };
+    const auto without = resume(false);
+    auto alone = played;
+    const auto control = run(*require(without.second).agreement->session, saved_at + tail, alone, "nobody joins");
+
+    const auto with = resume(true);
+    auto& game = *require(with.second).agreement->session;
+    const auto seats = game.galaxy().seats();
+    const auto joiner = std::find_if(seats.begin(), seats.end(), [&](const auto& row) { return row.player == taken && row.kind == sim::SeatKind::human && row.active; });
+    if (joiner == seats.end()) throw std::runtime_error("the joiner has no seat");
+    const auto joiner_seat = joiner->seat_id;
+    auto joined = played;
+    const auto human = run(game, saved_at + tail, joined, "a human took player " + std::to_string(taken));
+    require(game.submit({{game.completed_tick(), joiner_seat, ++joined[joiner_seat]}, gc::SeatLeave{}}));
+    const auto again = run(game, saved_at + 2 * tail, joined, "the human left");
+
+    expect(control.of(taken) > 0, "without a joiner the AI goes on playing the faction (the test measures something)");
+    expect(human.of(taken) == 0, "the galactic AI gives no order for a faction a human took over");
+    expect(std::any_of(entry->factions.begin(), entry->factions.end(), [&](const auto& faction) {
+        return faction.player != taken && faction.player != shared && human.of(faction.player) > 0; }), "the other AI factions go on");
+    expect(again.of(taken) > 0, "the same AI plays the faction again when its last human leaves");
 }
 
 void installed_observer_agreement(bool stock_only = false) {
@@ -7928,14 +8314,611 @@ void old_battle_history_recovery_plumbing() {
     expect(!cp::recover_mp_history(content, roster, terms, damaged) && calls == 1,
         "a damaged file is refused before the conversion");
 }
+// ---- hot join C4: a new person's own client ----
+
+// A running match as its host has it: the offer it started with and the state after the third player left.
+struct RunningMatch {
+    std::vector<std::shared_ptr<Local>> locals{locals_of(3)};
+    net::SetupOffer offer;
+    std::shared_ptr<const Bytes> start, base; // the saved file a loaded match began from; the state a new person gets
+    sim::SeatId seat;                         // the free one
+    std::string hash;                         // of `base`
+};
+std::shared_ptr<const Bytes> captured(cp::GameSession& session, const net::GalacticSessionAdapter& adapter) {
+    require(session.retain_network_producer_sequences(session.producer_sequences()));
+    require(session.retain_network_resume_state(adapter.checkpoint_network_state()));
+    return std::make_shared<const Bytes>(require(eawr::checkpoint::save_game_checkpoint(session,
+        eawr::checkpoint::game_identities(session.galaxy().setup()))));
+}
+RunningMatch running_match(const bool loaded) {
+    RunningMatch match;
+    auto options = two_side_options(*match.locals[0]);
+    options.space_fleet_grouping = loaded; // one match with the host's rule, one without
+    GcRoom room(match.locals, options, 1);
+    room.admit(1, 2, "guest"); room.admit(2, 2, "third");
+    const sim::InlineExecutor executor;
+    net::GalacticAdapterOptions limited; limited.clock_policy = net::GalacticClockPolicy::limited;
+    std::shared_ptr<cp::GameSession> session;
+    if (loaded) {
+        // The match began from a save in which all three played.
+        auto roster = require(net::galactic_roster_draft(room.host().snapshot(), match.locals[0]->catalog()));
+        cp::MpSessionTerms terms; terms.seed = match_seed;
+        terms.command_quota = static_cast<std::uint32_t>(net::max_batch_commands); terms.byte_quota = static_cast<std::uint32_t>(net::max_batch_bytes);
+        const auto source = require(cp::seal_mp_agreement(match.locals[0]->content, roster, terms));
+        net::GalacticSessionAdapter adapter(*source.session, executor, limited);
+        for (unsigned tick = 0; tick < 5; ++tick) require(adapter.step());
+        match.start = captured(*source.session, adapter);
+        std::vector<net::SetupSeat> bindings;
+        for (const auto& seat : roster.seats) if (seat.kind == sim::SeatKind::human)
+            bindings.push_back({static_cast<net::PeerIndex>(bindings.size()), seat.seat_id, seat.player});
+        auto prepared = require(room.peers[0].backend->prepare_checkpoint(room.host().snapshot(), roster, bindings, match.start, 1));
+        match.offer = prepared.manifest.offer; session = prepared.agreement->session;
+    } else {
+        room.commit();
+        match.offer = require(room.host().take_result()).setup().offer();
+        session = room.peers[0].agreement()->session;
+    }
+    match.seat = match.offer.seats[2].seat;
+    limited.host_seat = match.offer.seats.front().seat;
+    net::GalacticSessionAdapter adapter(*session, executor, limited);
+    if (loaded) require(adapter.restore_network_state(session->network_resume_state()));
+    for (unsigned tick = 0; tick < 3; ++tick) require(adapter.step());
+    require(session->submit({{session->completed_tick(), match.seat, 0}, gc::SeatLeave{}}));
+    for (unsigned tick = 0; tick < 3; ++tick) require(adapter.step());
+    match.base = captured(*session, adapter); match.hash = adapter.state_hash(); // with the match clock, as the peers compare it
+    return match;
+}
+bool seat_active(const cp::GameSession& session, const sim::SeatId id) {
+    const auto seats = session.galaxy().seats();
+    return std::any_of(seats.begin(), seats.end(), [&](const auto& row) { return row.seat_id == id && row.active && row.kind == sim::SeatKind::human; });
+}
+void new_person_prepares_its_campaign() {
+    for (const bool loaded : {false, true}) {
+        const std::string label = loaded ? "a match that began from a save: " : "a match that began as a new campaign: ";
+        const auto match = running_match(loaded);
+        Local own;
+        viewer::GalacticLobbyBackend backend(own.content);
+        auto entry = require(backend.prepare_entry(match.offer, *match.base, match.seat));
+        expect(entry.agreement == backend.agreement() && entry.agreement->content == match.offer.identity.content, label + "every identity comes out as the match has it");
+        const auto& session = *entry.agreement->session;
+        expect(entry.base_tick == session.completed_tick() && entry.base_tick == (loaded ? 11U : 6U), label + "the own game stands at the base");
+        expect(seat_active(session, match.seat) && cp::mp_seat_view_problem(*entry.agreement->plan, session, match.seat).empty(), label + "the seat opens its scene in the own game");
+        expect(!entry.agreement->resume, label + "a later base already holds everybody");
+        expect(entry.options.campaign == "Multiplayer" && entry.options.difficulty == difficulty && entry.options.seed == match.offer.seed
+            && std::count_if(entry.options.rows.begin(), entry.options.rows.end(), [](const auto& row) { return row.human; }) == 2 && entry.options.space_fleet_grouping == loaded
+            && entry.agreement->plan->galaxy().space_fleet_grouping == loaded, label + "the agreed options are read from the offer");
+        // The return uses this backend's private factory: it gets the agreed state, without the seat taken back.
+        const auto factory = backend.recovery_factory(match.offer, 2);
+        expect(static_cast<bool>(factory), label + "the return can restore");
+        net::GalacticRecoveryPackage package; package.bytes = match.base;
+        const auto again = require(factory(package));
+        expect(again->state_hash() == match.hash && again->completed_tick() == entry.base_tick, label + "what the return restores is the match's own state");
+
+        {   // AB-45: the base does not hold the autofire preferences, so the new person's session takes them from the agreed offer.
+            auto offer = match.offer;
+            auto payload = require(net::decode_galactic_setup(offer.setup));
+            for (auto& player : payload.roster.players) player.manual_abilities = player.player == 1;
+            offer.setup = require(net::encode_galactic_setup(payload));
+            viewer::GalacticLobbyBackend manual(own.content);
+            const auto prepared = require(manual.prepare_entry(offer, *match.base, match.seat));
+            expect(prepared.agreement->session->manual_ability_players() == std::vector<gc::PlayerId>{1} && session.manual_ability_players().empty(),
+                label + "the new person's session holds the agreed autofire preferences");
+        }
+        if (loaded) {   // the first base of a loaded match is the saved file itself: everybody in the room is seated in it
+            viewer::GalacticLobbyBackend first(own.content);
+            const auto from_start = require(first.prepare_entry(match.offer, *match.start, match.seat));
+            expect(from_start.base_tick == 5 && from_start.agreement->resume && seat_active(*from_start.agreement->session, match.seat), label + "the saved file is a base too");
+        }
+        const auto refused = [&](const std::string& what, viewer::GalacticLobbyBackend& with, const net::SetupOffer& offer, const Bytes& base,
+            const sim::SeatId seat, const std::string& text) {
+            const auto result = with.prepare_entry(offer, base, seat);
+            expect(!result && result.error().message.find(text) != std::string::npos, label + what + ": " + (result ? "accepted" : result.error().message));
+            expect(!with.agreement(), label + what + ": nothing is kept");
+        };
+        {   Local other; other.content.xml_digest = std::string(64, 'c');
+            viewer::GalacticLobbyBackend modded(other.content);
+            refused("other data files", modded, match.offer, *match.base, match.seat, "gc-ai-data"); }
+        {   Local other; other.content.ai_configuration = [](std::string_view, gc::PlayerId, std::string_view) {
+                return eawr::core::Result<Bytes>::success(Bytes{1, 2, 3}); };
+            viewer::GalacticLobbyBackend modded(other.content);
+            refused("another computer player", modded, match.offer, *match.base, match.seat, ""); }
+        viewer::GalacticLobbyBackend fresh(own.content);
+        auto build = match.offer; build.identity.build += "x";
+        refused("another build", fresh, build, *match.base, match.seat, "");
+        refused("a seat nobody plays", fresh, match.offer, *match.base, sim::SeatId{99}, "unknown_saved_human_seat");
+        auto damaged = *match.base; damaged[damaged.size() / 2] ^= 1U;
+        refused("a damaged base", fresh, match.offer, damaged, match.seat, "");
+        const std::atomic<bool> cancelled{true};
+        expect(!fresh.prepare_entry(match.offer, *match.base, match.seat, &cancelled), label + "a cancelled preparation stops");
+    }
+}
+// The client against a host that speaks the wire. The room has four places and the new person sits on the last, so slots and match peers differ.
+struct NewcomerRig {
+    static constexpr net::PeerIndex slot = 3;
+    explicit NewcomerRig(const RunningMatch& running) : match(running) {
+        viewer::GalacticNewcomerRoom room;
+        room.transport = std::make_shared<LivePipe>(pipes, slot);
+        room.enter_match = [this](net::TcpRejoinAuth keys, const std::uint64_t pair_epoch, std::vector<std::string> names) {
+            auth = std::move(keys); epoch = pair_epoch; identities = std::move(names); ++entered;
+            return eawr::core::Result<void>::success();
+        };
+        room.hand_over = [this](net::GnsSeatHandover row) { handed.push_back(std::move(row)); return eawr::core::Result<void>::success(); };
+        room.failure = [this] { return failure; };
+        client = viewer::GalacticNewcomer::create(std::move(room), backend);
+        entry.epoch = 2; entry.self = 2; entry.room_slots = 4; entry.input_delay = 7;
+        entry.match_identity = eawr::core::sha256(require(net::encode_setup_offer(match.offer))); entry.lineage.fill(9);
+        const std::array<std::string, 3> names{"Host", "Guest", "Nova"};
+        for (std::uint32_t peer = 0; peer < 3; ++peer) {
+            net::GalacticSeatRow row;
+            row.slot = peer == 2 ? slot : peer; row.seat = match.offer.seats[peer].seat; row.identity = "id-" + names[peer]; row.name = names[peer]; row.colour = peer + 1;
+            if (peer != 2) row.key.fill(static_cast<std::uint8_t>(peer + 1));
+            entry.rows.push_back(std::move(row));
+        }
+    }
+    void say(const Bytes& frame, const net::PeerIndex from = 0, const std::uint64_t revision = 12) {
+        require(LivePipe(pipes, from).send(slot, require(net::encode_lobby_frame(net::LobbySetupFrame{"gc-room", revision, frame, attempt}))));
+    }
+    // What the host has heard since the last call, as match frames.
+    std::vector<Bytes> heard() {
+        std::vector<Bytes> frames;
+        LivePipe host(pipes, 0);
+        while (const auto raw = host.poll()) {
+            const auto decoded = require(net::decode_lobby_frame(raw->frame));
+            const auto* frame = std::get_if<net::LobbySetupFrame>(&decoded);
+            expect(frame && raw->from == slot && frame->room == "gc-room" && frame->revision == 12 && frame->attempt == attempt, "the client answers in the match's own envelope");
+            frames.push_back(frame->frame);
+        }
+        return frames;
+    }
+    void enter() { say(require(net::encode_galactic_seat_entry(entry))); client->pump(++now); }
+    void prepare() {
+        require(client->receive_base(match.offer, match.base));
+        while (client->view().stage == viewer::GalacticNewcomerStage::preparing) { client->pump(++now); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+    }
+    // The same over the wire, as the host's match sends it. False: the client refused.
+    bool prepare_from_host() {
+        LivePipe raw(pipes, 0);
+        const auto stream = net::open_match_stream(raw, "gc-room", 12, attempt, {0, 1, slot});
+        net::GalacticPairStream pair(*stream, 0, 2);
+        net::GalacticCheckpointTransfer transfer{true};
+        transfer.require_acceptance();
+        net::SaveManifest manifest;
+        manifest.epoch = net::galactic_entry_transfer_epoch(entry.epoch); manifest.byte_length = match.base->size();
+        manifest.peers = {0, 1}; manifest.offer = match.offer;
+        net::RecoveryTransferIdentity identity;
+        identity.initial_tick = base_tick; identity.source = entry.rows[0].seat; identity.target = entry.rows[2].seat;
+        identity.proof = {eawr::core::sha256(*match.base), eawr::core::sha256(Bytes{1}), entry.lineage, entry.match_identity};
+        manifest.recovery = identity;
+        require(transfer.select(pair, std::move(manifest), match.base, [](const auto&, auto) { return eawr::core::Result<void>::success(); }, now));
+        bool accepted = true;
+        for (unsigned pass = 0; pass < 20'000 && accepted && (stage() == viewer::GalacticNewcomerStage::receiving || stage() == viewer::GalacticNewcomerStage::preparing); ++pass) {
+            client->pump(++now);
+            while (auto frame = stream->poll()) {
+                if (!net::GalacticFirstBase::handles(frame->frame)) continue;
+                frame->from = 1;
+                accepted = accepted && transfer.receive_recovery(pair, *frame,
+                    [](const net::SaveManifest&, const std::shared_ptr<const Bytes>&) { return eawr::core::Result<bool>::success(false); }, now);
+            }
+            accepted = accepted && transfer.pump(pair, now);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        transfer.detach(pair);
+        return accepted;
+    }
+    [[nodiscard]] viewer::GalacticNewcomerStage stage() const { return client->view().stage; }
+    std::uint64_t base_tick{6};
+    const RunningMatch& match;
+    LivePipes pipes{4};
+    Local own;
+    std::shared_ptr<viewer::GalacticLobbyBackend> backend{std::make_shared<viewer::GalacticLobbyBackend>(own.content)};
+    std::shared_ptr<viewer::GalacticNewcomer> client;
+    net::GalacticSeatEntry entry;
+    net::LobbyDigest attempt{5};
+    net::TcpRejoinAuth auth;
+    std::vector<std::string> identities;
+    std::vector<net::GnsSeatHandover> handed;
+    std::optional<eawr::core::Diagnostic> failure;
+    std::uint64_t epoch{}, now{};
+    unsigned entered{};
+};
+void new_person_enters_and_launches() {
+    using Stage = viewer::GalacticNewcomerStage;
+    const auto match = running_match(false);
+    {
+        NewcomerRig rig(match);
+        rig.say({1, 2, 3}); rig.say(require(net::encode_galactic_seat_entry(rig.entry)), 1); rig.client->pump(++rig.now);
+        expect(rig.stage() == Stage::linking && rig.entered == 0 && rig.heard().empty(), "nothing but the host's entry starts anything");
+        rig.enter();
+        expect(rig.stage() == Stage::receiving && rig.entered == 1 && rig.epoch == 2 && rig.auth.epoch == net::galactic_pair_epoch
+            && rig.auth.seat_tokens[1] == rig.entry.rows[1].key && rig.identities == std::vector<std::string>{"id-Host", "id-Guest", "", "id-Nova"},
+            "the keys go to the room by place");
+        rig.enter();
+        const auto answers = rig.heard();
+        expect(answers.size() == 2 && rig.entered == 1, "a repeated entry is answered again and changes nothing");
+        for (const auto& frame : answers) {
+            const auto answer = require(net::decode_galactic_seat_answer(frame));
+            expect(answer.epoch == 2 && answer.peer == 2 && answer.take && answer.refusal == net::GalacticSeatRefusal::none, "the answer takes the seat");
+        }
+        auto other = match.offer; other.input_delay += 1;
+        expect(!rig.client->receive_base(other, match.base) && rig.stage() == Stage::receiving, "a setup of another match is refused");
+        expect(!rig.client->take_launch(), "no launch before the game is there");
+        rig.prepare();
+        expect(rig.stage() == Stage::ready, "the campaign is ready: " + (rig.client->view().failure ? rig.client->view().failure->message : std::string{}));
+        const auto launch = rig.client->take_launch();
+        expect(launch && !rig.client->take_launch() && rig.stage() == Stage::launched, "one launch");
+        if (!launch) return;
+        expect(launch->seat == match.seat.value && launch->snapshot() && launch->view_problem(match.seat).empty() && launch->plan && launch->saved_campaign, "the viewer can open the seat's scene");
+        LaunchOptions options;
+        eawr::viewer::galactic::apply_lobby_launch(options, launch);
+        expect(options.lan_players.size() == 3 && options.lan_players[2].player == "Nova" && options.lan_players[1].player == "Guest"
+            && options.lan_players[2].faction == "EMPIRE" && options.lan_match == launch->match, "the players by name and faction, in match order");
+        expect(launch->seating.size() == 3 && launch->match->local_seat() == match.seat, "saves name the new person");
+        // While the scene loads somebody still reads the links; what came then is there afterwards, in order.
+        for (std::uint8_t n = 1; n <= 3; ++n) rig.say({200, n});
+        const auto drained = [&] { const std::lock_guard lock(rig.pipes.mutex); return rig.pipes.inbox[NewcomerRig::slot].empty(); };
+        while (!drained()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        rig.client.reset();
+        require(launch->finish_load_transport());
+    }
+    {   NewcomerRig rig(match);
+        rig.enter(); static_cast<void>(rig.heard());
+        expect(rig.prepare_from_host() && rig.stage() == Stage::ready, "the first state comes from the host: " + (rig.client->view().failure ? rig.client->view().failure->message : std::string{}));
+        expect(rig.client->view().total_bytes == match.base->size() && rig.client->view().received_bytes == match.base->size(), "with its progress");
+        expect(rig.client->take_launch() != nullptr, "and the launch follows"); }
+    {   NewcomerRig rig(match); // the players are in a battle: the host says so, and sends the game when it is over
+        rig.enter(); static_cast<void>(rig.heard());
+        Bytes wait(15); wait[0] = net::gc_recovery_refusal_kind; wait[9] = static_cast<std::uint8_t>(net::GalacticRecoveryRefusal::battle_running);
+        rig.say(wait, 1); rig.client->pump(++rig.now);
+        expect(!rig.client->view().waiting_battle, "only the host says that");
+        rig.say(wait); rig.client->pump(++rig.now);
+        rig.now += 600'000; rig.client->pump(++rig.now);
+        expect(rig.client->view().waiting_battle && rig.stage() == Stage::receiving && rig.heard().empty(), "it waits as long as the battle takes");
+        expect(rig.prepare_from_host() && rig.stage() == Stage::ready, "and then the game comes"); }
+    {   NewcomerRig rig(match);
+        rig.enter(); static_cast<void>(rig.heard());
+        rig.base_tick = 5;
+        static_cast<void>(rig.prepare_from_host());
+        expect(rig.stage() == Stage::failed, "a state of another tick than the host named is refused"); }
+    {   NewcomerRig rig(match);
+        rig.enter(); static_cast<void>(rig.heard());
+        rig.client->cancel();
+        const auto frames = rig.heard();
+        expect(rig.stage() == Stage::failed && frames.size() == 1 && require(net::decode_galactic_seat_end(frames.front())).peer == 2, "who gives up tells the host"); }
+    {   NewcomerRig rig(match);
+        rig.own.content.xml_digest = std::string(64, 'c');
+        rig.backend = std::make_shared<viewer::GalacticLobbyBackend>(rig.own.content);
+        viewer::GalacticNewcomerRoom room; room.transport = std::make_shared<LivePipe>(rig.pipes, NewcomerRig::slot);
+        room.enter_match = [](auto, auto, auto) { return eawr::core::Result<void>::success(); };
+        rig.client = viewer::GalacticNewcomer::create(std::move(room), rig.backend);
+        rig.enter(); static_cast<void>(rig.heard());
+        const auto other = rig.client->receive_base(match.offer, match.base);
+        expect(!other && other.error().source_id == net::galactic_seat_refusal_reason(net::GalacticSeatRefusal::wrong_content) && rig.stage() == Stage::receiving,
+            "a base of other content is not prepared");
+        rig.client = {};
+        viewer::GalacticNewcomerRoom again; again.transport = std::make_shared<LivePipe>(rig.pipes, NewcomerRig::slot);
+        again.enter_match = [](auto, auto, auto) { return eawr::core::Result<void>::success(); };
+        rig.client = viewer::GalacticNewcomer::create(std::move(again), rig.backend);
+        rig.enter(); static_cast<void>(rig.heard()); static_cast<void>(rig.prepare_from_host());
+        expect(rig.stage() == Stage::failed && rig.client->view().failure->source_id == net::galactic_seat_refusal_reason(net::GalacticSeatRefusal::wrong_content)
+            && rig.client->view().received_bytes == 0, "the offer alone shows it: nothing of the game is sent"); }
+    {   NewcomerRig rig(match);
+        rig.enter(); static_cast<void>(rig.heard());
+        rig.say(require(net::encode_galactic_seat_end({2, 2, net::GalacticSeatRefusal::cancelled})), 1); rig.client->pump(++rig.now);
+        expect(rig.stage() == Stage::receiving, "only the host ends an entry");
+        rig.say(require(net::encode_galactic_seat_end({2, 2, net::GalacticSeatRefusal::cancelled}))); rig.client->pump(++rig.now);
+        expect(rig.stage() == Stage::failed && rig.client->view().failure->source_id == "cancelled" && rig.heard().empty(), "the host ends it, with the reason"); }
+    {   NewcomerRig rig(match);
+        rig.failure.emplace(); rig.failure->code = "EAWR-NET-1793"; rig.client->pump(++rig.now);
+        expect(rig.stage() == Stage::failed && rig.client->view().failure->code == "EAWR-NET-1793", "no first link: the room's own code, so the caller can try again"); }
+}
+
+// Hot join A2: the table of the running match has a row more than its offer. Nobody played there: it changes nothing. Or it is the
+// new person's own, or one of somebody who came earlier: the base does not have those seats yet, and the own game gets them.
+void new_person_enters_a_grown_table() {
+    using Stage = viewer::GalacticNewcomerStage;
+    const auto match = running_match(false);
+    std::uint32_t highest{};
+    for (const auto& seat : require(net::decode_galactic_setup(match.offer.setup)).roster.seats) highest = std::max(highest, seat.seat_id.value);
+    const auto why = [](const NewcomerRig& rig) { return rig.client->view().failure ? rig.client->view().failure->message : std::string{}; };
+    {   NewcomerRig rig(match);
+        rig.entry.rows.push_back({2, {highest + 1}, "", "", 0, true, {}, 0});
+        rig.enter(); rig.prepare();
+        expect(rig.stage() == Stage::ready, "a vacant row stops nobody: " + why(rig));
+        const auto launch = rig.client->take_launch();
+        expect(launch && launch->roster.seats.size() == 3 && launch->seat == match.seat.value, "and is no player"); }
+    {   NewcomerRig rig(match);
+        rig.entry.rows[2].slot = 2; rig.entry.rows[2].identity.clear(); rig.entry.rows[2].away = true; // the seat that was left stays free
+        rig.entry.rows.push_back({NewcomerRig::slot, {highest + 1}, "id-Nova", "Nova", 3, false, {}, match.offer.seats[1].player});
+        rig.entry.self = 3;
+        rig.enter(); rig.prepare();
+        expect(rig.stage() == Stage::ready, "the own seat is an added one: " + why(rig));
+        const auto launch = rig.client->take_launch();
+        expect(launch && launch->seat == highest + 1 && launch->view_problem({highest + 1}).empty() && launch->roster.seats.size() == 4
+            && launch->roster.seats[3].player == match.offer.seats[1].player && launch->match->local_seat() == sim::SeatId{highest + 1}, "the viewer can open the scene of the added seat"); }
+    {   Local own; viewer::GalacticLobbyBackend backend(own.content);
+        const std::vector<cp::MpExtraSeat> added{{match.offer.seats[1].player, {highest + 1}, false, false}, {match.offer.seats[0].player, {highest + 2}, false, false}};
+        const auto entry = require(backend.prepare_entry(match.offer, *match.base, match.seat, nullptr, added));
+        expect(seat_active(*entry.agreement->session, {highest + 1}) && seat_active(*entry.agreement->session, {highest + 2})
+            && seat_active(*entry.agreement->session, match.seat), "everybody who came to an added row is there");
+        viewer::GalacticLobbyBackend other(own.content);
+        const std::vector<cp::MpExtraSeat> there{{match.offer.seats[1].player, {highest}, false, false}};
+        expect(static_cast<bool>(other.prepare_entry(match.offer, *match.base, match.seat, nullptr, there)), "a row the base already has is passed over"); }
+    {   LivePipes pipes{4}; LivePipe raw(pipes, 0);
+        const auto stream = net::open_match_stream(raw, "gc-room", 12, net::LobbyDigest{5}, {0, 1});
+        expect(!net::add_match_stream_peer(*stream, 1) && !net::add_match_stream_peer(*stream, 4) && !net::add_match_stream_peer(raw, 3) && stream->peer_count() == 2, "a place in use, one the room lacks and another stream are refused");
+        expect(require(net::add_match_stream_peer(*stream, 3)) == 2U && stream->peer_count() == 3 && stream->self() == 0, "the stream takes one more peer"); }
+}
+
+// The host's door: who asks, the match's agreement, and only then the relay's yes.
+struct DoorRelay final : viewer::GalacticDoorRelay {
+    Support known{Support::pending};
+    unsigned checks{};
+    bool acknowledged{true};
+    std::vector<std::pair<bool, std::uint32_t>> told;
+    std::vector<net::SeatOffer> offers; // the last ones
+    std::deque<net::SeatClaimNotice> claims;
+    std::deque<net::SeatClaimClosed> closed;
+    std::vector<std::pair<std::uint32_t, net::PeerIndex>> accepted;
+    std::vector<std::pair<std::uint32_t, net::SeatClaimRefusal>> refused;
+    Support supported() override { ++checks; return known; }
+    bool confirmed(bool, std::uint32_t) const override { return acknowledged; }
+    bool allow(bool on, std::uint32_t seats, const net::SeatOfferList& list) override { told.emplace_back(on, seats); offers = list.rows; return true; }
+    template <class T> static std::optional<T> take(std::deque<T>& queue) {
+        if (queue.empty()) return {};
+        auto value = std::move(queue.front()); queue.pop_front(); return value;
+    }
+    std::optional<net::SeatClaimNotice> next_claim() override { return take(claims); }
+    std::optional<net::SeatClaimClosed> next_closed() override { return take(closed); }
+    void accept(std::uint32_t number, net::PeerIndex slot) override { accepted.emplace_back(number, slot); }
+    void refuse(std::uint32_t number, net::SeatClaimRefusal reason) override { refused.emplace_back(number, reason); }
+};
+void host_retries_the_listing() {
+    using Listing = viewer::GalacticSeatDoor::Listing;
+    auto owned = std::make_unique<DoorRelay>();
+    auto& relay = *owned;
+    viewer::GalacticSeatDoor door(std::move(owned), {});
+    viewer::GalacticLanView view; view.phase = viewer::GalacticLanPhase::running;
+    view.shared_places = 1; view.shared_factions = {2};
+    door.pump(view, 0);
+    expect(relay.checks == 0, "A closed room spends no probe at Start");
+    door.set_open(true);
+    relay.known = DoorRelay::Support::retry;
+    door.pump(view, 1); door.pump(view, 5000);
+    expect(relay.checks == 1 && relay.told.empty() && door.listing() == Listing::retrying, "A failed check warns and backs off");
+    door.pump(view, 5001);
+    expect(relay.checks == 2, "A paused host retries without another click");
+    door.set_open(false); door.pump(view, 5002);
+    expect(door.listing() == Listing::ok && relay.checks == 2, "Closing cancels a pending retry");
+    relay.known = DoorRelay::Support::ready; relay.acknowledged = false;
+    door.set_open(true); door.pump(view, 5003);
+    expect(relay.told.size() == 1 && relay.told.front().first, "Opting in again checks immediately");
+    door.pump(view, 10003);
+    expect(relay.told.size() == 2 && door.listing() == Listing::retrying, "A missing acknowledgement warns and resends");
+    relay.acknowledged = true; door.pump(view, 10004);
+    expect(door.listing() == Listing::ok && relay.told.size() == 2, "Confirmation clears the warning");
+    view.shared_places = 0; view.shared_factions.clear(); door.pump(view, 10005); door.pump(view, 10006);
+    expect(door.listing() == Listing::no_seats, "The host knows why a full room is not listed");
+}
+void host_answers_the_door() {
+    using Refusal = net::SeatClaimRefusal;
+    auto owned = std::make_unique<DoorRelay>();
+    auto& relay = *owned;
+    std::vector<viewer::GalacticLanNewcomer> people;
+    std::promise<viewer::GalacticLanSeatAnswer> agreed;
+    unsigned cancelled{};
+    viewer::GalacticSeatDoor door(std::move(owned), {[&](viewer::GalacticLanNewcomer person) {
+        people.push_back(std::move(person)); agreed = std::promise<viewer::GalacticLanSeatAnswer>(); return agreed.get_future(); }, [&](const sim::SeatId seat) { ++cancelled; expect(seat == sim::SeatId{2}, "only the entry on that seat"); }, "build-1", "files-1", {{sim::SeatId{2}, 6}}, {}, {{1, "REBEL"}, {2, "EMPIRE"}}});
+    viewer::GalacticLanView view; view.phase = viewer::GalacticLanPhase::running;
+    const auto ask = [&](std::uint32_t number, const std::string& build = "build-1", const std::string& content = "files-1", const std::uint32_t faction = 2, const net::SeatOfferKind kind = {}) {
+        relay.claims.push_back({number, "id-" + std::to_string(number), "Nova", build, content, faction, kind}); };
+    expect(!door.open(), "a new host takes nobody until opting in");
+    door.set_open(true);
+    door.pump(view, 0); relay.known = DoorRelay::Support::unsupported; door.pump(view, 1);
+    expect(relay.told.empty(), "a relay that does not know claims is never told anything");
+    relay.known = DoorRelay::Support::ready; door.pump(view, 2); door.pump(view, 3); view.free_seats = {{2}}; view.free_seat_factions = {2}; door.pump(view, 4);
+    expect(relay.told == std::vector<std::pair<bool, std::uint32_t>>{{true, 0}, {true, 1}}, "the relay hears each change of the free seats once");
+    expect(relay.offers == std::vector<net::SeatOffer>{{2, "EMPIRE", net::SeatOfferKind::free_seat}}, "and which faction can be played");
+    ask(1, "build-2"); ask(2); ask(3); door.pump(view, 1000);
+    expect(relay.refused == std::vector<std::pair<std::uint32_t, Refusal>>{{1, Refusal::other_build}, {3, Refusal::not_now}} && door.request() && door.request()->name == "Nova" && door.request()->faction == 2, "another build and a second person are refused at once");
+    door.accept(); door.accept();
+    expect(people.size() == 1 && people[0].seat == sim::SeatId{2} && people[0].identity == "id-2" && people[0].colour_index == 6 && people[0].content == "files-1" && relay.accepted.empty() && door.request()->answering, "the match agrees first");
+    door.refuse(); door.pump(view, 200'000); expect(door.request().has_value() && relay.refused.size() == 2, "a yes is not taken back by the clock");
+    agreed.set_value({net::GalacticSeatRefusal::none, {2}, 5}); door.pump(view, 1002);
+    expect(relay.accepted == std::vector<std::pair<std::uint32_t, net::PeerIndex>>{{2, 5}} && !door.request(), "then the relay gives the room's place away");
+    relay.closed.push_back({2, "", 5}); door.pump(view, 1003); expect(cancelled == 0, "given");
+    door.cancel_entry({2}); expect(cancelled == 1 && relay.refused.size() == 2, "the host may take the yes back while that person waits for a battle"); cancelled = 0;
+    ask(4); door.pump(view, 2000); door.accept(); agreed.set_value({net::GalacticSeatRefusal::none, {2}, 5}); door.pump(view, 2001);
+    relay.closed.push_back({4, "EAWR-NET-1825", 0}); door.pump(view, 2002); expect(cancelled == 1, "the relay could not: the match takes the seat back");
+    ask(5); door.pump(view, 3000); door.accept(); relay.closed.push_back({5, "EAWR-NET-1823", 0}); door.pump(view, 3001);
+    expect(!door.request() && cancelled == 2, "who asked is gone: the match stops asking the players at once"); agreed.set_value({net::GalacticSeatRefusal::none, {2}, 5}); door.pump(view, 3002);
+    expect(cancelled == 2 && relay.accepted.size() == 2, "their late yes gives nobody a seat");
+    ask(6); door.pump(view, 4000); door.accept(); agreed.set_value({net::GalacticSeatRefusal::no_answer, {2}, 0}); door.pump(view, 4001);
+    expect(relay.refused.back() == std::pair{std::uint32_t{6}, Refusal::not_now}, "a match that could not agree");
+    ask(7); door.pump(view, 5000); door.refuse(); expect(relay.refused.back() == std::pair{std::uint32_t{7}, Refusal::refused} && !door.request(), "the host's no");
+    ask(8); door.pump(view, 6000); door.pump(view, 6000 + viewer::GalacticSeatDoor::answer_ms);
+    expect(relay.refused.back() == std::pair{std::uint32_t{8}, Refusal::refused} && !door.request(), "no answer is a no");
+    ask(9); door.pump(view, 60'000); view.free_seats.clear(); view.free_seat_factions.clear(); door.pump(view, 60'001);
+    expect(relay.refused.back() == std::pair{std::uint32_t{9}, Refusal::not_now} && !door.request(), "the seat's player came back first");
+    // The person chose the faction. One that is not on offer is refused without a question, and one that goes meanwhile is no longer asked about.
+    view.free_seats = {{2}}; view.free_seat_factions = {2}; ask(11, "build-1", "files-1", 1); door.pump(view, 60'001);
+    expect(relay.refused.back() == std::pair{std::uint32_t{11}, Refusal::faction_taken} && !door.request() && people.size() == 4, "a faction the match does not offer is never given, whoever names it");
+    ask(12); door.pump(view, 60'001); expect(door.request().has_value(), "asked");
+    view.free_seats = {{3}}; view.free_seat_factions = {1}; door.pump(view, 60'001);
+    expect(relay.refused.back() == std::pair{std::uint32_t{12}, Refusal::faction_taken} && !door.request(), "taken meanwhile, with another one left: the person may choose again");
+    // The person saw a seat somebody left. In another way the faction is another choice: on arrival, and while the host thinks.
+    view.free_seats = {{2}}; view.free_seat_factions = {2}; ask(14, "build-1", "files-1", 2, net::SeatOfferKind::computer); door.pump(view, 60'001);
+    expect(relay.refused.back() == std::pair{std::uint32_t{14}, Refusal::faction_taken} && !door.request(), "the computer's place is not on offer, a free seat is");
+    ask(15); door.pump(view, 60'001); expect(door.request() && door.request()->kind == net::SeatOfferKind::free_seat, "asked for the free seat");
+    view.free_seats.clear(); view.free_seat_factions.clear(); view.shared_factions = {2}; view.shared_places = 1; door.pump(view, 60'001);
+    expect(relay.refused.back() == std::pair{std::uint32_t{15}, Refusal::faction_taken} && !door.request() && people.size() == 4, "its player came back: nobody is put beside them unasked");
+    view.shared_factions.clear(); view.shared_places = 0;
+    view.free_seats = {{3}, {2}}; view.free_seat_factions = {1, 2}; ask(13); door.pump(view, 60'001); door.accept();
+    expect(people.size() == 5 && people.back().seat == sim::SeatId{2} && people.back().player == 0, "the free seat of the chosen faction, not the first one");
+    agreed.set_value({net::GalacticSeatRefusal::seat_taken, {2}, 0}); door.pump(view, 60'001);
+    expect(relay.refused.back() == std::pair{std::uint32_t{13}, Refusal::faction_taken} && relay.accepted.size() == 2, "the match has the last word");
+    view.free_seats = {{2}}; view.free_seat_factions = {2}; ask(10, "build-1", "files-2"); door.pump(view, 60'001);
+    expect(relay.refused.back() == std::pair{std::uint32_t{10}, Refusal::other_content} && !door.request(), "other mods: the host is not even asked");
+    ask(16); door.pump(view, 60'002); expect(door.request().has_value(), "one request is open");
+    door.set_open(false); door.accept();
+    expect(!door.request() && relay.refused.back().first == 16 && people.size() == 5, "switching off ends a request immediately");
+    ask(17); door.pump(view, 60'003);
+    expect(!door.request() && relay.refused.back() == std::pair{std::uint32_t{17}, Refusal::not_now}, "even a claim already in flight is refused by the host");
+    door.set_open(true); ask(18); door.pump(view, 60'004); door.accept();
+    const auto before = cancelled;
+    door.set_open(false); agreed.set_value({net::GalacticSeatRefusal::none, {2}, 5}); door.pump(view, 60'005);
+    expect(cancelled == before + 1 && relay.accepted.size() == 2 && !door.request(), "a late agreement cannot grant a seat after closing");
+    expect(relay.told.back() == std::pair{false, std::uint32_t{0}}, "the host's setting closes the door");
+}
+
+// Nobody left, but there is room beside a player: the match opens a row for the new person first (hot join A3).
+void host_gives_a_place_beside_a_player() {
+    using Refusal = net::SeatClaimRefusal;
+    auto owned = std::make_unique<DoorRelay>();
+    auto& relay = *owned;
+    relay.known = DoorRelay::Support::ready;
+    std::vector<viewer::GalacticLanNewcomer> people;
+    std::promise<viewer::GalacticLanSeatAnswer> agreed;
+    std::vector<std::uint32_t> rows;
+    std::promise<std::optional<net::PeerIndex>> opened;
+    viewer::GalacticSeatDoor door(std::move(owned), {[&](viewer::GalacticLanNewcomer person) {
+        people.push_back(std::move(person)); agreed = std::promise<viewer::GalacticLanSeatAnswer>(); return agreed.get_future(); }, [](sim::SeatId) {}, "build-1", "files-1", {},
+        [&](const std::uint32_t slot) { rows.push_back(slot); opened = std::promise<std::optional<net::PeerIndex>>(); return opened.get_future(); }});
+    viewer::GalacticLanView view; view.phase = viewer::GalacticLanPhase::running;
+    const auto offer = [&](std::vector<sim::SeatId> vacant, std::optional<std::uint32_t> slot) {
+        view.shared_factions = {4}; view.shared_places = 3; view.vacant_seats = std::move(vacant); view.spare_slot = slot; };
+    const auto ask = [&](std::uint32_t number, const std::uint32_t faction = 4) { relay.claims.push_back({number, "id-" + std::to_string(number), "Nova", "build-1", "files-1", faction,
+        faction == 6 ? net::SeatOfferKind::computer : net::SeatOfferKind::beside_players}); };
+    door.set_open(true);
+    offer({}, 5); ask(1); door.pump(view, 0);
+    expect(relay.told == std::vector<std::pair<bool, std::uint32_t>>{{true, 3}} && door.request(), "the relay hears of the places beside the players, and the host is asked");
+    expect(relay.offers == std::vector<net::SeatOffer>{{4, "", net::SeatOfferKind::beside_players}}, "which faction, and that others play it");
+    door.accept(); door.accept(); door.pump(view, 10);
+    expect(rows == std::vector<std::uint32_t>{5} && people.empty() && door.request()->answering, "a row first, once");
+    view.shared_factions.clear(); view.shared_places = 0; view.spare_slot.reset(); door.pump(view, 20);
+    expect(relay.refused.empty() && door.request(), "while the row opens the match offers nothing, and the request waits");
+    opened.set_value(3); offer({{9}}, {}); door.pump(view, 30);
+    expect(people.size() == 1 && people[0].seat == sim::SeatId{9} && people[0].player == 4 && people[0].identity == "id-1", "then the match is asked for that row and faction");
+    agreed.set_value({net::GalacticSeatRefusal::none, {9}, 5}); door.pump(view, 40);
+    expect(relay.accepted == std::vector<std::pair<std::uint32_t, net::PeerIndex>>{{1, 5}} && !door.request(), "and the relay gives the place away");
+    relay.closed.push_back({1, "", 5}); ask(2); door.pump(view, 50); door.accept();
+    expect(rows.size() == 1 && people.size() == 2 && people[1].seat == sim::SeatId{9}, "a row that is still vacant is used again");
+    agreed.set_value({net::GalacticSeatRefusal::invalid, {9}, 0}); door.pump(view, 60);
+    expect(relay.refused.back() == std::pair{std::uint32_t{2}, Refusal::not_now}, "a ninth person: the match says no");
+    offer({}, 6); ask(3); door.pump(view, 100); door.accept(); opened.set_value(std::nullopt); door.pump(view, 110);
+    expect(rows.size() == 2 && relay.refused.back() == std::pair{std::uint32_t{3}, Refusal::not_now} && !door.request(), "no row, no place");
+    ask(4); door.pump(view, 200); door.accept(); door.pump(view, 210); door.pump(view, 209 + viewer::GalacticSeatDoor::open_row_ms);
+    expect(door.request().has_value(), "a row takes a moment");
+    door.pump(view, 210 + viewer::GalacticSeatDoor::open_row_ms);
+    expect(relay.refused.back() == std::pair{std::uint32_t{4}, Refusal::not_now} && !door.request(), "but not longer than the relay waits");
+    ask(5); door.pump(view, 9000); door.accept(); relay.closed.push_back({5, "EAWR-NET-1823", 0}); offer({{10}}, {}); door.pump(view, 9010);
+    expect(!door.request() && people.size() == 2, "who asked is gone: nobody is asked about the row");
+    // Hot join A4: a faction the computer plays is given the same way, also when no player's faction takes anybody.
+    view.shared_factions.clear(); view.computer_factions = {6}; ask(6, 6); door.pump(view, 9100);
+    expect(relay.offers == std::vector<net::SeatOffer>{{6, "", net::SeatOfferKind::computer}} && relay.refused.back().first == 4, "the computer's faction is what can be played now");
+    door.accept(); expect(people.size() == 3 && people[2].seat == sim::SeatId{10} && people[2].player == 6, "the match is asked for the computer's faction");
+    agreed.set_value({net::GalacticSeatRefusal::none, {10}, 6}); door.pump(view, 9110);
+    expect(relay.accepted.back() == std::pair<std::uint32_t, net::PeerIndex>{6, 6}, "and the relay gives the place away");
+    relay.closed.push_back({6, "", 6}); ask(7, 6); door.pump(view, 9200); view.computer_factions.clear(); view.vacant_seats.clear(); view.shared_places = 0; door.pump(view, 9210);
+    expect(relay.refused.back() == std::pair{std::uint32_t{7}, Refusal::not_now} && !door.request(), "nothing left to give");
+    // The host's yes finds no seat and no row to open: the person hears so at once, instead of the host's silence.
+    offer({}, {}); ask(8); door.pump(view, 9300); expect(door.request().has_value(), "asked"); door.accept();
+    expect(relay.refused.back() == std::pair{std::uint32_t{8}, Refusal::faction_taken} && !door.request() && people.size() == 3, "no place for this faction: it may choose again");
+    // The computer's faction gets a player while the row opens: the host said yes to something else.
+    view.shared_factions.clear(); view.computer_factions = {6}; view.spare_slot = 7; ask(9, 6); door.pump(view, 9400); door.accept();
+    expect(rows.back() == 7 && door.request()->answering, "a row for the computer's place");
+    opened.set_value(4); view.computer_factions.clear(); view.shared_factions = {6}; view.vacant_seats = {{11}}; view.spare_slot.reset(); door.pump(view, 9410);
+    expect(relay.refused.back() == std::pair{std::uint32_t{9}, Refusal::faction_taken} && !door.request() && people.size() == 3, "nobody is put beside that player unasked");
+}
+
+// The online client itself needs a relay (net_relay tests and the rig run); here: what it does without one, and that it never hosts.
+void asks_only_as_a_newcomer() {
+    Local local;
+    const auto lobby = viewer::make_lan_match();
+    lobby->configure_staging_capacity(true);
+    expect(lobby->offers_joining_after_start() && !lobby->joining_after_start(), "the lobby defaults to closed");
+    lobby->set_joining_after_start(true);
+    expect(lobby->joining_after_start(), "the host can opt in");
+    const auto client = [&] {
+        viewer::OnlineMatchOptions options; options.identity = "NOVA"; options.service.address = "127.0.0.1"; options.service.port = 1;
+        return viewer::make_newcomer_match(std::move(options), "Nova", "", std::make_shared<viewer::GalacticLobbyBackend>(local.content)); };
+    const auto host = client(); host->host(0);
+    expect(host->view().phase == viewer::LanPhase::ended && host->view().diagnostic_code == "EAWR-NET-1530", "it cannot host");
+    const auto asks = client();
+    expect(asks->view().phase == viewer::LanPhase::idle && !asks->galactic_room() && !asks->take_galactic_launch(), "nothing happens before join");
+    asks->join("ABCD");
+    while (asks->view().phase == viewer::LanPhase::connecting) { asks->pump_setup({}); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+    expect(asks->view().phase == viewer::LanPhase::ended && !asks->view().diagnostic_code.empty() && !asks->view().message.empty(), "no relay: it says why");
+    expect(!asks->choose_faction(1) && asks->view().seat_offers.empty(), "and there is nothing to choose");
+    const auto leaves = client(); leaves->join("ABCD"); leaves->cancel();
+    expect(leaves->view().phase == viewer::LanPhase::ended && !leaves->take_galactic_launch(), "it can be cancelled at once");
+}
+
+// A real newcomer looks up a typed LAN address, with no discovery row to warn it first.
+void incompatible_campaign_stops_before_choice() {
+    using namespace std::chrono_literals;
+    Local local;
+    net::TcpOptions config;
+    config.build_identity = viewer::OnlineMatchOptions{}.build_identity;
+    config.max_frame_size = static_cast<std::uint32_t>(net::max_lobby_frame_bytes);
+    config.staging_capacity = true; config.peers = 3;
+    auto host = require(net::TcpTransport::host("127.0.0.1", 0, config));
+    config.seat = 1;
+    auto guest = require(net::TcpTransport::connect("127.0.0.1", host->port(), config));
+    const auto wait = [&](auto ready) {
+        const auto until = std::chrono::steady_clock::now() + 5s;
+        while (!ready()) {
+            expect(std::chrono::steady_clock::now() < until, "LAN campaign reached its next step");
+            static_cast<void>(host->poll()); static_cast<void>(guest->poll());
+            std::this_thread::sleep_for(1ms);
+        }
+    };
+    wait([&] { return host->link(1) == net::LinkState::open && guest->link(0) == net::LinkState::open; });
+    static_cast<void>(require(host->lock_staging_roster(3)));
+    wait([&] { return host->staging_mesh_ready() && guest->staging_mesh_ready(); });
+    const auto backend = std::make_shared<viewer::GalacticLobbyBackend>(local.content);
+    const auto look = [&](const std::string& content) {
+        host->allow_claims(true, 1, {"Outer Rim", config.build_identity, content, {{1, "REBEL", {}}}});
+        auto person = viewer::make_lan_newcomer_match("Nova", backend);
+        person->join("127.0.0.1:" + std::to_string(host->port()));
+        wait([&] {
+            person->pump_setup({});
+            return person->view().phase == viewer::LanPhase::ended || !person->view().seat_offers.empty();
+        });
+        return person;
+    };
+    const auto other = look("other-files");
+    expect(other->view().diagnostic_code == "EAWR-NET-1827" && other->view().seat_offers.empty()
+        && !other->choose_faction(1) && !host->next_claim(), "other content shows the reason without choices or a claim");
+    const auto same = look(backend->content_id());
+    expect(same->view().seat_offers.size() == 1 && same->view().seat_campaign == "Outer Rim" && !host->next_claim(),
+        "a matching newcomer sees the campaign and faction before asking");
+}
+
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--new-person") {
+            new_person_prepares_its_campaign();
+            new_person_enters_and_launches(); new_person_enters_a_grown_table();
+            host_retries_the_listing();
+            host_answers_the_door();
+            host_gives_a_place_beside_a_player();
+            asks_only_as_a_newcomer();
+            incompatible_campaign_stops_before_choice();
+            viewer::shutdown_lan_drains();
+            std::cout << "a new person's own client: checked\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--stock-loaded-join") {
             if (!eawr::testing::game_root()) return 77;
             installed_stock_loaded_join();
             viewer::shutdown_lan_drains();
             std::cout << "a player joins a loaded stock campaign on a faction the AI played: checked\n";
             return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--stock-ai-takeover") {
+            installed_stock_ai_takeover();
+            viewer::shutdown_lan_drains();
+            return eawr::testing::game_root() ? 0 : 77;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--stock-ai") {
             installed_observer_agreement(true);
@@ -8047,7 +9030,7 @@ int main(int argc, char** argv) {
         script_binding_upgrade_mp_restore();
         cheats_flag_gc_room();
         pending_retreat_room_rule();
-        pending_retreat_setup_offer(); untagged_story_events_host_value();
+        pending_retreat_setup_offer(); untagged_story_events_host_value(); auto_resolve_room_choice(); auto_resolve_room_rules(); auto_resolve_rules_host_choice();
         pause_orders_versus_room();
         codec_and_mode();
         faction_captions_and_selection();
@@ -8122,7 +9105,7 @@ int main(int argc, char** argv) {
         viewer_many_seat_launch(4, false, false, true);
         installed_observer_agreement();
         viewer::shutdown_lan_drains();
-        std::cout << "galactic lobby contracts passed: gc6 codec and versioning, campaign list, staging refusals, two-peer and nine-seat rooms, skirmish bytes pinned\n";
+        std::cout << "galactic lobby contracts passed: gc7 codec and versioning, campaign list, staging refusals, two-peer and nine-seat rooms, skirmish bytes pinned\n";
         return 0;
     } catch (const std::exception& error) {
         viewer::shutdown_lan_drains();

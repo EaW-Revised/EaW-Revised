@@ -2,6 +2,7 @@
 #include "environment_texture.hpp"
 #include "compose_texture_cache.hpp"
 #include "helper_program.hpp"
+#include "player_folder.hpp"
 #include "shader_prewarm_diagnostics.hpp"
 #include "viewer_path.hpp"
 #include "eawr/core/json_text.hpp"
@@ -124,12 +125,11 @@ void log_refused(const shader_activation::Generation& generation, const ShaderSe
 }
 // A step waits this long for an effect that is still being prepared, so stored effects cost no extra frame each.
 constexpr std::chrono::milliseconds prepare_wait{5};
-// Where a release keeps the package: <release>/shader-runtime beside <release>/godot/Godot.exe. No drive search, mod-owned DLL path or
+// Where a release keeps the package: <release>/shader-runtime (player_folder.hpp). No drive search, mod-owned DLL path or
 // mutable package manifest is trusted.
 struct TranslatorFiles final { std::filesystem::path package; HelperProgram helper; };
 TranslatorFiles translator_files() {
-    const auto executable = ViewerPath(utf8(godot::OS::get_singleton()->get_executable_path())).native();
-    return {executable.parent_path().parent_path() / "shader-runtime", helper_program("res://common/eawr_shader_helper.exe")};
+    return {player_folder() / "shader-runtime", helper_program("res://common/eawr_shader_helper.exe")};
 }
 shader_activation::TranslatorState& translator_state() {
     static shader_activation::TranslatorState state;
@@ -420,6 +420,8 @@ bool ShaderActivationOwner::step(std::size_t budget) {
         auto completion = shader_activation::complete(publisher_, *job_,
             {65536U, 262144U, 4096U, 16U, 4096U, 256U * 1024U - policy.size() - prewarm_refusals_.size()});
         if (completion) {
+            if (work_.unsaved != 0U) log_shader_note(std::to_string(work_.unsaved) + " results could not be stored in "
+                + translated_folder + "; they may need translating again at the next start");
             for (const auto& note : shader_activation::technique_notes(*completion->generation)) log_shader_note(note);
             if (completion->generation->gaps_only) {
                 drawable_ = shader_material::admits_any(*completion->generation);
@@ -531,7 +533,7 @@ void write_shader_activation_report(std::ostream& output, const ShaderActivation
         << ",\"resident_cpu_bytes\":" << receipt->resident_bytes
         << ",\"source_compilations\":" << work.source_compilations << ",\"translations\":" << work.translations
         << ",\"cache_hits\":" << work.cache_hits << ",\"admissions\":" << work.admissions
-        << ",\"prewarms\":" << work.prewarms << ",\"details\":" << core::json_quote(receipt->details) << "},\n";
+        << ",\"prewarms\":" << work.prewarms << ",\"unsaved\":" << work.unsaved << ",\"details\":" << core::json_quote(receipt->details) << "},\n";
 }
 void write_shader_route_report(std::ostream& output, const GodotRenderer* renderer) {
     if (!renderer || !renderer->shader_translation_enabled()) return;

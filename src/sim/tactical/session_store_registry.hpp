@@ -55,6 +55,82 @@ struct SessionStoreRegistry {
         bool waypoints{};
     };
     std::array<CommitPartition, tick_partition_count> commit_scratch;
+    // Per-tick canonical encoding scratch (never state, never encoded): keeps LiveUnit and
+    // per-partition byte vector capacities across ticks so space sessions avoid per-tick
+    // allocations in canonical-records, matching land->unit_parts.
+    struct CanonicalScratch {
+        std::vector<std::pair<EntityId, entt::entity>> order;
+        std::vector<LiveUnit> units;
+        std::array<std::vector<std::uint8_t>, tick_partition_count> unit_parts;
+        std::array<std::vector<std::uint8_t>, tick_partition_count> crafts;
+        std::array<std::vector<std::uint8_t>, tick_partition_count> minds;
+        std::array<std::vector<std::uint8_t>, tick_partition_count> projectiles;
+        std::array<std::vector<std::uint8_t>, tick_partition_count> abilities;
+        std::array<std::vector<std::uint8_t>, tick_partition_count> trees;
+        std::array<std::vector<std::uint8_t>, tick_partition_count> projectile_trees;
+    };
+    mutable CanonicalScratch canonical_scratch;
+    // Per-tick targets() scratch (never state, never encoded): reuses vector capacities across ticks
+    // to eliminate per-tick heap allocations in squadron/weapon targeting.
+    struct TargetsScratch {
+        struct WeaponTargetInput {
+            bool present{};
+            EntityId attack_target{};
+            std::uint32_t attack_hardpoint{no_hardpoint};
+            bool direct{};
+        };
+        struct SquadronSlot {
+            EntityId container{};
+            const SquadronFrame* frame{};
+            const LiveUnit* container_unit{};
+            const detail::CombatUnit* container_view{};
+            bool arriving{};
+            std::vector<CombatState*> member_states;
+            std::vector<std::size_t> member_indices;
+            std::vector<const DurabilityState*> team_records;
+        };
+        struct TeamSearch {
+            bool enabled{};
+            bool player_attack{};
+            bool approach{};
+            EntityId target{};
+            std::uint32_t target_hardpoint{no_hardpoint};
+            EntityId destination{};
+            detail::FormationAttackContext formation;
+            math::Fixed divert{};
+            math::Vec3 anchor{};
+        };
+        struct MemberSearch {
+            bool present{};
+            bool searched{};
+            struct PriorTarget {
+                EntityId attack_target{};
+                bool direct{};
+                std::uint32_t attack_hardpoint{no_hardpoint};
+            } before;
+            TeamSearch team;
+            detail::TargetScan scanned;
+            void due(const TeamSearch& inputs, const CombatState& own) {
+                before = {own.attack_target, own.direct, own.attack_hardpoint};
+                team = inputs;
+                searched = false;
+            }
+            [[nodiscard]] bool stale(const CombatState& own, const EntityId destination) const {
+                return own.attack_target != before.attack_target || own.direct != before.direct
+                    || own.attack_hardpoint != before.attack_hardpoint || team.destination != destination;
+            }
+        };
+        std::vector<MemberSearch> scans;
+        std::vector<WeaponTargetInput> weapon_inputs;
+        std::vector<bool> weapon_idle;
+        std::vector<SquadronSlot> squadron_slots;
+        std::vector<SquadronState*> slot_states;
+        std::vector<std::uint32_t> unit_squadron_slot;
+        std::vector<std::size_t> scan_indices;
+        std::vector<std::optional<detail::CombatStep>> combat_steps;
+        std::vector<std::optional<core::Diagnostic>> combat_errors;
+    };
+    TargetsScratch targets_scratch;
 };
 
 } // namespace eawr::sim::tactical::session_detail

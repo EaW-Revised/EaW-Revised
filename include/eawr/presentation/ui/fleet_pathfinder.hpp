@@ -19,6 +19,5 @@ struct FleetPathfinder final {
     sim::EntityId member, bool system_hold = false, bool pending_conflict = false);
 // Remove the displayed selector from the ordinary cells; counts on the fleet header stay intact.
 void separate_pathfinder(sim::galactic::ObservedFleet&, const sim::galactic::GalacticSnapshot&,
-    sim::EntityId member, std::span<const std::pair<sim::EntityId, std::int64_t>> indices,
-    std::span<const std::uint8_t> slots = {});
+    sim::EntityId member, std::span<const std::uint8_t> slots = {});
 }

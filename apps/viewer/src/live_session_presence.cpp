@@ -143,7 +143,7 @@ void LiveSessionView::advance_land_presence(const platform::LiveLandMotion& moti
             const auto found = std::lower_bound(sources.begin(), sources.end(), key,
                 [](const Source& source, const std::uint64_t value) { return source.key < value; });
             if (found == sources.end() || found->key != key) return std::nullopt;
-            return tactical::players_allied(snapshot->players(), row->owner, found->owner);
+            return snapshot->relations().allied(row->owner, found->owner);
         });
         if (choice) {
             const auto source = std::lower_bound(sources.begin(), sources.end(), *choice,

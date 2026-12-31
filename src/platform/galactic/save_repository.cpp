@@ -122,6 +122,7 @@ LiveSaveSlot describe_unlocked(const std::string& directory, std::string_view na
     // save is opened that far. A setup this build cannot read changes nothing here: the load itself refuses such a save.
     if (slot.campaign) {
         if (const auto setup = checkpoint::inspect_game_setup(parsed.value())) {
+            slot.auto_resolve_selection = setup.value().auto_resolve_selection;
             slot.space_fleet_grouping = setup.value().space_fleet_grouping;
             if (!slot.cheated && slot.campaign->multiplayer) slot.cheated = host_allowed_cheats(setup.value());
         }

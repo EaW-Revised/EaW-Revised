@@ -88,6 +88,8 @@ inline constexpr std::string_view tray_selected_request = "EawrTray.Set_Selected
 // WGUI-115: a script's Game_Message, a text request (its parameter is the text key) every player's HUD shows as urgent advisor
 // text. Local presentation only.
 inline constexpr std::string_view game_message_request = "GAME_MESSAGE";
+// WGUI-104: a script switches one mode's advisor hints for the player the request names; parameters: mode name, "1" or "0".
+inline constexpr std::string_view advisor_hints_request = "ENABLE_ADVISOR_HINTS";
 // WST-73: START_MOVIE's full-screen movie, a movie request: 1 the name in the movie table, 2 the movie's number (StoryMovieDone
 // reports its end), 3 whether the galaxy stands still while it plays ("1") or runs on behind it ("0").
 inline constexpr std::string_view full_movie_request = "START_MOVIE";

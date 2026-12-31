@@ -133,6 +133,7 @@ struct LiveSaveSlot {
     bool cheated{};
     std::optional<core::Diagnostic> diagnostic;
     bool space_fleet_grouping{};
+    sim::galactic::AutoResolveSelection auto_resolve_selection{};
     std::uint64_t seed{}; // #10153: the header's setup seed; a load from the menu prepares the campaign with it
 };
 // Session-free: one slot's repository facts and campaign identity, without a restore.
@@ -240,6 +241,7 @@ struct LiveGameOrder {
     // Without a tick, stamp on the simulation thread at its next command boundary.
     // Future orders claim their seat's sequence only when due.
     std::optional<std::uint64_t> tick;
+    campaign::ForecastTicket forecast{};
 };
 
 // #9031: an Options speed step (0..4, larger values clamp) as the galactic clock factor: the step's target frames a second
@@ -311,6 +313,7 @@ struct LiveBattleChoiceResponse {
     std::uint64_t conflict{}, revision{};
     sim::SeatId seat{};
     std::string refusal;
+    std::string refusal_key{};
 };
 
 // D11-D13 (owner 11-23, legacy #8082): the open join choice of the active battle. Every human seat whose faction is not in
@@ -375,6 +378,7 @@ struct LiveGameFrame {
     std::shared_ptr<const campaign::ConflictRecord> result_conflict{};
     std::string tactical_refusal_code{};
     std::shared_ptr<const campaign::ObservedInvasionOffer> invasion_offer;
+    sim::galactic::AutoResolveSelection auto_resolve_selection{};
     std::optional<CampaignRetreatPolicy> retreat_policy{};
     std::shared_ptr<const std::vector<campaign::GameStoryNotice>> story_notices{}; // immutable observer publication
     std::shared_ptr<const CampaignEndView> campaign_end{};
@@ -393,8 +397,11 @@ struct LiveGameFrame {
     const LiveGameFrame&, sim::galactic::SeatId);
 // Recheck the immutable publication when a delayed dialog callback fires.
 // The ordinary session command boundary remains the final authority.
+// A forecast panel must pass the ticket it drew. Omitting it makes a legacy ticketless order.
 [[nodiscard]] std::optional<LiveGameOrder> battle_choice_order(const LiveGameFrame&,
-    sim::galactic::SeatId, sim::EntityId conflict, bool tactical);
+    sim::galactic::SeatId, sim::EntityId conflict, bool tactical, campaign::ForecastTicket shown = {});
+// Blocking helper for unattended drivers only. Throws on timeout.
+[[nodiscard]] campaign::ForecastTicket wait_for_battle_forecast(const LiveGameFrame&);
 
 // DEV-43 (#9634): the command that withdraws the seat's side from the open Fight / Auto-Resolve prompt (PendingBattleRetreat, session
 // opcode 22). nullopt unless the prompt's own view offers it to that seat; `frame.pending_conflict->retreat.refusal` is the reason

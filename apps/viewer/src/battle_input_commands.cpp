@@ -35,6 +35,17 @@ namespace eawr::presentation::godot_backend {
 using namespace godot;
 
 namespace {
+// OF-06: take all three coordinates from one terrain intersection, independently
+// of the order payload and voice destination.
+[[nodiscard]] std::optional<sim::math::Vec3> land_feedback_point(const std::optional<ui::Vec3f>& hit) {
+    if (!hit) return std::nullopt;
+    const auto x = scene::fixed_from_binary32((*hit)[0]);
+    const auto y = scene::fixed_from_binary32((*hit)[1]);
+    const auto z = scene::fixed_from_binary32((*hit)[2]);
+    if (!x || !y || !z) return std::nullopt;
+    return sim::math::Vec3{x.value(), y.value(), z.value()};
+}
+
 [[nodiscard]] ui::Modifiers modifiers_of(const InputEventWithModifiers& event) {
     return ui::Modifiers{event.is_shift_pressed(), event.is_ctrl_pressed(), event.is_alt_pressed()};
 }
@@ -416,6 +427,27 @@ void BattleInput::left_release(const std::array<float, 2> at, const ui::Modifier
         left_.reset();
         return;
     }
+    if (strike_target_) {
+        left_.reset();
+        const auto aim = strike_point(at, live);
+        if (!aim) return;
+        ui::TacticalIntent request;
+        request.verb = ui::TacticalVerb::land_strike;
+        request.strike = *strike_target_;
+        request.destination = aim->point;
+        if (!aim->valid || !strike_button(live, *strike_target_).enabled()
+            || !live.command_sink() || !live.command_sink()->issue(request)) {
+            ++special_invalid_;
+            ++refused_;
+            negative_feedback();
+            return; // HCB-46b: leave the player aiming, without spending the strike.
+        }
+        ++orders_;
+        ++special_fires_;
+        strike_target_.reset();
+        note("land strike requested");
+        return;
+    }
     // HCB-57: waypoint placement owns a left release before selection gestures.
     if (auto* input = live.order_input(); input && input->mode() == ui::OrderMode::waypoint && !placing_ && !ability_target_) {
         left_.reset();
@@ -427,12 +459,17 @@ void BattleInput::left_release(const std::array<float, 2> at, const ui::Modifier
         if (!x || !y) return;
         const sim::math::Vec3 destination{x.value(), y.value(), {}};
         input->set_selection(controlled_selection(live));
+        ui::OrderMode point_order{};
         const auto issued = input->world_command(ui::WorldPick{destination}, ui::CommandOrigin::world_click,
-            ui::OrderModifiers{modifiers.ctrl, modifiers.alt, false});
+            ui::OrderModifiers{modifiers.ctrl, modifiers.alt, false}, nullptr, &point_order);
         if (issued && issued.value()) {
             ++orders_;
             note("waypoint placement tick " + std::to_string(live.order_tick()));
-            if (move_feedback_) move_feedback_(destination, ui::OrderMode::move, false, live.order_tick());
+            if (move_feedback_) {
+                if (!live.options().land) move_feedback_(destination, ui::OrderMode::move, false, live.order_tick());
+                else if (const auto hit = land_feedback_point(point))
+                    move_feedback_(*hit, point_order, false, live.order_tick());
+            }
             if (!live.options().land || !(modifiers.ctrl && modifiers.alt))
                 acknowledge(Acknowledgement::Kind::move, sim::invalid_entity_id, sim::tactical::attack_hull, destination);
         } else if (!issued) {
@@ -630,7 +667,7 @@ void BattleInput::right_release(const std::array<float, 2> at, const ui::Modifie
     right_start_.reset();
     hide_compass();
     if (beacon_gate_.armed) { beacon_gate_.cancel(); return; }
-    if (special_target_source_) { cancel_special_target("right click"); return; }
+    if (special_target_source_ || strike_target_) { cancel_special_target("right click"); return; }
     if (placing_) {
         // WR-95, WR-96: on a unit on the pointer, left there or still dragged, a right click deploys it; a refused point
         // keeps it. A right drag that scrolled the camera asks nothing.
@@ -742,11 +779,11 @@ void BattleInput::right_release(const std::array<float, 2> at, const ui::Modifie
     // or more cancels it); a press on a selected ship in space turns the ships in place towards the drag
     // instead (MV-20, land has no facing-only order). O-6 carries the space ship move's final yaw.
     std::optional<ui::RightDrag> drag;
+    std::optional<ui::Vec3f> press_point;
     ui::Vec3f order_point = *point;
     if (gesture == ui::RightRelease::cancel) {
         drag = ui::RightDrag{{}, true, std::nullopt};
     } else if (gesture == ui::RightRelease::compass) {
-        std::optional<ui::Vec3f> press_point;
         if (right_press_ray_) press_point = ground_point(*right_press_ray_);
         const bool space = scene_ != nullptr && scene_->domain() == sim::tactical::BattleDomain::space;
         const auto plan = ui::compass_plan(press_point, *point, right_press_on_selected_, space);
@@ -774,8 +811,9 @@ void BattleInput::right_release(const std::array<float, 2> at, const ui::Modifie
         }
     }
     const bool turning = drag && drag->face_toward;
+    ui::OrderMode point_order{};
     auto issued = input->world_command(pick, ui::CommandOrigin::world_click,
-        ui::OrderModifiers{modifiers.ctrl, modifiers.alt, right_double_click_}, drag ? &*drag : nullptr);
+        ui::OrderModifiers{modifiers.ctrl, modifiers.alt, right_double_click_}, drag ? &*drag : nullptr, &point_order);
     if (issued && !issued.value() && drag && drag->cancel) {
         note("right drag: move cancelled");
         return;
@@ -815,16 +853,26 @@ void BattleInput::right_release(const std::array<float, 2> at, const ui::Modifie
             what = "attack-move @" + std::string(where);
         }
         note(what + " units " + units + " tick " + std::to_string(tick));
-        // #10195: the retail clip shows the green move marker at the ship after a face drag too.
-        if (!attacked && move_feedback_ && local_order_selection(live)) {
-            move_feedback_(destination, guarding ? ui::OrderMode::guard
-                : attack_moving ? ui::OrderMode::attack_move : ui::OrderMode::move, right_double_click_, tick);
+        const bool waypoint_guard = live.options().land && mode == ui::OrderMode::waypoint && modifiers.ctrl && modifiers.alt;
+        if (move_feedback_ && local_order_selection(live)) {
+            if (live.options().land) {
+                // A cancelled move has no press payload. Intersect the original ray for a surviving guard.
+                if (gesture == ui::RightRelease::cancel && point_order == ui::OrderMode::guard && right_press_ray_)
+                    press_point = ground_point(*right_press_ray_);
+                const auto terrain_hit = ui::land_order_feedback_hit(point_order, gesture, press_point, *point);
+                if (const auto origin = land_feedback_point(terrain_hit))
+                    move_feedback_(*origin, point_order, right_double_click_, tick);
+            } else if (!attacked) {
+                // #10195: space shows the green move marker at the ship after a face drag too.
+                const auto feedback_mode = guarding ? ui::OrderMode::guard
+                    : attack_moving ? ui::OrderMode::attack_move : ui::OrderMode::move;
+                move_feedback_(destination, feedback_mode, right_double_click_, tick);
+            }
         }
         // BA-25/26 (SND-20/23): retain the aimed hardpoint; guard has its own response.
         // O-4: a turn in place is not a move: no move response (retail response for it unverified).
         // The land session has no guard or attack-move payload. Those modes
         // can still send an ordinary attack when released on a hostile unit.
-        const bool waypoint_guard = live.options().land && mode == ui::OrderMode::waypoint && modifiers.ctrl && modifiers.alt;
         if (live.options().land && (guarding || attack_moving || waypoint_guard) && !pick.hostile) return;
         if (!(dragged && turning)) {
             acknowledge(attacked || waypoint_guard ? Acknowledgement::Kind::attack
@@ -867,7 +915,7 @@ bool BattleInput::minimap_move(const double x, const double y, const bool double
     const auto terrain = live.land_terrain();
     if (live.options().land && !terrain) return false;
     if (terrain) {
-        if (placing_ || beacon_gate_.armed || ability_target_ || special_target_source_
+        if (placing_ || beacon_gate_.armed || ability_target_ || special_target_source_ || strike_target_
             || !presentation::live::land_minimap_move_allowed(mode, right_modifiers_.ctrl, right_modifiers_.alt)) return false;
         const auto ground = land_minimap_pick(*terrain, x, y);
         if (!ground) return false;
@@ -904,7 +952,9 @@ bool BattleInput::minimap_move(const double x, const double y, const bool double
     note("minimap move @" + std::string(where) + " tick " + std::to_string(tick));
     if (!live.options().land || (mode != ui::OrderMode::attack_move && mode != ui::OrderMode::guard))
         acknowledge(Acknowledgement::Kind::move, sim::invalid_entity_id, sim::tactical::attack_hull, pick.point);
-    if (move_feedback_ && local_order_selection(live)) move_feedback_(pick.point, mode, double_click, tick);
+    // OF-07: the radar lifts its 2D coordinate to Z zero for feedback only.
+    if (move_feedback_ && local_order_selection(live))
+        move_feedback_({pick.point.x, pick.point.y, {}}, mode, double_click, tick);
     return true;
 }
 
@@ -955,7 +1005,7 @@ bool BattleInput::key(const std::int64_t code, const ui::Modifiers modifiers, Li
         beacon_gate_.cancel();
         return true;
     }
-    if (special_target_source_ && code == static_cast<std::int64_t>(KEY_ESCAPE)) {
+    if ((special_target_source_ || strike_target_) && code == static_cast<std::int64_t>(KEY_ESCAPE)) {
         cancel_special_target("escape");
         return true;
     }

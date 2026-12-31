@@ -23,6 +23,7 @@
 #include <vector>
 
 namespace eawr::campaign {
+inline constexpr std::string_view async_lane_component = "galactic-async";
 // Async AI A2.1: the sim->AI inbox. Outside an async window every world delivery to the AI (production outcome, movement event,
 // actor lifecycle batch, battle notice) is queued here as owned plain data; the runtime applies the queue in arrival order at the
 // next window start, so the window sees exactly the events of the world steps before it, however the window is run. The queue is
@@ -64,6 +65,7 @@ public:
     // without reading the AI's own state. Saved with the block (the block is absent while this and the queue are both empty).
     void note_type(sim::galactic::PlayerId player, std::string type) { applied_types_.insert_or_assign(player, std::move(type)); ++generation_; }
     [[nodiscard]] const std::map<sim::galactic::PlayerId, std::string>& applied_types() const noexcept { return applied_types_; }
+    [[nodiscard]] std::map<sim::galactic::PlayerId, std::string> battle_types() const;
     [[nodiscard]] const std::vector<Entry>& entries() const noexcept { return entries_; }
     // Changes whenever the queue changes (never read by gameplay).
     [[nodiscard]] std::uint64_t generation() const noexcept { return generation_; }

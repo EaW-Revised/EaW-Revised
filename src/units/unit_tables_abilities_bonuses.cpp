@@ -101,6 +101,17 @@ void Loader::load_bonus_abilities(Object& object, UnitType& unit, const std::str
             // The immunity is the player's and covers every unit, so a unit filter changes nothing.
             return iequals(field.name, "Applicable_Unit_Categories") || iequals(field.name, "Applicable_Unit_Types");
         })) unit.production.weatherproof = true;
+    // LC-61: the held bombing run card. Its only effect is the allowed term the land strike service reads.
+    const bool land_bombing = !input_.campaign_scene && input_.domain == sim::tactical::BattleDomain::land
+        && iequals(unit.xml_type, "UpgradeObject") && iequals(node.name, "Battlefield_Modifier_Ability")
+        && iequals(battlefield_style, "Ground_Automatic")
+        && std::any_of(node.children.begin(), node.children.end(), [](const auto& field) {
+            return iequals(field.name, "Enable_Bombing_Runs") && boolean(trim(field.raw_text)).value_or(false);
+        })
+        && complete_handler([](const auto& field) {
+            return (iequals(field.name, "Apply_To_All_Allies") || iequals(field.name, "Enable_Bombing_Runs"))
+                && boolean(trim(field.raw_text)).has_value();
+        });
     // WBR-01, WST-03: a held space upgrade whose whole handler is the reveal multiplier.
     const bool space_held_reveal = !input_.campaign_scene && input_.domain == sim::tactical::BattleDomain::space
         && iequals(unit.xml_type, "UpgradeObject") && iequals(node.name, "Battlefield_Modifier_Ability")
@@ -116,10 +127,14 @@ void Loader::load_bonus_abilities(Object& object, UnitType& unit, const std::str
     const bool admitted = input_.campaign_scene
         ? (iequals(node.name, "Enhance_Defense_Ability") || iequals(node.name, "Battlefield_Modifier_Ability"))
             && iequals(battlefield_style, automatic_activation_name(input_.domain))
-        : (space_reveal || space_held_reveal || land_capture || land_deploy || land_shield || land_bombard || land_commander)
+        : (space_reveal || space_held_reveal || land_capture || land_deploy || land_shield || land_bombard || land_bombing
+              || land_commander)
             && !battlefield_style.empty()
             && sim::tactical::automatic_ability_style(battlefield_style, input_.domain, true);
-    if (admitted) {
+    const bool campaign_defence = !input_.campaign_scene && input_.domain == sim::tactical::BattleDomain::space
+        && iequals(node.name, "Enhance_Defense_Ability")
+        && iequals(battlefield_style, automatic_activation_name(input_.domain));
+    if (admitted || campaign_defence) {
         BattlefieldBonus bonus; bonus.name = name;
         bonus.enabled = boolean(child_text("Initially_Enabled")).value_or(true);
         bonus.all_allies = boolean(child_text("Apply_To_All_Allies")).value_or(false);
@@ -153,12 +168,13 @@ void Loader::load_bonus_abilities(Object& object, UnitType& unit, const std::str
                 }
                 bonus.base_shield_upgrade = land_shield;
                 bonus.planetary_bombardment = land_bombard;
+                bonus.bombing_runs = land_bombing;
             }
         }
         if (bonus.defence != Fixed{} || bonus.reveal_delta != Fixed{} || bonus.stealth_delta != Fixed{}
             || bonus.capture_delta != Fixed{} || bonus.deploy_delta != Fixed{} || bonus.special_weapons
-            || bonus.spares_landed_squads || bonus.base_shield_upgrade || bonus.planetary_bombardment)
-            unit.production.battlefield_bonuses.push_back(std::move(bonus));
+            || bonus.spares_landed_squads || bonus.base_shield_upgrade || bonus.planetary_bombardment || bonus.bombing_runs)
+            (admitted ? unit.production.battlefield_bonuses : unit.production.campaign_defence).push_back(std::move(bonus));
     }
     if (iequals(node.name, "Battlefield_Modifier_Ability") && iequals(child_text("Activation_Style"), automatic_activation_name(input_.domain))) {
         // WST-03: the debug build adds (multiplier - 1) to the cloak-duration list only when

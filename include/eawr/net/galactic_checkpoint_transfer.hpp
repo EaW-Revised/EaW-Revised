@@ -20,7 +20,7 @@ inline constexpr std::size_t save_window_bytes = 2U * 1024U * 1024U;
 inline constexpr std::size_t save_window_chunks = save_window_bytes / save_chunk_bytes;
 // A transfer into a running match: the online library drops what goes over 1 MiB unread at a busy returner and sends it again.
 inline constexpr std::size_t match_window_bytes = 14U * save_chunk_bytes;
-// It starts at 2.1 Mbit: until the first measurement nothing protects the other players' packets on a slow uplink.
+// WAN and unknown paths start at 2.1 Mbit to protect the other players before the first measurement.
 inline constexpr std::uint32_t match_send_rate_start = 256U * 1024U;
 // Send-rate floors (bytes/s). The provider seeds a WAN link's rate once and 64 KiB/s then pinned an 86 MB save at
 // ~62 KB/s (23 min). A transfer lifts each receiving link's floor for its own duration: 512 KiB/s TOTAL, split over
@@ -61,6 +61,9 @@ struct SaveManifest {
 };
 struct SaveTransferView {
     std::uint64_t epoch{}, received{}, total{};
+    // Receiver: memory taken for the file so far. It follows what arrived (at most twice that, from save_window_bytes on), never the size
+    // a sender only declares.
+    std::uint64_t reserved{};
     bool restored{}, agreed{};
     // #8912: how far each peer's restore has come ("Restoring: step X of N"), from the heartbeat a restoring guest sends every
     // couple of seconds. Host: one row per guest that reported; guest: its own (restore_step of restore_steps). Zero: not reported.
@@ -80,7 +83,7 @@ struct SaveTransferView {
     std::optional<core::Diagnostic> refusal;
 };
 
-// Caller-driven on the staging transport owner. One bounded allocation per receiver,
+// Caller-driven on the staging transport owner. One buffer per receiver that grows with the bytes received,
 // one immutable host buffer shared by all sends, at most save_window_chunks unacknowledged chunks
 // per peer. Call receive only for kinds 90..94 and pump even while UI is unready.
 class GalacticCheckpointTransfer final {
@@ -90,6 +93,9 @@ public:
     explicit GalacticCheckpointTransfer(bool recovery_only = false);
     using AsyncRestore = std::function<core::Result<bool>(const SaveManifest&,
         std::shared_ptr<const std::vector<std::uint8_t>>)>;
+    // Recovery only: the seats of the running match's agreed table. A seat added after Start is in no setup offer; the offer itself stays
+    // the original one, byte for byte. Both ends set it before the first frame; without it only the offer's seats are served.
+    void allow_seats(std::vector<sim::SeatId>);
     ~GalacticCheckpointTransfer();
     GalacticCheckpointTransfer(GalacticCheckpointTransfer&&) noexcept;
     GalacticCheckpointTransfer& operator=(GalacticCheckpointTransfer&&) noexcept;
@@ -99,6 +105,13 @@ public:
     [[nodiscard]] core::Result<void> select(MessageTransport&, SaveManifest,
         std::shared_ptr<const std::vector<std::uint8_t>>, Restore, std::uint64_t now, bool host_pending = false);
     void host_restored(std::uint64_t now);
+    // Hot join C3, a new person's first base. The receiver looks at a manifest whose size and form are valid before any memory is taken
+    // for the file. A failure refuses the transfer; success is sent to the sender as a progress of 0.
+    using AcceptManifest = std::function<core::Result<void>(const SaveManifest&)>;
+    using AcceptOffer = std::function<core::Result<void>(const SetupOffer&)>; // GalacticFirstBase: the new person's look at the offer
+    void set_accept_manifest(AcceptManifest accept) { accept_manifest_ = std::move(accept); }
+    // Its sender: no chunk leaves before that yes. Only for a recovery transfer; call before select. Without it nothing changes on the wire.
+    void require_acceptance() { acceptance_required_ = true; }
     // Guest: where the running restore is (step of steps); read from the pump, so it must be cheap and thread-safe.
     using RestoreProgress = std::function<std::pair<std::uint32_t, std::uint32_t>()>;
     void set_restore_progress(RestoreProgress);
@@ -140,5 +153,7 @@ private:
     std::unique_ptr<Impl> impl_;
     std::shared_ptr<Trace> trace_; // shared with every Impl this object creates, so a reset keeps the observer
     std::shared_ptr<RestoreProgress> restore_progress_; // same for the guest's restore progress source
+    AcceptManifest accept_manifest_;
+    bool acceptance_required_{};
 };
 } // namespace eawr::net

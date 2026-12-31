@@ -1061,11 +1061,20 @@ void false_hash_before_the_win(unsigned count, bool online, std::uint64_t victor
     number(frame, last - 9, 8); number(frame, last, 8); hashes(frame, 1); frame.push_back(0);
     inject(rig, count - 1, 0, {frame});
     const auto honest = [&](net::PeerIndex seat) { return seat == 0 || seat + 1 < count; };
-    const bool won = rig.until([&] {
+    bool won = rig.until([&] {
         for (net::PeerIndex seat = 0; seat < count; ++seat)
             if (honest(seat) && (rig.adapters[seat].tick != victory || !rig.monitors[seat]->agreed_end())) return false;
         return true;
     }, 3'000);
+    // LAN rules: the refused sender may stand still before the win, because nobody removes the receiver on its word alone (#12403). Its
+    // last hash then never comes. The others have won and wait for that hash only; a real match ends this exchange at a deadline.
+    if (!won && !online) {
+        won = true;
+        for (net::PeerIndex seat = 0; seat < count; ++seat) if (honest(seat)) {
+            const auto missing = rig.monitors[seat]->waiting_for_peers();
+            won = won && rig.adapters[seat].tick == victory && (rig.monitors[seat]->agreed_end() || missing == std::vector<net::PeerIndex>{count - 1});
+        }
+    }
     if (!won) report(name, rig);
     expect(won, name + ": every honest seat keeps the win");
     for (net::PeerIndex seat = 0; seat < count; ++seat) if (honest(seat)) {
@@ -1286,29 +1295,29 @@ void departure_votes_between_seats() {
     for (const auto& [a, b] : {std::pair{0U, 1U}, std::pair{0U, 2U}, std::pair{1U, 2U}}) closed_pair_costs_one_seat(a, b);
 }
 
-// #12403 online: the quitter's path to one seat had gone silent, so that seat misses the quit and still reads the link open. It votes
-// when its own link closes, or when it has missed the quitter's input for half the completeness time.
+// #12403 online: the quitter's path to one seat had gone silent, so that seat misses the quit and still reads the link open. Only one
+// other seat votes, which is no sign (two are: two_votes_are_a_sign). It votes when its own link closes, or when it has missed the
+// quitter's input for half the completeness time.
 void quit_behind_a_silent_link(const bool closes) {
     const std::string name = closes ? "silent link that closes" : "silent link that stays open";
     Options options; options.completeness_timeout = 10'000; options.final_tick = 200;
-    Rig rig(4, options);
+    Rig rig(3, options);
     while (rig.now < 30) rig.round();
-    rig.network.go_silent(1, 3);
-    const auto quit = require(rig.sessions[3].submit(quit_command));
-    expect(rig.until([&] { return rig.sessions[0].received_through(3) > quit.tick && rig.sessions[2].received_through(3) > quit.tick; }, 100)
-        && rig.sessions[1].received_through(3) <= quit.tick, name + ": two of three seats have the quit");
-    rig.network.cut(0, 3); rig.network.cut(2, 3); // the quitter is gone
-    rig.setup.stall_seat = 3; rig.setup.stall_from = rig.now;
+    rig.network.go_silent(1, 2);
+    const auto quit = require(rig.sessions[2].submit(quit_command));
+    expect(rig.until([&] { return rig.sessions[0].received_through(2) > quit.tick; }, 100)
+        && rig.sessions[1].received_through(2) <= quit.tick, name + ": one of two seats has the quit");
+    rig.network.cut(0, 2); // the quitter is gone
+    rig.setup.stall_seat = 2; rig.setup.stall_from = rig.now;
     const auto gone_at = rig.now;
     for (unsigned round = 0; round < 500; ++round) rig.round();
     expect(!rig.network.sent[{1, net::departure_proposal_kind}], name + ": no vote without an own sign");
-    if (closes) rig.network.cut(1, 3);
-    expect(rig.until([&] { return rig.adapters[0].tick == 200 && rig.adapters[1].tick == 200 && rig.adapters[2].tick == 200; }, 20'000),
-        name + ": the others play on");
+    if (closes) rig.network.cut(1, 2);
+    expect(rig.until([&] { return rig.adapters[0].tick == 200 && rig.adapters[1].tick == 200; }, 20'000), name + ": the others play on");
     expect(rig.now - gone_at < options.completeness_timeout, name + ": before the waiting vote expires");
-    for (const net::PeerIndex seat : {0U, 1U, 2U}) {
+    for (const net::PeerIndex seat : {0U, 1U}) {
         expect(rig.failed[seat].empty() && rig.departures[seat].size() == 1 && rig.departures[seat].front().reason == net::DepartureReason::quit
-            && rig.departures[seat].front().key.seat == sim::SeatId{4}, name + ": seat " + std::to_string(seat) + " removes the quitter " + rig.failed[seat]);
+            && rig.departures[seat].front().key.seat == sim::SeatId{3}, name + ": seat " + std::to_string(seat) + " removes the quitter " + rig.failed[seat]);
         expect(rig.sessions[seat].mesh_results().empty() && !rig.sessions[seat].mesh_running(), name + ": no pair-loss incident");
         expect(rig.adapters[seat].tick_hashes == rig.adapters[0].tick_hashes, name + ": equal hashes");
     }

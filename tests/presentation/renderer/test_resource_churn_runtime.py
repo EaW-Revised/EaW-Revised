@@ -294,6 +294,7 @@ class GodotResourceChurnProbe(unittest.TestCase):
             self.assertIn(PASSED_MARKER, completed.stdout)
             self.assertEqual(unexpected_engine_lines(output), [], output)
             self.assertTrue(report.get("texture_recipe_lifecycle"), json.dumps(report, indent=1))
+            self.assertTrue(report.get("engine_supplied_flags"), json.dumps(report, indent=1))
             self.assertEqual(report.get("failures"), [])
             self.assertEqual(report.get("steps_completed"), report.get("steps_total"))
 

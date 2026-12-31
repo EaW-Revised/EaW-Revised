@@ -35,6 +35,8 @@ struct SessionStoreEconomy {
     std::map<EntityId, PopulationShare> shares;     // #530: reinforced units' population (PU-21)
     std::vector<std::pair<EntityId, PlayerId>> earners; // #530: live income sources, creation order; a triggered event stream appends (WIS-01)
     std::vector<IncomePayment> income_payments; // retained partition outputs, never canonical state
+    std::set<PlayerId> beaten_players; // PU-06: accounts beaten on land, for good; hashed and saved only while there are any
+    std::vector<TeamIncome> team_income; // PU-06: retained per-frame scratch, one row per ledger, never canonical state
     std::vector<std::pair<PlayerId, TypeId>> income_upgrade_sources; // retained per-frame scratch: held income upgrades
     std::map<EntityId, RespawnBatch> respawns; // due frame -> creation requests, in death order
     std::vector<PendingCreation> pending_creations; // TL-20: script reinforcements still waiting, creation order

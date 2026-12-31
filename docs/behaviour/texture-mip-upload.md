@@ -64,11 +64,12 @@ Scope and limits, so nothing here is a hidden rule:
   opaque surface the space compose draws, not only ships: stations, map props, asteroids and debris too, and a planet
   family's own normal binding (`Planet_Deathstar`). Alpha-tested foliage (`Tree.fx`) has its alpha averaged, so cut-outs thin
   at distance, as in retail.
-- Only the initial compose, and only beside the texture read-ahead (Separate render thread; a texture the read-ahead fails or has not started is chained by the loader instead, same result, longer load); the Safe render thread
-  has no read-ahead and keeps the single-level textures. The slots composed with the start (the starting fleet and the
-  purchase slots, up to `purchase_slots` per type and player) get chains. A ship composed during the battle (a slot
-  grown beyond those, an ability object) keeps the single-level texture, so no step during play grows by the cost of a
-  chain; it uploads its own single-level copy beside a chained copy of the same file, if the initial load made one.
+- In space, the initial compose builds chains alongside texture read-ahead on the Separate render thread. The loader
+  handles reads the workers failed or have yet to start. The Safe render thread has no read-ahead.
+  The slots composed with read-ahead at the start (the starting fleet and the
+  purchase slots, up to `purchase_slots` per type and player) get chains. A ship composed during the battle starts
+  with the authored levels. When the shared texture stream can build a missing chain, its worker completes it later.
+  The initial upload stays separate from a completed chain of the same file.
 - Land battles get the same chains (legacy EAWR-6723), and those of MT-04 as well: the land compose loads the BaseTexture and every further
   texture of every placed unit, building and prop through one loader that applies the policy of the space compose
   (`space_base_processing_for` and `binding_processing_for`, by effect phase and family slot, never by file or mod name). So the
@@ -87,6 +88,11 @@ Scope and limits, so nothing here is a hidden rule:
 - The terrain blend layers need no rule: the renderer keeps only the top level of each layer, resizes the layers to one edge and
   regenerates the whole chain, so a layer is mipped whatever its file holds (`test_land_water_chain.py` pins this).
 - A file wanted both by a chained slot and by another effect is held and uploaded twice (chained and plain).
+- Under [GM-01](../performance/gpu-memory.md), surfaces sharing an immutable decode reuse its pair of content
+  digests. Compute them once after selecting the pending chain, including its kind in the identity. Extending the
+  chain invalidates the pair. A direct decode during a live arrival follows the same rule as a read-ahead result.
+  The synthetic `compose_texture_cache_contracts` test checks twelve requests, both keys, distinct chain policies
+  and invalidation on extension. This is an engine cache rule.
 - Odd sizes floor-halve like the level sizes (a last odd row or column drops out of the average).
 - The renderer holds only the finished chain: dropping top levels under texture pressure (GM-04) reads the resident
   levels back and never regenerates.

@@ -5,9 +5,15 @@
 #include "../support/env.hpp"
 #include "../support/result.hpp"
 #include "galactic_support.hpp"
+#include "ability_fixture.hpp"
 #include "eawr/campaign/game_session.hpp"
+#include "eawr/campaign/galactic_story_scripts.hpp"
+#include "eawr/campaign/galactic_world_immediate_host.hpp"
+#include "eawr/script/foc/tactical_ai.hpp"
+#include "../../src/script/foc/galactic_ai_actions.hpp"
 #include "eawr/campaign/setup_plan.hpp"
 #include "eawr/campaign/story_plots.hpp"
+#include "eawr/campaign/story_rewards_live.hpp"
 #include "eawr/checkpoint/game.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/platform/sim_workers.hpp"
@@ -1263,6 +1269,7 @@ st::EventDef after(std::string prerequisite, st::EventDef event) {
 }
 void credit_and_base_loss_in_the_session() {
     auto setup = session_setup();
+    setup.debug_commands = true;
     setup.players.push_back({3, 3, 0}); // political control needs a neutral player
     setup.player_economy->players.push_back({3, {}, Fixed::from_raw(10000 * Fixed::scale), 0, 5});
     setup.fiscal->players.push_back({3, true, Fixed::from_raw(Fixed::scale)});
@@ -1284,53 +1291,701 @@ void credit_and_base_loss_in_the_session() {
     if (theirs == setup.planets.end()) return;
     for (std::size_t i = 0; i < setup.planets.size(); ++i)
         if (setup.planets[i].owner == 2) { setup.production->planets[i].space_level = 3; setup.production->planets[i].starbase_owner = 2; }
-    const auto plots = [] {
-        return std::vector<st::SubPlotDef>{sub("S.xml", 1, {make("A", "STORY_ELAPSED", {"1"}), trig("PAY", {{"A"}}, "CREDITS", {"100"}),
-                counting("RICH", "STORY_ACCUMULATE", {{"300"}}), after("PAY", counting("LATE_RICH", "STORY_ACCUMULATE", {{"300"}})), counting("POOR", "STORY_ACCUMULATE", {{"300"}, {"LESS_THAN"}}),
-                make("B", "STORY_ELAPSED", {"2"}), trig("TAKE", {{"B"}}, "PLANET_FACTION", {"Alpha"}),
-                counting("BASE", "STORY_DESTROY_BASE", {{"Alpha"}, {"SPACE"}}),
-                after("TAKE", counting("LATE_BASE", "STORY_DESTROY_BASE", {{"Alpha"}, {"SPACE"}})), counting("ELSEWHERE", "STORY_DESTROY_BASE", {{"Beta"}})}),
-            sub("P2.xml", 2, {counting("QUIET", "STORY_ACCUMULATE", {{"250"}}), counting("CUT", "STORY_ACCUMULATE", {{"5000"}, {"LESS_THAN"}})})};
+    // A listener must not pay credits itself or it would wake the next balance listener.
+    const auto listen = [](std::string name, std::string type, std::vector<std::vector<std::string>> params) {
+        auto event = counting(std::move(name), std::move(type), std::move(params));
+        event.reward_type = "SET_FLAG"; event.reward_params[0] = {event.name}; event.reward_params[1] = {"1"};
+        return event;
     };
-    const auto pay = [](gc::GalacticSession& world) {
-        return world.add_credits(1, Fixed::from_raw(100 * Fixed::scale), Fixed::from_raw(Fixed::scale)); };
-    // The two rewards with a journal entry each, as the real reward owner writes them (story_rewards_live.cpp).
-    const auto bind = [&](eawr::campaign::GameSession& game) {
+    const auto plots = [&] {
+        return std::vector<st::SubPlotDef>{sub("S.xml", 1, {make("A", "STORY_ELAPSED", {"1"}), trig("PAY", {{"A"}}, "CREDITS", {"100"}),
+                listen("RICH", "STORY_ACCUMULATE", {{"300"}}), after("PAY", listen("LATE_RICH", "STORY_ACCUMULATE", {{"300"}})), listen("POOR", "STORY_ACCUMULATE", {{"300"}, {"LESS_THAN"}}),
+                make("B", "STORY_ELAPSED", {"2"}), trig("TAKE", {{"B"}}, "PLANET_FACTION", {"Alpha"}, {"Copper"}),
+                listen("BASE", "STORY_DESTROY_BASE", {{"Alpha"}, {"SPACE"}, {"FILTER_ENEMY_ONLY"}}),
+                listen("CONQUEST", "STORY_CONQUER", {{"Alpha"}}),
+                listen("COUNT", "STORY_CONQUER_COUNT", {{"1"}}),
+                after("CONQUEST", listen("TOO_LATE", "STORY_DESTROY_BASE", {{"Alpha"}, {"SPACE"}})),
+                after("TAKE", listen("LATE_BASE", "STORY_DESTROY_BASE", {{"Alpha"}, {"SPACE"}})), listen("ELSEWHERE", "STORY_DESTROY_BASE", {{"Beta"}})}),
+            sub("P2.xml", 2, {listen("QUIET", "STORY_ACCUMULATE", {{"250"}}), listen("CUT", "STORY_ACCUMULATE", {{"5000"}, {"LESS_THAN"}})})};
+    };
+    // Use the live reward provider so a replay gets the same reward sequence for the ownership notices.
+    namespace dg = eawr::data::galactic;
+    dg::GalacticData data;
+    eawr::campaign::CampaignSetupOptions options;
+    for (const auto* name : {"Copper", "Iron", "Neutral"}) {
+        dg::Faction faction; faction.name = name; faction.is_neutral = faction.name == "Neutral";
+        data.factions.push_back(faction);
+        options.players.push_back({setup.players[options.players.size()], name, true});
+    }
+    options.seats = setup.seats;
+    options.solo_reference_human = 1;
+    dg::Campaign campaign; campaign.name = "Transfer"; campaign.starting_active_player = "Copper";
+    for (const auto* name : {"A", "Alpha", "B", "Beta"}) {
+        dg::Planet planet; planet.name = name; planet.behaviors = {"PLANET"};
+        planet.galactic_position = dg::Position{}; data.planets.push_back(planet);
+        campaign.locations.push_back(name); campaign.planets.push_back(name);
+    }
+    data.constants = {{"MaximumFleetMovementDistance", "10", sec(10)}, {"Fiscal_Cycle_Time_In_Secs", "45", sec(45)}};
+    data.campaigns.push_back(campaign);
+    const auto plan = take(eawr::campaign::plan_campaign_setup(data, {}, campaign.name, options));
+    const auto bind = [&](eawr::campaign::GameSession& game, bool transfer_only = false) {
         game.set_story_identities({{theirs->id, "Alpha"}}, {}, {}, {});
-        take(game.install_story({}, {{1, "s.xml"}, {2, "p2.xml"}}, plots()));
-        game.set_story_rewards([&](gc::GalacticSession& world, const st::Triggered& record, const eawr::sim::PartitionExecutor&) {
-            const std::uint8_t op = record.event == "PAY" ? 1 : record.event == "TAKE" ? 2 : 0;
-            if (op) take(world.append_native_effect(gc::NativeEffectKind::story_reward, {op}));
-            if (op == 1) take(pay(world));
-            if (op == 2) expect(take(world.set_planet_faction(theirs->id, 1)), "the planet changes hands");
-            return eawr::core::Result<eawr::campaign::GameSession::StoryRewardOutcome>::success({true, {}});
-        });
-        take(game.configure_native_replay_owners([&](gc::GalacticSession& owner) {
-            owner.set_native_effect_replayer(gc::NativeEffectKind::story_reward,
-                [&](gc::GalacticSession& world, const gc::NativeEffect& effect, const eawr::sim::PartitionExecutor&) {
-                    if (effect.payload.front() == 1) take(pay(world)); else take(world.set_planet_faction(theirs->id, 1));
-                    return eawr::core::Result<void>::success();
-                });
+        st::Config config;
+        config.relations[{1, 2}] = st::Config::Relation::enemy;
+        auto listeners = plots();
+        if (transfer_only) listeners.pop_back(); // the command also changes the second player's account
+        take(game.install_story(config, {{1, "s.xml"}, {2, "p2.xml"}}, std::move(listeners)));
+        take(eawr::campaign::bind_story_rewards(game, plan, data));
+    };
+    // Place the incoming owner's station between command processing and the control broadcasts.
+    auto replacement = setup;
+    replacement.fleets.clear();
+    auto& movement = replacement.movement.emplace();
+    movement.mode_modifier = sec(1);
+    movement.types = {{1000, sec(2), sec(1), 0, true, false, false, false}};
+    auto& census = replacement.census.emplace();
+    census.types = {{1000, sec(1), 0}};
+    for (const auto& player : replacement.players) {
+        movement.players.push_back({player.player_id, sec(1), sec(1), false});
+        census.players.push_back({player.player_id, 100, true, {}});
+        for (const auto& planet : replacement.planets) movement.access.push_back({player.player_id, planet.id, true, false});
+    }
+    for (const auto& planet : replacement.planets) movement.planets.push_back({planet.id, sec(1), false});
+    auto& nested = replacement.production->nested_creation.emplace();
+    nested.fleet_type = 1000;
+    gc::NestedCreationType type; type.type = 1000; type.combat_role = gc::ActorCombatRole::ordinary;
+    nested.types.push_back(type);
+    for (const auto& r : control.relations) nested.relations.push_back({r.player, r.other, !r.allied});
+    const auto rebuild = [&](eawr::campaign::GameSession& game) {
+        bind(game, true);
+        take(game.configure_native_replay_owners([planet = theirs->id](gc::GalacticSession& world) {
+            world.set_pre_mode_service([&world, planet](const auto&, const auto& publish) {
+                publish();
+                take(world.create_native_force({1, planet, 1000, {}}, [](const auto&, auto first) {
+                    gc::GalacticSession::NativeForcePlacement placement;
+                    placement.next_id = first; placement.starbase = gc::ControlBase{1, 2}; placement.starbase_type = 1000;
+                    return eawr::core::Result<gc::GalacticSession::NativeForcePlacement>::success(std::move(placement));
+                }));
+                return eawr::core::Result<void>::success();
+            });
             return eawr::core::Result<void>::success();
         }));
     };
     std::vector<std::string> digests;
+    std::optional<std::string> script_digest, ordered_digest;
     for (const auto workers : eawr::platform::determinism_worker_counts()) {
         eawr::platform::ThreadWorkerAdapter executor(workers);
+        // Compare both rewards on the same planet already owned by Iron.
+        auto occupied = setup;
+        const auto site = static_cast<std::size_t>(theirs - setup.planets.begin());
+        // Site cleanup removes galactic structures and the live actors in the
+        // owner's fleet. Tactical build records belong to a different layer.
+        auto& yard = occupied.production->planets[site];
+        yard.ground_slots = yard.ground_level = 1;
+        yard.objects = {{40, 1001, 2, {}, gc::ProductionDomain::ground, gc::ProductionKind::structure}};
+        occupied.control->planets[site].ground_base = {2, 1};
+        for (auto& fleet : occupied.fleets) if (fleet.owner == 2) fleet.orbit = theirs->id;
+        occupied.census = census;
+        occupied.census->types.push_back({1001, {}, 0});
+        for (const auto& fleet : occupied.fleets) for (const auto& member : fleet.members)
+            occupied.census->objects.push_back({member.id, member.type, fleet.owner, fleet.orbit, fleet.id,
+                false, false, member.type, 0, gc::ActorCombatRole::ordinary});
+        occupied.census->objects.push_back({40, 1001, 2, theirs->id, theirs->id, false, false, 1001, 0, gc::ActorCombatRole::ordinary});
+        const auto bind_keep = [&](eawr::campaign::GameSession& session, const char* reward = "PLANET_FACTION", const char* faction = "Iron") {
+            session.set_story_identities({{theirs->id, "Alpha"}}, {}, {}, {});
+            take(session.install_story({}, {{1, "s.xml"}}, {sub("S.xml", 1, {
+                make("START", "STORY_ELAPSED", {"1"}),
+                trig("KEEP", {{"START"}}, reward, {"Alpha"}, {faction}),
+                listen("LOSS", "STORY_DESTROY_BASE", {{"Alpha"}, {"SPACE"}}),
+                listen("GIFT", "STORY_CONQUER", {{"Alpha"}}),
+                listen("TOTAL", "STORY_CONQUER_COUNT", {{"1"}})})}));
+            take(eawr::campaign::bind_story_rewards(session, plan, data));
+        };
+        auto keep = take(eawr::campaign::GameSession::create(occupied));
+        bind_keep(keep);
+        for (int i = 0; i < 29; ++i) take(keep.step(executor));
+        const auto before = keep.galaxy().snapshot();
+        const auto kept = take(keep.step(executor));
+        const auto& kept_site = kept.galaxy->control()->planets[site];
+        expect(names(kept.story_triggers) == Names{"KEEP"} && kept.story_notices.empty()
+            && kept_site.starbase == gc::ControlBase{2, 3}
+            && kept.galaxy->production()->planets[site].objects == yard.objects
+            && std::ranges::equal(kept.galaxy->fleets(), before->fleets()),
+            "PLANET_FACTION for the present owner leaves the station, buildings and fleets alone without notices");
+        auto keep_copy = take(eawr::campaign::GameSession::from_replay(keep.record()));
+        bind_keep(keep_copy);
+        for (int i = 0; i < 29; ++i) take(keep_copy.step(executor));
+        expect(names(take(keep_copy.step(executor)).story_triggers) == Names{"KEEP"}
+            && keep_copy.state_sha256() == keep.state_sha256(), "the same-owner reward replays without a loss");
+
+        auto shared = occupied;
+        shared.players[1].faction_id = shared.control->players[1].faction = shared.players.front().faction_id;
+        auto allied = take(eawr::campaign::GameSession::create(shared));
+        bind_keep(allied, "PLANET_FACTION", "Copper");
+        for (int i = 0; i < 30; ++i) take(allied.step(executor));
+        const auto unchanged = allied.galaxy().snapshot();
+        expect(unchanged->planets()[site].owner == 2 && unchanged->control()->planets[site].starbase == gc::ControlBase{2, 3}
+            && unchanged->production()->planets[site].objects == yard.objects,
+            "PLANET_FACTION leaves a different player of the requested faction in possession");
+        take(allied.configure_native_replay_owners([&](gc::GalacticSession& world) {
+            auto batch = take(world.begin_native_actions(8));
+            take(batch.stage_script_planet_owner(theirs->id, 1, gc::NativeEffectKind::story_reward,
+                eawr::campaign::story_planet_site_journal(1, theirs->id), eawr::campaign::story_planet_departure_journal(2, theirs->id)));
+            expect(!batch.script_planet_owner(theirs->id), "a script stages no transfer within the current faction");
+            return eawr::core::Result<void>::success();
+        }));
+
+        std::vector<gc::PlanetId> bonuses;
+        const auto watch_bonus = [&](eawr::campaign::GameSession& session, const char* first_count) {
+            bonuses.clear();
+            session.set_feedback_notice_handler([&, first_count](const gc::GalacticFeedbackNotice& notice) {
+                if (notice.kind != gc::GalacticFeedbackNotice::Kind::capture_reward) return;
+                expect(notice.player == 1 && session.story_engine()->triggered("S.xml", bonuses.empty() ? first_count : "TWICE"),
+                    "the human recipient hears the bonus after the corresponding conquest count");
+                bonuses.push_back(notice.planet);
+            });
+        };
+        auto clear = take(eawr::campaign::GameSession::create(occupied));
+        bind_keep(clear, "CHANGE_OWNER");
+        for (int i = 0; i < 30; ++i) take(clear.step(executor));
+        const auto cleared = clear.galaxy().snapshot();
+        const auto& cleared_site = cleared->control()->planets[site];
+        expect(cleared->planets()[site].owner == 2, "same-owner CHANGE_OWNER retains the owner");
+        expect(cleared_site.starbase == gc::ControlBase{}, "same-owner CHANGE_OWNER clears the station");
+        expect(cleared->production()->planets[site].objects.empty(), "same-owner CHANGE_OWNER clears the buildings");
+        expect(std::ranges::none_of(cleared->fleets(), [&](const auto& fleet) {
+            return fleet.owner == 2 && fleet.orbit == theirs->id;
+        }), "same-owner CHANGE_OWNER removes the orbiting force");
+
+        // Both gifts use the same capture history as control. Alpha and Beta share a type.
+        for (const auto* reward : {"PLANET_FACTION", "CHANGE_OWNER"}) {
+            auto prizes = setup;
+            prizes.fleets.clear();
+            ability_fixture::add_observer(prizes, 1, {1000});
+            for (auto& row : prizes.control->planets) row.capture_reward = sec(75);
+            const auto bind_prizes = [&](eawr::campaign::GameSession& session) {
+                session.set_story_identities({{theirs->id, "Alpha"}, {prizes.planets.back().id, "Beta"}}, {}, {}, {});
+                take(session.install_story({}, {{1, "s.xml"}}, {sub("S.xml", 1, {
+                    make("START", "STORY_ELAPSED", {"1"}), trig("FIRST", {{"START"}}, reward, {"Alpha"}, {"Copper"}),
+                    listen("LOSS", "STORY_DESTROY_BASE", {{"Alpha"}, {"SPACE"}}),
+                    listen("WON", "STORY_CONQUER", {{"Alpha"}}),
+                    listen("ONE", "STORY_CONQUER_COUNT", {{"1"}}),
+                    listen("PAID", "STORY_ACCUMULATE", {{"300"}}),
+                    make("NEXT", "STORY_ELAPSED", {"2"}), trig("SECOND", {{"NEXT"}}, reward, {"Beta"}, {"Copper"}),
+                    listen("AGAIN", "STORY_ACCUMULATE", {{"350"}})})}));
+                return eawr::campaign::bind_story_rewards(session, plan, data);
+            };
+            auto gifts = take(eawr::campaign::GameSession::create(prizes));
+            take(bind_prizes(gifts));
+            watch_bonus(gifts, "ONE");
+            const auto advance = [&](eawr::campaign::GameSession& session) {
+                for (int i = 0; i < 29; ++i) take(session.step(executor));
+                return names(take(session.step(executor)).story_triggers);
+            };
+            const Names first_gift{"LOSS", "WON", "ONE", "PAID", "FIRST"};
+            expect(advance(gifts) == first_gift && gifts.galaxy().snapshot()->player_economy()->players[0].credits == sec(325),
+                "the first gift pays after the count and tells the balance inside the reward");
+            const auto ids = cp::game_identities(prizes);
+            cp::GameLoadOptions load;
+            load.configure_session = bind_prizes;
+            auto loaded = take(cp::load_game_checkpoint(take(cp::save_game_checkpoint(gifts, ids)), ids, load, executor));
+            for (auto* session : {&gifts, &loaded.session}) {
+                expect(advance(*session) == Names{"SECOND"} && session->galaxy().snapshot()->planets().back().owner == 1
+                    && session->galaxy().snapshot()->player_economy()->players[0].credits == sec(325),
+                    "a second planet of the same type pays nothing, including across a save");
+            }
+            auto repeated = take(eawr::campaign::GameSession::from_replay(gifts.record()));
+            expect(bonuses == std::vector<gc::PlanetId>{theirs->id}, "only the first gift of this type sends feedback");
+            take(bind_prizes(repeated));
+            watch_bonus(repeated, "ONE");
+            expect(advance(repeated) == first_gift && advance(repeated) == Names{"SECOND"}
+                && repeated.state_sha256() == gifts.state_sha256(), "replay credits only the recorded first gift");
+
+            expect(bonuses == std::vector<gc::PlanetId>{theirs->id}, "the recorded reward repeats the first bonus once");
+
+            // A space victory clears Beta's station. The surviving fleet takes control
+            // before the second scripted gift and finds the type already captured.
+            auto invasion = prizes;
+            invasion.observer.reset();
+            invasion.control->change_seconds = sec(0, 1);
+            invasion.fleets.push_back(setup.fleets.front());
+            invasion.fleets.back().orbit = invasion.planets.back().id;
+            auto battle_game = take(eawr::campaign::GameSession::create(invasion));
+            take(bind_prizes(battle_game));
+            expect(advance(battle_game) == first_gift, "the story gives Alpha before the battle");
+            take(battle_game.configure_native_replay_owners([&](gc::GalacticSession& world) {
+                gc::ControlBattleReturn victory;
+                victory.planet = invasion.planets.back().id;
+                victory.invader = victory.winner = 1;
+                victory.defender = 2;
+                return world.apply_control_battle(victory);
+            }));
+            for (int i = 0; i < 15; ++i) take(battle_game.step(executor));
+            const auto won = battle_game.galaxy().snapshot();
+            expect(won->planets().back().owner == 1 && won->player_economy()->players[0].credits == sec(325),
+                "a battle after the gift cannot earn a second award for that type");
+        }
+
+        // The script gives Beta first, opposite to planet id order. Alpha has no station.
+        auto scripted = setup;
+        scripted.fleets.clear();
+        const auto alpha = theirs->id, beta = setup.planets.back().id;
+        scripted.control->planets[site].starbase = {};
+        scripted.production->planets[site].space_level = 0;
+        scripted.production->planets[site].starbase_owner = 0;
+        scripted.control->planets.back().type = 101;
+        scripted.control->planets.back().capture_reward = sec(75);
+        scripted.control->planets[site].capture_reward = sec(50);
+        const auto bind_script = [&](eawr::campaign::GameSession& session) {
+            session.set_story_identities({{alpha, "Alpha"}, {beta, "Beta"}}, {}, {}, {});
+            auto loss = listen("LOST", "STORY_DESTROY_BASE", {{"Beta"}, {"SPACE"}});
+            loss.perpetual = true;
+            take(session.install_story({}, {{1, "s.xml"}}, {sub("S.xml", 1, {
+                loss, listen("NO_BASE", "STORY_DESTROY_BASE", {{"Alpha"}, {"SPACE"}}),
+                listen("BETA", "STORY_CONQUER", {{"Beta"}}),
+                after("BETA", listen("LATE", "STORY_DESTROY_BASE", {{"Beta"}, {"SPACE"}})),
+                listen("ONCE", "STORY_CONQUER_COUNT", {{"1"}}),
+                listen("PAID_B", "STORY_ACCUMULATE", {{"300"}}),
+                listen("ALPHA", "STORY_CONQUER", {{"Alpha"}}),
+                listen("TWICE", "STORY_CONQUER_COUNT", {{"2"}}),
+                listen("PAID_A", "STORY_ACCUMULATE", {{"350"}}),
+                listen("EXTRA", "STORY_CONQUER_COUNT", {{"3"}})})}));
+            return eawr::campaign::bind_story_rewards(session, plan, data);
+        };
+        ability_fixture::add_observer(scripted, 1, {1000});
+        const auto give_planets = [alpha, beta](gc::GalacticSession& world) {
+            auto batch = take(world.begin_native_actions(8));
+            const auto give = [&](gc::PlanetId planet, gc::PlayerId previous) {
+                take(batch.stage_script_planet_owner(planet, 1, gc::NativeEffectKind::story_reward,
+                    eawr::campaign::story_planet_site_journal(1, planet),
+                    eawr::campaign::story_planet_departure_journal(previous, planet)));
+            };
+            give(beta, 2);
+            give(beta, 1); // already ours in this batch
+            give(alpha, 2);
+            return world.commit_native_actions(batch, false, true);
+        };
+        auto script_game = take(eawr::campaign::GameSession::create(scripted));
+        take(bind_script(script_game));
+        watch_bonus(script_game, "ONCE");
+        take(script_game.configure_native_replay_owners([&](gc::GalacticSession& world) {
+            world.set_pre_mode_service([&world, give_planets](const auto&, const auto& publish) {
+                if (world.completed_tick()) return eawr::core::Result<void>::success();
+                publish();
+                const gc::GalacticSession::NativeAuthorScope author(world, world.count_script_service());
+                return give_planets(world);
+            });
+            return eawr::core::Result<void>::success();
+        }));
+        const Names given{"LOST", "BETA", "ONCE", "PAID_B", "ALPHA", "TWICE", "PAID_A"};
+        const auto live = take(script_game.step(executor));
+        expect(names(live.story_triggers) == given && live.story_notices.size() == 4
+            && live.galaxy->player_economy()->players[0].credits == sec(375),
+            "two script gifts each tell loss if present, conquest, count and the new balance in call order");
+        expect(bonuses == std::vector<gc::PlanetId>{beta, alpha}, "each scripted gift sends one bonus in call order");
+        const auto recorded = script_game.record();
+        if (!script_digest) script_digest = script_game.state_sha256();
+        expect(*script_digest == script_game.state_sha256(), "script transfers agree across worker counts");
+        const auto& entries = recorded.native_effects;
+        expect(entries.size() == 6 && entries[1].payload.size() == 14 && entries[1].payload.back() == 1
+            && entries[4].payload.size() == 14 && entries[4].payload.back() == 1,
+            "each script transfer writes its departure, marked site and first-capture credit together");
+        auto replayed = take(eawr::campaign::GameSession::from_replay(take(gc::parse_replay(take(gc::write_replay(recorded))))));
+        take(bind_script(replayed));
+        watch_bonus(replayed, "ONCE");
+        const auto repeated_tick = take(replayed.step(executor));
+        expect(names(repeated_tick.story_triggers) == given && repeated_tick.story_notices.size() == 4
+            && replayed.state_sha256() == script_game.state_sha256(), "marked transfers replay with both intermediate balances");
+        expect(bonuses == std::vector<gc::PlanetId>{beta, alpha}, "marked script transfers repeat each bonus once");
+        const auto script_ids = cp::game_identities(scripted);
+        cp::GameLoadOptions script_load;
+        script_load.configure_session = bind_script;
+        const auto saved_gifts = take(cp::save_game_checkpoint(script_game, script_ids));
+        auto restored_gifts = take(cp::load_game_checkpoint(saved_gifts, script_ids, script_load, executor));
+        expect(restored_gifts.session.state_sha256() == script_game.state_sha256()
+            && take(restored_gifts.session.step(executor)).story_triggers.empty()
+            && restored_gifts.session.galaxy().snapshot()->player_economy()->players[0].credits == sec(375),
+            "a save after both transfers has no pending telling or payment");
+
+        // A count listener reads the account before the bonus. The feedback
+        // handler reads it after payment. Both must see the same owner of Alpha.
+        using Views = std::vector<std::tuple<gc::PlanetId, gc::PlayerId, Fixed, Fixed>>;
+        Views views;
+        const auto observe = [&](eawr::campaign::GameSession& session) {
+            views.clear();
+            const auto read = [&](gc::PlanetId id) {
+                const auto snapshot = session.galaxy().snapshot();
+                const auto& account = snapshot->player_economy()->players.front();
+                views.emplace_back(id, snapshot->planets()[site].owner, account.credits, account.credit_cap);
+            };
+            session.set_story_notice_handler([read](const auto& notice) {
+                if (const auto* count = std::get_if<st::ConquestCountNotice>(&notice.payload)) read(count->object);
+                return eawr::core::Result<void>::success();
+            });
+            session.set_feedback_notice_handler([read](const gc::GalacticFeedbackNotice& notice) {
+                if (notice.kind == gc::GalacticFeedbackNotice::Kind::capture_reward) read(notice.planet);
+            });
+        };
+
+        // Older marked batches put both credits last. Preserve the final world
+        // their listeners saw, including when a site had no starbase to lose.
+        if (entries.size() == 6) {
+            auto old = recorded;
+            std::size_t next{};
+            for (const auto from : {1U, 0U, 4U, 3U, 2U, 5U}) old.native_effects[next++].payload = entries[from].payload;
+            auto batch = take(eawr::campaign::GameSession::from_replay(old));
+            take(bind_script(batch));
+            observe(batch);
+            expect(names(take(batch.step(executor)).story_triggers) == given
+                && views == Views{{beta, 1, sec(375), sec(10000)}, {beta, 1, sec(375), sec(10000)},
+                                  {alpha, 1, sec(375), sec(10000)}, {alpha, 1, sec(375), sec(10000)}}
+                && take(gc::write_replay(batch.record())) == take(gc::write_replay(old)),
+                "older marked captures keep their shared final world, intermediate balance notices and bytes");
+        }
+
+        const auto install_host = [&](eawr::campaign::GameSession& session) {
+            namespace auth = eawr::script::authoritative;
+            take(bind_script(session));
+            auth::SessionConfig config;
+            config.seed = scripted.seed; config.galactic_clock = true; config.tick_duration = {1, 30};
+            take(session.install_galactic_scripts(take(auth::ScriptScheduler::create(config, {})),
+                take(auth::ScriptScheduler::create(config, {}))));
+            return session.galactic_scripts();
+        };
+
+        // Publish through the real host after galactic mode. In replay, inspect the gap
+        // between journal application and publication, before the end-of-step fallback.
+        auto capped = scripted;
+        capped.player_economy->players.front().credits = sec(4900);
+        capped.control->planets.back().capture_reward = sec(3000);
+        capped.control->planets[site].capture_reward = sec(2075);
+        const auto publish_gifts = [&](gc::GalacticSession& world) {
+            namespace auth = eawr::script::authoritative;
+            namespace foc = eawr::script::foc;
+            eawr::campaign::GalacticWorldImmediateRules rules;
+            rules.credit_multipliers.emplace(1, sec(1));
+            eawr::campaign::add_galactic_owner_rule(rules);
+            auto host = eawr::campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
+            auto batch = take(host->capture());
+            const auth::Value player{auth::Handle{foc::handle_player, 1}};
+            const auto give = [&](gc::PlanetId id) {
+                take(batch->apply("galactic.story_change_owner", {auth::Value{auth::Handle{foc::handle_game_object, id}}, player}));
+            };
+            give(beta);
+            take(batch->apply("galactic.give_money", {player, auth::Value::number(eawr::script::numeric::LuaNumber(50))}));
+            give(alpha);
+            take(host->publish(std::move(batch)));
+        };
+        const Views capped_views{{beta, 2, sec(4900), sec(7500)}, {beta, 2, sec(7500), sec(7500)},
+                                 {alpha, 1, sec(7500), sec(10000)}, {alpha, 1, sec(9575), sec(10000)}};
+        const auto run_capped = [&](eawr::campaign::GameSession& session, bool replay) {
+            namespace auth = eawr::script::authoritative;
+            namespace foc = eawr::script::foc;
+            auto* scripts = install_host(session);
+            observe(session);
+            if (replay) foc::galactic_ai::NativeActions::bind_economic_replay_owners(scripts->parent_world());
+            scripts->set_story_command_committer([&, scripts, replay](auth::ServiceReport&) {
+                auto& world = scripts->parent_world();
+                if (replay) {
+                    const auto save = session.save_checkpoint_state();
+                    expect(world.script_conquests_pending() && !save
+                        && save.error().message.find("replayed conquest") != std::string::npos,
+                        "a replay cannot save while a transfer waits for the script host");
+                }
+                publish_gifts(world);
+                const auto snapshot = world.snapshot();
+                const auto& account = snapshot->player_economy()->players.front();
+                expect(world.last_script_service().writer == gc::NativeWriter::script && !world.script_conquests_pending()
+                    && views == capped_views && account.credit_cap == sec(10000) && account.credits == sec(9575),
+                    "Beta's cap limits its bonus and the grant before Alpha raises the cap for its own bonus");
+                return eawr::core::Result<void>::success();
+            });
+            take(session.step(executor));
+        };
+        auto late = take(eawr::campaign::GameSession::create(capped));
+        run_capped(late, false);
+        auto late_copy = take(eawr::campaign::GameSession::from_replay(late.record()));
+        run_capped(late_copy, true);
+        expect(late_copy.galaxy().canonical_state_bytes() == late.galaxy().canonical_state_bytes(),
+            "the host replays a cash grant between planet gifts without paying twice");
+
+        // A count can arm a later listener immediately. Its reward runs in the
+        // normal reward drain after the ordered script commit has finished.
+        auto partial = capped;
+        partial.control->planets.back().capture_reward = sec(2575); // room for half the cash grant
+        const auto bind_order = [&](eawr::campaign::GameSession& session) {
+            session.set_story_identities({{alpha, "Alpha"}, {beta, "Beta"}}, {}, {}, {});
+            auto arm = make("ARM", "STORY_CONQUER_COUNT", {"1"});
+            arm.reward_type = "CREDITS";
+            arm.reward_params[0] = {"11"};
+            take(session.install_story({}, {{1, "s.xml"}}, {sub("S.xml", 1, {
+                arm, after("ARM", listen("SAW_ALPHA", "STORY_CONQUER", {{"Alpha"}})),
+                listen("PAID", "STORY_ACCUMULATE", {{"9586"}, {"EQUAL_TO"}})})}));
+            return eawr::campaign::bind_story_rewards(session, plan, data);
+        };
+        const auto resident = [&](eawr::campaign::GameSession& session, bool replay) {
+            take(bind_order(session));
+            observe(session);
+            take(session.configure_native_replay_owners([&](gc::GalacticSession& world) {
+                if (replay) eawr::script::foc::galactic_ai::NativeActions::bind_economic_replay_owners(world);
+                world.set_pre_mode_service([&](const auto&, const auto& publish) {
+                    if (!world.completed_tick()) {
+                        publish();
+                        publish_gifts(world);
+                    }
+                    return eawr::core::Result<void>::success();
+                });
+                return eawr::core::Result<void>::success();
+            }));
+            const auto tick = take(session.step(executor));
+            expect(views == Views{{beta, 2, sec(4900), sec(7500)}, {beta, 2, sec(7475), sec(7500)},
+                                  {alpha, 1, sec(7500), sec(10000)}, {alpha, 1, sec(9575), sec(10000)}},
+                "the first count sees neither Alpha nor the grant, the second sees the capped grant before its own bonus");
+            expect(session.story_engine()->triggered("S.xml", "SAW_ALPHA") && session.story_engine()->triggered("S.xml", "PAID")
+                && tick.galaxy->player_economy()->players.front().credits == sec(9586),
+                "the first count arms Alpha's listener and its queued reward follows both gifts");
+            if (!ordered_digest) ordered_digest = session.state_sha256();
+            expect(*ordered_digest == session.state_sha256(), "the ordered script and its replay agree across worker counts");
+        };
+        auto ordered_game = take(eawr::campaign::GameSession::create(partial));
+        resident(ordered_game, false);
+        const auto tape = take(gc::parse_replay(take(gc::write_replay(ordered_game.record()))));
+        auto resident_copy = take(eawr::campaign::GameSession::from_replay(tape));
+        resident(resident_copy, true);
+        const auto ids = cp::game_identities(partial);
+        cp::GameLoadOptions load_order;
+        load_order.configure_session = bind_order;
+        auto resumed = take(cp::load_game_checkpoint(take(cp::save_game_checkpoint(ordered_game, ids)), ids, load_order, executor));
+        expect(resumed.session.state_sha256() == *ordered_digest && take(resumed.session.step(executor)).story_triggers.empty()
+            && resumed.session.galaxy().snapshot()->player_economy()->players.front().credits == sec(9586),
+            "saving after the script preserves the account and leaves no reward or telling pending");
+
+        // A native listener can also write immediately, outside the plot reward
+        // queue. A changed source owner invalidates the admitted departure.
+        auto interrupted = take(eawr::campaign::GameSession::create(scripted));
+        take(bind_script(interrupted));
+        take(interrupted.configure_native_replay_owners([&](gc::GalacticSession& world) {
+            interrupted.set_story_notice_handler([&](const auto& notice) {
+                const auto* count = std::get_if<st::ConquestCountNotice>(&notice.payload);
+                if (count && count->object == beta)
+                    expect(take(world.set_planet_site_owner(alpha, 3)), "the count listener takes Alpha for another player");
+                return eawr::core::Result<void>::success();
+            });
+            auto batch = take(world.begin_native_actions(8));
+            for (auto id : {beta, alpha})
+                take(batch.stage_script_planet_owner(id, 1, gc::NativeEffectKind::story_reward,
+                    eawr::campaign::story_planet_site_journal(1, id), eawr::campaign::story_planet_departure_journal(2, id)));
+            const auto outcome = world.commit_native_actions(batch, false, true);
+            const auto state = world.snapshot();
+            expect(!outcome && outcome.error().message.find("owner changed after admission") != std::string::npos
+                && state->planets()[site].owner == 3 && state->planets().back().owner == 1
+                && state->player_economy()->players.front().credits == sec(325),
+                "a conflicting native write stops the stale transfer without rolling back Beta's payment");
+            return eawr::core::Result<void>::success();
+        }));
+
+        // A single elapsed event wakes two single-planet rewards. The plot's
+        // traversal decides which runs first. Both must finish independently.
+        const auto two_rewards = [&](eawr::campaign::GameSession& session) {
+            session.set_story_identities({{alpha, "Alpha"}, {beta, "Beta"}}, {}, {}, {});
+            take(session.install_story({}, {{1, "s.xml"}}, {sub("S.xml", 1, {
+                make("START", "STORY_ELAPSED", {"1"}),
+                trig("A", {{"START"}}, "PLANET_FACTION", {"Beta"}, {"Copper"}),
+                trig("B", {{"START"}}, "CHANGE_OWNER", {"Alpha"}, {"Copper"})})}));
+            take(eawr::campaign::bind_story_rewards(session, plan, data));
+            observe(session);
+            for (int i = 0; i < 30; ++i) take(session.step(executor));
+            const bool beta_first = !views.empty() && std::get<0>(views.front()) == beta;
+            const auto first = beta_first ? beta : alpha, second = beta_first ? alpha : beta;
+            const auto owner = beta_first ? 2U : 1U;
+            const auto paid = sec(beta_first ? 325 : 300);
+            expect(views == Views{{first, owner, sec(250), sec(7500)}, {first, owner, paid, sec(7500)},
+                                  {second, 1, paid, sec(10000)}, {second, 1, sec(375), sec(10000)}},
+                "one event's two rewards each tell their count and bonus against their own account and cap");
+        };
+        auto pair = take(eawr::campaign::GameSession::create(scripted));
+        two_rewards(pair);
+        const auto live_views = views;
+        auto pair_copy = take(eawr::campaign::GameSession::from_replay(pair.record()));
+        two_rewards(pair_copy);
+        expect(views == live_views && pair.state_sha256() == pair_copy.state_sha256(),
+            "the two rewards repeat the same listener views and leave the same world");
+
+        auto computer = scripted;
+        computer.observer.reset();
+        computer.seats.front().kind = gc::SeatKind::ai;
+        computer.seats.front().human_side_id = 0;
+        computer.production->players.front() = {1, false, true, false, {}, {}, {}, {}, {}, {}};
+        computer.fiscal->players.front().positive_credit_multiplier = sec(2);
+        auto ai = take(eawr::campaign::GameSession::create(computer));
+        take(bind_script(ai));
+        take(ai.configure_native_replay_owners([&](gc::GalacticSession& world) {
+            auto batch = take(world.begin_native_actions(8));
+            take(batch.stage_script_planet_owner(alpha, 1, gc::NativeEffectKind::story_reward,
+                eawr::campaign::story_planet_site_journal(1, alpha), eawr::campaign::story_planet_departure_journal(2, alpha)));
+            return world.commit_native_actions(batch, false, true);
+        }));
+        expect(ai.galaxy().snapshot()->player_economy()->players.front().credits == sec(350),
+            "the computer player's positive credit multiplier applies exactly once");
+
+        // A non-resident story script commits after the world step. Let the session
+        // advance both clocks so that this last barrier belongs to the recording.
+        const auto host_script = [&](eawr::campaign::GameSession& session, bool playback) {
+            namespace auth = eawr::script::authoritative;
+            auto* host = install_host(session);
+            host->set_story_command_committer([host, playback, give_planets](auth::ServiceReport&) {
+                auto& world = host->parent_world();
+                if (playback) return world.deliver_script_conquests(world.running_author());
+                return give_planets(world);
+            });
+        };
+        auto post_step = take(eawr::campaign::GameSession::create(scripted));
+        host_script(post_step, false);
+        const auto post_tick = take(post_step.step(executor));
+        expect(names(post_tick.story_triggers) == given && post_tick.story_notices.size() == 4
+            && post_tick.galaxy->player_economy()->players[0].credits == sec(375),
+            "a hosted script tells and pays both transfers after the world step");
+        const auto post_log = post_step.record();
+        expect(post_log.final_tick_count == 1 && post_log.native_effects.size() == 6
+            && std::ranges::all_of(post_log.native_effects, [&](const auto& entry) {
+                return entry.phase == gc::NativeEffectPhase::barrier && entry.frontier == post_log.final_tick_count;
+            }), "the last script service writes at the session's completed frontier");
+        auto post_copy = take(eawr::campaign::GameSession::from_replay(take(gc::parse_replay(take(gc::write_replay(post_log))))));
+        host_script(post_copy, true);
+        const auto post_repeated = take(post_copy.step(executor));
+        expect(names(post_repeated.story_triggers) == given && post_repeated.story_notices.size() == 4
+            && post_copy.state_sha256() == post_step.state_sha256(),
+            "the final script barrier replays once with the same order, balances and state");
+
+        gc::GalacticReplay legacy{scripted, 1, {}};
+        legacy.native_effects = {
+            {0, 1, gc::NativeEffectPhase::barrier, gc::NativeEffectKind::story_reward,
+                eawr::campaign::story_planet_site_journal(1, alpha)},
+            {0, 2, gc::NativeEffectPhase::barrier, gc::NativeEffectKind::story_reward,
+                eawr::campaign::story_planet_departure_journal(2, alpha)}};
+        const auto bytes = take(gc::write_replay(legacy));
+        auto silent = take(eawr::campaign::GameSession::from_replay(take(gc::parse_replay(bytes))));
+        take(bind_script(silent));
+        watch_bonus(silent, "ONCE");
+        const auto old_tick = take(silent.step(executor));
+        expect(bonuses.empty(), "an unmarked script transfer sends no bonus feedback");
+        expect(old_tick.story_notices.empty() && old_tick.story_triggers.empty()
+            && old_tick.galaxy->planets()[site].owner == 1 && old_tick.galaxy->player_economy()->players[0].credits == sec(250)
+            && old_tick.galaxy->control()->captured_types.empty() && take(gc::write_replay(silent.record())) == bytes,
+            "the original site entry changes ownership without notices, payment, history or byte changes");
+        for (const auto size : {12U, 14U, 15U}) {
+            auto invalid = legacy;
+            invalid.native_effects.front().payload.resize(size, 2); // 14 is the right length with a wrong marker
+            auto broken = take(eawr::campaign::GameSession::from_replay(invalid));
+            take(bind_script(broken));
+            const auto refused = broken.step(executor);
+            expect(!refused && refused.error().message.find(size == 14 ? "marker" : "length") != std::string::npos,
+                "a malformed script site entry fails with the reason");
+        }
+
+        // A transfer during the world step takes the same site, outside the reward service.
+        auto ordered = take(eawr::campaign::GameSession::create(setup));
+        bind(ordered, true);
+        take(ordered.submit(gc::GameCommand{{0, {1}, 1}, gc::DebugSetPlanetOwner{theirs->id, 1}}));
+        const auto first = take(ordered.step(executor));
+        const Names transfer{"BASE", "CONQUEST", "COUNT"};
+        if (names(first.story_triggers) != transfer) {
+            std::cerr << "transfer:";
+            for (const auto& event : first.story_triggers) std::cerr << ' ' << event.event;
+            std::cerr << '\n';
+        }
+        expect(names(first.story_triggers) == transfer,
+            "WST-32/34 a transfer in the step tells the loss before conquest and does not repeat it");
+        auto ordered_copy = take(eawr::campaign::GameSession::from_replay(ordered.record()));
+        bind(ordered_copy, true);
+        expect(names(take(ordered_copy.step(executor)).story_triggers) == names(first.story_triggers)
+            && ordered_copy.state_sha256() == ordered.state_sha256(), "the step transfer replays in the same order");
+        // Older recordings put this loss in round zero, after both ownership notices. Perpetual
+        // listeners on two plots expose a duplicate even when a one-shot event would hide it.
+        auto older = ordered.recording();
+        const auto round_zero = [](gc::PlanetId planet, gc::PlayerId owner) {
+            gc::NativeEffect change{1, 1, gc::NativeEffectPhase::barrier, gc::NativeEffectKind::story_changes, {}};
+            for (const auto word : std::array<std::uint64_t, 5>{0, 0, 1, planet, owner})
+                for (unsigned shift = 0; shift < 64; shift += 8) change.payload.push_back(static_cast<std::uint8_t>(word >> shift));
+            return change;
+        };
+        older.commands.native_effects = {round_zero(theirs->id, theirs->owner)};
+        older.commands.native_authors.clear();
+        for (const bool marked : {false, true}) {
+            if (marked) older.commands.native_authors = {{1, 1, {gc::NativeWriter::story, 0}}};
+            auto old = take(marked ? eawr::campaign::GameSession::from_recording(older, {}, {}, eawr::campaign::ScriptRequirement::none)
+                                   : eawr::campaign::GameSession::from_replay(older.commands));
+            auto base = listen("BASE", "STORY_DESTROY_BASE", {{"Alpha"}, {"SPACE"}, {"FILTER_ENEMY_ONLY"}});
+            base.perpetual = true;
+            auto second = base; second.name = "OWN_BASE"; second.params[2] = {"FILTER_FRIENDLY_ONLY"};
+            std::vector<st::SubPlotDef> listeners{
+                sub("S.xml", 1, {base, listen("CONQUEST", "STORY_CONQUER", {{"Alpha"}}),
+                    listen("COUNT", "STORY_CONQUER_COUNT", {{"1"}}),
+                    after("CONQUEST", listen("TOO_LATE", "STORY_DESTROY_BASE", {{"Alpha"}, {"SPACE"}}))}),
+                sub("P2.xml", 2, {second})};
+            old.set_story_identities({{theirs->id, "Alpha"}}, {}, {}, {});
+            st::Config config; config.relations[{1, 2}] = st::Config::Relation::enemy;
+            take(old.install_story(config, {{1, "s.xml"}, {2, "p2.xml"}}, std::move(listeners)));
+            auto heard = names(take(old.step(executor)).story_triggers);
+            expect(heard.size() == 5 && heard[0] == "CONQUEST" && heard[1] == "COUNT"
+                && std::count(heard.begin(), heard.end(), "BASE") == 1
+                && std::count(heard.begin(), heard.end(), "OWN_BASE") == 1
+                && std::count(heard.begin(), heard.end(), "TOO_LATE") == 1,
+                "old round-zero recordings tell both plots once after conquest, including the listener it armed");
+        }
+
+        const auto& other = setup.planets.back();
+        expect(other.id != theirs->id, "a second planet for an unrelated journal entry");
+        older.commands.native_effects = {round_zero(other.id, other.owner)};
+        auto unrelated = take(eawr::campaign::GameSession::from_replay(older.commands));
+        bind(unrelated, true);
+        expect(names(take(unrelated.step(executor)).story_triggers) == transfer,
+            "a round-zero loss elsewhere leaves the transferred planet's early notice intact");
+
+        auto twice = take(eawr::campaign::GameSession::create(setup));
+        bind(twice, true);
+        take(twice.submit(gc::GameCommand{{0, {1}, 1}, gc::DebugSetPlanetOwner{theirs->id, 1}}));
+        take(twice.submit(gc::GameCommand{{0, {1}, 2}, gc::DebugSetPlanetOwner{theirs->id, 2}}));
+        const auto both = take(twice.step(executor));
+        expect(names(both.story_triggers) == transfer && both.story_notices.size() == 4,
+            "two transfers of one planet broadcast twice but consume its starting base just once");
+        auto twice_copy = take(eawr::campaign::GameSession::from_replay(twice.record()));
+        bind(twice_copy, true);
+        expect(names(take(twice_copy.step(executor)).story_triggers) == transfer && twice_copy.state_sha256() == twice.state_sha256(),
+            "the two transfers replay with one loss");
+
+        auto rebuilt = take(eawr::campaign::GameSession::create(replacement));
+        rebuild(rebuilt);
+        take(rebuilt.submit(gc::GameCommand{{0, {1}, 1}, gc::DebugSetPlanetOwner{theirs->id, 1}}));
+        const auto replaced = take(rebuilt.step(executor));
+        expect(names(replaced.story_triggers) == transfer
+            && replaced.galaxy->control()->planets[theirs - setup.planets.begin()].starbase == gc::ControlBase{1, 2},
+            "an immediate replacement by the new owner does not hide the old owner's starbase loss");
+        auto rebuilt_copy = take(eawr::campaign::GameSession::from_replay(rebuilt.record()));
+        rebuild(rebuilt_copy);
+        expect(names(take(rebuilt_copy.step(executor)).story_triggers) == transfer && rebuilt_copy.state_sha256() == rebuilt.state_sha256(),
+            "the replacement replays with the same loss before ownership");
         auto game = take(eawr::campaign::GameSession::create(setup));
         bind(game);
         std::vector<Names> steps; std::vector<std::string> told, hashes;
         for (int i = 0; i < 60; ++i) { // the last step takes the planet: a recording may end there
             const auto tick = take(game.step(executor));
+            if (i == 29) expect(!game.story_engine()->triggered("S.xml", "LATE_RICH"),
+                "WST-20 the listener armed by PAY misses that reward's own payment");
             if (!tick.story_triggers.empty()) steps.push_back(names(tick.story_triggers));
             std::string row; for (const auto& name : names(tick.story_triggers)) row += name + ' ';
             told.push_back(std::move(row)); hashes.push_back(game.state_sha256());
         }
-        expect(steps == (std::vector<Names>{{"RICH", "PAY"}, {"BASE", "TAKE"}}),
-            "WST-20/33/34 the payment and the lost starbase each trigger the armed event inside their reward, and nothing else fires");
-        expect(!game.story_engine()->triggered("S.xml", "LATE_RICH") && !game.story_engine()->triggered("S.xml", "LATE_BASE"),
-            "WST-20 an event the reward's own event wakes hears neither");
-        if (steps.size() != 2) for (std::size_t i = 0; i < told.size(); ++i) if (!told[i].empty()) std::cerr << "step " << i << ": " << told[i] << '\n';
+        // Even a zero first-capture award credits the account and reports its current balance.
+        const std::vector<Names> expected{{"RICH", "PAY"}, {"BASE", "CONQUEST", "COUNT", "LATE_RICH", "TAKE"}};
+        expect(steps == expected,
+            "WST-20/32/34 each reward tells its changes, with the old owner's base loss before both conquest notices");
+        expect(!game.story_engine()->triggered("S.xml", "LATE_BASE"),
+            "WST-20 the listener armed by TAKE misses the loss");
+        expect(!game.story_engine()->triggered("S.xml", "TOO_LATE"),
+            "a listener armed by conquest misses the loss that preceded it");
+        if (steps != expected) for (std::size_t i = 0; i < told.size(); ++i)
+            if (!told[i].empty()) std::cerr << "step " << i << ": " << told[i] << '\n';
         expect(game.galaxy().snapshot()->player_economy()->players[1].credits == Fixed::from_raw(2500 * Fixed::scale),
             "WGEP-126: the lost planet lowered the cap and cut the balance, which told no plot");
         auto copy = take(eawr::campaign::GameSession::from_replay(game.record()));

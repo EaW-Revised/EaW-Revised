@@ -12,6 +12,8 @@
 #include <type_traits>
 
 namespace eawr::script::foc::galactic_ai {
+void index_freestore_types(FreestoreInput&, const ai::GalacticSelectionContent&);
+
 // WGA-300..302/307/312: authoritative actor state, not tactical mobility.
 // The caller must supply every fact; qualified=false refuses publication.
 struct FreestoreFacts {

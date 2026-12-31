@@ -10,16 +10,19 @@
 #include "session_services.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <map>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace eawr::sim::tactical::session_detail {
 
 // One squad's decision for the frame, for a squad whose attack order names a target it may not yet fire on.
 struct LandChaseAction {
-    enum class Kind : std::uint8_t { stop, walk, deploy, turn, leave, crush, plant, clip, restart, aim, lay };
+    enum class Kind : std::uint8_t { stop, walk, approach, deploy, turn, leave, crush, plant, clip, restart, aim, lay };
     std::size_t squad{};
     Kind kind{Kind::stop};
     math::Vec2 goal{}; // walk: the slot to path to; turn: the point to face; leave: the target to get away from
@@ -37,9 +40,22 @@ inline AbilitySlot* land_mine_order(const AbilityTable& abilities, LiveUnit& uni
     return &unit.abilities->slots[*index];
 }
 
-// Another order takes the place of a mine order that still waits for its range.
-inline void land_forget_mines(const AbilityTable& abilities, LiveUnit& unit) {
+// WLAB-69: the slot that keeps the target of a bribe its owner could not pay yet.
+inline AbilitySlot* land_bribe_order(const AbilityTable& abilities, LiveUnit& unit) {
+    const auto* profile = unit.abilities ? abilities.find(unit.state.type_id) : nullptr;
+    const auto index = profile ? ability_slot(*profile, AbilityKind::tactical_bribe) : std::nullopt;
+    if (!index || unit.abilities->slots[*index].target == invalid_entity_id) return nullptr;
+    return &unit.abilities->slots[*index];
+}
+
+inline void land_forget_bribe(const AbilityTable& abilities, LiveUnit& unit) {
+    if (auto* slot = land_bribe_order(abilities, unit)) slot->target = invalid_entity_id;
+}
+
+// Another order takes the place of a mine order that still waits for its range, and of a bribe that waits for its credits.
+inline void land_forget_waiting(const AbilityTable& abilities, LiveUnit& unit) {
     if (auto* slot = land_mine_order(abilities, unit)) slot->position.reset();
+    land_forget_bribe(abilities, unit);
 }
 
 // LC-31: a turret with a limited arc that cannot be brought to bear from where the body faces: the body has to turn. A target
@@ -78,20 +94,40 @@ inline bool land_turning_on_spot(const LandSession& land, const std::size_t inde
     return request != land.requests.end() && request->second.end == squad.position && !land.searches.contains(squad.object);
 }
 
-// LC-31: Stop takes away the permission to turn even after a completed move. WLAB-35 also uses a stop
-// order to plant the gun. Its first shot timestamps the Barrage, even if the body already faced the point.
-// That timestamp survives expiry. A later Stop supersedes it.
-inline bool land_turn_order(const Order& order, const LandMovingSquad& squad, const LandMovingMember& body,
-    const TypeId type, const AbilityTable& abilities, const std::vector<LiveUnit>& live) {
-    if (order.kind == OrderKind::attack || order.kind == OrderKind::move || order.kind == OrderKind::face) return true;
-    if (order.kind != OrderKind::stop) return body.progress != 0 || squad.progress != 0;
-    const auto* profile = abilities.find(type);
+// WLAB-35: only a lone vehicle can approach a point or pivot to it on its own.
+inline bool land_point_gun(const LandSession& land, const LandMovingMember& member) {
+    const auto& squad = land.movement.squads()[member.squad];
+    return member.source.kind == units::LandObjectKind::vehicle && !squad.generic_team && !squad.has_formation
+        && land.movement.single_body(member.squad);
+}
+
+// The slot keeps the mark for the ability display. A Stop either carries the committed
+// mark as its destination or stops at the current position and releases the gun.
+inline bool land_barrage_released(const LandSession& land, const LandMovingMember& member,
+    const Order& order, const AbilitySlot& slot) {
+    return order.kind == OrderKind::stop && !slot.active && slot.position && order.destination != *slot.position
+        && land_point_gun(land, member);
+}
+
+// A Stop can arrive during the approach, before the standing pivot has even opened.
+inline std::optional<math::Vec3> land_pending_mark(const auto& session, const LandSession& land,
+    const std::vector<LiveUnit>& live, const std::size_t index) {
+    if (!land.movement.single_body(index)) return std::nullopt;
+    const auto members = land.movement.members();
+    const auto member = std::ranges::find(members, index, &LandMovingMember::squad);
+    if (member == members.end() || !land_point_gun(land, *member)) return std::nullopt;
+    const auto* body = land_live_unit(live, member->object);
+    const auto* profile = body && body->abilities ? session.abilities.find(body->state.type_id) : nullptr;
     const auto barrage = profile ? ability_slot(*profile, AbilityKind::barrage) : std::nullopt;
-    const auto* unit = barrage ? land_live_unit(live, body.object) : nullptr;
-    if (!unit || !unit->abilities) return false;
-    const auto& slot = unit->abilities->slots[*barrage];
-    // At tick zero the start alone is indistinguishable from an unused slot.
-    return slot.started_tick >= order.issued_tick && (slot.started_tick || slot.active || slot.ready_tick);
+    if (!barrage) return std::nullopt;
+    const auto& slot = body->abilities->slots[*barrage];
+    return slot.active ? std::nullopt : slot.position;
+}
+
+// LC-31: Stop supersedes the facing order even if the gun still has a volley to fire.
+inline bool land_turn_order(const Order& order, const LandMovingSquad& squad, const LandMovingMember& body) {
+    if (order.kind == OrderKind::attack || order.kind == OrderKind::move || order.kind == OrderKind::face) return true;
+    return order.kind != OrderKind::stop && (body.progress != 0 || squad.progress != 0);
 }
 
 // A lone body without speed that can turn. LR6-18: a flying craft brings its guns to bear with its flight.
@@ -119,9 +155,9 @@ inline bool land_body_rests(const LandSession& land, const std::size_t index, co
 
 // LC-31: the scan and the chase use the same permission for a target the body found itself.
 inline bool land_body_turns(const LandSession& land, const std::size_t index, const LandMovingMember& body, const TypeId type,
-    const Order& order, const AbilityTable& abilities, const std::vector<LiveUnit>& live) {
+    const Order& order) {
     return land_body_free(land, index, body, type)
-        && land_turn_order(order, land.movement.squads()[index], body, type, abilities, live)
+        && land_turn_order(order, land.movement.squads()[index], body)
         && (land_turning_on_spot(land, index) || land_body_rests(land, index, body));
 }
 
@@ -162,12 +198,21 @@ inline constexpr std::uint64_t land_chase_cadence_frames = 30;
 // LC-29/LC-31: an ordered target beyond the weapons' reach is walked to until the guns reach it, then the squad holds
 // and fires. Reach is the unit's targeting range (the range its fire gate reads). A squad already in reach does not
 // move, unless its turret cannot point at the target (it turns on the spot) or it stands inside its minimum range (it
-// walks out). The plan only reads; the session applies it in squad order, so the result is the same on any worker count.
-inline core::Result<std::vector<LandChaseAction>> land_chase_plan(const auto& session, const LandSession& land,
-    const std::vector<LiveUnit>& live) {
+// walks out). Only the collision query's scratch changes here. The session applies the plan in squad order.
+inline core::Result<std::vector<LandChaseAction>> land_chase_plan(const auto& session, LandSession& land,
+    const std::vector<LiveUnit>& live, std::map<EntityId, LandAttackApproach>& approaches) {
     using math::Fixed;
     using Result = core::Result<std::vector<LandChaseAction>>;
     std::vector<LandChaseAction> actions;
+    // LC-29: the rear rank can span several physical rows. A front vehicle that can
+    // already fire keeps its route until the other members of its rank can fire too.
+    struct RearRank {
+        std::pair<bool, Fixed> priority{};
+        bool ready{true};
+        std::vector<std::size_t> members;
+    };
+    std::map<EntityId, RearRank> ranks;
+    LandAttackPlaces retry_places;
     const auto tick = session.completed_tick;
     const auto squads = land.movement.squads();
     const auto members = land.movement.members();
@@ -231,7 +276,7 @@ inline core::Result<std::vector<LandChaseAction>> land_chase_plan(const auto& se
         using Turned = core::Result<void>;
         const auto& squad = squads[i];
         const bool turning = land_turning_on_spot(land, i);
-        if (body == nullptr || (!turning && !land_body_turns(land, i, leader, body->state.type_id, order, session.abilities, live)))
+        if (body == nullptr || (!turning && !land_body_turns(land, i, leader, body->state.type_id, order)))
             return Turned::success();
         const auto* guns = session.combat.find(body->state.type_id);
         if (!turning && (guns == nullptr || std::none_of(guns->weapons.begin(), guns->weapons.end(),
@@ -280,8 +325,8 @@ inline core::Result<std::vector<LandChaseAction>> land_chase_plan(const auto& se
             const auto* found = held == land.combat_state.targets.end() ? nullptr : land_live_unit(live, held->second.first);
             if (found != nullptr) aim_at(found->state.entity_id, found->state.position);
         };
-        const bool point_order = root->state.order.kind == OrderKind::stop && body && body->abilities
-            && leader->source.kind == units::LandObjectKind::vehicle && land.movement.single_body(i);
+        const bool point_order = root->state.order.kind == OrderKind::face && body && body->abilities
+            && land_point_gun(land, *leader);
         const bool walking = (attacks || point_order) && land_squad_under_way(land, squad);
         const bool due = tick >= root->state.order.issued_tick
             && (tick - root->state.order.issued_tick) % land_chase_cadence_frames == 0;
@@ -410,15 +455,16 @@ inline core::Result<std::vector<LandChaseAction>> land_chase_plan(const auto& se
         const auto transform = unit_transform(*target);
         if (!transform) return Result::failure(transform.error());
         shape.transform = transform.value();
-        const auto within = [&](const Fixed distance) {
-            return detail::land_in_reach(&session.combat, &session.motion, session.combat.find(body->state.type_id), shape, here,
-                distance, root->state.order.hardpoint, body->script_view ? body->script_view->targeting_set : std::nullopt);
+        const auto* guns = session.combat.find(body->state.type_id);
+        const auto gun = detail::body_weapon(guns, land.alternate_projectile(body->state.entity_id));
+        const auto within = [&](const math::Vec3 from, const Fixed distance) {
+            return detail::land_in_reach(&session.combat, &session.motion, guns, shape, from,
+                distance, root->state.order.hardpoint, body->script_view ? body->script_view->targeting_set : std::nullopt, gun);
         };
-        const auto reached = within(*reach);
+        const auto reached = within(here, *reach);
         if (!reached) return Result::failure(reached.error());
         const bool holds = reached.value();
         const auto aim = planar(shape.squad_position.value_or(shape.position));
-        const auto* guns = session.combat.find(body->state.type_id);
         const auto minimum = guns != nullptr ? guns->min_attack_distance : Fixed{};
         // Too close (debug build): within the minimum plus the target's half size (target_minimum_reach). A type that
         // blocks the ground (LAND_OBSTACLE) counts from its centre, by the minimum alone, also when it was built in the battle.
@@ -448,6 +494,11 @@ inline core::Result<std::vector<LandChaseAction>> land_chase_plan(const auto& se
         const bool crush = close && !squad.has_formation && guns && shape.profile && guns->can_crush(*shape.profile);
         // A turn on the spot walks a route that ends where the squad stands.
         const auto route = land.requests.find(squad.object);
+        // The shared path can remap a slot at departure, or narrow it at a corner.
+        const auto route_end = [&] {
+            const auto end = squad.formation && !squad.path.nodes.empty() ? squad.path.nodes.back() : route->second.end;
+            return math::Vec3{end.x, end.y, Fixed{}};
+        };
         const bool pivoting = squad.order == LandMoveOrder::following && !land.searches.contains(squad.object)
             && route != land.requests.end() && route->second.end == squad.position;
         // It goes on while the target is too close, and stops as soon as it is not (below), short of the route's end.
@@ -469,14 +520,37 @@ inline core::Result<std::vector<LandChaseAction>> land_chase_plan(const auto& se
             && route->second.end == math::Vec2{shape.position.x, shape.position.y}) continue;
         // A crusher keeps driving when its victim walks on: it takes the new position on the next cadence frame below.
         if (walking && holds && leaving && !crush) continue;
+        if (walking && !pivoting && squad.formation) {
+            const auto group = land.walking_formations.find(squad.formation);
+            if (group != land.walking_formations.end() && group->second.slots.size() > 1) {
+                // LMF-06: heroes lead, then shorter ranges. Only the last rank
+                // still on the shared route is considered for an early stop.
+                const bool hero = leader->source.named_hero || leader->source.generic_hero;
+                const auto priority = std::pair{!hero, hero ? Fixed{} : *reach};
+                auto& rear = ranks[squad.formation];
+                if (priority > rear.priority) {
+                    rear.priority = priority;
+                    rear.ready = true;
+                    rear.members.clear();
+                }
+                if (priority == rear.priority) {
+                    rear.members.push_back(i);
+                    rear.ready &= holds && !close;
+                    if (rear.ready && !land.base_shields.empty()) {
+                        const auto margin = land.movement.hard_radius(i);
+                        rear.ready = margin && !land_attack_shield_between(land, live, session.snapshot_players,
+                            body->state.owner, guns, *margin, here, shape.squad_position.value_or(shape.position));
+                    }
+                }
+                if (holds && !close) continue;
+            }
+        }
         if (walking && holds && !crush) {
             // LC-29: a walk goes on to the margin inside the edge of the reach: the plain attack distance from a target squad,
             // the wall distance less 10 from a building. At the edge itself a hardpoint gun, which tests its own range,
             // could not fire. It stops earlier when it brings the squad no nearer.
-            const auto request = land.requests.find(squad.object);
-            const bool nearer = request != land.requests.end() && detail::combat_detail::UnitCombat::closer(aim,
-                {request->second.end.x, request->second.end.y, Fixed{}}, planar(here));
-            const auto inside = within(std::max(Fixed::from_raw(reach->raw() - detail::land_squad_reach_margin.raw()), Fixed{}));
+            const bool nearer = route != land.requests.end() && detail::combat_detail::UnitCombat::closer(aim, route_end(), planar(here));
+            const auto inside = within(here, std::max(Fixed::from_raw(reach->raw() - detail::land_squad_reach_margin.raw()), Fixed{}));
             if (!inside) return Result::failure(inside.error());
             if (!nearer || inside.value())
                 actions.push_back({i, LandChaseAction::Kind::stop, {}});
@@ -492,7 +566,10 @@ inline core::Result<std::vector<LandChaseAction>> land_chase_plan(const auto& se
         }
         if (!due || land.duel(squad.object) || land.garrison_entries.contains(squad.object) || land_squad_jumping(land, i)
             || land.movement.builder_locked(i) || leader->gates.animation_prevents_movement) continue;
-        if (!walking) {
+        // A newly accepted group Attack has already dropped each old route. Its
+        // members can still be in motion and must take part in this tick's plan.
+        const auto entry = approaches.find(squad.object);
+        if (!walking && (entry == approaches.end() || holds)) {
             // Starting from rest needs the stop to have finished (LC-83: the final stop signal can be absent after braking).
             const bool at_rest = leader->profile.walk_transition && leader->state == LandWalkState::stopping
                 && leader->speed == Fixed{} && !leader->gates.stop_point && !leader->gates.stop_almost_finished;
@@ -514,23 +591,79 @@ inline core::Result<std::vector<LandChaseAction>> land_chase_plan(const auto& se
         }
         // A grenade gun's arc can be shorter than its authored range: the walk is planned to where one reaches.
         const auto distance = detail::land_approach_distance(&session.combat, &session.motion, guns, shape, here, *reach,
-            root->state.order.hardpoint, body->script_view ? body->script_view->targeting_set : std::nullopt);
+            root->state.order.hardpoint, body->script_view ? body->script_view->targeting_set : std::nullopt, gun);
         if (!distance) return Result::failure(distance.error());
         const auto slot = detail::approach_slot(planar(here), aim, distance.value());
         if (!slot) return Result::failure(slot.error());
         const math::Vec2 goal{slot.value().x, slot.value().y};
-        if (walking && !pivoting) {
+        // The entire formation waits for one path. Once walking, a lateral slot that still
+        // reaches the target must not be replaced by a radial path through its neighbours.
+        if (squad.formation && land.formations.contains(squad.formation)) continue;
+        // LC-29: the original also maps a single remaining formation around the target.
+        // An immobile body can be outside reach even though its old path ends inside it.
+        // Leave live turns, contact detours and searches to their own services.
+        const bool retry = tick > root->state.order.issued_tick && land.content.formation.attack_authored
+            && land_body_free(land, i, *leader, body->state.type_id) && !squad.turning
+            && !land.movement.held_by_contact(i) && !land.searches.contains(squad.object)
+            && (leader->state == LandWalkState::stopped || leader->state == LandWalkState::deployed);
+        if (walking && !pivoting && !retry) {
             // The walk already heads for this slot's neighbourhood: a quarter of the reach keeps a moving target from
             // restarting the path every second.
-            const auto request = land.requests.find(squad.object);
             Fixed tolerance;
-            if (request != land.requests.end() && math::try_divide(*reach, Fixed::from_raw(4 * Fixed::scale), tolerance)) {
-                const math::Vec3 planned{request->second.end.x, request->second.end.y, Fixed{}};
+            if (route != land.requests.end() && math::try_divide(*reach, Fixed::from_raw(4 * Fixed::scale), tolerance)) {
+                const auto planned = route_end();
+                // A lone retry can also be lateral. Its route outlives the command's
+                // formation, so check the destination before replacing it on a later tick.
+                if (squad.formation || (land.content.formation.attack_authored && !squad.has_formation
+                        && !squad.generic_team && land.movement.single_body(i))) {
+                    const auto reaches = within({planned.x, planned.y, here.z}, *reach);
+                    if (!reaches) return Result::failure(reaches.error());
+                    if (reaches.value()) continue;
+                }
                 if (within_range(planned, {goal.x, goal.y, Fixed{}}, tolerance, RangeMetric::planar)) continue;
+            }
+        }
+        if (entry != approaches.end() || retry) {
+            const auto [front, side] = detail::hard_half_sizes(&session.motion, shape);
+            const auto extension = root->state.order.hardpoint == attack_hull
+                ? std::min(front, side) : detail::target_soft_radius(&session.motion, shape);
+            const math::Vec2 centre{aim.x, aim.y};
+            Fixed radius, range;
+            if (math::try_length({front, side}, radius) && math::try_add(distance.value(), extension, range)) {
+                if (entry != approaches.end()) {
+                    entry->second.target = centre;
+                    entry->second.target_id = shape.id;
+                    entry->second.radius = radius;
+                    entry->second.distance = range;
+                } else {
+                    const std::array single{squad.object};
+                    const auto plans = plan_land_group_move(land, single, centre, {{squad.object, range}}, 0,
+                        LandAttackLayout{radius, shape.id, &retry_places});
+                    if (plans && !plans->empty()) {
+                        const auto end = plans->front().destination;
+                        const auto reaches = within({end.x, end.y, here.z}, *reach);
+                        if (!reaches) return Result::failure(reaches.error());
+                        if (reaches.value()) {
+                            retry_places.emplace(squad.object, LandAttackPlace{end, plans->front().heading});
+                            actions.push_back({i, LandChaseAction::Kind::approach, end});
+                            continue;
+                        }
+                    }
+                }
             }
         }
         actions.push_back({i, LandChaseAction::Kind::walk, goal});
     }
+    const auto individual = actions.size();
+    for (const auto& [lead, rear] : ranks) {
+        if (!rear.ready) continue;
+        for (const auto i : rear.members) {
+            if (land.movement.body_overlapped(i, {})) continue;
+            actions.push_back({i, LandChaseAction::Kind::stop, {}});
+        }
+    }
+    if (actions.size() != individual)
+        std::stable_sort(actions.begin(), actions.end(), [](const auto& a, const auto& b) { return a.squad < b.squad; });
     return Result::success(std::move(actions));
 }
 

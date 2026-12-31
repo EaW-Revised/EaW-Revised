@@ -46,7 +46,7 @@ struct BlastStep {
     const Projectile& projectile, const math::Vec3& centre, std::optional<EntityId> direct = std::nullopt,
     bool source_available = true, std::string_view direct_mesh = {});
 
-// Projectile_Combat_Mod_*: the enemy objects the original's Add_Combat_Modifier_To_Enemies reaches: every
+// Projectile_Combat_Mod_*: the enemy objects the original's modifier hand-out reaches: every
 // hostile player's collidable inside the unscaled blast area range, matching the category mask, with a
 // combat data pack. Table order (players, then candidates); no distance sort.
 [[nodiscard]] core::Result<std::vector<EntityId>> combat_mod_recipients(const CombatWorld& world,

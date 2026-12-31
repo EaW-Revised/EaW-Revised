@@ -44,23 +44,26 @@ vec4 eawr_layer_value(int layer, int row) {
 )GODOT";
 
 constexpr std::string_view blend_functions = R"GODOT(
-void eawr_layer_axes(int layer, out vec3 u_axis, out vec3 v_axis) {
+// `picture`: the layer's texture in eawr_layers; layers with the same file share one.
+void eawr_layer_axes(int layer, out vec3 u_axis, out vec3 v_axis, out float picture) {
     vec4 packed = eawr_layer_value(layer, 0);
     vec4 extra = eawr_layer_value(layer, 1);
     float tile = max(eawr_u16(packed.rg) / 16.0, 1.0);
     float angle = eawr_u16(packed.ba) / 65535.0 * 6.28318530718;
     float tilt = eawr_u16(extra.rg) / 65535.0 * 6.28318530718;
+    picture = floor(extra.b * 255.0 + 0.5);
     u_axis = vec3(cos(angle), -sin(angle), 0.0) / tile;
     v_axis = vec3(sin(angle) * cos(tilt), cos(angle) * cos(tilt), -sin(tilt)) / tile;
 }
 vec3 eawr_layer_texel(int layer, vec3 dx, vec3 dy) {
     vec3 u_axis, v_axis;
-    eawr_layer_axes(layer, u_axis, v_axis);
+    float picture;
+    eawr_layer_axes(layer, u_axis, v_axis, picture);
     vec3 tint = eawr_layer_value(layer, 2).rgb;
     vec2 uv = vec2(dot(u_axis, eawr_source_position), dot(v_axis, eawr_source_position));
     vec2 gradient_x = vec2(dot(u_axis, dx), dot(v_axis, dx));
     vec2 gradient_y = vec2(dot(u_axis, dy), dot(v_axis, dy));
-    return textureGrad(eawr_layers, vec3(uv, float(layer)), gradient_x, gradient_y).rgb * tint;
+    return textureGrad(eawr_layers, vec3(uv, picture), gradient_x, gradient_y).rgb * tint;
 }
 float eawr_layer_cover(int bits, vec4 corner_weights) {
     return dot(corner_weights, vec4(float(bits & 1), float((bits >> 1) & 1), float((bits >> 2) & 1), float((bits >> 3) & 1)));
@@ -153,14 +156,15 @@ vec3 eawr_leaned(vec3 toward, vec2 u_direction, vec2 v_direction, EawrCorners co
 }
 vec3 eawr_lit_layer(int layer, vec3 dx, vec3 dy, EawrCorners corners, vec3 light, vec3 half_vector, vec3 cloud) {
     vec3 u_axis, v_axis;
-    eawr_layer_axes(layer, u_axis, v_axis);
+    float picture;
+    eawr_layer_axes(layer, u_axis, v_axis, picture);
     vec3 tint = eawr_layer_value(layer, 2).rgb;
     vec4 relief_row = eawr_layer_value(layer, 3);
     vec3 highlight = eawr_layer_value(layer, 4).rgb;
     vec2 uv = vec2(dot(u_axis, eawr_source_position), dot(v_axis, eawr_source_position));
     vec2 gradient_x = vec2(dot(u_axis, dx), dot(v_axis, dx));
     vec2 gradient_y = vec2(dot(u_axis, dy), dot(v_axis, dy));
-    vec4 texel = textureGrad(eawr_layers, vec3(uv, float(layer)), gradient_x, gradient_y);
+    vec4 texel = textureGrad(eawr_layers, vec3(uv, picture), gradient_x, gradient_y);
     float relief_index = floor(relief_row.r * 255.0 + 0.5);
     vec3 relief = textureGrad(eawr_reliefs, vec3(uv, relief_index), gradient_x, gradient_y).rgb * 2.0 - 1.0;
     // V's direction on the map: across U, to the side the layer's tilt leaves it on (a wall's tilt is a quarter turn, too
@@ -295,7 +299,7 @@ constexpr std::string_view water_scroll = R"GODOT(
 uniform vec4 eawr_scroll_a_rows = vec4(0.0); // u row xy, v row zw
 uniform vec4 eawr_scroll_b_rows = vec4(0.0);
 uniform vec4 eawr_scroll_speeds = vec4(0.0); // tiles per second: first record xy, second zw
-uniform float eawr_water_time = 0.0;
+global uniform float eawr_water_time;
 varying vec3 eawr_water_position; // source basis
 vec2 eawr_scrolled(vec4 rows, vec2 speed) {
     return vec2(dot(rows.xy, eawr_water_position.xy), dot(rows.zw, eawr_water_position.xy)) + fract(eawr_water_time * speed);
@@ -368,14 +372,36 @@ vec3 eawr_mirrored_sky(vec3 source) {
 }
 )GODOT";
 
+// The mirror picture at a place of the screen, moved by the waves: the water there is looked up in it by its world place
+// (GodotRenderer::MirrorPicture). White where nothing is mirrored, always without the picture. Only ice reads the alpha, which is 0
+// there: it has a picture with empty places.
+constexpr std::string_view mirror_picture = R"GODOT(
+uniform sampler2D eawr_mirror : filter_linear, repeat_disable;
+global uniform vec3 eawr_mirror_u;
+global uniform vec3 eawr_mirror_v;
+vec4 eawr_mirrored(vec2 screen, mat4 from_clip, mat4 from_view, vec3 eye, float height) {
+    vec4 point = from_clip * vec4(clamp(screen, vec2(0.0), vec2(1.0)) * 2.0 - 1.0, 0.5, 1.0);
+    vec3 ray = mat3(from_view) * (point.xyz / point.w);
+    if (ray.y > -0.0001) return vec4(1.0, 1.0, 1.0, 0.0);
+    vec3 place = eye + ray * ((height - eye.y) / ray.y);
+    vec2 uv = vec2(dot(eawr_mirror_u, vec3(place.xz, 1.0)), dot(eawr_mirror_v, vec3(place.xz, 1.0)));
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return vec4(1.0, 1.0, 1.0, 0.0);
+    return textureLod(eawr_mirror, uv, 0.0);
+}
+)GODOT";
+constexpr std::string_view no_mirror_picture = R"GODOT(
+vec4 eawr_mirrored(vec2 screen, mat4 from_clip, mat4 from_view, vec3 eye, float height) { return vec4(1.0, 1.0, 1.0, 0.0); }
+)GODOT";
+
 // Step 1: the original's best step for water (LWD-06, 07, 09 to 11) with the picture already drawn as the view through the water
-// and white as the mirror picture, which is what the original has where nothing is mirrored (LWD-18). The drawn ground already
+// and white as the mirror picture, which is what the original has where nothing is mirrored (LWD-18); step 2 has the picture. The drawn ground already
 // holds the fog of war, so EAWR_GROUND_SIGHT takes it out of that part before the whole colour is multiplied by it.
 constexpr std::string_view waves_water = R"GODOT(
 uniform sampler2D eawr_scene : hint_screen_texture, filter_linear, repeat_disable;
 uniform sampler2D eawr_scene_depth : hint_depth_texture, filter_nearest, repeat_disable;
 uniform vec4 eawr_wave_speeds = vec4(0.0);
 uniform float eawr_mirror_share = 0.5;
+uniform float eawr_mirror_distortion = 0.0;
 uniform float eawr_below_distortion = 0.0;
 void fragment() {
     vec2 first_uv = eawr_scrolled(eawr_scroll_a_rows, eawr_wave_speeds.xy);
@@ -395,13 +421,15 @@ void fragment() {
     vec3 below = textureLod(eawr_scene, below_uv, 0.0).rgb / EAWR_GROUND_SIGHT;
     // LWD-18, LWD-24: nothing solid below (a hole in the ground) shows the sky; it is not in the picture yet and has no fog of war.
     if (scene_depth <= 0.00001) below = eawr_mirrored_sky(normalize(eawr_water_position - eawr_source_direction(CAMERA_POSITION_WORLD)));
-    vec3 seen = eawr_water_color.rgb * mix(below, vec3(1.0), eawr_mirror_share);
+    vec3 mirrored = eawr_mirrored(SCREEN_UV + 4.0 * eawr_mirror_distortion * wave.xy / max(-VERTEX.z, 1.0),
+        INV_PROJECTION_MATRIX, INV_VIEW_MATRIX, CAMERA_POSITION_WORLD, eawr_water_position.z).rgb;
+    vec3 seen = eawr_water_color.rgb * mix(below, mirrored, eawr_mirror_share);
     ALBEDO = sky * seen;
     ALPHA = COLOR.a;
 }
 )GODOT";
 
-// LWD-21 without a mirror picture: the sky cube along the mirrored view takes its place.
+// LWD-21: the sky cube along the mirrored view stands where the mirror picture holds nothing, everywhere without the picture.
 constexpr std::string_view ice_water = R"GODOT(
 uniform sampler2D eawr_ice_bump : filter_linear_mipmap, repeat_enable;
 uniform float eawr_mirror_distortion = 0.0;
@@ -412,8 +440,10 @@ void fragment() {
     vec3 lit = 2.0 * clamp(dot(bump, toward_light), 0.0, 1.0) * eawr_light_diffuse * eawr_water_color.rgb * ice.rgb;
     vec3 surface = normalize(vec3(bump.xy * eawr_mirror_distortion, 1.0));
     vec3 toward_eye = normalize(eawr_source_direction(CAMERA_POSITION_WORLD) - eawr_water_position);
-    vec3 mirrored = 2.0 * dot(toward_eye, surface) * surface - toward_eye;
-    ALBEDO = mix(lit, eawr_mirrored_sky(mirrored), ice.a);
+    vec3 away = 2.0 * dot(toward_eye, surface) * surface - toward_eye;
+    vec4 mirrored = eawr_mirrored(SCREEN_UV + eawr_mirror_distortion * bump.xy, INV_PROJECTION_MATRIX, INV_VIEW_MATRIX,
+        CAMERA_POSITION_WORLD, eawr_water_position.z);
+    ALBEDO = mix(lit, mix(eawr_mirrored_sky(away), mirrored.rgb, mirrored.a), ice.a);
     ALPHA = 1.0;
 }
 )GODOT";

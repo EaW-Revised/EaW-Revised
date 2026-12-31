@@ -517,7 +517,7 @@ func _process(delta):
         data = json.loads(report.read_text(encoding="utf-8"))
         self.assertEqual(data["battle_dialog"]["choices"], 0)
         self.assertEqual(data["map_input"]["selected"], 101)
-        self.assertEqual(data["battle_dialog"]["phase"], "choice" if fixture == "battle-choice" else "progress")
+        self.assertEqual(data["battle_dialog"]["phase"], "choice" if fixture == "battle-choice" or fixture.startswith("battle-forecast-") else "progress")
         self.assertTrue(capture.is_file())
         print("pending camera capture:", capture)
         return data
@@ -642,6 +642,33 @@ func _process(delta):
         self.assertEqual(returned["battle_dialog"]["phase"], "hidden")
         self.assertEqual(returned["battle_dialog"]["choices"], 1)
 
+    def test_forecast_prompt(self):
+        ordinary, _ = self.capture("battle-begin")
+        for state in ("hidden", "waiting", "ready", "even", "reversal", "changed", "partial", "unknown", "no-count", "overflow"):
+            with self.subTest(state=state):
+                fixture = "battle-forecast-" + state
+                data, _ = self.capture(fixture)
+                dialog = data["battle_dialog"]
+                self.assertEqual(dialog["forecast"], "hidden")
+                if state == "hidden":
+                    self.assertEqual(dialog, ordinary["battle_dialog"])
+                button = self.control(data, "auto")
+                self.assertEqual(button["disabled"], state == "waiting")
+                self.assertFalse(self.control(data, "fight")["disabled"])
+                self.assertEqual(button["rect"], self.control(ordinary, "auto")["rect"])
+                x, y, w, h = button["rect"]
+                hovered = self.keyboard_camera(fixture, "KEY_RIGHT", (x + w / 2, y + h / 2))
+                self.assertEqual(hovered["battle_dialog"]["forecast"], state if state in ("hidden", "waiting") else "ready")
+                clicked = self.click(fixture, button)["battle_dialog"]
+                self.assertEqual(clicked["choices"], 0 if state == "waiting" else 1)
+                if state == "changed":
+                    self.assertIn("changed", clicked["prompt_notice"])
+                    self.assertEqual(self.click(fixture, button, retry=True)["battle_dialog"]["phase"], "progress")
+                elif state == "waiting":
+                    self.assertEqual(self.click(fixture, self.control(data, "fight"))["battle_dialog"]["phase"], "hidden")
+                else:
+                    self.assertEqual(clicked["phase"], "progress")
+
     def test_pending_shell_variants_native_input(self):
         prompt, _ = self.capture("battle-choice")
         self.assertTrue(self.control(prompt, "fight")["disabled"])
@@ -670,6 +697,72 @@ func _process(delta):
         begun = self.click("battle-begin", self.control(ordinary, "fight"))
         self.assertEqual(begun["battle_dialog"]["phase"], "hidden")
         self.assertEqual(begun["battle_dialog"]["choices"], 1)
+
+    def check_land_prompt(self, fixture, shell, invader):
+        """#14112: a waiting land conflict: Auto-Resolve, "Call off the attack" for the invader, no Begin, a silent advisor line."""
+        data, capture = self.capture(fixture)
+        dialog = data["battle_dialog"]
+        print("Land prompt capture:", fixture, capture)
+        self.assertEqual(dialog["phase"], "choice")
+        self.assertEqual(dialog["pending_shell"], shell)
+        self.assertEqual(dialog["forecast"], "hidden")
+        self.assertEqual(dialog["prompt_notice"], "", "the player never reads why no fight can start")
+        names = [row["name"] for row in dialog["controls"]]
+        self.assertNotIn("fight", names, "a land prompt has no Begin")
+        self.assertNotIn("fight_caption", names)
+        for name in ("auto", "auto_caption", "pending_title", "pending_retreat"):
+            self.assertEqual(names.count(name), 1, name)
+        auto, caption = self.control(data, "auto"), self.control(data, "auto_caption")
+        self.assertTrue(auto["visible"] and caption["visible"])
+        self.assertFalse(auto["disabled"])
+        ax, ay, aw, ah = auto["rect"]
+        cx, cy, cw, ch = caption["rect"]
+        self.assertGreater(cw, 0)
+        self.assertGreaterEqual(cx, ax - 1, "the caption starts inside its button")
+        self.assertLessEqual(cx + cw, ax + aw + 1, "the caption ends inside its button")
+        self.assertTrue(ay <= cy + ch / 2 <= ay + ah, "the caption stands on its button")
+        call_off = self.control(data, "pending_retreat")
+        self.assertEqual(call_off["visible"], invader, "only the invader can call the attack off")
+        if invader:
+            self.assertEqual(call_off["text"], "Call off the attack")
+            self.assertFalse(call_off["disabled"], "the Retreat option of space battles is off and does not matter")
+            x, y, w, h = call_off["rect"]
+            self.assertGreater(call_off["kit_text_width"], 0)
+            self.assertGreaterEqual(w + 0.5, call_off["kit_text_width"], "the button is as wide as its text needs")
+            self.assertAlmostEqual(x + w / 2, ax + aw / 2, delta=1.5)
+            self.assertGreaterEqual(y, ay + ah)
+            self.assertTrue(x >= 0 and x + w <= 1280 and y + h <= 720, "the button is on the screen")
+        return data
+
+    def test_land_prompt_choices(self):
+        ordinary, _ = self.capture("battle-choice")
+        land, _ = self.capture("battle-land")
+        for side in ("invader", "defender"):
+            with self.subTest(side=side):
+                fixture = "battle-land-prompt-" + side
+                data = self.check_land_prompt(fixture, "story_pending_battle_shell", side == "invader")
+                self.assertEqual(self.control(data, "auto")["text"], self.control(ordinary, "auto")["text"])
+                self.assertEqual(self.control(data, "auto_caption")["text"], self.control(ordinary, "auto_caption")["text"])
+                self.assertEqual(self.control(data, "pending_title")["text"], self.control(land, "pending_title")["text"])
+                resolved = self.click(fixture, self.control(data, "auto"))
+                self.assertEqual(resolved["battle_dialog"]["choices"], 1)
+                self.assertEqual(resolved["battle_dialog"]["phase"], "progress")
+                if side == "invader":
+                    called_off = self.click(fixture, self.control(data, "pending_retreat"))
+                    self.assertEqual(called_off["battle_dialog"]["choices"], 1)
+                    self.assertEqual(called_off["battle_dialog"]["phase"], "choice")
+
+    def test_land_prompt_without_a_usable_single_button(self):
+        # A mod whose single-button shell has no model, or a model without that button: the ordinary shell carries the prompt,
+        # with its Auto-Resolve button and still no Begin.
+        for case in ("no-shell", "no-button"):
+            with self.subTest(case=case):
+                fixture = "battle-land-prompt-" + case
+                data = self.check_land_prompt(fixture, "pending_battle_shell", True)
+                resolved = self.click(fixture, self.control(data, "auto"))
+                self.assertEqual(resolved["battle_dialog"]["choices"], 1)
+                called_off = self.click(fixture, self.control(data, "pending_retreat"))
+                self.assertEqual(called_off["battle_dialog"]["choices"], 1)
 
     def test_dead_prompt_press_explains_itself(self):
         # #8802: Godot never emits `pressed` for a disabled button; the dialog listens to gui_input instead, so a click on a

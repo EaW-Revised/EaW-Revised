@@ -25,6 +25,15 @@ struct FleetPanels final {
     // Every aware fleet of another owner, for the aggregate icon's count (first card is its representative).
     std::size_t other_count{};
     const sim::galactic::ObservedFleet* first_other{};
+    // Cell hover may name only types the ordinary merged cards already disclosed.
+    std::vector<sim::galactic::TypeId> foreign_hover_types;
+
+    [[nodiscard]] sim::galactic::TypeId tooltip_type(std::size_t slot, std::size_t group) const {
+        const auto type = panel[slot]->groups[group].type.value_or(0);
+        if (slot == 0 && mode == FleetPanelMode::enemy
+            && std::find(foreign_hover_types.begin(), foreign_hover_types.end(), type) == foreign_hover_types.end()) return 0;
+        return type;
+    }
 };
 
 // Folds `source` into `target` the way the original's unique-object list does: typed groups of one type
@@ -58,7 +67,7 @@ inline void merge_fleet_card(sim::galactic::ObservedFleet& target, const sim::ga
 // where another owner's presence is known but no card exists: the layout still flips (WGUI-42).
 [[nodiscard]] inline FleetPanels plan_fleet_panels(
     const std::span<const sim::galactic::ObservedFleet* const> cards, const bool other_aware,
-    const std::size_t group_capacity) {
+    const std::size_t group_capacity, std::span<const sim::galactic::ObservedFleet> foreign_panels = {}) {
     FleetPanels plan;
     for (const auto* card : cards) {
         if (!card || card->local) continue;
@@ -75,6 +84,13 @@ inline void merge_fleet_card(sim::galactic::ObservedFleet& target, const sim::ga
     if (plan.mode == FleetPanelMode::enemy) {
         plan.drop_slot = {std::nullopt, std::uint8_t{1}, std::uint8_t{0}};
         for (const auto* card : cards) if (card && !card->local) place(0, *card);
+        if (auto& box = plan.panel[0]) {
+            for (const auto& group : box->groups) if (group.type) plan.foreign_hover_types.push_back(*group.type);
+            for (const auto& projected : foreign_panels) if (projected.planet == box->planet) {
+                box->groups = projected.groups;
+                break;
+            }
+        }
         // Orbit slots in order 0, 1, 2: home guard and left flank both land in panel 3.
         for (std::uint8_t slot = 0; slot < 3; ++slot)
             for (const auto* card : cards)

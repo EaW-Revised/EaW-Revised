@@ -139,6 +139,7 @@ struct NativeSnapshotChanges {
     // Derived cache: the income projection state of exactly this view's columns (null: not computed for this view).
     std::shared_ptr<const IncomeProjectionBasis> income_basis{};
     std::optional<std::vector<Planet>> planets{}; // ascending ID, as the completed snapshot's
+    std::shared_ptr<const PlanetAccessState> planet_access{};
 };
 
 // Lazily built derived cache of one snapshot. Copying a snapshot never copies it: a copy starts empty.
@@ -391,7 +392,10 @@ public:
         return observations_ ? std::span<const ObservedPlanet>(*observations_) : std::span<const ObservedPlanet>{};
     }
     [[nodiscard]] const PlanetAccessState* planet_access() const noexcept {
-        if (native_base_) return native_base_->planet_access();
+        if (native_base_) {
+            if (const auto* changes = native_column(NativeColumn::planet_access)) return changes->planet_access.get();
+            return native_base_->planet_access();
+        }
         return planet_access_.get();
     }
     // Derived cache identity, deliberately excluded from canonical state.
@@ -528,13 +532,21 @@ private:
     std::shared_ptr<const NativeSnapshotChanges> native_changes_{};
     IncomeBasisCell income_basis_cell_{};
     // Flattened immutable column owners: no predecessor snapshot recursion.
-    enum class NativeColumn : std::size_t { fleets, events, fleet_control, movement, economy, production, control, population, observer, income, victory, production_offers, observations, economy_forecast, originals, actors, observer_generation, economy_generation, ability_services, planets, count };
+    enum class NativeColumn : std::size_t { fleets, events, fleet_control, movement, economy, production, control, population, observer, income, victory, production_offers, observations, economy_forecast, originals, actors, observer_generation, economy_generation, ability_services, planets, planet_access, count };
     std::array<std::shared_ptr<const NativeSnapshotChanges>, static_cast<std::size_t>(NativeColumn::count)> native_columns_{};
     [[nodiscard]] const NativeSnapshotChanges* native_column(NativeColumn column) const noexcept {
         return native_columns_[static_cast<std::size_t>(column)].get();
     }
     [[nodiscard]] const void* offer_rows_identity() const noexcept;
 };
+
+// WGS-P10: whether a human controls the faction now, as follow_faction_control reads it. Nothing without the seat-control policy
+// (a campaign of one player): the setup's seats decide there.
+[[nodiscard]] inline std::optional<bool> human_controls(const GalacticSnapshot& snapshot, const PlayerId player) {
+    if (const auto& state = snapshot.seat_control())
+        for (const auto& row : state->control.controllers) if (row.player == player) return row.kind == FactionControl::human;
+    return std::nullopt;
+}
 
 // Immutable owning facts for partitioned consumers; no static type fallback.
 [[nodiscard]] core::Result<bool> actor_combat_skip(std::span<const CensusObject>, EntityId,

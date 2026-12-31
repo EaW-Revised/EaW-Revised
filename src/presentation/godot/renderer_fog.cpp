@@ -1,4 +1,5 @@
 #include "renderer_internal.hpp"
+#include "renderer_upload_internal.hpp" // annotate_engine_supplied (SH-42 #13184)
 #include "shader_parameter_list.hpp"
 #include "legacy/battle_filters.hpp"
 
@@ -484,10 +485,10 @@ void GodotRenderer::Impl::set_surface_material(
                         + " fog-stub-v1 variant for asset " + std::to_string(asset_id) + " " + *problem);
             }
             if (shader_cache_) {
+                annotate_engine_supplied(uniforms, tokens);
                 auto accepted = std::make_shared<CachedShader>();
                 accepted->shader = consumer.shader;
                 accepted->uniforms = std::move(uniforms);
-                accepted->tokens = std::move(tokens);
                 if (auto admitted = shader_cache_->impl_->admit(source, accepted)) consumer.shared_shader = std::move(admitted);
                 else accepted->shader = RID(); // Refused: the consumer keeps owning its RID.
             }

@@ -53,7 +53,7 @@ struct MotionRules {
     friend constexpr bool operator==(const MotionRules&, const MotionRules&) noexcept = default;
 };
 
-// The tracking system's layers (#71, AV-01, research E71-12): FoC's SpaceLayerType bits.
+// The tracking system's layers (#71, AV-01, research E71-12): FoC's space layer bits.
 enum class SpaceLayer : std::uint8_t {
     none = 0,
     capital = 1,
@@ -83,6 +83,9 @@ struct Footprint {
     bool locomotor{};
     math::Fixed hull_sweep{}; // Scaled distance from pivot to hull.
     math::Fixed parking_room{}; // Bound for this battle only. Zero selects legacy placement.
+    math::Fixed hull_side{};
+    math::Fixed parking_side{};
+    std::optional<math::Fixed> parking_yaw{};
     friend constexpr bool operator==(const Footprint&, const Footprint&) noexcept = default;
 };
 
@@ -132,6 +135,7 @@ struct SpaceMovementRules {
     bool slow_only_while_turning{};
     math::Fixed minimum_turning_speed{math::Fixed::from_raw((math::Fixed::scale + 5) / 10)};
     math::Fixed scatter_factor{math::Fixed::from_raw(3 * math::Fixed::scale)};
+    math::Fixed sides{math::Fixed::from_raw((2 * math::Fixed::scale + 1) / 3)};
     friend bool operator==(const SpaceMovementRules&, const SpaceMovementRules&) = default;
 };
 
@@ -159,6 +163,10 @@ struct SpaceMovementRules {
         if (number.raw() < (math::Fixed::scale + 10) / 20 || number.raw() > math::Fixed::scale) return {};
         rules.minimum_turning_speed = number;
         return rules;
+    case MovementPart::sides:
+        if (number.raw() < math::Fixed::scale / 2 || number.raw() > math::Fixed::scale) return {};
+        rules.sides = number;
+        return rules;
     case MovementPart::scatter:
         if (number.raw() < math::Fixed::scale) return {};
         rules.scatter_factor = number;
@@ -174,6 +182,18 @@ struct SpaceMovementRules {
     if (edit.type > 1) return {};
     return rules;
 }
+
+struct PassingHull {
+    math::Vec2 half{}, centre{}; // Scaled forward/side axes, relative to the model pivot.
+    friend constexpr bool operator==(const PassingHull&, const PassingHull&) noexcept = default;
+};
+
+struct CompanyReturnRules {
+    math::Fixed threshold{math::Fixed::from_raw(math::Fixed::scale / 2)};
+    std::vector<TypeId> excluded{}; // original campaign types, including named heroes
+    std::map<TypeId, TypeId> support_types{}; // company -> Ignore_For_Reoptimization
+    friend bool operator==(const CompanyReturnRules&, const CompanyReturnRules&) = default;
+};
 
 // An empty table binds no movement: no unit moves or turns, as before #70. A table without
 // avoidance rules plans every move without the path finder (MV-12 to MV-17), as before #71.
@@ -196,6 +216,9 @@ struct MotionTable {
     std::map<TypeId, math::Vec2> original_extents{};
     // Load-time results of the shared resolver, indexed by SpaceRouteBox.
     std::map<TypeId, std::array<math::Vec2, 4>> route_boxes{};
+    // Immutable campaign return content, like squadrons.refill_threshold.
+    CompanyReturnRules companies{};
+    std::map<TypeId, PassingHull> passing_hulls{}; // Derived from bind-pose hull geometry, outside saved searches.
     [[nodiscard]] math::Vec2 range_extents(const Footprint& box) const noexcept {
         const auto found = original_extents.find(box.type_id);
         return found == original_extents.end() ? math::Vec2{box.x_extent, box.y_extent} : found->second;

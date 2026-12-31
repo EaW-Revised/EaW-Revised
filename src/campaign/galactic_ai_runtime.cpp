@@ -69,8 +69,6 @@ template<class T> core::Result<T> absent(std::string name) {
     error.message = "galactic AI provider absent: " + std::move(name);
     return core::Result<T>::failure(std::move(error));
 }
-// The async lane's native component: sim-owned (outbox, inbox, billing view), so it is digested live every tick (W1 S4).
-constexpr std::string_view async_lane_component = "galactic-async";
 using foc::LaneRole;
 // Async step 4: where the lane thread's own worker pool comes from (the platform registers it; the campaign layer has no pool of its own).
 GalacticAiLaneExecutorFactory& lane_executor_factory() { static GalacticAiLaneExecutorFactory factory; return factory; }
@@ -499,6 +497,7 @@ public:
     }
     // The credit multiplier of a type's difficulty adjustment for the session's level (CGS-26: a type that authors none plays the dummy).
     [[nodiscard]] core::Result<sim::math::Fixed> credit_multiplier_of(std::string_view type, std::string_view level) const {
+        if (type == "HUMAN") return core::Result<sim::math::Fixed>::success(sim::math::Fixed::from_raw(sim::math::Fixed::scale));
         const auto found = data.players.find(ai::upper_case(std::string(type)));
         if (found == data.players.end()) return absent<sim::math::Fixed>("control-switch player type");
         return script::numeric::to_fixed(ai::resolve_difficulty(data, &found->second, level).credit_multiplier);
@@ -510,7 +509,8 @@ public:
         if (!row) return core::Result<void>::success();
         auto multiplier = credit_multiplier_of(type, row->difficulty);
         if (!multiplier) return core::Result<void>::failure(multiplier.error());
-        for (auto& live : live_players) if (live.player == player) live.player_type = type;
+        // Human stands down the existing service. Keep its valid type for the dormant lifecycle row.
+        if (type != "HUMAN") for (auto& live : live_players) if (live.player == player) live.player_type = type;
         credit_multipliers.insert_or_assign(player, multiplier.value());
         live_multipliers->insert_or_assign(player, multiplier.value());
         if (actions) actions->set_multiplier(player, multiplier.value());
@@ -523,8 +523,9 @@ public:
         const auto lifecycle = manager.lock();
         for (const auto& entry : inbox.entries()) {
             const auto* change = std::get_if<GalacticAiTypeSwitch>(&entry);
-            if (!change || !lifecycle || !live_player(change->player) || !lifecycle->knows_player_type(change->type)) continue;
+            if (!change || !lifecycle || !live_player(change->player)) continue;
             const auto type = ai::upper_case(change->type);
+            if (type != "HUMAN" && !lifecycle->knows_player_type(change->type)) continue;
             if (auto set = set_switched_type(change->player, type); !set) return set;
             inbox.note_type(change->player, type);
         }
@@ -564,10 +565,16 @@ public:
     // (a campaign without the seat-control policy keeps every AI player). Ascending player order.
     [[nodiscard]] std::vector<ga::gc::PlayerId> players_not_ai(const ga::gc::GalacticSession& world) const {
         std::vector<ga::gc::PlayerId> players;
-        if (!world.seat_control()) return players;
-        for (const auto player : lane_players())
-            for (const auto& row : world.seat_control()->control.controllers)
+        const auto& types = inbox.applied_types();
+        if (!world.seat_control() && types.empty()) return players;
+        for (const auto player : lane_players()) {
+            if (const auto type = types.find(player); type != types.end() && type->second == "HUMAN") {
+                players.push_back(player);
+                continue;
+            }
+            if (world.seat_control()) for (const auto& row : world.seat_control()->control.controllers)
                 if (row.player == player && row.kind != ga::gc::FactionControl::ai) { players.push_back(player); break; }
+        }
         return players;
     }
     std::vector<ga::gc::PlayerId> cut_not_ai; // players_not_ai at the window's cut; the body reads it, the next cut rewrites it
@@ -619,6 +626,7 @@ public:
     // The lane side of a switch, at the window start (or at once on the synchronous reference schedule): the lifecycle row and the
     // engine's player are replaced by a fresh instance of the new type. The player's next lifecycle service initializes it.
     core::Result<void> apply_type_switch(const GalacticAiTypeSwitch& change) {
+        if (ai::upper_case(change.type) == "HUMAN") return core::Result<void>::success(); // follow_controllers retires its plans
         const auto lifecycle = manager.lock();
         if (!lifecycle) return absent<void>("lifecycle owner of a control switch");
         const auto* row = live_player(change.player);
@@ -1453,6 +1461,25 @@ public:
         sequence = 0;
         return engine->begin_galactic_barrier(*world, {win().completed_tick(), win().galactic_frame()}, scripts, sequence, {});
     }
+    // WGA-80, #13520: the live galaxy for the questions of the battle in progress. It keeps the last connectivity publication: a new one
+    // would spend the AI's own producer cadence. Only the stealth fleets, which a bind reads from it, are those of this galaxy, so a
+    // machine that ran on and one that loaded bind the same.
+    core::Result<void> bind_battle_galaxy(const sim::PartitionExecutor& executor) {
+        if (!connectivity) return core::Result<void>::success(); // no AI step yet: nothing answers
+        const auto snapshot = win().snapshot();
+        std::set<sim::EntityId> stealth;
+        for (const auto& fleet : snapshot->fleets()) {
+            const auto skipped = snapshot->fleet_combat_skip(fleet.id);
+            if (!skipped) return core::Result<void>::failure(skipped.error());
+            if (skipped.value()) stealth.insert(fleet.id);
+        }
+        auto publication = route_publication();
+        if (publication->stealth_fleets != stealth) {
+            auto updated = std::make_shared<ai::GalacticConnectivity>(*publication);
+            updated->stealth_fleets = std::move(stealth); publication = std::move(updated);
+        }
+        return world->bind_publication(snapshot, std::move(publication), executor, win().completed_tick(), win().next_entity_id());
+    }
     core::Result<void> publish_refreshed_routes(const sim::PartitionExecutor& executor) {
         const auto published = route_publication();
         auto routes_published = world->publish_execution_route_generations(published->execution_available, published->revision, published->player_routes);
@@ -1595,23 +1622,26 @@ public:
         const auto queries = ai::GalacticQueries(*engine, *world);
         const ga::QueryContext context{player, selected->enemy, selected->human, {}, {}, ga::Mode::galactic};
         const auto current = funding->ledger(player);
+        std::vector<ai::FundingEquationOutput> outputs;
+        std::vector<std::pair<int, std::size_t>> evaluated;
         for (const auto& [name, setting] : policy.equations) {
             auto& row = grouped[setting.priority]; row.priority = setting.priority;
             const auto category = data.goal_categories.find(name);
             if (category == data.goal_categories.end()) return absent<std::vector<ai::EvaluatedFundingTemplate>>("funding category " + name);
-            std::optional<sim::math::Fixed> weight;
             if (!setting.value.empty()) {
                 auto value = queries.equation(setting.value, context);
                 // WGA-421: this consumer initializes the equation output from
                 // the current share and ignores failed evaluation. Fresh
                 // categories start at zero; query/Lua failure stays distinct.
-                auto fixed = ai::funding_equation_weight(current.get(), category->second,
-                    value ? std::optional{value.value()} : std::nullopt);
-                if (!fixed) return core::Result<std::vector<ai::EvaluatedFundingTemplate>>::failure(fixed.error());
-                weight = fixed.value();
+                outputs.push_back({category->second, value ? std::optional{value.value()} : std::nullopt});
+                evaluated.emplace_back(setting.priority, row.equations.size());
             }
-            row.equations.push_back({category->second, weight});
+            row.equations.push_back({category->second, std::nullopt});
         }
+        auto converted = ai::funding_equation_weights(current.get(), outputs);
+        if (!converted) return core::Result<std::vector<ai::EvaluatedFundingTemplate>>::failure(converted.error());
+        for (std::size_t index = 0; index < evaluated.size(); ++index)
+            grouped.at(evaluated[index].first).equations.at(evaluated[index].second).weight = converted.value()[index];
         for (const auto& [name, setting] : policy.allowances) {
             auto& row = grouped[setting.priority]; row.priority = setting.priority;
             const auto category = data.goal_categories.find(name);
@@ -1749,6 +1779,18 @@ public:
     core::Result<void> after_service(auth::ServiceReport& report) override {
         if (native_actions_barrier) if (auto tail = native_actions_barrier->begin_tail(); !tail) return tail;
         const auto reads = world->owner_reads();
+        // Merge evaluator diagnostics in chain order with the outer scheduler's instance-ordered lines.
+        const auto previous = report.diagnostics.size();
+        for (auto& [player, slice] : player_runtime) if (slice.evaluators) {
+            for (auto& line : slice.evaluators->take_faction_errors()) {
+                line.instance = player;
+                line.tick = report.tick;
+                report.diagnostics.push_back(std::move(line));
+            }
+        }
+        if (previous != report.diagnostics.size())
+            std::inplace_merge(report.diagnostics.begin(), report.diagnostics.begin() + previous, report.diagnostics.end(),
+                [](const auto& a, const auto& b) { return a.instance < b.instance; });
         if (auto serviced = engine->after_service(report); !serviced) return serviced;
         if (const auto lifecycle = manager.lock()) lifecycle->close_delivered_startup_windows(); // the scripts ran the starting batch
         std::vector<auth::ScriptCommand> kept;
@@ -2930,6 +2972,8 @@ core::Result<std::vector<ga::PlayerSelection>> select_live_galactic_ai_players(
     const bool multiplayer = plan.rules_flavour() == CampaignRulesFlavour::multiplayer;
     const auto authored_adjustment = ai::upper_case(authored_difficulty);
     const auto human = [&](sim::galactic::PlayerId id) { return active_seat(plan, id, sim::galactic::SeatKind::human); };
+    const auto enemies = starting_enemies(data, plan);
+    if (!enemies) return core::Result<std::vector<ga::PlayerSelection>>::failure(enemies.error());
     std::optional<sim::galactic::PlayerId> human_player;
     for (const auto& binding : plan.player_bindings())
         if (binding.active && human(binding.player.player_id)) { human_player = binding.player.player_id; break; }
@@ -2940,7 +2984,6 @@ core::Result<std::vector<ga::PlayerSelection>> select_live_galactic_ai_players(
         if (!controller) return core::Result<std::vector<ga::PlayerSelection>>::failure(controller.error());
         const std::string_view player_type = controller.value();
         if (player_type.empty()) continue;
-        const auto* faction = data.faction(binding.faction);
         const auto type = loaded.players.find(ai::upper_case(player_type));
         if (type == loaded.players.end()) return absent<std::vector<ga::PlayerSelection>>("authored AI player type");
         if (!multiplayer) for (const auto& [candidate, adjustment] : type->second.difficulty) if (adjustment == authored_adjustment) {
@@ -2951,17 +2994,7 @@ core::Result<std::vector<ga::PlayerSelection>> select_live_galactic_ai_players(
         // story players author their own names), so a type that does not author the chosen adjustment still plays at
         // the chosen level. It is applied to all players below, once the level is known.
         ga::PlayerSelection player{id, std::string(player_type), level, {}, human_player};
-        // WGA-431: prefer a human enemy, otherwise the last non-rogue
-        // enemy in player order. Relations are directional (WGS-85).
-        for (const auto& other : plan.player_bindings()) {
-            const auto* enemy = data.faction(other.faction);
-            if (!other.active || !enemy || enemy->is_neutral.value_or(false) || other.player.player_id == id) continue;
-            const bool hostile = std::any_of(faction->enemies.begin(), faction->enemies.end(),
-                [&](const auto& name) { return ai::upper_case(name) == ai::upper_case(other.faction); });
-            if (!hostile) continue;
-            player.enemy = other.player.player_id;
-            if (human(other.player.player_id)) break;
-        }
+        if (const auto enemy = enemies.value().find(id); enemy != enemies.value().end()) player.enemy = enemy->second; // WGA-431
         selected.push_back(std::move(player));
     }
     // Retail has no name matching: a player's difficulty is one of Easy/Normal/Hard (the game's difficulty setting) and its type
@@ -3060,12 +3093,7 @@ core::Result<GalacticAiDefinitions> load_galactic_ai_definitions(const vfs::Vfs&
     // catalog when it names a galactic goal type (the first directory keeps every plan that loads). Keep the frozen
     // module inventory: an admitted plan can require a helper at definition time or later, including computed paths.
     phase.emplace("prep.ai_runtime.plan_catalog");
-    auto plans = ai::galactic_goals::load_plan_catalog({}, out.modules, [&](const auto& definition) {
-        return std::any_of(definition.goals.begin(), definition.goals.end(), [&](const auto& name) {
-            const auto goal = out.data.goals.find(name);
-            return goal != out.data.goals.end() && goal->second.mode == "GALACTIC";
-        });
-    });
+    auto plans = ai::galactic_goals::load_campaign_plan_catalog({}, out.modules, out.data);
     if (!plans) return Result::failure(plans.error());
     out.plans = std::move(plans).value();
     return Result::success(std::move(out));
@@ -3288,6 +3316,8 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
                 [&](const auto& row) { return row.player == player.player; });
             player.ai = chosen != out->lifecycle.players.end();
             if (player.ai) player.difficulty = chosen->difficulty;
+            // WGA-431: one choice. The campaign's own selection made the same one; an explicit selection may name another.
+            if (player.ai && chosen->enemy) player.enemy = chosen->enemy;
             // WGA-80: a human seat keeps the perception of the type the campaign assigns it; the computer still plays only `ai` seats.
             const auto* campaign = data.campaign(plan.campaign_name());
             const auto binding = std::find_if(plan.player_bindings().begin(), plan.player_bindings().end(),
@@ -3515,7 +3545,8 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
         // FindPlanet in the plan, freestore and evaluator scripts: the newest planet of each authored name (RGC-113).
         host.galactic_planets_by_name = foc::detail::newest_planets_by_name(runtime->setup->story_players.planets);
         for (const auto& type : host.setup.content.types) { host.types.emplace(type.type_id, &type); host.types_by_name.emplace(ai::upper_case(type.name), &type); }
-        for (const auto& [id, type] : input.content->types) runtime->pool->types_by_name.emplace(type.name, id);
+        for (const auto& faction : input.story_players.factions) host.setup.faction_names.insert(ai::upper_case(faction));
+        ga::index_freestore_types(*runtime->pool, *input.content);
         // WGA-439: Can_Land_On_Planet reads the authored planet restriction lists and original category masks.
         for (const auto& [id, planet] : input.content->planets)
             runtime->pool->planet_restrictions.emplace(id, ga::FreestorePlanetRestriction{planet.restricted_categories, planet.restricted_types});
@@ -3541,7 +3572,9 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
         const auto engine_started = std::chrono::steady_clock::now(); // diagnostics: the AI engine's set-up time (ai-engine line)
         const bool measure_memory = gc_profile::enabled.load(std::memory_order_relaxed); // the process memory is read only with the profile on
         const auto memory_before = measure_memory ? core::host::process_memory_bytes() : core::host::ProcessMemory{}; // what the engine's creation adds
-        runtime->engine = std::make_shared<ai::Engine>(runtime->host, runtime->data, runtime->plans->plans); host.engine = runtime->engine.get();
+        runtime->engine = std::make_shared<ai::Engine>(runtime->host, runtime->data, runtime->plans->plans,
+            input.plans.registered_names);
+        host.engine = runtime->engine.get();
         runtime->engine->set_galactic_stage_catalog(runtime->plans);
         runtime->engine->bind_write_probe(runtime->write_probe);
         const auto weak_timeline = std::weak_ptr<Runtime>(runtime);
@@ -3953,12 +3986,27 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                         return core::Result<void>::success();
                     });
                 // #6917: the control-switch story reward reaches the AI only through its inbox (queued, applied at the next window start).
+                // A child sees the sim-side switches, including accepted rewards still waiting for the next window.
+                game.set_battle_ai_types([weak] {
+                    if (const auto owner = weak.lock()) return owner->inbox.battle_types();
+                    return GameSession::BattleAiTypes{};
+                });
                 *game.ai_control_switch_slot() = [weak](ga::gc::PlayerId player, std::string_view type) -> core::Result<std::string> {
                     const auto owner = weak.lock();
                     if (!owner) return core::Result<std::string>::success("the native AI is gone");
                     const auto lifecycle = owner->manager.lock();
-                    if (!lifecycle || !owner->live_player(player)) return core::Result<std::string>::success("the faction has no native AI instance");
-                    if (!lifecycle->knows_player_type(type)) return core::Result<std::string>::success("the AI player type " + std::string(type) + " is not defined");
+                    if (!lifecycle) return core::Result<std::string>::success("the faction has no native AI instance");
+                    const bool human = ai::upper_case(std::string(type)) == "HUMAN";
+                    if (!human && !lifecycle->knows_player_type(type)) return core::Result<std::string>::success("the AI player type " + std::string(type) + " is not defined");
+                    // A faction without a galactic service still acquires a profile for subsequent battles (TL-27).
+                    if (!owner->live_player(player)) {
+                        const auto& seats = owner->setup->perception.players;
+                        if (std::none_of(seats.begin(), seats.end(), [&](const auto& seat) { return seat.player == player; }))
+                            return core::Result<std::string>::success("the faction has no native AI instance");
+                        owner->inbox.note_type(player, ai::upper_case(std::string(type)));
+                        return core::Result<std::string>::success(std::string());
+                    }
+                    if (human) owner->takeovers.note(player, owner->ai_ticks);
                     GalacticAiTypeSwitch entry{player, std::string(type)};
                     if (owner->defers_deliveries()) { owner->queue(std::move(entry)); return core::Result<std::string>::success(std::string()); }
                     if (auto applied = owner->apply_type_switch_at_once(entry); !applied) return core::Result<std::string>::failure(applied.error());
@@ -4113,6 +4161,8 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                 ga::Capabilities capabilities; capabilities.queries = std::make_shared<ai::GalacticQueries>(*runtime->engine, *runtime->world);
                 capabilities.actions = runtime->actions; capabilities.funding = runtime->funding;
                 capabilities.services = std::make_shared<Services>(runtime);
+                for (const auto& seat : runtime->setup->perception.players)
+                    if (seat.human && seat.profile && !seat.ai) capabilities.human_profiles.insert(seat.player);
                 capabilities.immediate_effects = ai::markup_immediate_host(
                     runtime->actions->immediate_host(runtime->providers.shadow_placement, runtime->setup->immediate_requests),
                     runtime->world->markup(), runtime->world, runtime->engine);
@@ -4220,11 +4270,16 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                 // The AI listener reads the owned facts (now, or at the next async window start); an observer reads the full notice now.
                 if (auto delivered = runtime->deliver_battle(galactic_ai_battle_facts(notice)); !delivered) return delivered;
                 if (runtime->providers.observe_battle) runtime->providers.observe_battle(notice);
-                // A battle asks about the galaxy it was entered from. A save in the battle binds that same galaxy again.
+                // A battle asks about the galaxy it was entered from. A save in the battle binds it anew on every machine (bind_battle_galaxy).
                 if (runtime->setup->human_perception && notice.kind == GalacticAiBattleKind::entered)
                     return runtime->publish_human_perception(*runtime->setup->executor, *runtime->retained_scripts);
                 return core::Result<void>::success();
-            }, std::move(measure), !runtime->setup->story_only);
+            }, std::move(measure), !runtime->setup->story_only, [weak]() -> core::Result<void> {
+                const auto owner = weak.lock();
+                if (!owner) return absent<void>("battle galaxy owner");
+                if (owner->setup->story_only && !owner->setup->human_perception) return core::Result<void>::success(); // nobody is answered
+                return owner->bind_battle_galaxy(*owner->setup->executor);
+            });
             if (!installed) return core::Result<void>::failure(installed.error());
             runtime->native_state = installed.value();
             // W1 S4: on the async schedule the native per-tick digest composes the newest visible publication's AI-owned digests with

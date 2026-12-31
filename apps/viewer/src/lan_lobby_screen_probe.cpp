@@ -180,7 +180,9 @@ std::string EawrLanLobby::pointer_json() const {
             if (font.is_null() || box.is_null()) continue;
             out << (first_row ? "" : ", ") << "{\"text\": " << json_text(utf8(combo->get_text())) << ", \"tooltip\": " << json_text(utf8(combo->get_tooltip_text()))
                 << ", \"width\": " << font->get_string_size(combo->get_text(), HORIZONTAL_ALIGNMENT_LEFT, -1.0F, combo->get_theme_font_size("font_size")).x
-                << ", \"room\": " << combo->get_size().x - box->get_margin(SIDE_LEFT) - box->get_margin(SIDE_RIGHT) << "}";
+                << ", \"room\": " << combo->get_size().x - box->get_margin(SIDE_LEFT) - box->get_margin(SIDE_RIGHT) << ", \"choices\": [";
+            for (int item = 0; item < combo->get_item_count(); ++item) out << (item == 0 ? "" : ", ") << json_text(utf8(combo->get_item_text(item)));
+            out << "]}";
             first_row = false;
         }
         out << "]";

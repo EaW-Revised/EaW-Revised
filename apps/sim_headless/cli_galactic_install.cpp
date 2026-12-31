@@ -1,15 +1,22 @@
+#include <set>
 #include "cli_galactic_install.hpp"
 #include "cli_galactic_install_report.hpp"
 #include "cli_galactic_save_loop.hpp"
 #include "cli_memory_checkpoint.hpp"
 #include "galactic_lobby_backend.hpp"
 
+#include "eawr/campaign/auto_resolve_live.hpp"
+#include "eawr/campaign/auto_resolve_strength.hpp"
+#include "eawr/campaign/auto_resolve_profile_content.hpp"
+#include "eawr/campaign/auto_resolve_settings.hpp"
 #include "eawr/campaign/live_setup.hpp"
+#include "eawr/campaign/shared_unit_tables.hpp"
 #include "eawr/campaign/mp_lobby_catalog.hpp"
 #include "eawr/campaign/story_plots.hpp"
 #include "eawr/core/degradation_ledger.hpp"
 #include "eawr/core/diagnostic.hpp"
 #include "eawr/core/gc_ai_stats.hpp"
+#include "eawr/core/gc_load_trace.hpp"
 #include "eawr/core/json_text.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/core/synchronized_log.hpp"
@@ -433,7 +440,13 @@ int run_installed_campaign(const InstalledCampaignRequest& request) {
         report.note("galactic-data", true, detail.str());
     }
 
-    const auto* source = data.value().campaign(request.campaign);
+    std::string campaign_name = request.campaign;
+    if (!request.auto_resolve_report.empty() && campaign_name == "auto") {
+        std::size_t largest{};
+        for (const auto& campaign : data.value().campaigns)
+            if (campaign.planets.size() > largest) { largest = campaign.planets.size(); campaign_name = campaign.name; }
+    }
+    const auto* source = data.value().campaign(campaign_name);
     if (source == nullptr) {
         report.note("campaign", false, "no campaign named \"" + request.campaign + "\" in the loaded data");
         return finish(3);
@@ -445,7 +458,7 @@ int run_installed_campaign(const InstalledCampaignRequest& request) {
         report.note("campaign", true, detail.str());
     }
 
-    const auto referenced = cp::campaign_referenced_types(data.value(), request.campaign);
+    const auto referenced = cp::campaign_referenced_types(data.value(), campaign_name);
     const auto types = eawr::units::galactic_type_table(catalog.value().catalog, false, referenced);
     {
         std::map<std::string, std::size_t> families;
@@ -489,6 +502,254 @@ int run_installed_campaign(const InstalledCampaignRequest& request) {
     for (const auto& original : originals) options.types.push_back({options.types.size() + 1, original});
 
     const std::string difficulty = "Normal_Default";
+    if (!request.auto_resolve_report.empty()) {
+        using Clock = std::chrono::steady_clock;
+        const auto milliseconds = [](const Clock::time_point since) {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - since).count();
+        };
+        const auto plan = cp::plan_live_campaign_setup(filesystem.value(), data.value(), types, campaign_name, options, difficulty);
+        if (!plan) return fail("auto-resolve-plan", plan.error());
+        const auto shared = cp::prepare_shared_unit_tables(filesystem.value(), catalog.value().catalog, plan.value());
+        if (!shared) return fail("auto-resolve-tables", shared.error());
+        const eawr::platform::ThreadWorkerAdapter workers(request.workers);
+        const auto inputs_started = Clock::now();
+        const auto inputs = cp::prepare_auto_resolver_inputs(filesystem.value(), catalog.value().catalog, data.value(), types,
+            plan.value(), shared.value(), std::shared_ptr<const eawr::vfs::Vfs>(std::shared_ptr<void>{}, &filesystem.value()));
+        const auto inputs_ms = milliseconds(inputs_started);
+        if (!inputs) return fail("auto-resolve-inputs", inputs.error());
+        std::ostringstream text;
+        text << "campaign " << campaign_name << "; mod " << (request.mod_root.empty() ? std::string("none") : request.mod_root.string())
+             << "\nresolver inputs " << inputs_ms << " ms after the shared unit tables, " << request.workers << " workers\n";
+        // What the modern rules add to a load: preparing the source, then building, and the same result on every worker count.
+        const auto source_started = Clock::now();
+        const auto source = cp::prepare_auto_resolve_profiles(shared.value()->tables(), types, {},
+            cp::load_auto_resolve_profile_tuning(filesystem.value()), &workers);
+        cp::read_auto_resolve_sizes(*source, catalog.value().catalog);
+        text << "space: source preparation " << milliseconds(source_started) << " ms on " << request.workers << " workers\n";
+        // Every raw field and note as text: equal digests of two builds mean equal profiles (#14030).
+        const auto digest = [](const cp::AutoResolveProfiles& value, const std::vector<eawr::core::LoadNote>& notes) {
+            std::ostringstream raw;
+            const auto number = [&](const auto item) { raw << static_cast<long long>(item) << ' '; };
+            const auto word = [&](const std::string& item) { raw << item.size() << ':' << item << ' '; };
+            const auto fixed = [&](const eawr::sim::math::Fixed item) { raw << item.raw() << ' '; };
+            const auto all = [&](const auto& items, const auto& one) {
+                raw << '[' << items.size() << ' ';
+                for (const auto& item : items) one(item);
+            };
+            const auto craft = [&](const cp::AutoResolveCraft& row) {
+                number(row.type); number(row.starting); number(row.reserve); fixed(row.release_seconds); };
+            all(value.types, [&](const cp::AutoResolveProfile& row) {
+                word(row.type); number(row.category); number(row.armour_type); number(row.shield_type); number(row.role_mask);
+                all(row.weapons, [&](const cp::AutoResolveWeapon& gun) {
+                    number(gun.damage_type); all(gun.targets, number); fixed(gun.range); fixed(gun.dps); number(gun.shield_only);
+                    number(gun.ignores_shields); number(gun.exclusions); fixed(gun.shots); fixed(gun.ready_frames);
+                    fixed(gun.travel_frames); fixed(gun.first_damage); number(gun.diminishing); all(gun.repeat_factor, fixed);
+                    all(gun.hit_share, fixed);
+                });
+                all(row.mounts, [&](const cp::AutoResolveProfile::Mount& mount) { fixed(mount.shots); fixed(mount.bearing_shots); });
+                fixed(row.first_factor); number(row.repeat_mask);
+                all(row.mixed_repeat, [&](const auto& cell) { number(cell.first.first); number(cell.first.second); fixed(cell.second); });
+                for (const auto item : {row.hull, row.shields, row.recharge, row.range, row.speed}) fixed(item);
+                all(row.craft, craft);
+                for (const auto& tier : row.tier_craft) all(tier, craft);
+                all(row.bonuses, [&](const cp::AutoResolveBonus& bonus) {
+                    all(bonus.recipients, number); number(bonus.stacking_category); number(bonus.faction); number(bonus.self);
+                    all(bonus.percentages, fixed); number(bonus.player_wide); number(bonus.enabled);
+                    all(bonus.player_overrides, [&](const auto& lock) { number(lock.first); number(lock.second); });
+                });
+                for (const bool item : {row.hero, row.station, row.transport, row.immune, row.superweapon, row.counters_superweapon,
+                         row.fallback}) number(item);
+                for (const auto item : {row.attack, row.durability, row.build_cost, row.combat_power}) fixed(item);
+                word(row.fallback_reason);
+                if (value.land) number(row.members); // a space digest stays comparable with earlier builds
+            });
+            all(value.player_factions, [&](const auto& row) { number(row.first); number(row.second); });
+            for (const auto* names : {&value.categories, &value.damage_types, &value.armour_types}) all(*names, word);
+            fixed(value.recharge_seconds);
+            all(value.half_widths, fixed);
+            for (const auto* table : {&value.armour, &value.shields}) all(*table, [&](const auto& row) { all(row, fixed); });
+            all(notes, [&](const eawr::core::LoadNote& note) {
+                word(note.code); word(note.object); word(note.tag); word(note.effective_value); word(note.message); });
+            const auto bytes = raw.str();
+            return eawr::core::sha256_hex({reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()});
+        };
+        std::optional<cp::AutoResolveProfiles> first;
+        std::vector<eawr::core::LoadNote> first_notes;
+        bool equal = true;
+        for (const std::size_t count : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
+            const eawr::platform::ThreadWorkerAdapter pool(count);
+            const auto started = Clock::now();
+            std::vector<eawr::core::LoadNote> notes;
+            auto profiles = cp::build_auto_resolve_profiles(*source, pool, &notes);
+            const auto cost = milliseconds(started);
+            if (!profiles) return fail("auto-resolve-profiles", profiles.error());
+            if (!first) {
+                first = std::move(profiles).value();
+                first_notes = std::move(notes);
+            } else equal = equal && profiles.value() == *first && notes == first_notes;
+            text << "space: profile build " << cost << " ms on " << count << " workers\n";
+        }
+        text << "space: equal on 1/2/4/8 workers: " << (equal ? "yes" : "NO") << '\n';
+        text << "space: raw profile and note digest " << digest(*first, first_notes) << '\n';
+        // The land side. A load reads its tables beside the space build; here each part is timed by itself.
+        const auto pick_started = Clock::now();
+        auto land_types = cp::auto_resolve_land_types(catalog.value().catalog, types, &workers);
+        text << "land: " << land_types.size() << " types picked in " << milliseconds(pick_started) << " ms on " << request.workers << " workers\n";
+        const auto land_started = Clock::now();
+        const auto land_source = cp::load_auto_resolve_land_source(filesystem.value(), catalog.value().catalog, types,
+            std::move(land_types), {}, cp::read_auto_resolve_settings(filesystem.value()).land_rules);
+        if (!land_source) return fail("auto-resolve-land", land_source.error());
+        text << "land: unit tables and source " << milliseconds(land_started) << " ms on one thread\n";
+        std::optional<cp::AutoResolveProfiles> land;
+        std::vector<eawr::core::LoadNote> land_notes;
+        bool land_equal = true;
+        for (const std::size_t count : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
+            const eawr::platform::ThreadWorkerAdapter pool(count);
+            const auto started = Clock::now();
+            std::vector<eawr::core::LoadNote> notes;
+            auto built = cp::build_auto_resolve_profiles(*land_source.value(), pool, &notes);
+            const auto cost = milliseconds(started);
+            if (!built) return fail("auto-resolve-land-profiles", built.error());
+            if (!land) {
+                land = std::move(built).value();
+                land_notes = std::move(notes);
+            } else land_equal = land_equal && built.value() == *land && notes == land_notes;
+            text << "land: profile build " << cost << " ms on " << count << " workers\n";
+        }
+        text << "land: equal on 1/2/4/8 workers: " << (land_equal ? "yes" : "NO") << '\n';
+        text << "land: raw profile and note digest " << digest(*land, land_notes) << '\n';
+        equal = equal && land_equal;
+        eawr::core::gc_load::trace.begin("auto_resolve_profiles", true);
+        // As a load does it, except that the parts above left the merged objects in the catalog.
+        const auto both_started = Clock::now();
+        static_cast<void>(cp::auto_resolver_land_profiles(*inputs.value(), &workers));
+        const auto& profiles = cp::auto_resolver_profiles(*inputs.value());
+        text << "space and land as in a load " << milliseconds(both_started) << " ms on " << request.workers << " workers; phases:\n";
+        text << eawr::core::gc_load::trace.finish("report").value_or("") << '\n';
+        {
+            // The phase prep.resolver_inputs.land_maps above is the time these took.
+            const auto& ground = cp::auto_resolver_ground(*inputs.value());
+            std::size_t landing{}, natives{}, unread{};
+            for (const auto& [name, facts] : ground) {
+                landing += !facts.landing.empty();
+                natives += !facts.natives.empty();
+                unread += !facts.note.empty();
+                if (!facts.note.empty()) text << "land map " << name << ": " << facts.note << '\n';
+            }
+            text << "land maps: " << ground.size() << " read, " << landing << " with landing points, " << natives
+                 << " with native units, " << unread << " not usable\n";
+        }
+        for (const auto& note : cp::auto_resolver_load_notes(*inputs.value())) text << "note " << note.message << '\n';
+        // The plan holds requests, not placed fleets. Use the same placement and roster services as a live start.
+        const auto services = cp::prepare_live_campaign_services(
+            filesystem.value(), catalog.value().catalog, data.value(), types, plan.value(), difficulty);
+        if (!services) return fail("profile-placement-services", services.error());
+        const auto root = cp::CampaignRoot::create(plan.value(), services.value());
+        if (!root) return fail("profile-placement", root.error());
+        const auto snapshot = root.value().game()->galaxy().snapshot();
+        std::set<std::string> roster, launches, missing;
+        std::size_t unresolved{};
+        for (const auto& planet : snapshot->planets()) {
+            std::set<gc::PlayerId> owners;
+            if (planet.owner) owners.insert(planet.owner);
+            for (const auto& fleet : snapshot->fleets())
+                if (fleet.orbit == planet.id && fleet.owner) owners.insert(fleet.owner);
+            for (const auto owner : owners) {
+                cp::ConflictRecord conflict;
+                conflict.layer = cp::BattleLayer::space;
+                conflict.id = 1;
+                conflict.planet = planet.id;
+                conflict.defender = planet.owner ? planet.owner : owner;
+                if (owner != conflict.defender) conflict.invader = owner;
+                else for (const auto& player : plan.value().player_bindings()) {
+                    if (player.player.player_id && player.player.player_id != owner) {
+                        conflict.invader = player.player.player_id;
+                        break;
+                    }
+                }
+                const auto sample = cp::collect_live_auto_resolve_roster(conflict, *snapshot, plan.value(), types);
+                if (!sample) {
+                    text << "unresolved orbit " << planet.id << ' ' << sample.error().message << '\n';
+                    ++unresolved;
+                    continue;
+                }
+                const auto resolved = cp::gather_auto_resolve_sides(conflict, sample.value(), types);
+                if (!resolved) {
+                    text << "unresolved roster " << planet.id << ' ' << resolved.error().message << '\n';
+                    ++unresolved;
+                    continue;
+                }
+                for (const auto& side : resolved.value().sides) for (const auto& unit : side.combatants) {
+                    const auto* type = cp::find_auto_resolve_profile(profiles, unit.type);
+                    if (!unit.bonus_type.empty() && !cp::find_auto_resolve_profile(profiles, unit.bonus_type))
+                        missing.insert(unit.bonus_type);
+                    if (!type) { missing.insert(unit.type); continue; }
+                    roster.insert(type->type);
+                    const auto tier = std::min<std::size_t>(unit.tech, type->tier_craft.size() - 1);
+                    for (const auto& craft : type->tier_craft[tier]) {
+                        const auto& launched = profiles.types[craft.type];
+                        if (craft.starting && launched.speed.raw() > 0) launches.insert(launched.type);
+                    }
+                }
+            }
+        }
+        for (const auto& name : missing) text << "missing fleet profile " << name << '\n';
+        for (const auto& name : roster)
+            if (cp::find_auto_resolve_profile(profiles, name)->fallback) text << "fleet fallback " << name << '\n';
+        for (const auto& name : launches)
+            if (cp::find_auto_resolve_profile(profiles, name)->fallback) text << "launch fallback " << name << '\n';
+        text << "starting fleet types " << roster.size() << " launch types " << launches.size()
+             << " missing " << missing.size() << " unresolved " << unresolved << '\n';
+        // A computer side against a human one, both ways round.
+        const auto bindings = plan.value().player_bindings();
+        for (const auto level : {eawr::sim::tactical::AiLevel::easy, eawr::sim::tactical::AiLevel::normal,
+                 eawr::sim::tactical::AiLevel::hard}) {
+            for (std::size_t human = 0; human < 2 && bindings.size() > 1; ++human) {
+                const std::array<cp::AutoResolveDifficultySeat, 2> seats{{
+                    {bindings[0].player.player_id, human == 0}, {bindings[1].player.player_id, human == 1}}};
+                const auto modifiers = cp::auto_resolver_difficulty(*inputs.value(), seats, level);
+                text << "difficulty " << eawr::sim::tactical::to_string(level);
+                for (std::size_t side = 0; side < 2; ++side) {
+                    const auto& row = modifiers.sides[side];
+                    text << " | " << bindings[side].faction << (seats[side].human ? " human" : " computer")
+                         << " health " << eawr::units::fixed_decimal(row.health) << " shield "
+                         << eawr::units::fixed_decimal(row.shield) << " damage " << eawr::units::fixed_decimal(row.damage);
+                }
+                text << '\n';
+            }
+        }
+        std::istringstream pairs(request.auto_resolve_pairs);
+        for (std::string pair; std::getline(pairs, pair, ',');) {
+            const auto colon = pair.find(':');
+            if (colon == std::string::npos) continue;
+            const auto* a = cp::find_auto_resolve_profile(profiles, pair.substr(0, colon));
+            const auto* b = cp::find_auto_resolve_profile(profiles, pair.substr(colon + 1));
+            if (!a || !b) { text << "pair " << pair << " not found\n"; continue; }
+            for (const auto& [from, to] : {std::pair{a, b}, std::pair{b, a}}) {
+                // TTK fixtures issue the attack order after one second.
+                const auto attack = cp::auto_resolve_attack(profiles, *from, *to, eawr::sim::tactical::logical_frames_per_second);
+                text << "pair " << from->type << " -> " << to->type << " per second: shields "
+                     << eawr::units::fixed_decimal(attack.shields) << " hull " << eawr::units::fixed_decimal(attack.hull)
+                     << " past-shields " << eawr::units::fixed_decimal(attack.bypass) << "; target shields "
+                     << eawr::units::fixed_decimal(to->shields) << " (+" << eawr::units::fixed_decimal(to->recharge)
+                     << " per recharge) hull " << eawr::units::fixed_decimal(to->hull)
+                     << " startup " << eawr::units::fixed_decimal(attack.startup_seconds)
+                     << " first credit " << eawr::units::fixed_decimal(attack.first_hit_credit) << '\n';
+            }
+        }
+        text << cp::describe_auto_resolve_profiles(profiles);
+        text << '\n';
+        for (const auto& note : land_notes) text << "land note " << note.message << '\n';
+        text << cp::describe_auto_resolve_profiles(*land);
+        std::ofstream output(request.auto_resolve_report, std::ios::binary);
+        output << text.str();
+        if (!output) {
+            report.note("auto-resolve-report", false, "cannot write " + request.auto_resolve_report);
+            return finish(4);
+        }
+        report.note("auto-resolve-report", equal, campaign_name);
+        return finish(equal ? 0 : 3);
+    }
     if (request.live_ticks) {
         // The viewer's own start path: prepared campaign with the native AI, run by the live session in driven mode.
         const auto owner = std::make_shared<const eawr::vfs::Vfs>(std::move(filesystem).value());

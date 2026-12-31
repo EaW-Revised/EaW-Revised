@@ -104,6 +104,8 @@ instruction names from version 2 on must match its operands.
   rows. The registers of a matrix are one for each row, and all of them must exist.
 - **Extra operands in version 2:** `sincos` takes two different constants, `sgn` in `vs_2_0` two different temporaries.
 - **Not** (`!`) may stand in front of a predicate and of a `b#`.
+- **Narrower than the reference:** `bem` may carry a result scale and saturate in `ps_1_4`, and is refused with them here. None of the
+  3,647 programs uses that.
 
 ## Order and blocks
 

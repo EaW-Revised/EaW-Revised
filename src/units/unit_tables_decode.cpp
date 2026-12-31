@@ -322,17 +322,26 @@ void Loader::load_unit(const std::string& id, const UnitKind hint) {
         unit.variant_chain = object->effective->chain;
         unit.movie_object = flag(*object, "Movie_Object", false).value_or(true);
         unit.glory_cinematics = tokens(object->text("Glory_Cinematics"));
+        if (input_.domain == sim::tactical::BattleDomain::land)
+            unit.has_land_evaluator = flag(*object, "Has_Land_Evaluator", false).value_or(false); // WLAI-04
         if (input_.domain == sim::tactical::BattleDomain::land && lower(unit.xml_type).ends_with("company")) {
+            const auto loaded = tables_.land_companies.size();
             load_land_company(*object);
+            if (tables_.land_companies.size() > loaded && tables_.land_companies.back().id == object->effective->object_id)
+                tables_.land_companies.back().table_order = unit.table_order;
             object->note_duplicates(report_);
             return;
         }
+        // PL-20: AI type metadata belongs to the purchase type, including logical squadrons, upgrades and carried heroes that
+        // do not load a physical body, and a ground type of a land battle, whose land AI weighs it the same way.
+        unit.tech_level = count(*object, "Tech_Level", false).value_or(0);
         // LS shoot PR 1: a ground object of a land table loads its land body (Land_Model_Name, combat and durability rows).
         // LR4-05: even an upgrade with a land model needs the logical object's nested
         // abilities and production data below, never the physical ground body alone.
         if (input_.domain == sim::tactical::BattleDomain::land && !iequals(unit.xml_type, "UpgradeObject")
             && land_ground_object(*object)) {
             load_land_body(*object, unit);
+            unit.ground_structure = land_behavior(*object, "DUMMY_GROUND_STRUCTURE"); // PU-06
             load_land_nested_abilities(*object, unit);
             load_land_reflectors(*object, unit);
             load_land_weapon_swap(*object, unit); // WLAB-71 (#3239): the nested permanent weapon swap
@@ -348,9 +357,6 @@ void Loader::load_unit(const std::string& id, const UnitKind hint) {
             tables_.units.push_back(std::move(unit));
             return;
         }
-        // PL-20: AI type metadata belongs to the purchase type, including logical
-        // squadrons, upgrades and carried heroes that do not load a physical body.
-        unit.tech_level = count(*object, "Tech_Level", false).value_or(0);
         unit.valid_target = flag(*object, "Is_Valid_Target", false).value_or(true);
         unit.special_weapon = has_behavior(*object, "SPECIAL_WEAPON");
         unit.star_base = has_behavior(*object, "DUMMY_STAR_BASE");
@@ -359,6 +365,8 @@ void Loader::load_unit(const std::string& id, const UnitKind hint) {
         unit.targeting = has_behavior(*object, "TARGETING"); // EX-31
         unit.consume_after_special_fire = has_behavior(*object, "DUMMY_DESTROY_AFTER_SPECIAL_WEAPON_FIRED");
         unit.consume_after_bombard = has_behavior(*object, "DUMMY_DESTROY_AFTER_PLANETARY_BOMBARD");
+        unit.consume_after_bombing = input_.domain == sim::tactical::BattleDomain::land
+            && has_behavior(*object, "DUMMY_DESTROY_AFTER_BOMBING_RUN");
         // WAD-38: the target marker is content, without a hull or locomotor.
         // Its collision model remains an ordinary projectile recipient.
         if (iequals(unit.id, "Dummy_Barrage_Target") && has_behavior(*object, "MARKER")) {
@@ -400,6 +408,8 @@ void Loader::load_unit(const std::string& id, const UnitKind hint) {
         unit.named_hero = flag(*object, "Is_Named_Hero", false).value_or(false);
         unit.generic_hero = flag(*object, "Is_Generic_Hero", false).value_or(false);
         unit.special_weapon_in_space = flag(*object, "Is_Special_Weapon_In_Space", false).value_or(false);
+        for (const auto& token : tokens(object->text("LandBehavior")))
+            if (iequals(token, "LOBBING_SUPERWEAPON")) unit.lobbing_superweapon = true;
         unit.display_contained_hero_bars = flag(*object, "Display_Contained_Hero_Grab_Bars", false).value_or(false);
         unit.redirect_damage_to_teammates = flag(*object, "Redirect_Damage_To_Teammates", false).value_or(false);
         unit.death_projectiles = tokens(object->text("Death_Projectiles"));
@@ -426,6 +436,8 @@ void Loader::load_unit(const std::string& id, const UnitKind hint) {
             unit.capture_seconds = object->fixed("Capture_Point_Transition_Time_Seconds", report_, true);
             unit.ownership_sticks = flag(*object, "Ownership_Sticks", false).value_or(false);
             unit.community_property = flag(*object, "Is_Community_Property", false).value_or(false);
+        } else if (unit.build_pad && input_.domain == sim::tactical::BattleDomain::space) {
+            load_pad_proximity(*object, unit); // WBP-01: a space pad needs no CAPTURE_POINT either
         }
         // WSU-16 / #4985: skirmish structures share selection without being capture points. A structure is a
         // StarBase or any other immobile space obstacle: a mod's shipyard is a SpaceBuildable, not a StarBase.
@@ -774,7 +786,7 @@ void Loader::load_projectile(const std::string& id) {
             heal.status_effect = object->text("Projectile_Instant_Heal_Spawn_Effect");
             heal.status_frames = particle_lifetime(heal.status_effect);
         }
-        // Projectile_Combat_Mod_*: the original reads the modifier at detonation (Add_Combat_Modifier_To_Enemies);
+        // Projectile_Combat_Mod_*: the original reads the modifier at detonation, when it hands it to nearby enemies;
         // Projectile_Combat_Mod_Radius has no reader there, the blast area range is the radius.
         if (const auto name = object->text("Projectile_Combat_Mod"); !name.empty()) {
             using Stat = sim::tactical::CombatBonusStat;

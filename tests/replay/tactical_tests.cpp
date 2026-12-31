@@ -1317,6 +1317,52 @@ void test_story_stance() {
                 && restored.snapshot()->outcome()->winner == 3 && restored.snapshot()->outcome()->winner_team == 0,
             "TL-24, WGS-130: a forced victory after Make_Ally carries the ally's current team");
     }
+    // The pair 1/3 starts neutral in both directions. 3 also considers 2 an ally.
+    tactical::TacticalContent content;
+    content.combat.campaign_relations = {{1, 4, 0, 0}, {2, 4, 0, 4}, {4, 3, 2, 0}};
+    std::vector<std::string> reference;
+    for (const unsigned workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter parallel(workers);
+        auto battle = std::move(tactical::TacticalSession::create(marked, content)).value();
+        std::vector<std::string> hashes;
+        const auto check = [&](bool outgoing_enemy, bool incoming_enemy, bool outgoing_ally) {
+            const auto players = battle.snapshot()->players();
+            const auto* table = &battle.combat();
+            const auto relations = battle.snapshot()->relations();
+            expect(relations.hostile(1, 3) == outgoing_enemy && relations.hostile(3, 1) == incoming_enemy
+                && relations.allied(1, 3) == outgoing_ally && !relations.allied(3, 1) && relations.allied(3, 2),
+                "the published tick and a restored tick carry the current directed stances");
+            expect(tactical::players_hostile(players, 1, 3, table) == outgoing_enemy
+                && tactical::players_hostile(players, 3, 1, table) == incoming_enemy
+                && tactical::players_allied(players, 1, 3, table) == outgoing_ally
+                && !tactical::players_allied(players, 3, 1, table)
+                && tactical::players_allied(players, 3, 2, table), "TL-24: only the named direction changes");
+        };
+        const auto change = [&](tactical::PlayerId from, tactical::PlayerId to, bool ally, bool reverse_enemy) {
+            const auto tick = battle.completed_tick();
+            expect(battle.submit(stance(from, to, ally, tick, tick)) && battle.step(parallel), "TL-24: stance step");
+            check(!ally, reverse_enemy, ally);
+            hashes.push_back(battle.state_sha256());
+            const auto checkpoint = battle.save_checkpoint_state();
+            auto loaded = std::move(tactical::TacticalSession::create(marked, content)).value();
+            expect(checkpoint && loaded.load_checkpoint_state(checkpoint.value()) && loaded.state_sha256() == hashes.back(),
+                "TL-24: directed stances survive a checkpoint even without a team change");
+            battle = std::move(loaded);
+            check(!ally, reverse_enemy, ally);
+        };
+        check(false, false, false);
+        const auto initial = battle.snapshot();
+        change(1, 3, false, false);
+        const auto hostile = battle.snapshot();
+        change(3, 1, false, true);
+        change(1, 3, true, true);
+        expect(!initial->relations().hostile(1, 3) && !initial->relations().allied(1, 3)
+            && hostile->relations().hostile(1, 3) && !hostile->relations().hostile(3, 1),
+            "held snapshots retain their own stances across later commands and restores");
+        expect(team_of(battle, 3) == 0, "TL-24: fog still follows the team change");
+        if (reference.empty()) reference = hashes;
+        else expect(hashes == reference, "TL-24: identical directed stances on 1/2/4/8 workers");
+    }
     const auto recorded = session.record();
     const auto bytes = tactical::write_replay(recorded);
     const auto parsed = bytes ? tactical::parse_replay(bytes.value(), "stance") : eawr::core::Result<tactical::TacticalReplay>::failure(eawr::core::Diagnostic{});

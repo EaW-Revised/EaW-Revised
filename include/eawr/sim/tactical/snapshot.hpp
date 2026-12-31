@@ -13,6 +13,7 @@
 #include "eawr/sim/tactical/tsw.hpp"
 #include "eawr/sim/tactical/victory.hpp"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -69,8 +70,37 @@ struct SnapshotPlayer {
 
 // WHZ-51: ordinary combat excludes either neutral player and players on the same team.
 // Both simulation and presentation use the same immutable player relationship table.
-[[nodiscard]] bool players_hostile(std::span<const SnapshotPlayer> players, PlayerId owner, PlayerId target) noexcept;
-[[nodiscard]] bool players_allied(std::span<const SnapshotPlayer> players, PlayerId owner, PlayerId target) noexcept;
+[[nodiscard]] bool players_hostile(std::span<const SnapshotPlayer> players, PlayerId owner, PlayerId target,
+    const CombatTable* content = nullptr) noexcept;
+[[nodiscard]] bool players_allied(std::span<const SnapshotPlayer> players, PlayerId owner, PlayerId target,
+    const CombatTable* content = nullptr) noexcept;
+
+// A borrowed view, valid as long as its snapshot. Standalone rosters use teams.
+class SnapshotRelations {
+public:
+    SnapshotRelations() = default;
+    SnapshotRelations(const std::vector<SnapshotPlayer>& players) : players_(players) {}
+    template<std::size_t N>
+    SnapshotRelations(const std::array<SnapshotPlayer, N>& players) : players_(players) {}
+    [[nodiscard]] static SnapshotRelations teams(std::span<const SnapshotPlayer> players) {
+        return {players, nullptr};
+    }
+    [[nodiscard]] auto begin() const noexcept { return players_.begin(); }
+    [[nodiscard]] auto end() const noexcept { return players_.end(); }
+    [[nodiscard]] bool allied(PlayerId from, PlayerId to) const noexcept {
+        return players_allied(players_, from, to, table_);
+    }
+    [[nodiscard]] bool hostile(PlayerId from, PlayerId to) const noexcept {
+        return players_hostile(players_, from, to, table_);
+    }
+
+private:
+    friend class TacticalSnapshot;
+    SnapshotRelations(std::span<const SnapshotPlayer> players, const CombatTable* table)
+        : players_(players), table_(table) {}
+    std::span<const SnapshotPlayer> players_;
+    const CombatTable* table_{};
+};
 
 // Immutable published copy of one completed tick: the players in ascending ID order,
 // ascending-ID instances with their per-player visibility, and the events emitted while
@@ -129,6 +159,27 @@ struct LandBeamView {
     bool operator==(const LandBeamView&) const = default;
 };
 
+// LBS-02..04: a land base shield after the tick, ascending object ID. `up` is the raised dome, `upgraded` the owner's base shield
+// cards when the state was last set. Presentation only, excluded from canonical bytes.
+struct LandBaseShieldView {
+    EntityId object{};
+    PlayerId owner{};
+    math::Vec3 position{};
+    math::Fixed radius{};
+    bool up{}, upgraded{};
+    [[nodiscard]] bool covers(const math::Vec3& point) const noexcept;
+    friend bool operator==(const LandBaseShieldView&, const LandBaseShieldView&) = default;
+};
+
+// HCB-46a: presentation only. The skirmish meter follows the held upgrade, while the
+// button follows the last support service and cannot fire during a strike.
+struct LandStrikeView {
+    PlayerId player{};
+    LandStrikeKind kind{LandStrikeKind::bombardment};
+    bool charged{}, ready{};
+    friend bool operator==(const LandStrikeView&, const LandStrikeView&) = default;
+};
+
 // WLAB-85: one moment of a land ability that starts a sound. Presentation only: excluded from canonical bytes, saves and replays.
 struct LandAbilityCue {
     enum class Moment : std::uint8_t {
@@ -156,12 +207,21 @@ struct LandAbilityCue {
 // A reader takes the cues whose tick is not below the completed tick it read last. A loaded battle starts with an empty list.
 inline constexpr std::uint64_t land_cue_services = 5 * logical_frames_per_second;
 
-// WLAB-85: a timed land ability whose loop plays on its caster. Derived from saved state, so it survives a load. Presentation only.
+// WLAB-56: the cast begins before the projectile is released. The simulation owns both legs.
+struct LandSaberView {
+    PlayerId owner{};
+    math::Vec3 bearing{}, position{};
+    bool released{}, returning{};
+    friend bool operator==(const LandSaberView&, const LandSaberView&) = default;
+};
+
+// Timed land sounds and poses, derived from saved state. Presentation only.
 struct LandAbilityRun {
     EntityId caster{};
     AbilityKind kind{};      // force_sight: while the map is shown; radioactive_contaminate: while the contamination lasts
     TypeId holder{};         // the type that authors the ability
     std::uint64_t started{}; // for the spray, which ends its authored time later and before the contamination
+    std::optional<LandSaberView> saber{};
     friend bool operator==(const LandAbilityRun&, const LandAbilityRun&) = default;
 };
 
@@ -174,6 +234,14 @@ struct LandPassengerView {
     struct Body { TypeId type{}; math::Fixed hull{}; math::Fixed max_hull{}; };
     std::vector<Body> bodies;
     PlayerId owner{};
+};
+
+// WJM-02. Presentation only, rebuilt from the compiled handlers on restore.
+struct JammingEffect {
+    EntityId owner{};
+    std::uint32_t handler{};
+    std::string particle{};
+    friend bool operator==(const JammingEffect&, const JammingEffect&) = default;
 };
 
 class TacticalSnapshot final {
@@ -209,15 +277,27 @@ public:
         std::vector<LandBeamView> land_beams = {},
         std::shared_ptr<const std::vector<LandAbilityCue>> land_cues = {},
         std::vector<LandAbilityRun> land_runs = {},
-        SpaceMovementRules initial_movement = {}, SpaceMovementRules movement = {});
+        SpaceMovementRules initial_movement = {}, SpaceMovementRules movement = {},
+        std::vector<LandBaseShieldView> land_base_shields = {},
+        std::vector<JammingEffect> jammers = {},
+        std::shared_ptr<const CombatTable> stances = {},
+        std::vector<LandStrikeView> land_strikes = {});
+    // Only the two relation inputs are populated. Never serialized or hashed.
+    [[nodiscard]] static std::shared_ptr<const CombatTable> publish_stances(
+        const CombatTable& combat, const TacticalSnapshot* previous);
+    [[nodiscard]] SnapshotRelations relations() const noexcept { return {players_, stances_.get()}; }
     [[nodiscard]] const SpaceMovementRules& initial_space_movement_rules() const noexcept { return initial_movement_; }
     [[nodiscard]] const SpaceMovementRules& space_movement_rules() const noexcept { return movement_; }
 
     [[nodiscard]] std::span<const LandPassengerView> land_passengers() const noexcept { return passengers_; }
     [[nodiscard]] std::span<const LandBeamView> land_beams() const noexcept { return land_beams_; }
+    [[nodiscard]] std::span<const LandStrikeView> land_strikes() const noexcept { return land_strikes_; }
+    // Empty in space and in a land battle without base shields.
+    [[nodiscard]] std::span<const LandBaseShieldView> land_base_shields() const noexcept { return land_base_shields_; }
     [[nodiscard]] std::span<const LandAbilityCue> land_cues() const noexcept {
         return land_cues_ ? std::span<const LandAbilityCue>(*land_cues_) : std::span<const LandAbilityCue>{};
     }
+    [[nodiscard]] std::span<const JammingEffect> jammers() const noexcept { return jammers_; }
     [[nodiscard]] std::span<const LandAbilityRun> land_runs() const noexcept { return land_runs_; }
 
     // DC-4 #8372: what the battle's debug commands amount to so far (count 0: a clean battle). Presentation only: not part
@@ -238,6 +318,10 @@ public:
     [[nodiscard]] std::span<const Event> events() const noexcept;
     [[nodiscard]] std::span<const CombatEvent> combat_events() const noexcept;
     [[nodiscard]] std::span<const Projectile> projectiles() const noexcept;
+    // The viewer also draws ability flights that have their own hit service.
+    [[nodiscard]] std::span<const Projectile> render_projectiles() const noexcept {
+        return with_sabers_.empty() ? projectiles() : std::span<const Projectile>{with_sabers_};
+    }
     [[nodiscard]] std::span<const AbilitySpawnState> ability_spawns() const noexcept;
     // HCB-12c: only the observer's allies, including in unrevealed map regions.
     [[nodiscard]] std::vector<BeaconState> visible_beacons(PlayerId observer) const;
@@ -273,11 +357,16 @@ private:
     std::vector<RetreatView> retreat_views_;
     std::vector<TswView> tsw_views_;
     std::uint64_t completed_tick_{};
+    friend RejectReason planetary_special_fire_target_admission(const TacticalSnapshot&, EntityId, EntityId) noexcept;
+    friend core::Result<std::optional<std::uint32_t>> manual_special_fire_admission(
+        const TacticalSnapshot&, EntityId, EntityId, bool, const CombatTable*);
+    std::shared_ptr<const CombatTable> stances_;
     std::vector<SnapshotPlayer> players_;
     std::vector<TacticalInstance> instances_;
     std::vector<Event> events_;
     std::vector<CombatEvent> combat_events_;
     SharedList<Projectile> projectiles_;
+    std::vector<Projectile> with_sabers_;
     std::vector<AbilitySpawnState> ability_spawns_;
     std::vector<BeaconState> beacons_;
     std::optional<BattleControllerPolicy> controllers_;
@@ -286,6 +375,9 @@ private:
     std::vector<LandBeamView> land_beams_;
     std::shared_ptr<const std::vector<LandAbilityCue>> land_cues_;
     std::vector<LandAbilityRun> land_runs_;
+    std::vector<LandBaseShieldView> land_base_shields_;
+    std::vector<JammingEffect> jammers_;
+    std::vector<LandStrikeView> land_strikes_;
     std::optional<BattleOutcome> outcome_;
     std::vector<SpinningCraft> spinning_;
     std::vector<SquadronTarget> squadron_targets_;
@@ -307,13 +399,16 @@ namespace eawr::sim::tactical {
 [[nodiscard]] RejectReason planetary_special_fire_target_admission(
     const TacticalSnapshot& snapshot, EntityId source, EntityId target) noexcept;
 [[nodiscard]] RejectReason planetary_special_fire_target_admission(
-    std::span<const SnapshotPlayer> players, const TacticalInstance& source, const TacticalInstance& target) noexcept;
+    std::span<const SnapshotPlayer> players, const TacticalInstance& source, const TacticalInstance& target,
+    const CombatTable* content = nullptr) noexcept;
 // WSW-13/40: returns attack_hull for an admitted planetary target, or the first
 // authored manual gun's hardpoint. Independent of player permission/HUD cooldown;
 // require_gun_ready applies to the ordinary manual gun route only.
 [[nodiscard]] core::Result<std::optional<std::uint32_t>> manual_special_fire_admission(
-    const TacticalSnapshot& snapshot, EntityId source, EntityId target, bool require_gun_ready = true);
+    const TacticalSnapshot& snapshot, EntityId source, EntityId target, bool require_gun_ready = true,
+    const CombatTable* content = nullptr);
 [[nodiscard]] core::Result<std::optional<std::uint32_t>> manual_special_fire_admission(
     std::span<const SnapshotPlayer> players, const TacticalInstance& source, const TacticalInstance& target,
-    bool require_gun_ready = true, std::optional<std::uint32_t> hardpoint = std::nullopt);
+    bool require_gun_ready = true, std::optional<std::uint32_t> hardpoint = std::nullopt,
+    const CombatTable* content = nullptr);
 }

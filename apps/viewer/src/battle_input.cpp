@@ -179,7 +179,7 @@ void BattleInput::compass_frame(const LiveSessionView& live) {
     const bool heading_order = mode == ui::OrderMode::move || !right_modifiers_.ctrl
         || (right_press_on_selected_ && !right_modifiers_.alt);
     const bool available = heading_order && ships && right_press_allows_compass_ && !right_double_click_ && !placing_ && !beacon_gate_.armed
-        && !ability_target_ && !special_target_source_
+        && !ability_target_ && !special_target_source_ && !strike_target_
         && (mode == ui::OrderMode::none || mode == ui::OrderMode::move);
     if (!available || !pointer_ || !ui::compass_visible(right_start_, *pointer_, right_held_seconds_,
                                              *world_ui_settings_.drag_select_distance, *world_ui_settings_.drag_click_distance) || !right_press_ray_ || !scene_) {
@@ -197,7 +197,10 @@ void BattleInput::compass_frame(const LiveSessionView& live) {
     BattleScene::LivePose pose;
     pose.position = {x.value(), y.value(), {}};
     pose.yaw_degrees = *yaw;
-    if (!compass_population_->pose_live(std::span(&pose, 1))) { hide_compass(); return; }
+    if (!compass_population_->pose_live(std::span(&pose, 1)) || !compass_population_->compose_live_pieces()) {
+        hide_compass();
+        return;
+    }
     const auto& instances = compass_population_->instances();
     compass_renderer_->submit(std::make_shared<const sim::RenderSnapshot>(0, instances));
     compass_drawn_ = !instances.empty();
@@ -237,6 +240,34 @@ void BattleInput::collect_pick_units(const LiveSessionView& live, const BattleSc
             if (population.live_ship_box(visible.ship)) boxed.push_back(visible.entity);
         std::sort(boxed.begin(), boxed.end());
     }
+    struct PickShapeSlot {
+        sim::tactical::TypeId type{};
+        const PickShape* shape{};
+        bool occupied{};
+    };
+    std::array<PickShapeSlot, 128> shape_cache{};
+    const auto lookup_shape = [&](const sim::tactical::TypeId type) -> const PickShape* {
+        auto& slot = shape_cache[static_cast<std::size_t>((type ^ (type >> 7)) & 127U)];
+        if (slot.occupied && slot.type == type) return slot.shape;
+        const auto found = pick_shapes_.find(type);
+        slot.type = type;
+        slot.shape = found == pick_shapes_.end() ? nullptr : &found->second;
+        slot.occupied = true;
+        return slot.shape;
+    };
+    auto squadron_cursor = squadron_of.begin();
+    sim::EntityId last_squadron_query = 0;
+    const auto find_squadron = [&](const sim::EntityId id) {
+        if (id < last_squadron_query) return squadron_of.find(id);
+        last_squadron_query = id;
+        while (squadron_cursor != squadron_of.end() && squadron_cursor->first < id) ++squadron_cursor;
+        return (squadron_cursor != squadron_of.end() && squadron_cursor->first == id) ? squadron_cursor : squadron_of.end();
+    };
+    const bool has_pads = !live.economy().pads.capture.empty();
+    const bool view_only = live.view_only();
+    const bool local_reveal = live.local_reveal();
+    const bool reveal_all = live.reveal_all();
+    const auto& seen = live.snapshot_index().visible();
     for (const LiveSessionView::VisibleUnit& visible : live.visible_units()) {
         // TL-14 (unverified: whether the original still hit-tests a hidden model): a hidden unit is not pointable.
         if (live.snapshot_index().is_script_hidden(visible.entity)) continue;
@@ -252,24 +283,27 @@ void BattleInput::collect_pick_units(const LiveSessionView& live, const BattleSc
         ui::BattleUnit unit;
         unit.entity = visible.entity;
         unit.type = visible.type;
-        const auto pick_shape = pick_shapes_.find(visible.type);
-        if (pick_shape != pick_shapes_.end()) {
-            unit.mesh = pick_shape->second.mesh.get();
-            unit.sphere_radius = pick_shape->second.sphere_radius;
-            unit.selectable = pick_shape->second.selectable;
-            unit.selection_denied = pick_shape->second.selection_denied;
-            unit.mouse_sensitive = pick_shape->second.mouse_sensitive;
-            unit.locomotion = pick_shape->second.locomotion;
-            unit.decoration = pick_shape->second.decoration;
+        const PickShape* const pick_shape = lookup_shape(visible.type);
+        if (pick_shape != nullptr) {
+            unit.mesh = pick_shape->mesh.get();
+            unit.sphere_radius = pick_shape->sphere_radius;
+            unit.selectable = pick_shape->selectable;
+            unit.selection_denied = pick_shape->selection_denied;
+            unit.mouse_sensitive = pick_shape->mouse_sensitive;
+            unit.locomotion = pick_shape->locomotion;
+            unit.decoration = pick_shape->decoration;
         }
+        // P-1: no model contact on land still permits an authored sphere.
+        // A null mesh retains the legacy drawn-box policy for space.
+        static const ui::PickMesh empty;
+        if (land && !unit.mesh) unit.mesh = &empty;
         // #424 (S-7): a craft is a pick volume of its squadron, the team container.
         // LC-27: a visible land member can be across the fog boundary from its
         // parent. Keep the member as the target if the parent is out of sight.
-        const auto& seen = live.snapshot_index().visible();
         // #10794: what only the multiplayer cheat reveal draws is not picked or ordered at.
-        if (live.local_reveal() && !std::binary_search(seen.begin(), seen.end(), visible.entity)) continue;
-        if (const auto squadron = squadron_of.find(visible.entity); squadron != squadron_of.end()
-            && (!land || !visible.hostile || (live.reveal_all() && !live.local_reveal())
+        if (local_reveal && !std::binary_search(seen.begin(), seen.end(), visible.entity)) continue;
+        if (const auto squadron = find_squadron(visible.entity); squadron != squadron_of.end()
+            && (!land || !visible.hostile || (reveal_all && !local_reveal)
                 || std::binary_search(seen.begin(), seen.end(), squadron->second))) {
             const auto* container = live.snapshot_index().instance(squadron->second);
             if (container == nullptr) continue;  // the squadron left the session
@@ -277,27 +311,31 @@ void BattleInput::collect_pick_units(const LiveSessionView& live, const BattleSc
             unit.type = container->type_id;
             unit.part = visible.entity;
             unit.part_type = visible.type;
-            if (const auto team_shape = pick_shapes_.find(container->type_id); team_shape != pick_shapes_.end())
-                unit.selection_denied = unit.selection_denied || team_shape->second.selection_denied;
+            if (const PickShape* const team_shape = lookup_shape(container->type_id); team_shape != nullptr)
+                unit.selection_denied = unit.selection_denied || team_shape->selection_denied;
         }
         // TL-15: Set_Selectable(false) refuses the unit (its squadron's flag for a craft).
         if (live.snapshot_index().script_unselectable_contains(unit.entity)) unit.selectable = false;
         unit.neutral = visible.neutral;
         // WSU-16: authored community stations are selectable by allies and retain their owner.
-        unit.own = !unit.neutral && !live.view_only() && (visible.own || (pick_shape != pick_shapes_.end()
-            && pick_shape->second.community_property && live.is_ally_of_local(visible.owner)));
+        unit.own = !unit.neutral && !view_only && (visible.own || (pick_shape != nullptr
+            && pick_shape->community_property && live.is_ally_of_local(visible.owner)));
         // WSU-16: community property is selectable by an ally without changing ownership.
-        if (const auto* instance = live.snapshot_index().instance(visible.entity)) {
+        if (const auto* instance = drawn ? drawn : live.snapshot_index().instance(visible.entity)) {
             unit.unloading = instance->unloading;
-            if (const auto* profile = live.economy().pads.point(instance->type_id)) {
-                unit.own = unit.own || (!unit.neutral && profile->community_property && live.is_ally_of_local(visible.owner));
+            if (has_pads) {
+                if (const auto* profile = live.economy().pads.point(instance->type_id)) {
+                    unit.own = unit.own || (!unit.neutral && profile->community_property && live.is_ally_of_local(visible.owner));
+                }
             }
         }
         unit.hostile = visible.hostile;
-        if (const auto* point = live.economy().pads.point(visible.type);
-            point != nullptr && (point->build_pad || point->community_property) && !unit.neutral && !live.view_only()
-                && live.is_ally_of_local(visible.owner)) {
-            unit.own = true; // WBP-08/09: allied pads enter the build UI before ordinary selection.
+        if (has_pads) {
+            if (const auto* point = live.economy().pads.point(visible.type);
+                point != nullptr && (point->build_pad || point->community_property) && !unit.neutral && !view_only
+                    && live.is_ally_of_local(visible.owner)) {
+                unit.own = true; // WBP-08/09: allied pads enter the build UI before ordinary selection.
+            }
         }
         unit.controlled = live.can_control(unit.entity);
         // #4919: ownership/alliance only, never a type name; ships and decorations are not inspected.
@@ -348,21 +386,24 @@ void BattleInput::refresh(LiveSessionView& live, const BattleScene& population, 
         // #665 (WSU-11, WSU-12): the collidable meshes projectiles hit (DG-36), in model space
         // before Scale_Factor like the pick box, and the override sphere.
         const units::FootprintTypeSelection selection(*live.tables());
+        const bool land = live.land_terrain() != nullptr;
         std::map<std::vector<std::pair<const void*, const void*>>, std::shared_ptr<ui::PickMesh>> pick_meshes;
         for (const units::UnitType& type : live.tables()->units) {
             if (!selection.keeps(type)) continue;
             // The unit tables hold a shape once for every variant that uses it, so its address names it.
             std::vector<std::pair<const void*, const void*>> key;
-            for (const units::CollisionMesh& mesh : type.collision_meshes)
+            for (const units::CollisionMesh& mesh : type.collision_meshes) {
+                if (land && !viewer::land_pointer_mesh(mesh)) continue;
                 key.emplace_back(mesh.triangles.vertices().data(), mesh.triangles.indices().data());
+            }
             auto& pick_mesh = pick_meshes[std::move(key)];
             if (!pick_mesh) {
                 // OR-20: include attached hardpoint meshes in the unit pick; only a reticle names
                 // a hardpoint in the order. Mesh contacts always identify the owning unit.
-                pick_mesh = std::make_shared<ui::PickMesh>(viewer::unit_pick_mesh(type.collision_meshes));
+                pick_mesh = std::make_shared<ui::PickMesh>(viewer::unit_pick_mesh(type.collision_meshes, land));
             }
             PickShape shape;
-            shape.mesh = pick_mesh;
+            if (land || !pick_mesh->triangles.empty()) shape.mesh = pick_mesh;
             shape.sphere_radius = to_float(type.mouse_collide_sphere_radius.value_or(sim::math::Fixed{}));
             shape.movable = type.movement.max_speed && type.movement.max_speed->raw() > 0;
             shape.selectable = type.selectable;
@@ -380,6 +421,17 @@ void BattleInput::refresh(LiveSessionView& live, const BattleScene& population, 
             shape.selection_denied = type.selection_denied;
             shape.mouse_sensitive = type.mouse_sensitive;
             pick_shapes_.insert_or_assign(battle::type_id(type.id), std::move(shape));
+        }
+        for (const auto& [type, model] : live.land_pick_models()) {
+            auto [entry, inserted] = pick_shapes_.try_emplace(type);
+            auto& shape = entry->second;
+            shape.mesh = model.mesh;
+            if (inserted) {
+                shape.selectable = model.selectable;
+                shape.selection_denied = model.selection_denied;
+                shape.mouse_sensitive = model.mouse_sensitive;
+                shape.sphere_radius = model.sphere_radius;
+            }
         }
         pick_shapes_loaded_ = true;
     }
@@ -523,6 +575,7 @@ bool BattleInput::beacon_click(LiveSessionView& live) {
 }
 
 void BattleInput::cancel() noexcept {
+    strike_target_.reset();
     beacon_gate_.cancel();
     placing_.reset();
     placement_held_ = false;
@@ -546,7 +599,7 @@ void BattleInput::clear_selection() noexcept {
 
 bool BattleInput::targeting() const {
     const auto* orders = live_ ? live_->order_input() : nullptr;
-    return placing_ || pool_drag_ || ability_target_ || special_target_source_ || beacon_gate_.armed
+    return placing_ || pool_drag_ || ability_target_ || special_target_source_ || strike_target_ || beacon_gate_.armed
         || (orders && orders->mode() != ui::OrderMode::none);
 }
 
@@ -596,6 +649,7 @@ void BattleInput::frame(LiveSessionView& live, const BattleScene& population, Ba
     refresh_cards(live);
     lap.mark(hud_trace::card_model);
     // #848: the frame after a wheel or overview key gesture is sampled once it has drawn (below).
+    if (strike_target_ && !strike_button(live, *strike_target_).enabled()) cancel_special_target("support unavailable");
     if (special_target_source_) {
         const auto button = special_weapon_button(live);
         if (!button.enabled() || button.source != *special_target_source_) cancel_special_target("source unavailable");
@@ -907,7 +961,8 @@ void BattleInput::cursor_frame(const LiveSessionView& live, const BattleCamera& 
     input.grabbing = pool_drag_;
     input.can_grab = input.hud && grab_probe_ && grab_probe_();
     if (const auto* viewport = host_->get_viewport()) cursor_.fit(viewport->get_visible_rect().size); // CU-03, CU-15
-    const std::string_view id = beacon_gate_.armed && !input.hud ? "POINTER_PLACE_BEACON" : ui::battle_cursor(input);
+    const std::string_view id = strike_target_ && !input.hud ? "POINTER_BOMBING_RUN_TARGET"
+        : beacon_gate_.armed && !input.hud ? "POINTER_PLACE_BEACON" : ui::battle_cursor(input);
     const std::string_view hover = input.hud ? std::string_view("hud") : std::string_view(cursor_hover_);
     cursor_history_.record(live.shown_frames(), id, hover);
     cursor_.update(id, delta);

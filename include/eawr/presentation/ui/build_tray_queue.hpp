@@ -12,7 +12,7 @@
 #include <utility>
 #include <vector>
 
-// The queue strip of the galactic build tray (docs/ui/galactic-build-tray.md, GBT-19 to GBT-23): seven space and seven
+// The queue strip of the galactic build tray (docs/ui/galactic-build-tray.md, GBT-19 to GBT-23): five or seven space and as many
 // ground slots on the tray's top edge. Engine-free and presentation only: it stacks a copy of the published queue,
 // picks the entry a cancel click removes and turns the tray's span into slot places. The sim's queue, its cap and its
 // cancel rules are never changed.
@@ -20,12 +20,34 @@ namespace eawr::presentation::ui::build_tray {
 
 // Slots of one lane (space or ground).
 inline constexpr std::size_t queue_strip_slots = 7;
+inline constexpr std::size_t ordinary_queue_slots = 5;
+
+[[nodiscard]] constexpr bool stack_queue(const std::size_t maximum) {
+    return maximum > ordinary_queue_slots;
+}
+
+[[nodiscard]] constexpr std::size_t strip_slots(const bool stacked) {
+    return stacked ? queue_strip_slots : ordinary_queue_slots;
+}
 
 // What the strip reads of one queued entry.
 struct QueueKey final {
     std::uint64_t type{};
     std::uint64_t builder{};
     std::uint64_t build_id{};
+    std::uint64_t station{};
+};
+
+// The button captures this on press. A refill may change every slot before release.
+struct QueuePress final {
+    std::uint64_t planet{}, build_id{};
+    [[nodiscard]] std::optional<std::size_t> resolve(std::span<const QueueKey> now,
+        std::uint64_t selected, std::uint64_t player) const {
+        if (!build_id || selected != planet) return std::nullopt;
+        for (std::size_t i = 0; i < now.size(); ++i)
+            if (now[i].build_id == build_id && now[i].builder == player) return i;
+        return std::nullopt;
+    }
 };
 
 // GBT-20: entries of the same type and builder directly behind each other.
@@ -36,7 +58,7 @@ struct QueueRun final {
 };
 
 // The runs of `queue`, front first. X, X, Y, X is three runs.
-[[nodiscard]] std::vector<QueueRun> queue_runs(std::span<const QueueKey> queue);
+[[nodiscard]] std::vector<QueueRun> queue_runs(std::span<const QueueKey> queue, bool stacked = true);
 
 // One shown item of a lane: a run, or (the last slot only) the count of the queued entries behind the shown runs.
 struct QueueItem final {
@@ -51,12 +73,12 @@ struct QueueItem final {
 // GBT-22: the entry of the queue as it is NOW that stands for a shown stack: the LAST entry of the run holding one of the
 // stack's build ids. None when none of those entries is queued any more (a stale click does nothing).
 [[nodiscard]] std::optional<std::size_t> queue_stack_entry(std::span<const QueueKey> now,
-    std::span<const std::uint64_t> shown_build_ids);
+    std::span<const std::uint64_t> shown_build_ids, bool stacked = true);
 
 // GBT-22: the entry a right-click removes: `queue_stack_entry` when `player` built it, otherwise nothing. The queue's
 // front is picked only when its run is the front alone, since the last entry of a longer run is behind it.
 [[nodiscard]] std::optional<std::size_t> queue_cancel_target(std::span<const QueueKey> now,
-    std::span<const std::uint64_t> shown_build_ids, std::uint64_t player);
+    std::span<const std::uint64_t> shown_build_ids, std::uint64_t player, bool stacked = true);
 
 // GBT-21: where the "+N" item starts: the queue index of its first hidden entry in the queue as it is NOW, or none when
 // the queue fits `slots` items (no "+N" then).
@@ -86,7 +108,7 @@ struct QueueStripRow final {
     std::array<std::pair<float, float>, 2> lane{};                   // [space, ground]: each lane's span, tray side to handle gap
 };
 [[nodiscard]] std::optional<QueueStripRow> queue_strip_row(float left, float right, float centre_gap, float side_pad,
-    float slot_gap, float native);
+    float slot_gap, float native, bool stacked = true);
 
 // GBT-23: the bar's queue lights. A lane's authored cell i is what the bar paints directly under queue place i, one place
 // pitch wide, at most 32 units deep and never past the top of the build cards. `centres` are one lane's authored queue
@@ -121,7 +143,7 @@ struct QueueLightCell final {
 // matches its mirror image; it is mirrored only when it passes the limits above, otherwise repeated plain. Any other count
 // of cells has no mirror: its middle cells repeat in order. Empty when `authored` is empty.
 [[nodiscard]] std::vector<QueueLightCell> queue_light_sequence(std::span<const presentation::ui::ShellRect> authored,
-    std::span<const QueueLightFit> fits);
+    std::span<const QueueLightFit> fits, bool stacked = true);
 
 // The shell point (units, y up) a mesh shows the texture coordinate (u, v) at; none when no triangle maps it.
 [[nodiscard]] std::optional<std::pair<float, float>> shell_point_at_uv(std::span<const data::ui::ShellTriangle> triangles,

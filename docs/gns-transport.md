@@ -620,6 +620,11 @@ that arrives at the hidden socket) has no test, because a peer never learns that
 latency, and it cannot connect while the relay is unreachable. The relay operator still sees the address. Not measured: two
 machines behind separate NATs.
 
+**Lab runs on one machine.** With `EAWR_NET_LOOPBACK=1` in the environment, `cmake/EawrGnsLoopback.cmake` gives the native ICE
+client 127.0.0.1 as the machine's only address, so a run opens no socket another machine can reach and Windows raises no
+firewall prompt. The rig launchers set it; players never have it. A relay on another machine cannot be reached that way.
+`net_gns_introduced_loopback` runs a real pair in this mode. The SYSTEM provider cannot carry the patch.
+
 **TURN allocations (source-read, not measured).** Every connection has its own ICE session. When the
 `Relay` candidate type is enabled and TURN servers are configured, the session sends a TURN Allocate on **every local
 interface it binds** (non-loopback addresses; `Think_DiscoverRelayCandidate` skips only interfaces already done), whether
@@ -666,8 +671,9 @@ The private implementation is split by concern under `src/net/`: `gns_transport.
 
 ## Seat handover (hot join C1)
 
-A new person can take a seat of a started (locked) room. This is the transport's part only: the match, the relay and the
-screens do not use it yet, so no game started today can reach it.
+A new person can take a seat of a started (locked) room. This is the transport's part only. The match drives it
+([a new person on a free seat](galactic-mp-recovery.md#a-new-person-on-a-free-seat)); the relay and the screens do not yet, so no
+game started today can reach it.
 
 | Call | Who | What it does |
 | --- | --- | --- |
@@ -685,6 +691,8 @@ A seat without a player follows the same rule: somebody the relay shows there is
 empty. The newcomer takes nobody's place from the relay either. `enter_match` carries the host's list of who plays (one identity
 per seat; empty for an empty seat, an AI or a player who left for good), and the newcomer dials only a seat where the relay shows
 that same identity. Before that call it knows only the host. Who joins after it comes through `hand_over_seat`.
+So does somebody who was on the way in before it: the host's list leaves that seat empty, and the handover that follows may carry the
+newcomer's own epoch, once, because no pair of that seat has used it.
 
 **Keys and epochs.** Each pair proof uses the newer of the match's epoch and the pair's own handover epoch. A handover replaces
 one key, so nobody else's proof changes and a player who is offline at that moment is not locked out. The host's handover
@@ -703,8 +711,8 @@ the host counts from `enter_room`, also when the relay loses the host in between
 
 **On the wire.** No new message, field or version. The dial, hello and pair proof (`EAWR-GNS-rejoin-v1`) keep their layout; the
 only difference is that the epoch in a proof can differ from pair to pair. A build without this feature that sees another
-identity on a locked seat still ends its own match with EAWR-NET-1790. The match must therefore check that every player's build
-supports a handover before the host accepts anybody (C3).
+identity on a locked seat still ends its own match with EAWR-NET-1790. All players of a match run the same build (the setup offer
+names it), so a host that can hand a seat over has only players who can; the new person's build is compared before the handover.
 
 `net_gns_mesh_handover` and its sets `_faults`, `_refused`, `_empty`, `_early` and `_host_gone` run these cases with separate
 processes and real GNS connections.

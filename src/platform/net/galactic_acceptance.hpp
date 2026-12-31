@@ -53,6 +53,15 @@ public:
         const auto* automatic = std::getenv("EAWR_GC_ACCEPTANCE_AUTO_RESOLVE");
         auto_resolve_ = automatic && *automatic;
 #endif
+        // #8023: a rig test answers the pending battle prompt itself, with real input on the drawn buttons.
+#ifdef _MSC_VER
+        std::size_t manual_length{};
+        static_cast<void>(getenv_s(&manual_length, nullptr, 0, "EAWR_GC_ACCEPTANCE_MANUAL_CHOICE"));
+        manual_choice_ = manual_length > 1;
+#else
+        const auto* manual = std::getenv("EAWR_GC_ACCEPTANCE_MANUAL_CHOICE");
+        manual_choice_ = manual && *manual;
+#endif
         hashes_ << "tick,sha256\n"; costs_ << "tick,sim_ms\n"; walls_ << "tick,steady_us\n";
         trace_ << "event,seat,sequence,kind,tick,frame,epoch_us,steady_us\n";
     }
@@ -83,9 +92,15 @@ public:
     template<class Submit>
     void script(const campaign::GameSession& game, sim::SeatId seat, std::uint64_t tick, Submit submit) {
         using namespace sim::galactic;
-        const auto own = std::find_if(roster_.begin(), roster_.end(), [&](const auto& row) { return row.seat_id == seat; });
+        const auto find = [&] { return std::find_if(roster_.begin(), roster_.end(), [&](const auto& row) { return row.seat_id == seat; }); };
+        auto own = find();
+        if (own == roster_.end()) { // a new person: the campaign got this seat after the recorder began
+            roster_.assign(game.galaxy().seats().begin(), game.galaxy().seats().end());
+            own = find();
+        }
         if (own == roster_.end()) return;
-        const auto offset = std::uint64_t{120} + seat.value * 120;
+        if (!seated_) seated_ = tick;
+        const auto offset = std::max(std::uint64_t{120} + seat.value * 120, *seated_ + 60);
         // Hot join PR A: the rejoin run may ask for an agreed save at each tick of EAWR_GC_REJOIN_SAVE_TICK (this peer only), so the base a
         // returner receives is fresher than the tick-zero one. Qualification only; the save is the ordinary agreed save.
         if (saves_sent_ < save_ticks_.size() && tick >= save_ticks_[saves_sent_]) { submit(SaveRequest{1, false, false, false}); ++saves_sent_; }
@@ -100,8 +115,11 @@ public:
             submit(SetSpeed{game.battle() != nullptr, sim::math::Fixed::from_raw(2 * sim::math::Fixed::scale)}); speed_ = true;
         }
         const auto* pending = game.pending_conflict();
-        if (pending && (pending->invader == own->player || pending->defender == own->player)
-            && choices_.insert(pending->id).second) submit(BattleChoice{pending->id, !auto_resolve_});
+        if (!manual_choice_ && pending && (pending->invader == own->player || pending->defender == own->player)
+            && choices_.insert(pending->id).second) {
+            const auto prompt = game.pending_conflict_view(seat);
+            submit(BattleChoice{pending->id, !auto_resolve_ && !(prompt && prompt->land.active)}); // #14112: a land prompt has no Begin
+        }
         const auto* result_context = game.latest_tactical_context();
         if (const auto* result = game.latest_tactical_result(); result && result_context
             && (result_context->invader == own->player || result_context->defender == own->player)
@@ -254,7 +272,7 @@ private:
     std::ofstream hashes_, costs_, trace_, walls_;
     std::vector<std::uint64_t> save_ticks_;
     std::size_t saves_sent_{};
-    bool auto_resolve_{};
+    bool auto_resolve_{}, manual_choice_{};
     std::vector<sim::galactic::Seat> roster_;
     std::shared_ptr<const sim::galactic::GalacticSnapshot> last_snapshot_;
     std::map<sim::SeatCommandKey, net::SeatInput> pending_;
@@ -262,6 +280,7 @@ private:
     std::vector<sim::EntityId> auto_resolves_;
     std::vector<std::string> diagnostics_, clock_orders_, clock_changes_, movements_;
     std::set<sim::EntityId> choices_, summaries_;
+    std::optional<std::uint64_t> seated_; // the first tick with this peer's seat
     std::uint64_t next_move_{}, last_tick_{}, galaxy_frame_{}, game_frames_{}, ai_steps_{}, stalls_{};
 };
 } // namespace eawr::presentation::godot_backend

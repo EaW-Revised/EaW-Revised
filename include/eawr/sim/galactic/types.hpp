@@ -1,5 +1,6 @@
 #pragma once
 
+#include "eawr/sim/galactic/auto_resolve_selection.hpp"
 #include "eawr/sim/galactic/corruption_model.hpp"
 
 #include "eawr/core/result.hpp"
@@ -492,6 +493,9 @@ struct ControlBattleReturn {
     // WGP-98 / WAR-43a: who destroyed the station in this space battle; zero when nobody did (it stands, or its owner gave it up). For the
     // campaign score ledger; `station_killer` above names the invader also when the owner took the station along.
     PlayerId station_destroyer{};
+    // WGM-62: land return: who leaves the surface after this return. Conquest keeps that player's living landed transports for the
+    // departure (apply_retreat_return); zero means that nobody does.
+    PlayerId surface_retreat{};
     std::vector<EntityId> destroyed;
     std::vector<SurfaceForce> surviving_invaders;
 };
@@ -1110,8 +1114,8 @@ struct RemovalAbilityProfile {
 struct SiphonAbilityProfile {
     std::string name, text_identity;
     math::Fixed minimum, maximum;
-    // WGCH-70/40: the authored absence (seconds) the consumed bearer's respawn is scheduled with; a nonpositive endpoint
-    // (or an unauthored pair) selects the default hero absence.
+    // WGCH-70/40: the authored absence (seconds) the consumed bearer's respawn is scheduled with is drawn between the
+    // two; a result of zero or less, as of an unauthored pair, selects the default hero absence.
     math::Fixed respawn_minimum, respawn_maximum;
     std::uint32_t cycles{};
     bool initially_enabled{true}, causes_despawn{}, hero{};
@@ -1194,6 +1198,9 @@ struct SabotageAbilityProfile {
     std::string name;
     bool initially_enabled{true};
     math::Fixed cost_factor{math::Fixed::from_integer(2).value()};
+    // WGCH-31/70/77: the authored absence (seconds) of a computer player's consumed saboteur, and of anyone's captured one, is drawn
+    // between the two. A result of zero or less, as of an unauthored pair, selects the default hero absence.
+    math::Fixed respawn_minimum{}, respawn_maximum{};
     friend bool operator==(const SabotageAbilityProfile&, const SabotageAbilityProfile&) = default;
 };
 // WGCH-20..24: the authored neutralization ability (curves, cost modifiers, absence ranges, permissions).
@@ -1315,6 +1322,9 @@ struct GalacticAbilitySetup {
     bool multiplayer{}, fast_corruption{};
     std::vector<std::string> activated_removal_abilities{};
     std::vector<std::string> activated_siphon_abilities{}; // WGCH-39 preview routing; execution uses ground membership
+    // WGCH-39/103: every type that authors Prevents_Minor_Credit_Siphons, ascending. A special structure of one keeps generic heroes
+    // from siphoning at its planet.
+    std::vector<TypeId> siphon_preventing_types{};
     friend bool operator==(const GalacticAbilitySetup&, const GalacticAbilitySetup&) = default;
 };
 struct PreparedAbility {
@@ -1431,6 +1441,11 @@ struct GalacticSetup {
     // off in the original). Recorded and hashed like the retreat rule.
     bool untagged_story_events{};
     bool space_fleet_grouping{};
+    // WAR-01: the room's agreed auto-resolve option 0, "always": a networked game resolves every battle at once, without a prompt,
+    // unless a campaign gate forces the battle to be fought (WAR-03). False asks (option 2). Recorded and hashed like the retreat rule.
+    bool auto_resolve_always{};
+    // #3148: which auto-resolve rules settle a battle. Recorded as replay header extension tag 20 and hashed, only when not the default.
+    AutoResolveSelection auto_resolve_selection{};
     std::optional<FleetControlSetup> fleet_control{}; // opt-in GC extension tag 2
     std::optional<FiscalSetup> fiscal{}; // coordinator-reserved opt-in GC tag 6
     std::optional<PlayerEconomySetup> player_economy{}; // coordinator-reserved opt-in GC tag 3

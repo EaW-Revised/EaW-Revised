@@ -4,6 +4,7 @@
 #include "eawr/script/foc/tactical_ai.hpp"
 
 #include "ai_mode.hpp"
+#include "galactic_ai_plans.hpp"
 #include "tactical_ai_internal.hpp"
 #include "eawr/script/authoritative/manifest_pins.hpp"
 #include "eawr/vfs/vfs.hpp"
@@ -162,6 +163,13 @@ core::Result<void> load_contrast(Host& host, const ScriptModules& modules,
 
 namespace {
 
+// plan_paths has already excluded nested folders and non-plan directories.
+bool selected_directory(const std::string& path, const ai::AiMode& mode) {
+    const auto directory = upper(path.substr(0, path.rfind('/') + 1));
+    return directory == "DATA/SCRIPTS/AI/" || directory == upper(std::string(mode.script_directory))
+        || directory == "DATA/SCRIPTS/AI/STORYARC/" || directory == "DATA/SCRIPTS/INTERVENTIONS/";
+}
+
 std::string plan_stem(const std::string& path) {
     const std::size_t slash = path.rfind('/');
     std::string name = path.substr(slash == std::string::npos ? 0 : slash + 1);
@@ -174,15 +182,16 @@ std::string plan_stem(const std::string& path) {
 
 // PL-10: each selected plan's definition load (PlanDefinitionLoad, Base_Definitions) runs in its
 // own instance; host glue hands the globals it leaves to the engine.
-core::Result<std::vector<ai::PlanDef>> load_plans(const HostPtr& host, const ScriptModules& modules,
-    std::vector<std::string>& notes, const std::set<std::string>* selected_goals, std::vector<std::string>* summary) {
+core::Result<std::vector<ai::PlanDef>> load_plans(const HostPtr& host, const ai::AiData& catalog,
+    const ScriptModules& modules, std::vector<std::string>& notes, const std::set<std::string>* selected_goals, std::vector<std::string>* summary,
+    std::vector<std::string>* registered_names) {
     using PlansResult = core::Result<std::vector<ai::PlanDef>>;
     authoritative::ModuleManifest manifest;
     for (const auto& [path, bytes] : modules) {
         if (auto added = manifest.add(path, bytes); !added) return PlansResult::failure(added.error());
     }
     const ai::AiMode& mode = ai::ai_mode(host->setup.domain);
-    const std::vector<std::string> paths = selected_plans(modules, host->setup.domain);
+    const auto paths = ai::galactic_goals::plan_paths(modules, true);
     for (const std::string& path : paths) {
         // L-03a / ML-33: require substitutes the request verbatim. Keep the
         // admitted logical directory so root-level AI plans resolve too.
@@ -217,32 +226,46 @@ core::Result<std::vector<ai::PlanDef>> load_plans(const HostPtr& host, const Scr
     }
     if (!errors.empty()) return PlansResult::failure(errors.front());
     std::vector<ai::PlanDef> plans;
+    std::set<std::string> registered;
+    if (registered_names) registered_names->clear();
     std::size_t outside_selection{};
     std::uint64_t instance = 1;
     for (const std::string& path : paths) {
+        const bool selected = selected_directory(path, mode);
         const std::string name = plan_stem(path);
         if (auto created = scripts.value().create_instance(instance, "EAWR/PLAN_LOADER/" + upper(path) + ".LUA"); !created) {
-            notes.push_back(name + ": " + created.error().code + " " + created.error().message);
+            if (selected) notes.push_back(name + ": " + created.error().code + " " + created.error().message);
             ++instance;
             continue;
         }
         const auto found = loaded->find(instance);
         ++instance;
         if (found == loaded->end()) {
-            notes.push_back(name + ": the definition load left nothing");
+            if (selected) notes.push_back(name + ": the definition load left nothing");
             continue;
         }
-        // AI-16 / PL-02: global registration has a wider corpus. This space
-        // host validates forces only for its selected controllers' goals.
-        const auto* category = found->second.empty() ? nullptr : as_text(found->second.front());
-        if (selected_goals && category) {
-            const auto goals = ai::split_names(*category, "|");
-            if (std::none_of(goals.begin(), goals.end(), [&](const auto& goal) {
-                    return selected_goals->contains(upper(goal));
-                })) {
-                ++outside_selection;
-                continue;
-            }
+        // RGC-162 / PL-01: the first valid definition owns the name even if this host
+        // never materializes its forces. Keep unrelated modes out of tactical diagnostics.
+        std::vector<std::string> ignored;
+        const auto definition = ai::galactic_goals::parse_plan_definition(path, found->second, ignored);
+        if (!definition) {
+            if (selected) notes.push_back(definition.error().message);
+            continue;
+        }
+        const auto& row = definition.value();
+        // RGC-162: a plan without a known goal is refused and takes no place among the registered names.
+        if (!ai::galactic_goals::has_known_goal(row, catalog)) {
+            if (selected) notes.push_back(name + ": " + ai::galactic_goals::no_known_goal_note);
+            continue;
+        }
+        if (!registered.insert(row.name).second) continue;
+        if (registered_names) registered_names->push_back(row.name);
+        if (!selected) continue;
+        if (selected_goals && std::none_of(row.goals.begin(), row.goals.end(), [&](const auto& goal) {
+                return selected_goals->contains(goal);
+            })) {
+            ++outside_selection;
+            continue;
         }
         auto plan = ai::build_plan(*host, name, path, found->second, notes);
         if (!plan) {
@@ -251,6 +274,8 @@ core::Result<std::vector<ai::PlanDef>> load_plans(const HostPtr& host, const Scr
         }
         plans.push_back(std::move(plan).value());
     }
+    // Saved plan indices still refer to the tactical host's byte-path order.
+    std::sort(plans.begin(), plans.end(), [](const auto& a, const auto& b) { return a.module < b.module; });
     // The count of what loaded is no fault: a caller that publishes `notes` as diagnostics passes `summary` and journals this line alone.
     if (selected_goals) (summary ? *summary : notes).push_back(std::string("AI selected ") + (host->setup.domain == tactical::BattleDomain::land ? "land" : "space") + " plan definitions loaded=" + std::to_string(plans.size())
         + ", outside selection=" + std::to_string(outside_selection));
@@ -441,27 +466,8 @@ std::vector<std::string> selected_plans(const ScriptModules& modules) {
 
 std::vector<std::string> selected_plans(const ScriptModules& modules, const tactical::BattleDomain domain) {
     const ai::AiMode& mode = ai::ai_mode(domain);
-    std::vector<std::string> paths;
-    for (const auto& [path, bytes] : modules) {
-        static_cast<void>(bytes);
-        const auto key = upper(path);
-        if (!key.ends_with(".LUA") && !key.ends_with(".LC")) continue;
-        if (!key.starts_with("DATA/SCRIPTS/AI/") && !key.starts_with("DATA/SCRIPTS/INTERVENTIONS/")) continue;
-        // PL-02 enumerates each configured directory, rather than recursively
-        // treating helper subdirectories as plan roots.
-        const auto relative = key.substr(key.starts_with("DATA/SCRIPTS/AI/") ? 16 : 27);
-        const auto slash = relative.find('/');
-        if (slash != std::string::npos) {
-            const auto directory = relative.substr(0, slash);
-            if ((directory != mode.plan_directory && directory != "STORYARC")
-                || relative.find('/', slash + 1) != std::string::npos) continue;
-        }
-        if (key.ends_with(".LC")) {
-            const auto source = key.substr(0, key.size() - 3) + ".LUA";
-            if (std::any_of(modules.begin(), modules.end(), [&](const auto& entry) { return upper(entry.first) == source; })) continue;
-        }
-        paths.push_back(path);
-    }
+    auto paths = ai::galactic_goals::plan_paths(modules, true);
+    std::erase_if(paths, [&](const auto& path) { return !selected_directory(path, mode); });
     return paths;
 }
 

@@ -26,6 +26,8 @@ constexpr std::array<RevisedFeatureSpec, revised_feature_count> specs{{
     {"unit_icon_colours", 0, 0},
     {"cursor_size", 1, 1},
     {"space_fleet_grouping", 0, 0},
+    {"modern_auto_resolve", 0, 0},
+    {"auto_resolve_difficulty", 1, 1},
     {"untagged_story_events_mp", 0, 0},
 }};
 
@@ -48,6 +50,10 @@ std::optional<bool> flag(const std::string& value) {
 
 std::optional<int> entry_value(const RevisedFeature feature, const std::string& value) {
     switch (feature) {
+    case RevisedFeature::modern_auto_resolve:
+        if (value == "original") return 0;
+        if (value == "modern") return 1;
+        return std::nullopt;
     case RevisedFeature::galactic_build_tray:
         if (value == "off") return static_cast<int>(BuildTrayMode::off);
         if (value == "tray") return static_cast<int>(BuildTrayMode::tray);
@@ -124,6 +130,8 @@ bool* gameplay_flag(PlayerSettings& settings, const RevisedFeature feature) {
     case RevisedFeature::fit_radar_to_galaxy: return &game.fit_radar_to_galaxy;
     case RevisedFeature::space_pauses_galactic: return &game.space_pauses_galactic;
     case RevisedFeature::energy_bars: return &game.show_energy_bars;
+    case RevisedFeature::modern_auto_resolve: return &game.modern_auto_resolve;
+    case RevisedFeature::auto_resolve_difficulty: return &game.auto_resolve_difficulty;
     case RevisedFeature::pending_battle_retreat: return &game.pending_retreat_button;
     default: return nullptr;
     }

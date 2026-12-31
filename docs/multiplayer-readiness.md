@@ -606,7 +606,7 @@ room's options; the room refuses every edit once Start is pressed). One input, t
   2026-12-08, a deliberate deviation from the original's prompt); a MISSING value is off: the options factory, a replay or save without the header flag
   and a saved game's roster read as off, so a replay or save from before the rule behaves as it was played (no old room text or setup offer is
   decoded: one format per build). It is
-  `net::GalacticLobbyOptions::pending_retreat`, carried as the word after `<cheats>` in the one `gc5` options text (0 off, 1 on), as `MpRoster::pending_retreat`, one flag byte (0/1) of setup offer v9 (every peer runs the same build; no version depends on the setting),
+  `net::GalacticLobbyOptions::pending_retreat`, carried as the word after `<cheats>` in the one `gc5` options text (0 off, 1 on), as `MpRoster::pending_retreat`, one flag byte (0/1) of the setup offer (every peer runs the same build; no version depends on the setting),
   and each peer's derivation sets
   `GalacticSetup::pending_retreat_allowed` (replay header flag bit 4 (value 16), saved in the checkpoint, hashed into the session state only
   when on). Every guest sees the line "Allow retreat at the battle prompt: On/Off" in the room's option lines before Ready; the host reads and sets it in the room's Advanced options, so the host's campaign list holds campaigns only. The session
@@ -652,9 +652,21 @@ dialog before the room opens.
   (WGP-68, WGP-69, WGP-74). The dialog's Accept checks them, and every peer again at Ready and Start. Staging alone does not
   refuse the default limits, because a saved game publishes its own settings to the room before it is loaded and one made
   before these limits may lie outside them.
-  The auto-resolve choice (0 always, 1 never, 2 ask, 3 overwhelming odds) is agreed in the options and shown to every player.
-  **Gap (legacy EAWR-11872):** the roster and the setup offer do not carry it and nothing applies it (WAR-01), and its start value
-  is a literal 2; `MP_Default_Allow_Auto_Resolve` is not read here. Difficulty starts at the campaign's Normal entry.
+  The auto-resolve choice (legacy EAWR-11872) is Always (0) or Ask (2), as in the original's campaign options, and any other value
+  counts as Ask (WGP-71). It travels in the options, as one flag byte of the roster and the setup offer (since v12) and as
+  `GalacticSetup::auto_resolve_always` (replay header flag 128, hashed when on, kept by a save). Always settles every battle at
+  once without a prompt, on every peer, unless a campaign gate forces the battle to be fought (WAR-01, WAR-03). A new room starts
+  at Ask, which the original's Defaults button also sets (WGP-70). Open: whether the original's room starts at
+  `MP_Default_Allow_Auto_Resolve` instead; that tag is not read here. Difficulty starts at the campaign's Normal entry.
+- **Auto-resolve rules (legacy EAWR-3148, EAWR-14110).** Which solver settles a battle (`original` or `modern`), its version, a fingerprint
+  of `RevisedAutoResolve.xml`, and whether a simulated battle applies the difficulty modifiers (default on) are the host's value,
+  carried on the same path as the retreat rule: the `gc7` options text, the roster, setup offer v13 and `GalacticSetup::auto_resolve_selection`.
+  A peer that cannot run the offered solver, version or fingerprint refuses and names which; a save keeps the rules it was made with.
+  The host picks Original (the default) or Modern in the campaign options dialog, and with Modern whether the battle difficulty counts; an
+  Original room always carries the default difficulty value. Guests read both in the settings summary, and everybody reads a save's rules in
+  the load summary, where they cannot be changed. The feature file's `modern_auto_resolve` and `auto_resolve_difficulty` entries give a new
+  room its values and hide or lock the rows. A change keeps the ready marks, as for the retreat rule (DEV-59). With Modern the fingerprint is
+  also a preparation input (`prepare-auto-resolve`), so a guest with another file is refused by the file's name before it prepares the campaign.
 - **Validation.** `validate_galactic_lobby` runs on the lobby's validate hook on every peer: campaign not in the local
   multiplayer list, rows that differ from local content, a human row on an unplayable or neutral faction, more human sides than the ceiling,
   seats outside the planned rows, and (at Ready and Start) everything the setup offer refuses: `validate_mp_roster` (two to
@@ -765,7 +777,7 @@ it is refused (`frontier_agreement_in_progress`, retried by the caller) while a 
 is still immutable, and the rebuilt core is created at the frontier's delay. A co-op save that hits a pending proposal or
 roster change is refused with `EAWR-NET-0110` (nothing saved, nothing failed) and the live session issues the same save
 again, up to 16 times, so the player never sees an error; the host does not start a proposal while a save barrier runs.
-A loaded save starts a new session at the offered delay on every peer (a pending proposal is never part of a save). More players than the save has humans may join it before Start rule WGS-P10 (legacy EAWR-7869): the host's combo for a peer without a saved seat offers "Join <faction>", a faction that has humans in the save (a shared seat beside them) or a playable AI faction that the human takes over while the save holds fewer than two human sides; a third side is refused by name. The setup payload lists the joiners as (peer, faction) pairs; each seat id is derived from the saved seat table, the joiners are seated after the saved state hash is verified, and the AI of a taken-over faction stops acting but keeps its configuration and state, so it takes the faction back when the last human of that faction leaves. Joining after Start is not offered: a later human can only return to a seat that left (checkpoint rejoin).
+A loaded save starts a new session at the offered delay on every peer (a pending proposal is never part of a save). More players than the save has humans may join it before Start rule WGS-P10 (legacy EAWR-7869): the host's combo for a peer without a saved seat offers "Join <faction>", a faction that has humans in the save (a shared seat beside them) or a playable AI faction that the human takes over, also as a third or later human side (at most eight human seats in all, departed ones included). The setup payload lists the joiners as (peer, faction) pairs; each seat id is derived from the saved seat table, the joiners are seated after the saved state hash is verified, and the AI of a taken-over faction stops acting but keeps its configuration and state, so it takes the faction back when the last human of that faction leaves. Joining after Start is not offered: a later human can only return to a seat that left (checkpoint rejoin).
 Departure acknowledgements settle during receive processing, so a following
 host timing proposal in the same drain sees the agreed roster. When another
 stream still holds a departure acknowledgement, a timing control that follows

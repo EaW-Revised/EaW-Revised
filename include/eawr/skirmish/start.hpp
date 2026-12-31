@@ -110,6 +110,7 @@ struct Fixture final {
     // as the battle's debug permission (lan_recording_setup, replay header tag 21); single player permits them anyway.
     bool cheats_permitted{};
     bool space_fleet_grouping{};
+    bool fitted_space_fog{true}; // Restored from tag 29 when resuming a saved skirmish.
 };
 
 // The M2 fixture: Coruscant, slot 1 Rebel human on team 0, slot 2 Empire AI on
@@ -153,6 +154,10 @@ struct FixtureOptions final {
 using battle::MarkerCandidate;
 using battle::MapPlacement;
 
+// Outside StartFaction: std::optional<StartFactionRelations> asks whether it is default constructible while StartFaction is
+// still incomplete, and a nested class's member initializers are not yet known there.
+struct StartFactionRelations { std::vector<std::string> allies{}, enemies{}; };
+
 // A faction in editor player index order (scene::faction_order) with the flags the
 // retail map-object ownership pass reads.
 struct StartFaction final {
@@ -172,6 +177,7 @@ struct StartFaction final {
     CorruptionPair corruption_production_time{Fixed::from_raw(Fixed::scale), Fixed::from_raw(Fixed::scale)};
     CorruptionPair corruption_pad_price{Fixed::from_raw(Fixed::scale), Fixed::from_raw(Fixed::scale)};
     std::optional<sim::math::Fixed> flight_step{}; // TL-22: Space_Retreat_Flight_Move_Increment
+    std::optional<StartFactionRelations> relations{}; // absent for a hand-built start with only team labels
 };
 
 struct FactionForces final {
@@ -196,6 +202,9 @@ namespace eawr::skirmish {
 struct MapBoundsBits final {
     std::optional<std::array<std::uint32_t, 4>> map_box;
     std::optional<std::array<std::uint32_t, 4>> camera_box;
+    // LC-60: a land map's camera bounds (minis 5 and 6: x, y, z of the minimum corner, then of the maximum), kept when both
+    // corners are finite and neither is all zeros.
+    std::optional<std::array<std::uint32_t, 6>> land_camera_box;
 };
 
 using SharedIdTechLevels = std::map<std::string, std::optional<std::int32_t>, std::less<>>;
@@ -226,6 +235,7 @@ struct StartInputs final {
     // fog grid's cell and regrow time (#495).
     sim::math::Fixed fog_cell_size{sim::math::Fixed::from_raw(std::int64_t{100} * sim::math::Fixed::scale)};
     sim::math::Fixed fog_regrow_seconds{sim::math::Fixed::from_raw(std::int64_t{6} * sim::math::Fixed::scale)};
+    bool fitted_space_fog{true}; // Live or resumed skirmish. Replays and campaign children supply their own context.
     // DesiredLandFOWCellSize and LandFOWRegrowTime from gameconstants.xml: the land fog grid's requested cell size and
     // regrow time (LC-85). The XML reader fills an omitted one with the code default; zero (synthetic inputs, or an
     // authored value that is not a positive number) is refused by land_fog_rules.
@@ -480,13 +490,21 @@ struct AiLandEconomy final {
 
 // #495 (space-visibility V-18): FoC's fog grid of a skirmish map. It spans the map's declared
 // extents centred on the origin (Coruscant: 130 x 130 cells of 100 from (-6500, 6500), as
-// recorded), in cells of DesiredSpaceFOWCellSize, at most 512 a side, serviced every 16 frames
+// recorded), fitting at most 512 square cells per axis, serviced every 16 frames
 // with the SpaceFOWRegrowTime ramp. None when the map declares no extents.
 // V-22: a battle launched from the campaign keeps the dense mask of its hazards; skirmish setup drops it.
-enum class SpaceFogContext { skirmish, campaign };
+struct SpaceFogContext {
+    enum Origin { skirmish, campaign };
+    Origin origin;
+    bool fitted;
+};
 [[nodiscard]] core::Result<SpaceFogContext> replay_fog_context(const sim::tactical::TacticalSetup& setup);
 [[nodiscard]] core::Result<std::optional<sim::tactical::FogRules>> fog_rules(const StartInputs& inputs,
-    SpaceFogContext context = SpaceFogContext::skirmish);
+    SpaceFogContext context);
+[[nodiscard]] inline core::Result<std::optional<sim::tactical::FogRules>> fog_rules(const StartInputs& inputs,
+    SpaceFogContext::Origin origin = SpaceFogContext::skirmish) {
+    return fog_rules(inputs, {origin, inputs.fitted_space_fog});
+}
 // WDF-05: the space map's box for the fighter grids, its low corner at minus half the declared
 // extents about the origin (the box the fog grid and the playable bounds span, PU-31). A map that
 // declares no usable extents gives the world origin. MV-51: it carries the map's move bounds.

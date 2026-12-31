@@ -191,8 +191,8 @@ Loaded<WindowStyle> load_window_style(const vfs::Vfs& files) {
 }
 
 std::string format_line(const LineIn& line, const SnapshotIn& snapshot, const WindowStyle& style, const TextOf& text_of) {
-    const std::string name = line.sender < snapshot.seats.size() && !snapshot.seats[line.sender].name.empty()
-        ? snapshot.seats[line.sender].name : "Player " + std::to_string(line.sender + 1);
+    const auto* seat = line.former ? &*line.former : line.sender < snapshot.seats.size() ? &snapshot.seats[line.sender] : nullptr;
+    const std::string name = seat && !seat->name.empty() ? seat->name : "Player " + std::to_string(line.sender + 1);
     if (line.system && line.cheat) return name + " " + text_of("TEXT_EAWR_CHEAT_USED") + " " + line.text; // "<name> used <cheat>"
     if (line.system) return name + " " + text_of(style.left_key);
     std::string out;
@@ -257,13 +257,14 @@ void Window::update(const SnapshotIn& snapshot, const std::uint64_t now_ms, cons
             shown_cheats_.push_back(line.announcement);
             if (shown_cheats_.size() > 256) shown_cheats_.erase(shown_cheats_.begin());
         } else if (line.system) {
-            if (std::find(shown_system_.begin(), shown_system_.end(), line.sender) != shown_system_.end()) continue;
-            shown_system_.push_back(line.sender);
+            const std::pair departure{line.sender, line.announcement};
+            if (std::find(shown_system_.begin(), shown_system_.end(), departure) != shown_system_.end()) continue;
+            shown_system_.push_back(departure);
         } else {
             if (std::find(shown_.begin(), shown_.end(), line.sequence) != shown_.end()) continue;
             shown_.push_back(line.sequence);
         }
-        const auto colour = line.sender < snapshot.seats.size() ? snapshot.seats[line.sender].colour_index : line.sender;
+        const auto colour = line.former ? line.former->colour_index : line.sender < snapshot.seats.size() ? snapshot.seats[line.sender].colour_index : line.sender;
         for (auto& piece : wrap(format_line(line, snapshot, style_, text_of), wrap_pixels, measure))
             append(Row{std::move(piece), colour, false, now_ms + style_.expiry_ms, line.sender}, now_ms);
     }

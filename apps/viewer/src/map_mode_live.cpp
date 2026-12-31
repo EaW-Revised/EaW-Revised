@@ -979,9 +979,12 @@ std::optional<int> MapMode::State::capture_map_frame() {
             observed.emplace(entry.entity_id, entry.asset_id);
         }
         const auto consumers = state.renderer->fog_consumers();
+        // A shadow mesh is submitted like the rest, but nobody sees it, so it has no fog material.
+        std::set<sim::EntityId> shadow_pieces;
+        for (const auto& bounds : state.unit_bounds) shadow_pieces.insert(bounds.shadow_pieces.begin(), bounds.shadow_pieces.end());
         bool bound_units = false;
         for (const auto& [entity, asset] : expected) {
-            if (terrain_entities.contains(entity)) continue;
+            if (terrain_entities.contains(entity) || shadow_pieces.contains(entity)) continue;
             const auto consumer = std::find_if(consumers.begin(), consumers.end(),
                 [asset](const auto& value) { return value.asset_id == asset; });
             if (consumer == consumers.end() || !consumer->attached || consumer->surfaces == 0
@@ -1267,6 +1270,7 @@ std::optional<int> MapMode::process(const double delta) {
             state.battle->set_trace_laps(state.hud_lap_slots());
             state.battle->frame(*state.live_session, *state.space_population, *state.space, state.story_controls_locked);
             SumLapTimer lap(state.hud_lap_slots());
+            if (gpu_memory_trace.wants_picture()) state.note_battle_picture();
             gpu_memory_trace.at_tick(state.live_session->presented_tick());
             state.sync_debug_draw();
             if (state.hud && state.hud->minimap()) {

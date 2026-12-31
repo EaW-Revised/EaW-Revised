@@ -105,9 +105,9 @@ DeathStart death_start(const bool clip_started, const bool remove_upon_death) no
     return remove_upon_death ? DeathStart::removed : DeathStart::pose;
 }
 
-bool clone_attached_art_shown(const bool death_clone, const std::optional<std::uint32_t> attach_bone,
-                              const std::span<const BonePose> pose) noexcept {
-    if (!death_clone || !attach_bone || *attach_bone >= pose.size()) return true;
+bool attached_art_shown(const std::optional<std::uint32_t> attach_bone,
+                        const std::span<const BonePose> pose) noexcept {
+    if (!attach_bone || *attach_bone >= pose.size()) return true;
     return pose[*attach_bone].visible;
 }
 
@@ -132,6 +132,12 @@ std::optional<std::string> death_clone_type(const std::span<const std::string> e
     auto types = death_clone_types(entries, kind);
     if (types.empty()) return std::nullopt;
     return std::move(types[static_cast<std::size_t>(draw % types.size())]);
+}
+
+std::string wreck_effect_key(const std::span<const std::string> entries, const std::string_view own_type,
+                             const std::string_view damage, const std::uint64_t draw) {
+    const auto clone = death_clone_type(entries, damage, draw);
+    return core::to_lower(clone ? std::string_view(*clone) : own_type);
 }
 
 std::optional<std::string> death_leftover_type(const std::span<const std::string> entries,
@@ -189,7 +195,7 @@ std::optional<DeathFrame> death_frame(const DeathPlayback& playback, const std::
 core::Result<Pose> sample_death_frame(const Player& player, const DeathFrame& frame) {
     auto pose = player.sample_position(frame.position.position, frame.position.subdivisions);
     if (pose && frame.blend_from > 0.0F) {
-        // The clip blends in from the bind pose (DeathBehavior's 0.5 s blend).
+        // The clip blends in from the bind pose (death handling, a 0.5 s blend).
         const float fps = player.frames_per_second();
         const float seconds = static_cast<float>(static_cast<double>(frame.position.position)
             / static_cast<double>(frame.position.subdivisions) / static_cast<double>(fps));

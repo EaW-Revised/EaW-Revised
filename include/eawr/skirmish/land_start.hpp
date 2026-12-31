@@ -20,9 +20,20 @@ struct LandBombardmentFaction {
     sim::math::Fixed initial_delay, shot_delay, salvo_delay; // seconds
     sim::math::Fixed blob_size;
 };
+// LC-58: the bomber a faction's Skirmish_Land_Bomber names and the rows of it a bombing run reads. Absent when the tag names
+// no object: the original's skirmish start then gives its players no bombing run.
+struct LandBombingFaction {
+    std::string bomber;
+    sim::math::Fixed speed, lift, hover, attack_range;   // Max_Speed, Max_Lift, Hover_Offset, Targeting_Max_Attack_Distance
+    sim::math::Fixed turn;                               // Max_Rate_Of_Turn
+    std::string projectile;                              // the first Projectile_Types entry; a row of strike_projectiles
+    std::uint32_t pulses{1};                             // Projectile_Fire_Pulse_Count
+    sim::math::Fixed pulse_delay, recharge;              // Projectile_Fire_Pulse_Delay_Seconds, Projectile_Fire_Recharge_Seconds
+};
 struct LandFactionStart {
     std::string faction;
     std::optional<LandBombardmentFaction> bombardment;
+    std::optional<LandBombingFaction> bombing;
     std::vector<std::string> forces;
     bool forces_authored{true}; // false means the tag was absent, distinct from an authored empty list.
     // Vehicles-only start: the stock vehicle companies a human of this faction starts with instead of
@@ -63,6 +74,13 @@ struct LandStartInputs {
     std::vector<sim::tactical::LandWeatherScenario> weather; // WLEN-06/07: the scenarios the map's environments name
     LandWeatherTables weather_tables;                        // WLEN-16
     std::vector<std::string> weather_notes;                  // what the weather data left out, carried into the start's notes
+    // LC-58..63: Max_Bombing_Run_Interval_Seconds and every loaded type's positive Bombing_Run_Prevention_Radius. The bombers'
+    // projectiles are rows of strike_projectiles.
+    sim::math::Fixed bombing_interval_seconds;
+    std::map<sim::tactical::TypeId, sim::math::Fixed> bombing_prevention_radii;
+    // LC-58: the lobby factions' bombers decoded as land types, so that their health, shields, armor and category reach the
+    // battle. A caller that builds the physical bindings from its own tables adds these rows (merge_land_pad_types).
+    units::UnitTables bomber_tables;
 };
 // R-SEL-03: the map's lights as the start's pick reads them, one row per decoded environment record in the map's order.
 [[nodiscard]] std::vector<sim::tactical::LandLight> land_lights(const assets::Map& map);
@@ -204,6 +222,8 @@ void set_land_vehicles_only(LandStartInputs& inputs, bool enabled);
 // from, after merge_land_strike_types). The authored build does this; an explicit-bindings caller that wants the same
 // content does it too.
 void bind_land_bombardment(const Fixture&, const LandStartInputs&, const units::UnitTables& tables, LandStartBindings& bindings);
+// LC-58..63: each lobby player's bombing run into `bindings`, as bind_land_bombardment does for the bombardment.
+void bind_land_bombing(const Fixture&, const LandStartInputs&, const units::UnitTables& tables, LandStartBindings& bindings);
 
 struct LandContentInputs;
 // #6993: the companies the structures' menus sell (decoded with the pad types) that `selected` does not name, in the pad load's order.

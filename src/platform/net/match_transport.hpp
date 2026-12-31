@@ -2,6 +2,7 @@
 #include "eawr/net/tcp_transport.hpp"
 #include "eawr/net/gns_transport.hpp"
 #include "eawr/net/galactic_checkpoint_worker.hpp"
+#include "eawr/net/seat_claim.hpp"
 
 namespace eawr::presentation::godot_backend {
 // Shared setup/staging owner. Native operations are serialized with the checkpoint I/O worker.
@@ -100,6 +101,27 @@ public:
     bool seat_attached(net::PeerIndex peer) const { const std::lock_guard lock(net::checkpoint_io_mutex()); return gns_ && gns_->seat_attached(peer); }
     bool seat_released(net::PeerIndex peer) const { const std::lock_guard lock(net::checkpoint_io_mutex()); return gns_ && gns_->seat_released(peer); }
     core::Result<void> kick_seat(net::PeerIndex peer) { const std::lock_guard lock(net::checkpoint_io_mutex()); return gns_ ? gns_->kick_seat(peer) : unavailable(); }
+    std::string seat_identity(net::PeerIndex peer) const { const std::lock_guard lock(net::checkpoint_io_mutex()); return gns_ ? gns_->seat_identity(peer) : tcp_->seat_identity(peer); }
+    std::string roster_identity(net::PeerIndex peer) const { const std::lock_guard lock(net::checkpoint_io_mutex()); return gns_ ? gns_->roster_identity(peer) : tcp_->roster_identity(peer); }
+    core::Result<void> hand_over_seat(net::GnsSeatHandover handover) { const std::lock_guard lock(net::checkpoint_io_mutex());
+        return gns_ ? gns_->hand_over_seat(std::move(handover))
+            : tcp_->hand_over_seat({handover.seat, std::move(handover.identity), handover.pair_key, handover.epoch});
+    }
+    core::Result<void> enter_match(net::TcpRejoinAuth keys, std::uint64_t pair_epoch, std::vector<std::string> identities) {
+        const std::lock_guard lock(net::checkpoint_io_mutex());
+        return gns_ ? gns_->enter_match(std::move(keys), pair_epoch, std::move(identities)) : tcp_->enter_match(std::move(keys), pair_epoch, std::move(identities));
+    }
+    // Hot join on a LAN: the host answers claims on its own listener; over the relay they come through the room's connection.
+    void allow_claims(bool on, std::uint32_t free_seats, const net::SeatOfferList& offers) {
+        const std::lock_guard lock(net::checkpoint_io_mutex()); if (tcp_) tcp_->allow_claims(on, free_seats, offers);
+    }
+    std::optional<net::SeatOfferList> seat_offers() const { const std::lock_guard lock(net::checkpoint_io_mutex()); return tcp_ ? tcp_->seat_offers() : std::nullopt; }
+    std::optional<net::SeatClaimNotice> next_claim() { const std::lock_guard lock(net::checkpoint_io_mutex()); return tcp_ ? tcp_->next_claim() : std::nullopt; }
+    std::optional<net::SeatClaimClosed> next_claim_closed() { const std::lock_guard lock(net::checkpoint_io_mutex()); return tcp_ ? tcp_->next_claim_closed() : std::nullopt; }
+    void accept_claim(std::uint32_t number, net::PeerIndex seat) { const std::lock_guard lock(net::checkpoint_io_mutex()); if (tcp_) tcp_->accept_claim(number, seat); }
+    void refuse_claim(std::uint32_t number, net::SeatClaimRefusal reason) { const std::lock_guard lock(net::checkpoint_io_mutex()); if (tcp_) tcp_->refuse_claim(number, reason); }
+    bool seat_parked() const { const std::lock_guard lock(net::checkpoint_io_mutex()); return tcp_ && tcp_->seat_parked(); }
+    bool seat_granted() const { const std::lock_guard lock(net::checkpoint_io_mutex()); return tcp_ && tcp_->seat_granted(); }
     void learn_room_id(std::string_view id) { const std::lock_guard lock(net::checkpoint_io_mutex()); if (gns_) gns_->learn_room_id(id); }
     net::GnsPairDiagnostic pair(net::PeerIndex peer) const { const std::lock_guard lock(net::checkpoint_io_mutex()); return gns_ ? gns_->pair(peer) : net::GnsPairDiagnostic{}; }
     net::GnsQueueProgress queue_progress(net::PeerIndex peer) const { const std::lock_guard lock(net::checkpoint_io_mutex()); return gns_ ? gns_->queue_progress(peer) : net::GnsQueueProgress{}; }

@@ -245,16 +245,18 @@ core::Result<void> parse_extension_campaign(
     // pre-1.0 save compatibility); its own code lets a loader say exactly this and nothing else.
     if (version == 5 || version == 6)
         return fail<Parsed>(diagnostic_codes::older_campaign_setup,
-            "campaign setup version " + std::to_string(version) + " was written by an older build (this build reads 7 to 262)",
+            "campaign setup version " + std::to_string(version) + " was written by an older build (this build reads 7 to 1030)",
             logical_path);
-    if (version < 7 || version > 262)
+    if (version < 7 || version > 1030)
         return fail<Parsed>(diagnostic_codes::malformed, "invalid campaign setup header", logical_path);
     const bool has_reserve_order = ((version - 7U) & 1U) != 0U, has_heading = ((version - 7U) & 2U) != 0U,
         has_difficulty = ((version - 7U) & 4U) != 0U,
         has_ability_locks = ((version - 7U) & 8U) != 0U,
         has_retreat_blocks = ((version - 7U) & 16U) != 0U,
         has_defender = ((version - 7U) & 32U) != 0U,
-        has_reinforcement_blocks = ((version - 7U) & 64U) != 0U;
+        has_reinforcement_blocks = ((version - 7U) & 64U) != 0U,
+        has_network_conflict = ((version - 7U) & 256U) != 0U,
+        has_relations = ((version - 7U) & 512U) != 0U;
     binding.fog_off = ((version - 7U) & 128U) != 0U;
     if (!body.read_u32(corrupted) || corrupted > 3
         || !body.read_i64(price_multiplier) || !body.read_u32(count_players)
@@ -391,6 +393,26 @@ core::Result<void> parse_extension_campaign(
             if (!body.read_u32(binding.reinforcement_blocked[index])
                 || (index != 0 && binding.reinforcement_blocked[index] <= binding.reinforcement_blocked[index - 1]))
                 return fail<Parsed>(diagnostic_codes::malformed, "invalid campaign reinforcement block", logical_path);
+    }
+    if (has_network_conflict) { // WGT-30; validate_setup checks the two players
+        CampaignNetworkConflict network;
+        std::uint32_t flags{};
+        if (!body.read_u32(flags) || flags > 1 || !body.read_u32(network.invader) || !body.read_u32(network.defender))
+            return fail<Parsed>(diagnostic_codes::malformed, "invalid campaign network marks", logical_path);
+        network.overrun_off = flags != 0;
+        binding.network_conflict = network;
+    }
+    if (has_relations) {
+        std::uint32_t count{};
+        if (!body.read_u32(count) || count == 0 || count > max_players)
+            return fail<Parsed>(diagnostic_codes::malformed, "invalid campaign relation count", logical_path);
+        binding.relations.resize(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            auto& row = binding.relations[i];
+            row.bit = std::uint64_t{1} << i;
+            if (!body.read_u64(row.defined) || !body.read_u64(row.allies) || !body.read_u64(row.enemies))
+                return fail<Parsed>(diagnostic_codes::malformed, "truncated campaign relations", logical_path);
+        }
     }
     if (body.remaining() != 0)
         return fail<Parsed>(diagnostic_codes::malformed, "invalid campaign setup length", logical_path);
@@ -669,7 +691,7 @@ core::Result<void> parse_header_extensions(
     std::vector<EntityId>& disabled_garrisons,
     std::vector<EntityId>& marked_garrisons,
     std::vector<UnitState>& carriers,
-    std::uint32_t& object_turn_count) {
+    std::uint32_t& object_turn_count, bool& parking_tag) {
     using Parsed = void;
     if (extensions) {
         std::uint32_t count{};
@@ -696,11 +718,39 @@ core::Result<void> parse_header_extensions(
                 return fail<Parsed>(diagnostic_codes::malformed, "replay header extension tags must increase", logical_path);
             }
             previous_tag = tag;
-            if (tag == replay_extension_space_fleet_grouping) {
+            if (tag == replay_extension_fitted_space_fog) {
                 std::uint32_t version{};
                 if (length != 4 || !reader.read_u32(version) || version != 1)
-                    return fail<Parsed>(diagnostic_codes::malformed, "invalid fleet grouping rule", logical_path);
-                replay.setup.space_fleet_grouping = true;
+                    return fail<Parsed>(diagnostic_codes::malformed, "invalid fitted space fog rule", logical_path);
+                replay.setup.fitted_space_fog = true;
+                continue;
+            }
+            if (tag == replay_extension_space_fleet_grouping) {
+                std::uint32_t version{};
+                if (!reader.read_u32(version) || version < 1 || version > 17)
+                    return fail<Parsed>(diagnostic_codes::malformed, "unsupported fleet grouping version", logical_path);
+                const bool resume_turn = version >= 10 && version <= 13;
+                replay.setup.legacy_fleet_wheel = resume_turn || (version >= 2 && version <= 5);
+                replay.setup.legacy_fleet_places = version >= 2 && version <= 13;
+                if (version >= 14) version -= 12U;
+                else if (version >= 6) version -= resume_turn ? 8U : 4U;
+                if (length != (version >= 4 ? 12 : 4) + (resume_turn ? 8 : 0))
+                    return fail<Parsed>(diagnostic_codes::malformed, "unsupported fleet grouping version", logical_path);
+                parking_tag = true;
+                replay.setup.space_fleet_grouping = version == 1 || version == 2 || version == 4;
+                replay.setup.circle_parking = version == 1 || version == 4;
+                if (version >= 4) {
+                    std::uint64_t tick{};
+                    if (!reader.read_u64(tick) || tick >= max_ticks)
+                        return fail<Parsed>(diagnostic_codes::malformed, "invalid parking transition", logical_path);
+                    replay.parking_transition = tick;
+                }
+                if (resume_turn) {
+                    std::uint64_t tick{};
+                    if (!reader.read_u64(tick) || tick >= max_ticks || tick < replay.parking_transition.value_or(0))
+                        return fail<Parsed>(diagnostic_codes::malformed, "invalid fleet turn transition", logical_path);
+                    replay.turn_transition = tick;
+                }
                 continue;
             }
             if (tag == replay_extension_debug_permitted) {
@@ -1011,8 +1061,8 @@ core::Result<void> parse_header_extensions(
                 && replay.setup.cinematic_seats.empty() && !replay.setup.match_identity
                 && !replay.setup.departure_policy && replay.setup.beacon_rules.empty()
                 && !replay.setup.attract_pool && !replay.setup.native_scene && object_turn_count == 0
-                && replay.setup.domain == BattleDomain::space && !replay.setup.tsw && !replay.setup.space_fleet_grouping && !replay.setup.debug_permitted && marked_garrisons.empty() && !replay.setup.story && !replay.setup.opening_arrival && replay.paused_frame.empty()
-                && replay.searched_ticks.empty())) {
+                && replay.setup.domain == BattleDomain::space && !replay.setup.tsw && !parking_tag && !replay.setup.debug_permitted && marked_garrisons.empty() && !replay.setup.story && !replay.setup.opening_arrival && replay.paused_frame.empty()
+                && replay.searched_ticks.empty() && !replay.setup.fitted_space_fog)) {
             return fail<Parsed>(diagnostic_codes::malformed, "invalid replay header extension length", logical_path);
         }
     }

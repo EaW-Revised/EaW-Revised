@@ -4,6 +4,7 @@
 #include <string_view>
 
 namespace eawr::presentation::shader_runtime::helper {
-inline constexpr std::wstring_view role_switch = L"--eawr-helper", role_number = L"2", role_shader = L"shader", role_film = L"film";
+inline constexpr std::wstring_view role_switch = L"--eawr-helper", role_number = L"2", role_shader = L"shader", role_film = L"film",
+    role_crash = L"crash";
 inline constexpr const wchar_t* role_variable = L"EAWR_HELPER_ROLE"; // any value
 } // namespace eawr::presentation::shader_runtime::helper

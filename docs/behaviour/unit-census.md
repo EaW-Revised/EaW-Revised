@@ -60,7 +60,8 @@ duels remain separate validation work.
   is implemented by this inventory.
 - **UC-04 — dependency closure.** Follow squadron craft, team containers,
   carrier start/reserve lists for an opted-in `SPAWN_SQUADRON`, construction
-  results and ability-spawned objects. Preserve craft multiplicities and signed
+  results and ability-spawned objects, including every squadron listed in a
+  garrison upgrade's `Additional_Garrison_Units`. Preserve craft multiplicities and signed
   reserve counts. Inspect object weapons, every authored hardpoint and their
   projectile profiles, including unit-ability projectile overrides and inherited
   hardpoint `Blast_Ability_Fire_Projectile_Type` charged shots (EWW-03,

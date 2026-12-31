@@ -129,6 +129,18 @@ void arbitration() {
     expect(loser() == Loser::defender, "a mod's own multiple decides (81 > 10 x 4)");
     p.overrun_multiple = {};
     expect(loser() == Loser::none, "WGM-93 omitted zero scalar disables stock overrun");
+    // #14112: the answer for a land conflict under the modern rules never changes the route itself.
+    campaign::ArbitrationInputs land; land.layer = campaign::BattleLayer::land; land.local_involved = true;
+    const auto prompt = [&] { return campaign::arbitrate_conflict(land).value().land_prompt; };
+    expect(prompt() == std::optional(true), "a land conflict of the player waits under the modern rules");
+    land.invader_power = f(81); land.defender_power = f(10); land.overrun_multiple = f(8);
+    expect(prompt() == std::optional(true) && campaign::arbitrate_conflict(land).value().route == Route::instant_auto
+            && campaign::arbitrate_conflict(land).value().overrun == Loser::defender, "an overrun waits too and keeps its original route and loser");
+    land.custom_option = 0; expect(prompt() == std::optional(false), "Always stays instant");
+    land.tutorial_disables_auto = true; expect(prompt() == std::optional(false), "Always stays instant behind a forcing gate");
+    land.custom_option = 2; land.local_involved = false; expect(prompt() == std::optional(false), "AI against AI stays instant");
+    land.multiplayer = true; land.defender_human = true; expect(prompt() == std::optional(true), "one human side is enough in multiplayer");
+    land.layer = campaign::BattleLayer::space; expect(!prompt(), "a space conflict carries no land answer");
     p.custom_option = 4; expect(!campaign::arbitrate_conflict(p), "unknown arbitration option refuses");
 }
 void selection() {

@@ -378,6 +378,8 @@ void capture_marks() {
         w = world(); check(as_expected(h::sabotage_ai(w, 10, 30, f("2"), 0).value())
             && w.planets[0].ground[0].present == (generic && flag), "sabotage capture follows the generic mark");
         w = world(); check(as_expected(h::legacy_sabotage_capture(w, 10, 30)) && w.objects[0].present == !(generic && flag), "legacy capture follows the generic mark");
+        w = world(); const auto taken = h::legacy_sabotage_capture(w, 10, 30);
+        check(has(taken, Effect::schedule) == (generic && flag), "a sabotage capture schedules the return, a hero that stays has none");
         w = world(); const auto choice = h::prepare_theft(w, 10, 30, types, theft_ability(), {}).value().choices[0];
         check(as_expected(h::steal(w, choice, {}, 1).value()) && w.accounts[0].unlocked.contains(50) != (generic && flag), "theft capture follows the generic mark");
         w = world(); check(as_expected(h::deploy_siphon(w, 10, 30, siphon, {}, 100, 1350).value())

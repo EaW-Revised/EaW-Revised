@@ -1,4 +1,6 @@
 #include "session_land_formation.hpp"
+#include "session_land_garrison.hpp"
+#include "eawr/sim/tactical/space.hpp"
 #include "land_phase_internal.hpp"
 #include "eawr/sim/math/trig.hpp"
 
@@ -222,12 +224,38 @@ void separate_end(const LandOccupancy& occupancy, const LandPathRequest& request
 }
 } // namespace
 
+// LBS-10: compare the endpoints against each reduced dome separately.
+bool land_attack_shield_between(const LandSession& land, const std::vector<LiveUnit>& live,
+    const std::span<const SnapshotPlayer> players, const PlayerId owner, const CombatProfile* guns,
+    const Fixed margin, const math::Vec3 from, const math::Vec3 to) {
+    const bool damages = guns && std::any_of(guns->weapons.begin(), guns->weapons.end(),
+        [](const auto& weapon) { return weapon.shot && weapon.shot->shield_damage; });
+    for (const auto& row : land.base_shields) {
+        if (row.state != land_shield_up || (!row.upgraded && !damages)) continue;
+        const auto* shield = land_live_unit(live, row.object);
+        if (!shield || players_allied(players, owner, shield->state.owner)) continue;
+        const auto* type = land.content.base_shield(shield->state.type_id);
+        Fixed radius;
+        if (!type || type->radius <= margin || !math::try_subtract(type->radius, margin, radius)) continue;
+        const auto inside = [&](math::Vec3 point) {
+            return strictly_within_range(shield->state.position, point, radius, RangeMetric::spatial);
+        };
+        if (inside(from) != inside(to)) return true;
+    }
+    return false;
+}
+
 std::optional<std::vector<LandFormationPlan>> plan_land_group_move(const LandSession& land, const std::span<const EntityId> squads,
-    const Vec2 click, const std::map<EntityId, Fixed>& ranges, const std::uint32_t minimum_width) {
+    const Vec2 click, const std::map<EntityId, Fixed>& ranges, const std::uint32_t minimum_width,
+    const std::optional<LandAttackLayout> attack) {
     const auto all = land.movement.squads();
     const auto members = land.movement.members();
     const auto& settings = land.content.formation;
     if (!settings.authored || squads.empty()) return std::nullopt;
+    // The target contributes its radius, never a second, padded obstacle.
+    // An order may name the squad or one of its members.
+    const auto target_member = attack ? std::find_if(members.begin(), members.end(),
+        [&](const auto& member) { return member.object == attack->target; }) : members.end();
     std::vector<LandFormationObject> objects;
     std::vector<LandFormationObstacle> obstacles;
     for (std::size_t index = 0; index < all.size(); ++index) {
@@ -239,11 +267,16 @@ std::optional<std::vector<LandFormationPlan>> plan_land_group_move(const LandSes
         const bool team = squad.has_formation && !squad.generic_team;
         const auto group = team ? squad.collision_class : leader->profile.collision_class;
         const bool listed = std::find(squads.begin(), squads.end(), squad.object) != squads.end();
+        // A stopped vehicle may trail its path anchor. On the targeting arc its physical
+        // box determines both the approach bearing and the room left for its neighbours.
+        const bool stationary = attack && !team && !squad.generic_team && land.movement.single_body(index)
+            && squad.speed == Fixed{} && leader->speed == Fixed{};
         if (listed) {
             const auto request = land.requests.find(squad.object);
             if (request == land.requests.end()) return std::nullopt;
             LandFormationObject object;
-            object.id = squad.object; object.position = squad.position;
+            object.id = squad.object;
+            object.position = stationary && squads.size() == 1 ? leader->position : squad.position;
             object.half_forward = extents.forward; object.half_side = extents.side;
             object.radius = std::max(extents.radius, request->second.radius); object.spacing = extents.spacing;
             if (team) {
@@ -265,17 +298,28 @@ std::optional<std::vector<LandFormationPlan>> plan_land_group_move(const LandSes
             for (const auto& member : members) if (member.squad == index) hero = hero || member.source.named_hero || member.source.generic_hero;
             object.hero = hero;
             const auto binding = land.bindings.find(leader->object);
+            if (binding != land.bindings.end()) object.type = binding->second.first;
             object.grouping = binding != land.bindings.end() ? grouping_of(land, binding->second.first) : units::LandFormationGrouping::standard;
             // LMF-02: a team container recruits by the longer distance; so does anything that is not plain infantry
             // (a bike is not).
             object.recruit = (!team && group == units::LandCollisionGroup::infantry) ? settings.infantry_recruit : settings.vehicle_recruit;
             objects.push_back(object);
         } else if (group != units::LandCollisionGroup::none) {
+            if (attack && (squad.object == attack->target
+                || (target_member != members.end() && target_member->squad == index))) continue;
             // LMF-05: a body outside the order stands where its walk ends.
             LandFormationObstacle obstacle;
             const bool walking = squad.order == LandMoveOrder::following || squad.order == LandMoveOrder::recovering;
-            obstacle.position = walking && !squad.path.nodes.empty() ? squad.path.nodes.back() : squad.position;
-            obstacle.axis = forward_of(squad.facing);
+            obstacle.position = walking && !squad.path.nodes.empty() ? squad.path.nodes.back()
+                : stationary ? leader->position : squad.position;
+            obstacle.axis = forward_of(stationary && !walking ? leader->facing : squad.facing);
+            if (attack && attack->places) {
+                const auto place = attack->places->find(squad.object);
+                if (place != attack->places->end()) {
+                    obstacle.position = place->second.destination;
+                    obstacle.axis = place->second.heading;
+                }
+            }
             obstacle.half_forward = extents.forward; obstacle.half_side = extents.side;
             obstacle.infantry_class = bike_or_infantry(group); obstacle.formation_team = team;
             obstacles.push_back(obstacle);
@@ -283,13 +327,55 @@ std::optional<std::vector<LandFormationPlan>> plan_land_group_move(const LandSes
     }
     // WLPA-66 / LMF-05: only occupied build pads have bodies; empty pads remain open.
     for (const auto& pad : land.movement.pads()) {
+        if (attack && pad.object == attack->target) continue;
         LandFormationObstacle obstacle;
         obstacle.position = pad.position; obstacle.axis = forward_of(pad.facing);
         obstacle.half_forward = pad.half_x; obstacle.half_side = pad.half_y;
         obstacles.push_back(obstacle);
     }
     if (objects.size() != squads.size()) return std::nullopt;
-    return land_plan_formations(land.occupancy, settings, objects, obstacles, click);
+    return land_plan_formations(land.occupancy, settings, objects, obstacles, click, nullptr,
+        attack ? std::optional{attack->radius} : std::nullopt);
+}
+
+void begin_land_attack_formations(LandSession& land, std::map<EntityId, LandAttackApproach>& approaches) {
+    // Two orders can name the same target in the same tick. The accepted command, not the
+    // target, determines who moves together. Replacements have already released old routes.
+    std::map<std::size_t, std::vector<EntityId>> groups;
+    for (const auto& [id, entry] : approaches)
+        if (entry.distance > Fixed{}) groups[entry.command].push_back(id);
+    for (const auto& group : groups) {
+        const auto& ids = group.second;
+        if (ids.size() < 2) continue;
+        const auto& first = approaches.at(ids.front());
+        std::map<EntityId, Fixed> ranges;
+        for (const auto id : ids) ranges.emplace(id, approaches.at(id).distance);
+        const auto plans = plan_land_group_move(land, ids, first.target, ranges, 0, LandAttackLayout{first.radius, first.target_id});
+        if (!plans) continue;
+        for (const auto& plan : *plans) {
+            LandFormationOrder order;
+            order.lead = plan.lead;
+            order.heading = plan.heading;
+            order.slots = plan.slots;
+            auto& centre = order.request;
+            centre = land.requests.at(plan.lead);
+            centre.start = plan.start;
+            centre.end = plan.destination;
+            centre.mask = plan.mask;
+            centre.radius = std::max(centre.radius, plan.radius);
+            centre.width = std::max(centre.width, plan.width);
+            for (const auto& slot : plan.slots) {
+                auto& entry = approaches.at(slot.id);
+                auto& request = land.requests.at(slot.id);
+                request.start = land.movement.squads()[entry.squad].position;
+                request.end = land_formation_slot_position(centre.end, plan.heading, slot.offset).value_or(centre.end);
+                static_cast<void>(land.movement.set_formation(entry.squad, plan.lead, slot.offset));
+                entry.grouped = true;
+            }
+            land.searches.emplace(plan.lead, LandPathService::begin(land.occupancy, land.arena, centre));
+            land.formations.emplace(plan.lead, std::move(order));
+        }
+    }
 }
 
 void begin_land_member_search(LandSession& land, const EntityId squad, const LandFormationOrder& order, const Vec2 slot) {

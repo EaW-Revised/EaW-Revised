@@ -66,6 +66,7 @@ public:
         // False in a capture run, whose window is pinned: the window's mode and size are saved
         // but not applied.
         bool apply_window{true};
+        std::function<void(presentation::ui::PlayerSettings&)> campaign_rules;
         bool multiplayer{}; // #5130 contextual hover-name default.
         // #3989: the game menu's Save, for a battle that can be saved (a local single-player skirmish).
         // `save_names` lists the saves the Save page shows; `save_game` saves under the chosen name
@@ -238,6 +239,8 @@ private:
     bool settings_save_failed_{};
     int build_stage_{};
     presentation::ui::PlayerSettings committed_;
+    // Keep a restored campaign's rules out of the player's defaults until an explicit change.
+    std::optional<presentation::ui::PlayerSettings> profile_rules_;
     presentation::ui::PlayerSettings draft_;
     ApplyReport last_apply_;
     std::vector<std::string> settings_notes_;

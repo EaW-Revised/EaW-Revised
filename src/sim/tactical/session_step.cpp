@@ -85,6 +85,14 @@ core::Result<TacticalTick> TacticalSession::step(const PartitionExecutor& execut
     if (!impl_->paused_frame_due.empty()) {
         if (auto ran = run_paused_frame(); !ran) return core::Result<TacticalTick>::failure(ran.error());
     }
+    if (impl_->circle_layout && (impl_->upgrade_on_step || impl_->parking_transition == tick)) {
+        impl_->parking_transition = tick;
+        impl_->circle_layout = impl_->upgrade_on_step = false;
+        impl_->initial_movement.sides = SpaceMovementRules{}.sides;
+        auto rules = impl_->movement_rules;
+        rules.sides = impl_->initial_movement.sides;
+        impl_->apply_movement_rules(rules);
+    }
     // Declared before the Tick, so it is destroyed after it: emplaced once the tick ran, it times ~Tick and the
     // destruction of every per-tick stage vector.
     std::optional<core::tick_profile::Scope> teardown;
@@ -99,6 +107,12 @@ core::Result<TacticalTick> TacticalSession::step(const PartitionExecutor& execut
 
 // The gather buffers return with their capacity. The next tick refills them.
 session_detail::Tick::~Tick() {
+    if (difficulty_rollback_ && !controller_committed_) {
+        impl_->durability.difficulty = std::move(difficulty_rollback_->scales);
+        impl_->owner_profiles = std::move(difficulty_rollback_->profiles);
+        impl_->economy.players = std::move(difficulty_rollback_->accounts);
+        impl_->active_switches = std::move(difficulty_rollback_->switches);
+    }
     if (controller_rollback_ && !controller_committed_)
         impl_->setup.controllers = std::move(controller_rollback_);
     auto& scratch = impl_->gather_scratch;

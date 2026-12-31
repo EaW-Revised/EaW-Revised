@@ -604,6 +604,32 @@ void survey_contracts() {
     const auto changed = survey(mounts);
     expect(std::filesystem::file_size(file) == plain.size() && !changed.unchecked.empty() && !found.unchecked.empty()
                && changed.unchecked[0].version != found.unchecked[0].version, "size and time alone decide nothing");
+
+    // The audit can explain a skipped effect only once a visible mesh has named it.
+    write_file(base / "Terrain/InventedPool.fxo", plain);
+    write_file(base / "Terrain/Posed.fxo", plain); // the marked top-level copy wins
+    write_file(mod / "InventedMist.fxo", plain); // a mod-only effect needs no marker
+    write_file(mod / "artless.fxo", Bytes(4, std::byte{1}));
+    write_file(base / "artless.fxo", plain); // the winning file is unreadable as an effect
+    write_file(root / "mod/art/models/pond.alo",
+               model({mesh("Pond", true, {"InventedPool.fxo", "Posed.fx", "InventedMist.fx", "artless.fx", "Ground.fx"})}));
+    auto mounted = eawr::vfs::Vfs::mount(mounts);
+    expect(static_cast<bool>(mounted), "surface report fixture mounts");
+    if (mounted) {
+        const auto audit = eawr::scene::audit_model_shaders(mounted.value(), nullptr, true);
+        const auto notes = eawr::scene::shader_audit_notes(audit);
+        expect(notes.size() == 5U, "each unhandled surface keeps its load note");
+        unsigned explained = 0;
+        for (const auto& note : notes) {
+            if (note.message.find("vertex-program marker") == std::string::npos) continue;
+            ++explained;
+            expect(note.file.find("pond.alo") != std::string::npos
+                       && ((note.object == "InventedPool.fxo" && note.message.find("data/art/shaders/terrain/inventedpool.fxo") != std::string::npos)
+                           || (note.object == "Ground.fx" && note.message.find("data/art/shaders/ground.fxo") != std::string::npos)),
+                   "the reason names the model and the winning effect, including a mod override of a game file");
+        }
+        expect(explained == 2U, "only readable game effects without the marker get the SAC-13 explanation");
+    }
     std::filesystem::remove_all(root);
 }
 

@@ -42,6 +42,9 @@ set_tests_properties(unit_tables_name_index_mod PROPERTIES SKIP_RETURN_CODE 77)
 eawr_add_game_data_test(NAME unit_script_named_stock COMMAND unit_tables_tests --script-named-stock)
 add_test(NAME unit_script_named_mod COMMAND unit_tables_tests --script-named-mod)
 set_tests_properties(unit_script_named_mod PROPERTIES SKIP_RETURN_CODE 77)
+eawr_add_game_data_test(NAME unit_fleet_stock COMMAND unit_tables_tests --fleet-stock)
+add_test(NAME unit_fleet_remake COMMAND unit_tables_tests --fleet-remake)
+set_tests_properties(unit_fleet_remake PROPERTIES SKIP_RETURN_CODE 77 LABELS mod-data)
 eawr_add_game_data_test(NAME unit_ability_lists_stock COMMAND unit_tables_tests --ability-lists-stock)
 add_test(NAME unit_ability_lists_remake COMMAND unit_tables_tests --ability-lists-remake)
 set_tests_properties(unit_ability_lists_remake PROPERTIES SKIP_RETURN_CODE 77)
@@ -110,6 +113,7 @@ eawr_label_tests()
 # installed mod or game data, and the job requires every skip to print its reason in the form "skipped: <reason>".
 foreach(eawr_hosted_unavailable_test
     unit_ability_lists_remake
+    unit_fleet_remake
     unit_script_named_mod
     unit_space_bodies_mod
     unit_tables_name_index_gc_mod

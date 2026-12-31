@@ -50,7 +50,7 @@ struct ShieldSegmentHit final {
     std::size_t triangle{}; // PS-02: retain the contact mesh's bone alongside this triangle.
 };
 
-// BP-19: FoC's segment test against a collision mesh (Collision3::Collision_Test on each
+// BP-19: FoC's segment test against a collision mesh (run on each
 // triangle): two-sided, the nearest hit strictly between the segment's start and end wins, and the
 // normal is the hit triangle's face normal. `delta` runs from `start` to the segment's end.
 [[nodiscard]] std::optional<ShieldSegmentHit> first_shield_hit(std::span<const ShieldTriangle> triangles,

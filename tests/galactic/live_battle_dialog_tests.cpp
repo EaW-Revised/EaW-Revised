@@ -2,6 +2,7 @@
 #include "eawr/vfs/vfs.hpp"
 #include "galactic_support.hpp"
 #include "galactic/live_battle_dialog_view.hpp"
+#include "galactic/forecast_card.hpp"
 #include "galactic/galactic_save_hints.hpp"
 #include "galactic/auto_summary_hint.hpp"
 #include "galactic/live_battle_bounty.hpp"
@@ -102,7 +103,18 @@ void retained_results_drain() {
     auto no_camera = with_battle; no_camera.battle->view.camera.reset();
     expect(view::view_hints(view::view_hints(no_camera)) == no_camera, "a battle without a camera keeps its groups");
     auto plain = hints; plain.story_gui = {};
-    auto earlier = view::view_hints(plain); earlier.resize(earlier.size() - 8); earlier[7] = 6; // two empty counts end version 7
+    // With no dialog state the saved seat and tab immediately precede two empty u32 counts.
+    plain.build_tab = {{2}, true};
+    auto earlier = view::view_hints(plain);
+    expect(earlier[7] == 8 && view::view_hints(earlier).build_tab.space_for({2}), "the saving seat restores space");
+    expect(!view::view_hints(earlier).build_tab.space_for({1}), "another seat starts on ground");
+    earlier[earlier.size() - 9] = 2;
+    expect(view::view_hints(earlier) == view::ViewHints{}, "an invalid tab rejects the damaged presentation hints");
+    earlier.erase(earlier.end() - 13, earlier.end() - 8);
+    earlier[7] = 7;
+    plain.build_tab = {};
+    expect(view::view_hints(earlier) == plain, "version 7 keeps the other hints and defaults to ground");
+    earlier.resize(earlier.size() - 8); earlier[7] = 6;
     expect(view::view_hints(earlier) == plain, "a save from before the story GUI state keeps its other UI state");
     earlier.pop_back(); earlier[7] = 5;
     expect(view::view_hints(earlier) == plain, "a save from before the battle view keeps its other UI state");
@@ -213,7 +225,8 @@ void saved_auto_summary_roundtrip() {
     if (!source) throw std::runtime_error("summary save fixture has no automatic outcome");
     view::ViewHints hints;
     hints.automatic_summary = checked(view::encode_auto_summary_hint(*source, "Mod_Planet"));
-    // The hash comparison below also proves that a battle camera and control groups stay outside the state.
+    // The hash comparison below includes the seat's production tab, battle camera and control groups.
+    hints.build_tab = {{1}, true};
     auto& battle = hints.battle.emplace();
     battle.conflict = 77; battle.seat = {1};
     battle.view.camera = eawr::viewer::BattleSaveCamera{{1.0F, 2.0F, 3.0F}, 0.5F, 15.0F, 30.0F};
@@ -264,9 +277,12 @@ void saved_auto_summary_roundtrip() {
     const auto dialog = view::live_battle_dialog_view(frame, {1}, 1, acknowledged, names);
     expect(dialog.phase == view::BattleDialogPhase::summary && dialog.conflict == source->result.conflict,
         "first restored presentation shows the same unacknowledged summary with Continue");
-    save(*restored, "resaved", loaded);
+    expect(loaded.build_tab.space_for({1}), "a campaign save restores the space tab");
+    auto ground = loaded;
+    ground.build_tab.space = false;
+    save(*restored, "resaved", ground);
     const auto again = checked(restored->prepare_load("resaved"));
-    expect(view::view_hints(again->presentation_hints()) == loaded, "saving after a summary restore retains its snapshot");
+    expect(view::view_hints(again->presentation_hints()) == ground, "a second save restores ground and retains the summary");
     expect(view::acknowledge_battle_summary(acknowledged, frame, dialog.conflict), "restored summary Continue is admitted");
     for (unsigned sample = 0; sample < 4; ++sample)
         expect(view::live_battle_dialog_view(frame, {1}, 1, acknowledged, names).phase == view::BattleDialogPhase::hidden,
@@ -512,6 +528,135 @@ void publication() {
         && dialog.planet == "Kamino" && dialog.sides[0].combatants == std::vector<std::string>{"1001"}
         && dialog.sides[1].combatants == std::vector<std::string>{"1000"},
         "ready publication exposes only supported choice and defender/invader forces");
+    {
+        const cp::ForecastDisplay skin;
+        const auto wide = view::forecast_label_scale(134, 20, 220, 22);
+        expect(wide > 0 && wide * 220 <= 134.001F && wide * 22 <= 20 &&
+            view::forecast_label_scale(180, 20, 128, 18) == 1,
+            "a wide mod font fits the centre losses row without truncating normal labels");
+        auto custom = skin;
+        expect(custom.assign("ForecastMenu", "verdict_face", "mod_title") &&
+            custom.assign("ForecastMenu", "count_face", "mod_icon") && custom.face == skin.face &&
+            custom.verdict_face == "mod_title" && custom.count_face == "mod_icon",
+            "title and map multipliers can override their own component without changing the labels");
+        for (const auto count : {1U, 4U, 5U, 12U, 13U, 27U}) {
+            const auto grid = view::forecast_grid(count, skin);
+            expect(grid.rows == std::min(3U, (count + 3) / 4) && grid.shown + grid.omitted == count
+                && grid.shown == (count > 12 ? 11U : count), "four columns reserve the last cell for additional types");
+            for (const auto height : {720, 1080, 1440, 2160}) for (const float aspect : {16.0F / 9, 21.0F / 9, 32.0F / 9})
+                for (const float ui : {.5F, .75F, 1.0F, 1.25F, 1.5F, 2.0F}) {
+                    const auto room = height * std::min(.9F, .6F / ui);
+                    const auto card = static_cast<float>(skin.min_height + (grid.rows - 1) * skin.row_step);
+                    const auto scale = view::forecast_scale(skin, height * aspect, static_cast<float>(height), room, card);
+                    expect(card * scale <= room && skin.width * scale <= height * aspect, "card fits either anchor");
+                }
+        }
+        for (int bucket = 0; bucket < 32; ++bucket) for (int n = 0; n <= 1000; ++n) for (int half : {10, 20}) {
+            const auto share = n / 1000.0;
+            const auto range = view::forecast_interval(share, bucket, 474, half);
+            expect(range.solid >= 0 && range.end <= 474 && range.solid <= share * 474 && range.end >= share * 474
+                && std::abs(range.solid + range.end - share * 948) > 0.000001,
+                "a clipped or rounded interval contains the actual share away from its centre");
+        }
+        std::string missing = "absent";
+        int notes{};
+        view::resolve_forecast_piece(missing, skin.body, [&](const auto& source) {
+            return source == skin.body ? std::string{"mounted"} : std::string{};
+        }, [&](const auto&) { ++notes; });
+        expect(missing == "mounted" && notes == 1, "an absent override logs once at mount and uses the inherited body");
+        view::ForecastHover hover;
+        hover.advance(true, 249, skin);
+        expect(!hover.open && hover.opacity == 0, "button hover delay leaves the original prompt alone");
+        hover.advance(true, 1, skin);
+        expect(hover.open && hover.opacity > 0, "hover starts the fade");
+        hover.advance(true, 100, skin);
+        auto paused = hover;
+        paused.advance(true, 1, skin, true);
+        expect(!paused.open && !paused.hovered && paused.opacity == 0, "Escape immediately hides even a hovered forecast");
+        paused.advance(true, 1, skin);
+        expect(!paused.open && !paused.opacity, "closing Escape restarts the hover delay");
+        hover.advance(false, 349, skin);
+        expect(hover.opacity == 1, "short departure keeps the card");
+        hover.advance(false, 1, skin);
+        hover.advance(false, 90, skin);
+        expect(!hover.open && hover.opacity == 0, "close on leaving the button without a travel corridor");
+        const auto original = dialog;
+        view::LivePendingBattlePublication publication;
+        cp::ForecastTicket next;
+        pending->forecast = [&next] { return next; };
+        const auto project = [&] { return view::live_battle_dialog_view(frame, {1}, 1, {}, names); };
+        expect(!publication.reuse(frame, {1}, 1, 0) && publication.forecast_status() == "waiting", "project the waiting prompt");
+        const auto waiting = project();
+        expect(waiting.forecast_waiting && !waiting.auto_allowed && waiting.fight_allowed == original.fight_allowed,
+            "only auto-resolve waits for the forecast");
+        expect(publication.reuse(frame, {1}, 1, 0), "unchanged waiting frame is cached");
+        auto result = std::make_shared<cp::AutoResolveForecast>();
+        result->status = cp::AutoResolveForecast::Status::ready;
+        next = result;
+        expect(!publication.reuse(frame, {1}, 1, 0) && publication.forecast_status() == "ready", "finishing without a tick wakes the prompt");
+        const auto drawn = project();
+        next = std::make_shared<cp::AutoResolveForecast>(*result);
+        auto observed = drawn;
+        auto hidden_foe = std::make_shared<cp::AutoResolveForecast>(*result);
+        hidden_foe->enemy.units = {{123, 61, true}};
+        hidden_foe->enemy.losses = cp::forecast_losses[2];
+        hidden_foe->comment = cp::forecast_reversal;
+        observed.forecast = hidden_foe;
+        const auto empty = view::forecast_disclosure(observed, skin);
+        expect(empty.hidden && !empty.cells && !empty.population, "no count knowledge invents no cells");
+        auto station_only = observed;
+        station_only.opposition.push_back({"base", 1, false, false, true});
+        const auto no_count = view::forecast_disclosure(station_only, skin);
+        station_only.opposition.push_back({"unknown", 2, false, true});
+        const auto base_and_unknown = view::forecast_disclosure(station_only, skin);
+        expect(no_count.hidden && !no_count.partial && base_and_unknown.hidden && !base_and_unknown.partial,
+            "a known station alone cannot narrow the unknown fleet interval");
+        station_only.opposition.pop_back();
+        station_only.incomplete_intel = false;
+        expect(!view::forecast_disclosure(station_only, skin).hidden, "a known undefended base remains fully known");
+        observed.opposition.push_back({"unknown", 2, false, true});
+        observed.opposing_population = 7;
+        auto alternate = observed;
+        alternate.forecast = result;
+        const auto hidden_card = view::forecast_disclosure(observed, skin);
+        expect(hidden_card == view::forecast_disclosure(alternate, skin) && hidden_card.hidden && !hidden_card.partial
+            && hidden_card.comment.key.empty() && hidden_card.losses.key.empty() && hidden_card.population == 7,
+            "different hidden rosters with the same observation disclose identical cells, losses and comment");
+        observed.opposition.push_back({"disclosed", 1, true, false});
+        expect(view::forecast_disclosure(observed, skin).partial, "a mixture keeps the partial interval and unknown losses");
+        observed.incomplete_intel = false;
+        observed.opposition.erase(observed.opposition.begin());
+        const auto known = view::forecast_disclosure(observed, skin);
+        expect(!known.hidden && known.comment == cp::forecast_reversal && known.losses == cp::forecast_losses[2],
+            "only complete observation gives the solver loss band and comment");
+        auto changed = observed;
+        changed.forecast = next;
+        cp::ForecastTicket prior = observed.forecast;
+        view::refresh_drawn_forecast(prior, observed, changed);
+        expect(prior == observed.forecast, "a replacement ticket must first be drawn in the same conflict");
+        ++changed.conflict;
+        view::refresh_drawn_forecast(prior, observed, changed);
+        expect(!prior, "a new conflict forgets the previously drawn ticket");
+        expect(view::forecast_unit_count(std::vector<cp::ForecastUnit>{{100, 3}, {900, 1, false, true}}) == 3 &&
+            view::forecast_unit_count(std::vector<view::ForecastCell>{{"ship", 3}, {"base", 1, false, false, true}}) == 3,
+            "station cells do not inflate either fleet heading");
+        cp::ForecastTicket displayed;
+        const auto early = view::drawn_battle_order(frame, {1}, drawn.conflict, false, &drawn, &displayed);
+        expect(early && early->forecast == next, "before the first draw one click submits the newest ready ticket");
+        displayed = result;
+        const auto order = view::drawn_battle_order(frame, {1}, drawn.conflict, false, &drawn, &displayed);
+        expect(drawn.auto_allowed && order && order->forecast == result && order->forecast != next,
+            "the click carries exactly the published object drawn before a replacement");
+        for (const auto status : {cp::AutoResolveForecast::Status::original, cp::AutoResolveForecast::Status::forced,
+            cp::AutoResolveForecast::Status::story, cp::AutoResolveForecast::Status::land,
+            cp::AutoResolveForecast::Status::fallback, cp::AutoResolveForecast::Status::unavailable}) {
+            auto hidden = std::make_shared<cp::AutoResolveForecast>();
+            hidden->status = status;
+            next = hidden;
+            expect(project() == original, "a hidden forecast leaves the authored prompt unchanged");
+        }
+        pending->forecast = {};
+    }
     pending->arbitration.forced_tactical = true;
     dialog = view::live_battle_dialog_view(frame, {1}, 1, {}, names);
     expect(!dialog.auto_allowed && !dialog.refusal.empty(), "forced tactical conflict keeps its explicit unavailable-provider refusal");
@@ -680,6 +825,35 @@ void publication() {
     pending->alert = cp::pending_battle_alert_view(pending->conflict, countdown, true);
     const auto untimed_prompt = view::live_battle_dialog_view(frame, {1}, 1, {}, names);
     expect(untimed_prompt.pending_multiplayer && !untimed_prompt.pending_countdown, "a co-op prompt shows no countdown");
+    {
+        // #14121: the forecast of one machine never holds back or travels with a networked vote, and stays after the vote.
+        cp::ForecastTicket ticket;
+        pending->forecast = [&ticket] { return ticket; };
+        const auto project = [&] { return view::live_battle_dialog_view(frame, {1}, 1, {}, names); };
+        const auto waiting = project();
+        expect(waiting.forecast_waiting && !waiting.forecast && waiting.auto_allowed && waiting.auto_refusal == untimed_prompt.auto_refusal,
+            "a networked Auto-Resolve is open while the forecast is worked out");
+        const auto early = view::drawn_battle_order(frame, {1}, waiting.conflict, false, &waiting);
+        expect(early && !early->forecast, "the vote goes out before the forecast is ready");
+        auto ready = std::make_shared<cp::AutoResolveForecast>();
+        ready->status = cp::AutoResolveForecast::Status::ready;
+        ready->player.units = {{1000, 1}};
+        ticket = ready;
+        const auto drawn = project();
+        cp::ForecastTicket displayed = ticket;
+        const auto order = view::drawn_battle_order(frame, {1}, drawn.conflict, false, &drawn, &displayed);
+        expect(drawn.forecast == ticket && !drawn.forecast_waiting && drawn.forecast_icons.size() == 1, "a fighting side sees its forecast");
+        expect(order && !order->forecast, "a networked vote carries no ticket");
+        const auto direct = eawr::platform::battle_choice_order(frame, {1}, drawn.conflict, false, ticket);
+        expect(direct && !direct->forecast && !eawr::platform::wait_for_battle_forecast(frame),
+            "no order path attaches or waits for a ticket in a networked game");
+        pending->alert = cp::pending_battle_alert_view(pending->conflict, countdown, true, false);
+        const auto voted = project();
+        expect(voted.waiting_for_opponent && !voted.auto_allowed && !voted.fight_allowed && voted.forecast == ticket,
+            "the card may still open after the vote");
+        pending->forecast = {};
+        pending->alert = cp::pending_battle_alert_view(pending->conflict, countdown, true);
+    }
     // #8300: in multiplayer a player who is not in the fight gets no pending prompt and no radar flash; a fighting
     // side keeps both. (Player 3 is neither the invader nor the defender of conflict 70.)
     expect(view::live_battle_dialog_view(frame, {3}, 3, {}, names).phase == view::BattleDialogPhase::hidden,
@@ -964,8 +1138,16 @@ void linked_start_opens_no_prompt() {
     expect(view::live_battle_dialog_view(frame, {1}, 1, {}, names, true).phase == view::BattleDialogPhase::hidden,
         "WST-128: a link that starts once loaded opens no battle-pending prompt");
     pending->conflict.linked_mission_options[6] = 1;
-    expect(view::live_battle_dialog_view(frame, {1}, 1, {}, names, true).phase == view::BattleDialogPhase::choice,
-        "WST-128: a link with the battle-pending dialog on opens it");
+    pending->arbitration = {cp::ConflictRoute::pending_tactical, true};
+    pending->choice_ready = frame.tactical_available = true;
+    auto dialog = view::live_battle_dialog_view(frame, {1}, 1, {}, names, true);
+    dialog.solo_pending_retreat = true;
+    expect(dialog.phase == view::BattleDialogPhase::choice && dialog.single_button && dialog.fight_allowed
+        && !dialog.auto_allowed && !view::pending_retreat_visible(dialog), "a prepared link offers Begin alone");
+    frame.tactical_available = false;
+    frame.tactical_refusal = "preparation refused";
+    dialog = view::live_battle_dialog_view(frame, {1}, 1, {}, names, false);
+    expect(!dialog.tactical_available && dialog.refusal == frame.tactical_refusal, "the prompt explains a preparation refusal");
 }
 }
 // #8353: the vote trace reports the prompt opening, each vote, the session's route and the close, once each.
@@ -1162,6 +1344,72 @@ void prompt_refusals() {
     // The dialog's own latch: a press after a choice was already sent.
     expect(has(view::VoteTrace::click(frame, {1}, 1, 70, true, false, "t", true), "reason=already-sent"),
         "a press swallowed by the dialog latch logs already-sent");
+}
+// #14112: the projection of a waiting land conflict for the invader, the defender, a side that voted, and a solo player whose
+// Retreat option for space battles is off.
+void land_prompt_projection() {
+    const auto text = [](std::string_view key) { return std::string(key); };
+    view::LiveBattleDialogNames names;
+    names.planet = [](auto) { return std::string("Kamino"); };
+    names.side = [](auto owner) { view::BattleDialogSide side; side.name = std::to_string(owner); return side; };
+    names.force = [](auto type) { return std::to_string(type); };
+    names.type = [](auto) { return view::CampaignResultType{}; };
+    for (const bool multiplayer : {false, true}) {
+        gc::SyntheticGalaxyOptions options; options.players = 2; options.human_sides = 2;
+        auto setup = gc::synthetic_galaxy(options); setup.victory.emplace();
+        setup.victory->context.multiplayer = multiplayer;
+        for (const auto& player : setup.players) setup.victory->context.players.push_back({player.player_id, {}});
+        for (const auto& planet : setup.planets)
+            setup.victory->context.planets.push_back({planet.id, 1000, planet.owner, planet.owner, planet.owner});
+        const auto session = checked(gc::GalacticSession::create(setup));
+        const auto project = [&](gc::PlayerId local, std::vector<std::pair<gc::PlayerId, bool>> votes = {}) {
+            const bool voted = !votes.empty();
+            auto pending = std::make_shared<cp::PendingConflictView>();
+            pending->conflict.id = 70; pending->conflict.planet = 2; pending->conflict.invader = 1; pending->conflict.defender = 2;
+            pending->conflict.layer = cp::BattleLayer::land;
+            pending->arbitration.route = multiplayer ? cp::ConflictRoute::vote : cp::ConflictRoute::pending_tactical;
+            pending->choice_ready = true; pending->votes = std::move(votes);
+            pending->land = {true, !voted, !voted && local == 1};
+            pending->retreat = {!voted && local == 1, voted ? cp::PendingRetreatRefusal::already_chose
+                : local == 1 ? cp::PendingRetreatRefusal::none : cp::PendingRetreatRefusal::unavailable, 0};
+            pending->forecast = [] {
+                auto card = std::make_shared<cp::AutoResolveForecast>(); card->status = cp::AutoResolveForecast::Status::ready;
+                return cp::ForecastTicket(card);
+            };
+            if (multiplayer) {
+                cp::PendingBattleAlertInputs inputs; inputs.local = local;
+                inputs.active_mode = inputs.queue_tactical = inputs.multiplayer = inputs.authorized_issuer = true;
+                inputs.timeout_ms = 30000; inputs.elapsed_wall_ms = 1000;
+                pending->alert = cp::pending_battle_alert_view(pending->conflict, inputs, true, voted ? std::optional(false) : std::nullopt);
+                pending->alert->begin_admitted = pending->alert->timeout_due = false; // as the session publishes a land prompt
+            }
+            eawr::platform::LiveGameFrame frame; frame.latest = session.snapshot(); frame.session_tick = 100;
+            frame.pending_conflict = pending; frame.tactical_available = false;
+            frame.tactical_refusal = "land tactical provider is unavailable";
+            const auto state = view::battle_prompt_state(frame, {local}, local);
+            expect(!state.begin_shown && !state.begin_enabled && state.auto_shown && state.auto_enabled == !voted, "a land prompt shows Auto-Resolve and no Begin");
+            return view::live_battle_dialog_view(frame, {local}, local, {}, names, false);
+        };
+        auto invader = project(1);
+        invader.solo_pending_retreat = false; // the solo option for space battles is off
+        expect(invader.phase == view::BattleDialogPhase::choice && invader.pending_land && invader.land_prompt && !invader.fight_allowed
+                && invader.auto_allowed && !invader.single_button && view::battle_auto_enabled(invader, false)
+                && view::pending_retreat_visible(invader) && view::pending_retreat_enabled(invader, false),
+            "the invader has Auto-Resolve and Call off the attack, whatever the option for space battles says");
+        expect(invader.refusal.empty() && view::battle_prompt_notice_key(invader).empty(), "a prompt without a fight never says why it cannot be fought");
+        expect(invader.forecast && !invader.forecast_waiting, "#14131: the forecast card opens at the land prompt, solo and in a room");
+        expect(view::pending_battle_title(invader, text) == (multiplayer ? "Kamino: TEXT_MP_TACTICAL_LAND_BATTLE_IS_PENDING 29"
+                : "KaminoTEXT_TACTICAL_LAND_BATTLE_IS_PENDING"), "the title names the planet and a land battle");
+        const auto defender = project(2);
+        expect(defender.land_prompt && defender.auto_allowed && !defender.fight_allowed && !view::pending_retreat_visible(defender),
+            "the defender has Auto-Resolve alone");
+        if (!multiplayer) continue;
+        const auto waiting = project(1, {{1, false}});
+        expect(waiting.land_prompt && waiting.waiting_for_opponent && !waiting.auto_allowed && !view::pending_retreat_enabled(waiting, false)
+                && view::pending_battle_title(waiting, text) == "Kamino: TEXT_WAITING_FOR_OPPONENT 29"
+                && view::battle_prompt_notice_key(waiting) == "TEXT_EAWR_BATTLE_LAND_SIDE_CHOSE_AUTO" && waiting.forecast,
+            "a side that voted waits for the other one as in space");
+    }
 }
 // #8802: the battle-start line says who fights, who watches and who stays on the map, and lists #8337's joins when given.
 void battle_roles_trace() {
@@ -1376,7 +1624,7 @@ void battle_load_closes_the_map_live() {
     expect(!live->failure(), "battle load: the live fixture stops cleanly");
 }
 int case_galactic_live_battle_dialog_tests() {
-    try { retained_results_drain(); joiner_reads_side_summary(); saved_auto_summary_roundtrip(); live_retained_results_drain(); campaign_seats(); bounty_mapping(); publication(); vote_trace(); prompt_refusals(); battle_roles_trace(); join_prompt_times_out(); uninvolved_conflict_lifecycle(); linked_start_opens_no_prompt(); battle_load_closes_the_map(); battle_load_closes_the_map_live(); }
+    try { retained_results_drain(); joiner_reads_side_summary(); saved_auto_summary_roundtrip(); live_retained_results_drain(); campaign_seats(); bounty_mapping(); publication(); vote_trace(); prompt_refusals(); land_prompt_projection(); battle_roles_trace(); join_prompt_times_out(); uninvolved_conflict_lifecycle(); linked_start_opens_no_prompt(); battle_load_closes_the_map(); battle_load_closes_the_map_live(); }
     catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

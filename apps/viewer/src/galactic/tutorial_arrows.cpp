@@ -66,7 +66,7 @@ void GalacticMode::State::service_tutorial_arrows() {
     RenderingServer* rendering = RenderingServer::get_singleton();
     const RID item = arrows.layer->get_canvas_item();
     rendering->canvas_item_clear(item);
-    if (arrows.arrows.arrows().empty() || tactical || !galaxy || !filesystem || !command_bar || !hud->is_visible_in_tree()) return;
+    if (arrows.arrows.empty() || tactical || !galaxy || !filesystem || !command_bar || !hud->is_visible_in_tree()) return;
     if (!arrows.loaded && !arrows.load_failed) {
         // The arrow model and its idle clip, which sits beside the resolved model.
         const std::string path = assets::resolve_model(*filesystem, "i_tutorial_arrow.alo", "tutorial arrow");
@@ -117,7 +117,9 @@ void GalacticMode::State::service_tutorial_arrows() {
         if (!control || !control->is_visible_in_tree()) return std::nullopt;
         return control->get_global_rect().get_center();
     };
-    for (const auto& arrow : arrows.arrows.arrows()) {
+    for (const auto& place : arrows.arrows.places()) {
+        if (!place || !place->shows_on_galaxy()) continue;
+        const auto& arrow = *place;
         switch (arrow.target) {
         case Arrows::Target::button:
             if (const auto at = shown_centre(named_button(command_buttons, arrow.name))) draw(*at);

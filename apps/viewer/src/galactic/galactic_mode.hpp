@@ -38,6 +38,7 @@ namespace eawr::presentation::godot_backend {
 // advanced-map state, Home restores overview (project bindings).
 class GalacticHudFixture;
 struct GalacticLaunch;
+class GalacticSeatDoor;
 struct BattleContent;
 struct SoloRequest;
 class SoloPreparation;
@@ -45,9 +46,12 @@ class SoloPreparation;
 class GalacticMode final {
 public:
     struct Options final {
+        bool modern_auto_resolve{}, auto_resolve_explicit{};
         std::shared_ptr<GalacticLanMatch> lan_match;
+        std::shared_ptr<GalacticSeatDoor> lan_door; // the host of an online match: who asks to join
         std::shared_ptr<GalacticLaunch> lan_start;
         std::vector<viewer::galactic::LanPlayer> lan_players;
+        std::vector<viewer::galactic::LanFaction> lan_factions; // of the campaign, for a newcomer's name line
         std::filesystem::path lan_acceptance_directory;
         std::string campaign;
         // The staging dialog's level (easy, normal or hard; empty reads normal): a fresh solo start maps it to the

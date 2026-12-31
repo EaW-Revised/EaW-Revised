@@ -191,6 +191,9 @@ struct Surface final {
     // not a legacy selector: the viewer builds its material through the environment planet adapter
     // (presentation::space::plan_environment_effect), so material_selector() stays null for it.
     bool planet_effect{};
+    // What the renderer uploads for it, known here because the model is in hand: a battle adds it up before it loads (#13663).
+    bool skinned{};
+    std::uint32_t vertices{}, indices{};
 };
 
 // Whether `program` names the stock planet material (matched like find_legacy_selector).

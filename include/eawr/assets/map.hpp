@@ -3,6 +3,7 @@
 #include "eawr/assets/assets.hpp"
 #include "eawr/data/xml.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -135,6 +136,8 @@ struct ObjectTypeRef final {
     std::optional<std::string> model_name;
     std::optional<std::string> land_model_name;
     std::optional<std::string> space_model_name;
+    // No_Reflection_Below_Detail_Level (LWD-17): flat water mirrors the type from this detail level on, and never without the tag.
+    std::optional<std::uint32_t> mirrored_from_detail{};
 };
 
 struct ObjectTypeCatalog final {
@@ -192,6 +195,7 @@ enum class MapIssue : std::uint8_t {
     orientation_absent,
     orientation_nonfinite,
     orientation_three_axis,
+    ai_zone_invalid,
 };
 
 [[nodiscard]] std::string_view to_string(MapIssue issue) noexcept;
@@ -208,6 +212,20 @@ struct MapNotice final {
 
 // WSS-05: authored lobby facts, independent of placed station/spawn objects.
 // Missing, malformed or duplicate optional fields retain no semantic value.
+// WLAI-05: one AI hint zone of land group 1/267, in file order.  The name is
+// mini 1 and the centre mini 5 of the zone's data record 0; the cells are the
+// keys (row << 16) + column of its cell table 7, ascending and unique.  A cell
+// key counts whatever its stored value.  Links (14) and the threat-cell table
+// (15) are not decoded.
+struct MapAiZone final {
+    std::string name;
+    std::optional<SourceVec3> position;
+    std::vector<std::uint32_t> cells;
+};
+
+// WLAI-05: the zone centre's x and y as their authored binary32 bit patterns; none without a decoded centre.
+[[nodiscard]] std::optional<std::array<std::uint32_t, 2>> ai_zone_centre_bits(const MapAiZone& zone) noexcept;
+
 struct MapLobbyMetadata final {
     std::optional<std::uint32_t> capacity;
     std::optional<std::uint32_t> levels;
@@ -243,6 +261,7 @@ struct Map final {
     std::vector<TextureReference> water_textures;
     std::vector<std::byte> raw_passability;
     std::vector<Placement> placements;
+    std::vector<MapAiZone> ai_zones; // land maps only (WLAI-05)
     std::optional<Terrain> terrain;
     // True means every required semantic section for the declared map kind
     // decoded and the body agrees with the declared kind.  A structurally

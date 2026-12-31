@@ -786,6 +786,31 @@ class LanLobbyGraphical(unittest.TestCase):
             self.assertNotIn("a" * 64, completed.stdout + completed.stderr + json.dumps(result))
             self.assertNotIn("ERROR:", completed.stdout + completed.stderr)
 
+    def test_running_games_say_how_many_seats_are_free(self):
+        """Hot join C6: a started campaign whose host takes new players stands in the online list (pictures for the eye check)."""
+        rooms = ["--eawr-online-room", "Open night|Rex|Galactic Conquest|TEXT_GAME_TYPE_CAMPAIGN|2/8",
+                 "--eawr-online-room", "Team battle|Fox|Kessel|TEXT_GAME_TYPE_TEAM_SPACE|1/4"]
+        running = ["--eawr-online-running", "2|Long war|Host|Galactic Conquest|TEXT_GAME_TYPE_CAMPAIGN|3/8",
+                   "--eawr-online-running", "1|Private war|Host|Galactic Conquest|TEXT_GAME_TYPE_CAMPAIGN|2/8|password"]
+        target = pathlib.Path(os.environ.get("EAWR_EYE_OUT") or ROOT / "out" / "eye-hotjoin-c6")
+        target.mkdir(parents=True, exist_ok=True)
+        for name, extra, steps in (
+                ("running-before", [], ["source:online", "wait:rooms:2@30", "snapshot", "shot:running-before"]),
+                ("running-list", running, ["source:online", "wait:rooms:4@30", "snapshot", "shot:running-list",
+                                           "join:Private war", "wait:prompt@30", "shot:running-password", "prompt_cancel"])):
+            arguments = ["--eawr-lan-name", "Solo", "--eawr-lan-fake", "joined", *rooms, *extra]
+            for step in steps:
+                arguments += ["--eawr-lan-do", step]
+            completed = subprocess.run(command(self.cache, name, self.directory, self.pictures / f"{name}-end.png", *arguments,
+                                               resolution="1920x1080"), capture_output=True, text=True, timeout=180, check=False)
+            report = load(self, self.directory, name, completed)
+            games = report["snapshots"][0]["games"]
+            self.assertEqual(any("In progress, 2 free seats - Galactic Conquest" in game for game in games), bool(extra), games)
+            self.assertEqual(any("In progress, 1 free seat - Galactic Conquest" in game and "password" in game for game in games), bool(extra), games)
+            for step in steps:
+                if step.startswith("shot:"):
+                    shutil.copyfile(self.pictures / (step[5:] + ".png"), target / (step[5:] + ".png"))
+
     def test_online_rooms_page_prompt_for_a_password_and_join_into_the_staging(self):
         name = "online-rooms"
         arguments = ["--eawr-lan-name", "Solo", "--eawr-lan-fake", "joined",
@@ -1633,6 +1658,55 @@ class LanLobbyGraphical(unittest.TestCase):
         self.assertEqual(reset["pending_retreat"], default, "Defaults returns the draft to the default")
         self.assertEqual(reset_accepted["pending_retreat"], default)
 
+    def auto_resolve_rules_run(self, name, steps, *extra):
+        steps = ("host_options", "host_dropdown:game_type=TEXT_GAME_TYPE_CAMPAIGN", "host:Auto-resolve rules", "wait:staging@60",
+                 *steps, "cancel", "cancel")
+        completed = subprocess.run(command(
+            self.cache, name, self.pictures, self.pictures / f"{name}.png", "--eawr-lan-name", "Rules host",
+            "--eawr-lan-game-port", "0", "--eawr-lan-broadcast-port", str(free_udp_ports(1)[0]), *extra,
+            *[arg for step in steps for arg in ("--eawr-lan-do", step)], resolution="1600x900"),
+            cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False, timeout=600)
+        self.assertEqual(completed.returncode, 0, completed.stdout[-6000:])
+        return load(self, self.pictures, name, completed.stdout)["snapshots"]
+
+    def test_campaign_auto_resolve_rules_are_a_draft_until_accept(self):
+        # #14110: Original or Modern under the auto-resolve row of the campaign options dialog, and with Modern the difficulty switch.
+        snapshots = self.auto_resolve_rules_run("lobby-auto-resolve-rules", (
+            "snapshot", "options:open", "snapshot", "options:auto_resolve_rules=modern", "options:auto_resolve_difficulty=off", "snapshot",
+            "shot:auto-resolve-rules-modern", "options:cancel", "snapshot",
+            "options:open", "options:auto_resolve_rules=modern", "options:auto_resolve_difficulty=off", "options:accept", "sleep:3", "snapshot",
+            "options:open", "snapshot", "options:defaults", "options:accept", "sleep:3", "snapshot"))
+        initial, opened, drafted, cancelled, accepted, reopened, reset = snapshots
+        rules = lambda shot: (shot["modern_auto_resolve"], shot["auto_resolve_difficulty"])
+        self.assertEqual(rules(initial), (False, True), "a new room starts with the original rules")
+        self.assertEqual(rules(opened), (False, True))
+        self.assertEqual([row.split("|")[0] for row in opened["auto_resolve_rows"]], ["open", "locked"], "Original has no difficulty switch")
+        self.assertEqual(rules(drafted), (True, False), "the dialog edits a draft")
+        self.assertEqual([row.split("|")[0] for row in drafted["auto_resolve_rows"]], ["open", "open"])
+        self.assertEqual(rules(cancelled), (False, True), "Cancel drops the draft")
+        self.assertEqual(rules(accepted), (True, False), "Accept keeps the rules")
+        self.assertFalse(accepted["options_open"])
+        self.assertEqual(rules(reopened), (True, False), "reopening shows the accepted rules")
+        self.assertEqual(rules(reset), (False, True), "Defaults returns to the original rules")
+
+    def test_campaign_auto_resolve_rules_follow_a_mods_feature_file(self):
+        # #14110 / RF-07: a mod that fixes the entry locks the row with the shared tooltip; one that withdraws it hides both rows.
+        for label, entry, modern, rows in (
+                ("fixed", '<Feature Id="modern_auto_resolve" Fixed="modern"/><Feature Id="auto_resolve_difficulty" Fixed="No"/>', True,
+                 ["locked|Set by the mod.", "locked|Set by the mod."]),
+                ("withdrawn", '<Feature Id="modern_auto_resolve" Offered="No"/>', False, ["hidden|", "hidden|"])):
+            with self.subTest(mod=label):
+                mod = self.directory / f"auto-resolve-{label}-mod"
+                (mod / "Data" / "XML").mkdir(parents=True, exist_ok=True)
+                (mod / "Data" / "XML" / "RevisedFeatures.xml").write_text(
+                    f"<Revised_Features>{entry}</Revised_Features>", encoding="utf-8")
+                opened, accepted = self.auto_resolve_rules_run(f"lobby-auto-resolve-{label}", (
+                    "options:open", "snapshot", f"shot:auto-resolve-rules-{label}", "options:accept", "sleep:3", "snapshot"),
+                    "--eawr-mod-root", str(mod))
+                self.assertEqual(opened["auto_resolve_rows"], rows)
+                for shot in (opened, accepted):
+                    self.assertEqual((shot["modern_auto_resolve"], shot["auto_resolve_difficulty"]), (modern, not modern))
+
     RULE_LINES = ("Allow cheats", "Allow retreat at the battle prompt")
 
     def assert_campaigns_only(self, host):
@@ -1657,7 +1731,8 @@ class LanLobbyGraphical(unittest.TestCase):
         scripts = (["host_options", "host_dropdown:game_type=TEXT_GAME_TYPE_CAMPAIGN", "host:Rule lines", "wait:staging@60",
                     "wait:room_player:Joiner@180", "sleep:60", "snapshot", "shot:" + name + "-host",
                     "chat:first look", "wait:chat:joiner saw defaults@240",
-                    "options:open", "options:cheats=on", "options:retreat=off", "options:auto_resolve=3", "options:accept",
+                    "options:open", "options:cheats=on", "options:retreat=off", "options:auto_resolve=0",
+                    "options:auto_resolve_rules=modern", "options:auto_resolve_difficulty=off", "options:accept",
                     "sleep:90", "snapshot",
                     "chat:rules changed", "wait:chat:joiner saw changes@240", "sleep:90", "leave"],
                    ["sleep:60", "direct:127.0.0.1:" + str(game_port), "wait:chat:first look@240", "sleep:60", "snapshot",
@@ -1703,7 +1778,13 @@ class LanLobbyGraphical(unittest.TestCase):
         self.assertIn("waits for the other side", joiner["pending_retreat_tooltip"])
         # #10183: the joiner reads auto-resolve by the host's choice names, and both players read the campaign description.
         self.assertIn("Auto-resolve: Ask", joiner["settings"])
-        self.assertIn("Auto-resolve: Overwhelming odds", changed_joiner["settings"])
+        self.assertIn("Auto-resolve: Always", changed_joiner["settings"])
+        # #14110: and the host's auto-resolve rules, with the difficulty choice only where it has one (Modern).
+        difficulty = "Battle difficulty in auto-resolve"
+        self.assertIn("Campaign auto-resolve: Original", joiner["settings"])
+        self.assertFalse([line for line in joiner["settings"] if line.startswith(difficulty)])
+        self.assertIn("Campaign auto-resolve: Modern", changed_joiner["settings"])
+        self.assertIn(difficulty + ": Off", changed_joiner["settings"])
         for shot in (host, changed_host, joiner, changed_joiner):
             self.assert_description_drawn(shot)
         self.assertEqual(joiner["campaign_description"], host["campaign_description"])
@@ -1715,12 +1796,12 @@ class LanLobbyGraphical(unittest.TestCase):
         steps = ("host_options", "host_dropdown:game_type=TEXT_GAME_TYPE_CAMPAIGN", "host:Campaign options", "wait:staging@60",
                  "snapshot", "options:open", "snapshot", "options:custom=on", "options:credits=6500",
                  "options:start_tech=2", "options:max_tech=4", "options:heroes=off",
-                 "options:difficulty=Hard_Default", "options:auto_resolve=3", "options:cancel", "snapshot",
+                 "options:difficulty=Hard_Default", "options:auto_resolve=0", "options:cancel", "snapshot",
                  "options:open", "options:custom=on", "options:credits=6500", "options:start_tech=2",
                  "options:max_tech=1", "options:accept", "snapshot", "options:max_tech=4",
                  "options:credits=9223372036854775808", "options:accept", "snapshot",
                  "options:credits=6500", "options:heroes=off", "options:difficulty=Hard_Default",
-                 "options:auto_resolve=3", "options:accept", "sleep:3", "snapshot",
+                 "options:auto_resolve=0", "options:accept", "sleep:3", "snapshot",
                  "options:open", "options:defaults", "options:cancel", "snapshot",
                  "options:open", "options:defaults", "options:accept", "sleep:3", "snapshot",
                  "cancel", "cancel")
@@ -1748,7 +1829,7 @@ class LanLobbyGraphical(unittest.TestCase):
             self.assertEqual(snapshot["credits"], 6500)
             self.assertEqual(snapshot["galactic_options"], {"custom": True, "credits": 6500,
                              "starting_tech": 2, "maximum_tech": 4, "difficulty": "Hard_Default",
-                             "heroes": False, "auto_resolve": 3,
+                             "heroes": False, "auto_resolve": 0,
                              # a room opens at the data's AutoResolveVoteDefaultTimeOut, 15 in stock (owner 2026-11-30, #9083)
                              "vote_timeout": 15})
         self.assertEqual(initial["galactic_options"], reset["galactic_options"])
@@ -2023,6 +2104,21 @@ class LanLobbyGraphical(unittest.TestCase):
                     self.assertLessEqual(rows[0]["width"], rows[0]["room"], "the closed box shows the whole line")
                     self.assertTrue(rows[0]["text"].startswith(player[:4]), rows[0])
                     self.assertEqual("\u2026" in rows[0]["text"], cut, rows[0])
+
+    def test_a_two_sided_save_offers_the_third_faction_to_a_joining_player(self):
+        # #11147 (DEV-54): with two human sides in the save, the seat list still offers every playable AI faction as a side of its own.
+        name = "two-sided-save-join-choices"
+        saves = self.pictures / (name + "-saves")
+        shutil.rmtree(saves, ignore_errors=True)
+        saves.mkdir(parents=True)
+        steps = (*self.HOST_CAMPAIGN, "wait:room@60", "sleep:5", "sides_fixture:2", "sleep:5", "snapshot", "seat_choices", "sleep:10", "shot:" + name)
+        report = self.run_clicks(name, steps, saves, "separate")
+        rows = report["snapshots"][-1]["pointer"]["seat_rows"]
+        self.assertEqual(len(rows), 1, rows)
+        choices = [choice.split(" -> ", 1)[1] for choice in rows[0]["choices"]]
+        self.assertEqual([choice for choice in choices if choice.startswith("seat ")], choices[:2], choices)
+        self.assertEqual(sum(choice.endswith(" (shared)") for choice in choices), 2, choices)
+        self.assertEqual(sum(choice.endswith(" (takes over the AI)") for choice in choices), 1, choices)
 
     def test_a_refusal_for_old_battle_records_offers_the_recovery_button_and_says_what_was_dropped(self):
         # #7881 layout check without the player's campaign: recover_fixture:N is a host whose restore was refused because N finished-
@@ -2330,8 +2426,9 @@ class LanLobbyGraphical(unittest.TestCase):
         self.assertTrue(join["preview_visible"], "the joiner actually has a loaded preview texture")
         self.assertEqual((join["galaxy_preview"], join["galaxy_dots"]), ("", 0), "a skirmish room draws its map")
         self.assertTrue(join["settings_read_only"])
-        self.assertEqual(len(join["settings"]), 7, join["settings"])
+        self.assertEqual(len(join["settings"]), 8, join["settings"])
         self.assertIn("Allow cheats: Off", join["settings"], "DC-7: the guests read the host's switch")
+        self.assertIn("Keep fleets together: Off", join["settings"], "DEV-66: the guests read the host's fleet parking rule")
         self.assertTrue(all(": " in line for line in join["settings"]), join["settings"])
         # #4542: the row the guest left (row 2) is Open again at its full authored width, not the narrow
         # combo the guest's own row used; the guest's new row 7 is human and readable.
@@ -2640,12 +2737,13 @@ class LanLobbyGraphical(unittest.TestCase):
 
         host_staging = host["snapshots"][0]
         join_staging = join["snapshots"][1]
-        capacity = sum(row["visible"] and row["kind"] in ("human", "open") for row in host_staging["rows"])
-        self.assertRegex(lobby["games"][0], r" \| 1/\d+ \| ", "discovery sees the host before the guest joins")
-        # The first broadcast can precede the host's AI edit. Check the updated
-        # capacity after the exchange, once that edit has propagated over UDP.
-        self.assertIn(f" | 1/{capacity} | ", join["snapshots"][-1]["games"][0],
-                      "discovery updates to humans plus Open rows after the host's AI edit")
+        # #4576: a room lists `filled (humansP)/total`: filled is every row that is not Open, total every row of the map.
+        total = sum(row["visible"] for row in host_staging["rows"])
+        self.assertRegex(lobby["games"][0], rf" \| [12] \(1P\)/{total} \| ", "discovery sees the host before the guest joins")
+        # The first broadcast can precede the host's AI edit. Check the filled
+        # count after the exchange, once that edit has propagated over UDP.
+        self.assertIn(f" | 2 (1P)/{total} | ", join["snapshots"][-1]["games"][0],
+                      "discovery updates to the host and its AI row after the host's AI edit")
         for staging in (host_staging, join_staging):
             self.assertEqual(staging["page"], "staging")
             names = [row["name"] for row in staging["rows"][:2]]
@@ -2819,7 +2917,8 @@ $ids = @($p | ForEach-Object { [int]$_.ProcessId });
             available.bind(("127.0.0.1", 0))
             game_port = available.getsockname()[1]
         ports = free_udp_ports(len(names))
-        host_script = ["host_options", "host_dropdown:game_type=TEXT_GAME_TYPE_CAMPAIGN", "humans:3", "host:Mod room",
+        # #8130, #8820: the host picks no number of players; a campaign room opens at the seat limit.
+        host_script = ["host_options", "host_dropdown:game_type=TEXT_GAME_TYPE_CAMPAIGN", "host:Mod room",
                        "wait:staging@60", *["wait:room_player:" + player + "@240" for player in names[1:]], "sleep:5",
                        "snapshot", "shot:result-" + tag, "chat:mod room shots done", "sleep:20", "leave"]
         guest_script = ["sleep:30", "direct:127.0.0.1:" + str(game_port), "wait:mod_review@180", "snapshot", "mod_review:yes",
@@ -2852,7 +2951,10 @@ $ids = @($p | ForEach-Object { [int]$_.ProcessId });
             self.assertEqual(process.returncode, 0, output[-3000:])
             report = load(self, self.pictures, f"{tag}-{index}", output)
             if index == 0:
-                continue  # the host's own steps wait for both guests to appear in its room
+                # The host's own steps wait for both guests to appear in its room.
+                self.assertEqual(report["snapshots"][0]["room_capacity"], 8, "a campaign room opens at the seat limit")
+                self.assertEqual(sum(row["visible"] and row["kind"] == "human" for row in report["snapshots"][0]["rows"]), 3)
+                continue
             held, joined = report["snapshots"]
             self.assertTrue(held["box_open"], "the joiner waits in the mod review box before it answers")
             self.assertEqual(held["status"], "Connecting...", held["status"])

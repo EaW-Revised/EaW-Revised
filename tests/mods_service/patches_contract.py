@@ -85,6 +85,19 @@ class PatchContracts(unittest.TestCase):
         self.save(["mods:Mod"])
         self.assertEqual(self.ok("patches.list", profile="p")["features"], [])
 
+    def test_identical_append_is_reported(self):
+        write(self.submod / "Data/EAWR/Patches/code.eawpatch",
+              patch("Scripts/A.lua", '<append adds="A">function A() x=1 end</append>'))
+        row = next(r for r in self.ok("patches.list", profile="p")["features"] if r["name"] == "code")
+        self.assertEqual(row["state"], "fits")
+        self.assertEqual(row["notes"], ["scripts/a.lua: already in the mod: A"])
+        report = self.ok("loadcheck.start", profile="p")["report"]
+        group = next(d for d in report["diagnostics"] if d["code"] == "EAWR-VFS-0016")
+        self.assertEqual(group["severity"], "info")
+        self.assertIn("code has an append already in the mod", group["examples"][0])
+        summary = self.ok("loadnotes.read", profile="p")["report"]
+        self.assertTrue(any("already in the mod" in note["message"] for group in summary["groups"] for note in group["notes"]))
+
     def test_a_patch_from_an_edited_copy(self):
         write(self.submod / "Data/XML/gameconstants.xml", CONSTANTS.replace(b"2000", b"750"))
         self.assertIn("already patches", self.ok("patches.draft", profile="p", layer="mods:Submod", path="data/xml/gameconstants.xml")["problem"])

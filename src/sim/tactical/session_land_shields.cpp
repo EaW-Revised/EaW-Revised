@@ -17,6 +17,11 @@ constexpr std::uint64_t shield_recheck_frames = logical_frames_per_second / 2; /
 using math::Fixed;
 using math::Vec3;
 
+// LBS-06: use the same boundary for simulation admission and the published targeting preview.
+bool inside_dome(const Vec3& centre, const Fixed radius, const Vec3& point) noexcept {
+    return radius.raw() > 0 && strictly_within_range(centre, point, radius, RangeMetric::spatial);
+}
+
 // LBS-07: the world box around a unit's collision box under its placement; nothing without a box.
 std::optional<CollisionBox> world_box(const session_detail::LiveUnit& unit, const CombatProfile* profile) {
     if (!profile) return std::nullopt;
@@ -49,18 +54,33 @@ std::optional<Fixed> half_diagonal(const CollisionBox& box) {
 } // namespace
 
 // LBS-01..04: each live base shield is set when it is first seen and rechecked every half second after that.
-// A recheck raises it while its owner is a non-neutral player and it is alive; land has no base power, so a shield that
-// needs power counts as powered (LR-POWER). A failed recheck records its tick, and a lowered shield rises again only once
+// A recheck raises it while its owner is a non-neutral player, it is alive and, when its type requires base power, its
+// owner has base power (BP-01). A failed recheck records its tick, and a lowered shield rises again only once
 // Base_Shield_Delay_Time has passed since the last one. The upgraded flag is whether a held base shield card reaches the
 // owner, and changes only when the state is set.
-void TacticalSession::Impl::land_base_shield_service(const std::vector<LiveUnit>& live) {
+core::Result<void> TacticalSession::Impl::land_base_shield_service(const std::vector<LiveUnit>& live,
+    const PartitionExecutor& executor) {
     auto& rows = land->base_shields;
     const auto& content = land->content;
     if (content.base_shields.empty()) {
         rows.clear();
-        return;
+        return core::Result<void>::success();
     }
     const auto tick = completed_tick;
+    // BP-01: gathered at the first recheck of a shield that needs power, from the committed bearers before combat.
+    std::optional<std::uint64_t> powered_players; // bit k: setup.players[k]
+    std::optional<core::Diagnostic> failed;
+    const auto has_power = [&](const PlayerId owner) {
+        if (!powered_players) {
+            auto powered = base_power_players(live, executor);
+            if (!powered) failed = powered.error();
+            powered_players = powered ? powered.value() : 0;
+        }
+        const auto found = std::lower_bound(setup.players.begin(), setup.players.end(), owner,
+            [](const Player& candidate, const PlayerId id) { return candidate.player_id < id; });
+        if (found == setup.players.end() || found->player_id != owner) return false;
+        return (*powered_players & (std::uint64_t{1} << static_cast<std::size_t>(found - setup.players.begin()))) != 0;
+    };
     const auto upgraded_for = [&](const PlayerId owner) {
         for (const auto& account : ledgers) for (const auto& held : account.completed) {
             if (held.script_identity) continue;
@@ -79,7 +99,9 @@ void TacticalSession::Impl::land_base_shield_service(const std::vector<LiveUnit>
         const auto player = std::find_if(snapshot_players.begin(), snapshot_players.end(),
             [&](const SnapshotPlayer& entry) { return entry.player_id == unit.state.owner; });
         if (player == snapshot_players.end()) return; // no player state: unchanged
-        const bool up = !player->neutral && (!unit.durability || unit.durability->hull.raw() > 0);
+        const auto* type = content.base_shield(unit.state.type_id);
+        const bool up = !player->neutral && (!unit.durability || unit.durability->hull.raw() > 0)
+            && (!type->requires_power || has_power(unit.state.owner));
         const bool upgraded = upgraded_for(unit.state.owner);
         if (!up) row.down_tick = tick;
         const auto state = up ? session_detail::land_shield_up : session_detail::land_shield_down;
@@ -110,7 +132,9 @@ void TacticalSession::Impl::land_base_shield_service(const std::vector<LiveUnit>
         set(row, unit);
         next.push_back(row);
     }
+    if (failed) return core::Result<void>::failure(*failed);
     rows = std::move(next);
+    return core::Result<void>::success();
 }
 
 // LBS-07: every AFFECTED_BY_SHIELD unit looks at the battle's shields in object order. A raised dome of a shield hostile to
@@ -234,7 +258,7 @@ void TacticalSession::Impl::land_shield_crossing_service(std::vector<LiveUnit>& 
         for (const auto& row : land->base_shields) {
             const auto* shield = session_detail::land_live_unit(std::as_const(live), row.object);
             const auto* type = shield ? content.base_shield(shield->state.type_id) : nullptr;
-            if (!type || !players_hostile(snapshot_players, shield->state.owner, unit.state.owner)) continue;
+            if (!type || !is_hostile_to(shield->state.owner, unit.state.owner)) continue;
             if (row.state != session_detail::land_shield_up) { current.reset(); continue; }
             const auto contact = touches(unit, *shield, type->radius);
             if (!contact) {
@@ -278,23 +302,36 @@ std::vector<TacticalSession::LandBaseShieldView> TacticalSession::land_base_shie
     return result;
 }
 
+// The same rows inside a step, for the snapshot.
+std::vector<LandBaseShieldView> TacticalSession::Impl::land_base_shield_views(const std::vector<LiveUnit>& live) const {
+    std::vector<LandBaseShieldView> result;
+    if (!land) return result;
+    for (const auto& row : land->base_shields) {
+        const auto* unit = session_detail::land_live_unit(live, row.object);
+        const auto* type = unit ? land->content.base_shield(unit->state.type_id) : nullptr;
+        if (type) result.push_back({row.object, unit->state.owner, unit->state.position, type->radius,
+            row.state == session_detail::land_shield_up, row.upgraded});
+    }
+    return result;
+}
+
 // LBS-06 inside a step: the same test against the step's own roster.
 bool TacticalSession::Impl::land_base_shield_covers(const std::vector<LiveUnit>& live, const math::Vec3& point) const {
     for (const auto& row : land->base_shields) {
         if (row.state != session_detail::land_shield_up) continue;
         const auto* shield = session_detail::land_live_unit(live, row.object);
         const auto* type = shield ? land->content.base_shield(shield->state.type_id) : nullptr;
-        if (type && type->radius.raw() > 0
-            && strictly_within_range(shield->state.position, point, type->radius, RangeMetric::spatial)) return true;
+        if (type && inside_dome(shield->state.position, type->radius, point)) return true;
     }
     return false;
 }
 
+bool LandBaseShieldView::covers(const math::Vec3& point) const noexcept {
+    return up && inside_dome(position, radius, point);
+}
+
 bool TacticalSession::land_base_shield_covers(const math::Vec3& point) const {
-    for (const auto& shield : land_base_shields()) {
-        if (!shield.up || shield.radius.raw() <= 0) continue;
-        if (strictly_within_range(shield.position, point, shield.radius, RangeMetric::spatial)) return true;
-    }
+    for (const auto& shield : land_base_shields()) if (shield.covers(point)) return true;
     return false;
 }
 

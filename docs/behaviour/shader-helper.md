@@ -1,4 +1,4 @@
-# The helper processes: shader translator and film player
+# Windows helpers for shaders, films and crash reports
 
 Project design. The two translator libraries run in a process of their own, not in the game. In an installed game that process is
 `EAWR.exe`, started a second time in its helper role (SHP-10); a source tree and the graphics hosts have the small program
@@ -9,19 +9,23 @@ Project design. The two translator libraries run in a process of their own, not 
 
 - **SHP-01:** The game never loads the libraries. It checks every file of the package against the reviewed hashes without loading one
   (`Runtime::verify`); a missing or changed package means that stored results are not used either. No option or setting changes that.
-- **SHP-02:** The helper starts with the first stage that is not stored. A start with everything stored starts no helper. It checks the
-  package's hashes itself before it loads the libraries. A helper that ended while nothing was asked of it is replaced at the next
-  stage.
+- **SHP-02:** The shader helper starts with the first stage that is not stored. It checks the package hashes before loading
+  the libraries. If it exits while idle, the next stage gets a new helper. Even with all stages stored, the
+  [process crash writer](../debug-build.md#windows-crash-writer) starts at viewer startup when enabled. It uses
+  a separate instance of the same program and has three seconds for launch and readiness together.
 - **SHP-03:** Effects are worked on layer by layer (the stock game, each mod and submod), and another layer gets a new helper: the
   effects of one mod come from the same hand, those of two mods do not. `effects_per_helper` can limit the number for one helper as
   well; it has no limit by default.
 
 ## What it may do
 
-- **SHP-04:** The helper runs at Windows' low integrity level: it reads the package and can write to nothing of the player's. Its job
+- **SHP-04:** The shader helper runs at Windows' low integrity level. It reads the package and can write to nothing of the player's. Its job
   allows one process, 1 GiB of memory, no window, no clipboard and no error dialog, and ends it together with the game; the helper is in the job from its first moment. It inherits
   three handles (the shared memory and two events) and gets the package folder, never a path or name of a mod.
-- **SHP-05:** One time limit of 20 s holds for its start and for each stage. A skip or a closed window ends it at once.
+  The crash helper runs with the viewer's normal rights and a 512 MiB limit so it can write beside the log.
+  It has the same job restrictions on processes and UI. It inherits the same kinds of handles. After readiness
+  the viewer duplicates a handle to itself into the helper to inspect, dump and terminate the viewer.
+- **SHP-05:** One time limit of 20 s holds for the shader helper’s start and for each stage. A skip or a closed window ends it at once.
 
 ## Which program it is
 
@@ -38,8 +42,10 @@ Project design. The two translator libraries run in a process of their own, not 
   checks (`helper_role.hpp`). The handle stays open until the start call is back, however late, and the reading counts within the time
   limit. An `EAWR.exe` of another version is never started: it could open as the launcher.
 - **SHP-13:** `EAWR.exe` decides in its first statement. It is the helper only when both signs are there in their exact form: the first
-  argument `--eawr-helper`, with `shader` or `film` after its number, and the variable `EAWR_HELPER_ROLE`, which only the helper's environment gets. One sign alone, another
-  place, number or form, or arguments that cannot be read end the process with code 2, without a window and without a file written.
+  argument `--eawr-helper` with the role after its number, and the variable `EAWR_HELPER_ROLE` in the child's environment.
+  The roles are `shader`, `film` and, in process-enabled builds only, `crash`. The crash role also requires `crash` as its
+  last argument. A missing sign, unsupported role, malformed or unreadable arguments end the helper start with code 2,
+  without a window or a file written.
 - **SHP-14:** The role needs `kernel32.dll` at its start and nothing of the launcher. The launcher's window and registry libraries are
   loaded at their first use, so the role never has them. What it may do is the same as for the separate program (SHP-04), because
   the game sets it when it makes the process.
@@ -49,9 +55,9 @@ Project design. The two translator libraries run in a process of their own, not 
   brings its own window and sound libraries along; we give it no sound system, so it plays nothing itself. The start gets 20 s in all, 5 s for the
   first try. A film whose process Windows did not start in that time is played another way or not at all. The first frame and each later one have 3 s.
 - **SHP-16:** A start that Windows does not let go keeps a thread and its shared memory, for a film up to 256 MB. So the game never has more than two
-  starts under way, for shaders and films together, also when they were given up after the time limit, a skip or a cancel. One more waits
+  starts under way across shaders, films and the crash writer, also when they were given up after the time limit, a skip or a cancel. One more waits
   for a free place within its own limit; when both places are held by starts that were given up, it is refused at once. A place is free
-  again when the start call is back, and a helper that was made too late is ended first. Who was cancelled starts nothing.
+  again when the start call is back, and a helper that was made too late is ended first. A running crash writer no longer occupies a start place. A cancelled caller starts nothing.
 
 ## What the game accepts
 

@@ -1250,6 +1250,25 @@ void retained_transport_maps_room_peers() {
     }
     expect(received && received->from == 1 && received->frame == payload,
         "the retained stream maps the returning sender back to its roster index");
+    // Hot join (#11147): the running match takes a room peer that had no seat at Start.
+    expect(!host.add_peer(0) && !host.add_peer(2) && !host.add_peer(3) && host.transport().peer_count() == 2,
+        "a room peer of the match, or one the room does not have, adds nothing");
+    expect(host.transport().link(2) == net::LinkState::closed && !host.transport().send(2, payload), "no stream before the peer is added");
+    expect(require(host.add_peer(1)) == 2U && require(guest.add_peer(1)) == 2U && host.transport().peer_count() == 3
+        && host.transport().self() == 0 && guest.transport().self() == 1, "the new peer comes last and the others keep their index");
+    expect(host.transport().link(2) == net::LinkState::open, "the new row reads the link of its room peer");
+    room.network.inbox[1].clear();
+    require(host.transport().send(2, payload));
+    expect(room.network.inbox[1].size() == 1, "the new row's frames go to its room peer");
+    require(host.transport().send(1, payload));
+    ++room.network.round;
+    received.reset();
+    for (unsigned attempt = 0; attempt < 256; ++attempt) {
+        auto frame = guest.transport().poll();
+        if (!frame) break;
+        if (frame->frame == payload) { received = std::move(frame); break; }
+    }
+    expect(received && received->from == 0, "the older rows go on as before");
 }
 }
 // #7854: ready is cleared only for seats whose own match-affecting choice changed, or for everyone when the host

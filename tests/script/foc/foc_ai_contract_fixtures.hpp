@@ -421,6 +421,7 @@ void pad_built_structure_joins_no_taskforce();
 void unreserved_pad_build_ends_the_plan();
 void crossed_pad_builds();
 void pad_plans_across_a_load();
+void pad_target_changes_owner();
 void spending_wallet_reservations();
 void allied_resource_upgrade_selection();
 void completed_purchases_are_available();
@@ -533,5 +534,8 @@ void deadly_enemy_choice();
 void good_against();
 void project_by_unit_range();
 void target_index();
+// PE-20a..22a, GS-11a and the stock land goal equations (WLAI-13..18).
+void land_goal_contracts();
+void installed_land_goals();
 
 } // namespace foc_contract

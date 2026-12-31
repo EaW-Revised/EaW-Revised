@@ -515,6 +515,8 @@ void test_event_log_bounds_a_high_event_rate() {
     expect(LiveEventLog::presented(special), "WSW-33: a special weapon pulse reaches the audio consumer");
     special.kind = tactical::EventKind::special_weapon_ready;
     expect(LiveEventLog::presented(special), "WSW-34: a special weapon ready notice reaches the audio consumer");
+    special.kind = tactical::EventKind::overwhelming_odds;
+    expect(LiveEventLog::presented(special), "SND-65: the odds of a network battle reach the audio consumer");
     tactical::Event refused;
     refused.kind = tactical::EventKind::order_rejected;
     refused.order = tactical::OrderKind::reinforce;
@@ -2391,6 +2393,22 @@ void test_script_presentation_requests() {
         && line(texts[1])->parameters.empty() && texts[1].tick == 12 && line(texts[2]) && line(texts[2])->parameters[0] == "TEXT_AFTER",
         "OPC-17: Remove_All_Text clears the text between the lines before and after it");
     expect(sp::calls(cleared, 12).empty(), "OPC-17: Remove_All_Text is no presentation call");
+    // OPC-26: a script's Add_Objective joins the battle's one objective list, numbered on from the rewards' objectives; its flag files
+    // it as battle information (a suggestion objective, WGP-209). It is no presentation call.
+    const auto add_objective = [&](const char* key, const char* information) {
+        return command(eawr::script::foc::verb_presentation_call, {text("Add_Objective"), text(key), text(information)});
+    };
+    const std::vector<auth::ScriptCommand> scripted{add_objective("TEXT_RAID", "1"), reward({"ADD_OBJECTIVE", "TEXT_OBJECTIVE_C"}),
+        add_objective("TEXT_SURVIVE", "0"), add_objective("", "0")};
+    const auto objectives = sp::story_battle(scripted, goals, 13);
+    const auto added = [&](const std::size_t index, const char* key, const bool information, const std::int64_t number) {
+        const auto* row = index < objectives.size() ? objective(objectives[index]) : nullptr;
+        return row != nullptr && row->value && row->value->text_id == key && row->value->suggestion == information
+            && row->value->number == number && objectives[index].tick == 13;
+    };
+    expect(objectives.size() == 3 && added(0, "TEXT_RAID", true, 3) && added(1, "TEXT_OBJECTIVE_C", false, 4)
+        && added(2, "TEXT_SURVIVE", false, 5), "OPC-26: script objectives and reward objectives share one list, in command order");
+    expect(sp::calls(scripted, 13).empty(), "OPC-26: Add_Objective is no presentation call");
 }
 
 #include <cstdlib>

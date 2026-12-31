@@ -1185,7 +1185,10 @@ function Prefer(unit, value) assert(unit.Set_Prefer_Ground_Over_Space(value) == 
 function FailedPrefer(unit) unit.Set_Prefer_Ground_Over_Space(false) error('discard preference write') end
 function MissingPrefer(unit) unit.Set_Prefer_Ground_Over_Space() end
 function ExtraPrefer(unit) assert(unit.Set_Prefer_Ground_Over_Space(false, true) == nil) end
-function First(newest) FirstIsNewest = Find_First_Object("probe") == newest end
+function First(newest)
+    FirstIsNewest = Find_First_Object("probe") == newest and Find_First_Object("Leader") == newest
+        and Find_First_Object("SecondHero") == newest and Find_First_Object("Escort") == nil
+end
 )"));
     auth::SessionConfig config; config.tick_duration = {1, 30}; config.galactic_clock = true;
     auto scripts = take(auth::ScriptScheduler::create(config, std::move(manifest)));
@@ -1247,7 +1250,13 @@ function First(newest) FirstIsNewest = Find_First_Object("probe") == newest end
     expect(extra_preference.diagnostics.empty() && !owner->facts(21)->prefer_ground && owner->contains(1, 21),
         "WGA-409 consumes the first Boolean and ignores extra arguments with no return value");
     // RGC-113: of the two objects of one type (20, then 21) the newer one answers, also after a save and load.
-    input->types_by_name.emplace("PROBE", 4);
+    ai::GalacticSelectionContent content;
+    auto team = std::make_shared<eawr::units::GalacticType>();
+    team->company_units = {"Leader", "Escort", "SecondHero"};
+    content.types[4].name = "PROBE";
+    content.hero_names = {"LEADER", "SECONDHERO"}; // the members, not the team, carry the hero flag
+    content.types[4].original = team;
+    ga::index_freestore_types(*input, content);
     auto first_object = count; first_object.name = "First";
     first_object.arguments = {auth::Value{auth::Handle{eawr::script::foc::handle_game_object, 21}}};
     for (const bool loaded : {false, true}) {
@@ -1257,7 +1266,7 @@ function First(newest) FirstIsNewest = Find_First_Object("probe") == newest end
         const auto asked = take(scripts.service(executor));
         const auto value = take(scripts.read_global(1, "FirstIsNewest"));
         expect(asked.diagnostics.empty() && value && std::get<bool>(value->data),
-            "the freestore's Find_First_Object answers the newest object of the type");
+            "the freestore's Find_First_Object finds the newest hero team by team or leader name, without aliasing its escort");
     }
 }
 // WGA-436..439: the production GameObject callbacks the stock redistribution helpers call.
@@ -1302,6 +1311,10 @@ function Probe(unit, planet)
     LocationIsPlanet = (location == planet)
     Usable = planet.Get_Is_Planet_AI_Usable()
     Landing = unit.Can_Land_On_Planet(planet)
+end
+function Leader(expected)
+    local found = Find_First_Object("Captain")
+    LocatedLeader = found == expected and found.Get_Planet_Location() ~= nil
 end
 function IsTransportOnly(unit) Transport = unit.Is_Transport() end
 function Land(unit, target) Landing = unit.Can_Land_On_Planet(target) end
@@ -1375,6 +1388,10 @@ function CorruptNotAPlanet(other) IsCorrupt = other.Is_Corrupted() end
     expect(invoke("CorruptNotAPlanet", {object(20)}).diagnostics.size() == 1, "Is_Corrupted on a non-planet is a script error");
     // Removed objects: Is_Transport answers false, the argument of Can_Land_On_Planet is not a planet; no script fault.
     for (const eawr::sim::EntityId gone : {50, 51}) {
+        expect(invoke("Locate", {object(30)}).diagnostics.empty() && flag("HasLocation") == 1, "prime location before removal");
+        const auto located = invoke("Locate", {object(gone)});
+        expect(located.diagnostics.empty() && located.removed_instances.empty() && flag("HasLocation") == 0,
+            "a lost or dead actor answers nothing and Lua continues");
         expect(invoke("IsTransportOnly", {object(gone)}).diagnostics.empty() && flag("Transport") == 0,
             "Is_Transport on a removed object answers false without a script error");
         expect(invoke("Land", {object(30), object(gone)}).diagnostics.empty() && flag("Landing") == 0,
@@ -1386,8 +1403,20 @@ function CorruptNotAPlanet(other) IsCorrupt = other.Is_Corrupted() end
     // A task force's unit left the retained rows; the callbacks still read the object.
     auto taken = actor(998).object; taken.transport = true; taken.planet = 1;
     auto with_assigned = std::make_shared<ga::FreestorePool>(*input->pool);
+    ai::GalacticSelectionContent content;
+    auto squadron = std::make_shared<eawr::units::GalacticType>();
+    squadron->squadron_units = {"Captain"};
+    content.types[4].name = "SQUAD";
+    content.hero_names = {"CAPTAIN"};
+    content.types[4].original = squadron;
+    content.types[4].value.hero = true;
+    content.types[2].name = "CAPTAIN"; // older direct match (30)
+    ga::index_freestore_types(*input, content);
+    taken.owner = 2;
     with_assigned->assigned = {taken};
     input->pool = with_assigned;
+    expect(invoke("Leader", {object(998)}).diagnostics.empty() && flag("LocatedLeader") == 1,
+        "an assigned hero of another player is newer than both retained matches and answers its location");
     expect(invoke("IsTransportOnly", {object(998)}).diagnostics.empty() && flag("Transport") == 1,
         "Is_Transport answers for an assigned actor");
     expect(invoke("Locate", {object(998)}).diagnostics.empty() && flag("HasLocation") == 1,

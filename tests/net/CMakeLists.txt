@@ -80,6 +80,9 @@ add_test(NAME net_galactic_lobby_save_matrix COMMAND net_galactic_lobby_tests --
 set_tests_properties(net_galactic_lobby_save_matrix PROPERTIES TIMEOUT 900)
 # #6503: the nine-seat launch waits on events, not a wall-clock budget; a real hang ends here.
 set_tests_properties(net_galactic_lobby_contracts PROPERTIES TIMEOUT 900)
+# Hot join C4: a new person's own client, from the entry to its launch.
+add_test(NAME net_galactic_newcomer_contracts COMMAND net_galactic_lobby_tests --new-person)
+set_tests_properties(net_galactic_newcomer_contracts PROPERTIES TIMEOUT 300)
 # legacy #7472: an online lobby's session, handed to the live match, stays adaptive and applies an agreed delay change.
 add_test(NAME net_galactic_lobby_online_handover COMMAND net_galactic_lobby_tests --online-handover)
 add_test(NAME net_galactic_lobby_stock_ai COMMAND net_galactic_lobby_tests --stock-ai)
@@ -89,6 +92,9 @@ set_tests_properties(net_galactic_lobby_stock_ai PROPERTIES
 # WGS-P10: a player joins a loaded stock campaign on a faction the AI played, through the real lobby backend.
 eawr_add_game_data_test(NAME net_galactic_lobby_stock_loaded_join COMMAND net_galactic_lobby_tests --stock-loaded-join)
 set_tests_properties(net_galactic_lobby_stock_loaded_join PROPERTIES LABELS "game-data" TIMEOUT 900 SKIP_RETURN_CODE 77)
+# WGS-P04, WGS-P10: the stock galactic AI gives no order for a faction a human took over in a loaded save.
+eawr_add_game_data_test(NAME net_galactic_lobby_stock_ai_takeover COMMAND net_galactic_lobby_tests --stock-ai-takeover)
+set_tests_properties(net_galactic_lobby_stock_ai_takeover PROPERTIES LABELS "game-data" TIMEOUT 1800 SKIP_RETURN_CODE 77)
 # An online versus room whose AI seats are all ambient factions (no authored AI_Player_Control pair) starts without a
 # native AI instead of refusing; co-op keeps its AI (GCMP-AI-03). Real lobby, RaW and BFC; skips (77) without the mod.
 foreach(mod raw:1129810972 bfc:2712013423)
@@ -188,6 +194,11 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_test(NAME net_gns_introduced_paths COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/gns_introduced_processes.py" "$<TARGET_FILE:net_gns_introduced_tests>")
 set_tests_properties(net_gns_introduced_paths PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+# #14094: a lab run's online pair meets over 127.0.0.1 alone (cmake/EawrGnsLoopback.cmake).
+add_test(NAME net_gns_introduced_loopback COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gns_introduced_processes.py" "$<TARGET_FILE:net_gns_introduced_tests>" loopback)
+set_tests_properties(net_gns_introduced_loopback PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120
+    ENVIRONMENT "EAWR_NET_LOOPBACK=1")
 
 # #3912: a relayed pair through a TURN server whose permissions and allocations expire after a few seconds. GNS must
 # keep refreshing its permission; before the carried patch (cmake/EawrGnsTurnPermissionRefresh.cmake) the relay went
@@ -490,6 +501,17 @@ if(EAWR_ENABLE_RELAY)
     eawr_target_project_warnings(net_relay_room_tests)
     add_test(NAME net_relay_room_contracts COMMAND net_relay_room_tests "${PROJECT_BINARY_DIR}/relay-room-artifacts")
     set_tests_properties(net_relay_room_contracts PROPERTIES TIMEOUT 180)
+    add_executable(net_relay_claim_tests relay_claim_tests.cpp)
+    target_include_directories(net_relay_claim_tests PRIVATE "${PROJECT_SOURCE_DIR}/src/net")
+    target_link_libraries(net_relay_claim_tests PRIVATE eawr_relay_service Threads::Threads)
+    eawr_target_project_warnings(net_relay_claim_tests)
+    add_test(NAME net_relay_claim_contracts COMMAND net_relay_claim_tests "${PROJECT_BINARY_DIR}/relay-claim-artifacts")
+    set_tests_properties(net_relay_claim_contracts PROPERTIES TIMEOUT 120)
+    # The same against the real program: a stranger in a process of its own takes a seat. Raw wire, so it runs on any relay build.
+    add_test(NAME net_relay_claim_process COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/relay_claim_processes.py" "$<TARGET_FILE:eawr_relay_server>"
+        "${PROJECT_BINARY_DIR}/relay-claim-artifacts")
+    set_tests_properties(net_relay_claim_process PROPERTIES TIMEOUT 90)
     add_test(NAME net_relay_server_process COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/relay_server_processes.py" "$<TARGET_FILE:eawr_relay_server>"
         "${PROJECT_BINARY_DIR}/relay-process-artifacts")
@@ -510,6 +532,10 @@ add_executable(net_lan_credentials_tests lan_credentials_tests.cpp)
 target_link_libraries(net_lan_credentials_tests PRIVATE eawr::net eawr::platform)
 eawr_target_project_warnings(net_lan_credentials_tests)
 add_test(NAME net_lan_credentials_contracts COMMAND net_lan_credentials_tests)
+add_executable(net_galactic_join_tests galactic_join_tests.cpp)
+target_link_libraries(net_galactic_join_tests PRIVATE eawr::net eawr::platform)
+eawr_target_project_warnings(net_galactic_join_tests)
+add_test(NAME net_galactic_join_contracts COMMAND net_galactic_join_tests)
 add_executable(net_lobby_session_tests lobby_session_tests.cpp)
 target_link_libraries(net_lobby_session_tests PRIVATE eawr::net eawr::platform eawr::skirmish eawr::mods)
 eawr_target_project_warnings(net_lobby_session_tests)
@@ -535,6 +561,17 @@ add_test(NAME net_galactic_slow_restore_contracts COMMAND net_galactic_live_driv
 set_tests_properties(net_galactic_slow_restore_contracts PROPERTIES TIMEOUT 180)
 add_test(NAME net_galactic_two_recoveries_contracts COMMAND net_galactic_live_driver_tests --two-recoveries)
 set_tests_properties(net_galactic_two_recoveries_contracts PROPERTIES TIMEOUT 300)
+add_test(NAME net_galactic_new_person_seats_contracts COMMAND net_galactic_live_driver_tests --new-person seats)
+add_test(NAME net_galactic_new_person_added_row_contracts COMMAND net_galactic_live_driver_tests --new-person added-row)
+add_test(NAME net_galactic_new_person_failures_contracts COMMAND net_galactic_live_driver_tests --new-person failures)
+add_test(NAME net_galactic_new_person_drops_contracts COMMAND net_galactic_live_driver_tests --new-person drops)
+add_test(NAME net_galactic_new_person_holds_contracts COMMAND net_galactic_live_driver_tests --new-person holds)
+add_test(NAME net_galactic_new_person_mixed_contracts COMMAND net_galactic_live_driver_tests --new-person mixed)
+add_test(NAME net_galactic_new_person_together_contracts COMMAND net_galactic_live_driver_tests --new-person together)
+set_tests_properties(net_galactic_new_person_added_row_contracts net_galactic_new_person_drops_contracts
+    net_galactic_new_person_together_contracts PROPERTIES TIMEOUT 900)
+set_tests_properties(net_galactic_new_person_seats_contracts net_galactic_new_person_failures_contracts
+    net_galactic_new_person_mixed_contracts net_galactic_new_person_holds_contracts PROPERTIES TIMEOUT 600)
 add_test(NAME net_galactic_removed_player_lan_contracts COMMAND net_galactic_live_driver_tests --removed-player lan)
 add_test(NAME net_galactic_removed_player_online_contracts COMMAND net_galactic_live_driver_tests --removed-player online)
 set_tests_properties(net_galactic_removed_player_lan_contracts net_galactic_removed_player_online_contracts PROPERTIES TIMEOUT 300)
@@ -568,8 +605,16 @@ set_tests_properties(net_galactic_two_player_hold_contracts PROPERTIES TIMEOUT 9
 add_test(NAME net_galactic_down_to_two_online_contracts COMMAND net_galactic_live_driver_tests --down-to-two online)
 add_test(NAME net_galactic_down_to_two_lan_contracts COMMAND net_galactic_live_driver_tests --down-to-two lan)
 set_tests_properties(net_galactic_down_to_two_online_contracts net_galactic_down_to_two_lan_contracts PROPERTIES TIMEOUT 900)
+add_test(NAME net_galactic_seat_growth_online_contracts COMMAND net_galactic_live_driver_tests --seat-growth online)
+add_test(NAME net_galactic_seat_growth_lan_contracts COMMAND net_galactic_live_driver_tests --seat-growth lan)
+add_test(NAME net_galactic_forged_rows_contracts COMMAND net_galactic_live_driver_tests --forged-rows)
+set_tests_properties(net_galactic_forged_rows_contracts PROPERTIES TIMEOUT 600)
+add_test(NAME net_galactic_silent_votes_contracts COMMAND net_galactic_live_driver_tests --silent-votes)
+set_tests_properties(net_galactic_silent_votes_contracts PROPERTIES TIMEOUT 600)
 add_test(NAME net_galactic_excess_input_contracts COMMAND net_galactic_live_driver_tests --excess-input)
-set_tests_properties(net_galactic_excess_input_contracts PROPERTIES TIMEOUT 600)
+add_test(NAME net_galactic_fence_end_contracts COMMAND net_galactic_live_driver_tests --fence-end)
+set_tests_properties(net_galactic_excess_input_contracts net_galactic_fence_end_contracts PROPERTIES TIMEOUT 600)
+set_tests_properties(net_galactic_seat_growth_online_contracts net_galactic_seat_growth_lan_contracts PROPERTIES TIMEOUT 900)
 set_tests_properties(net_galactic_mp_arbitration_contracts PROPERTIES TIMEOUT 180)
 set_tests_properties(net_galactic_live_raid_contracts PROPERTIES TIMEOUT 120)
 set_tests_properties(net_galactic_live_driver_contracts PROPERTIES TIMEOUT 600)
@@ -599,7 +644,7 @@ set_tests_properties(net_galactic_tray_landing_contracts PROPERTIES TIMEOUT 120)
 # These cases require the optional networking provider. The standard Windows
 # preset skips them; they run only where the provider is built.
 set_property(TEST
-    net_gns_dependency_smoke net_gns_introduced_paths net_gns_turn_permission
+    net_gns_dependency_smoke net_gns_introduced_paths net_gns_introduced_loopback net_gns_turn_permission
     net_gns_turn_silent net_gns_turn_nonce net_gns_turn_denied net_gns_turn_timeout net_gns_turn_relay_only_host
     net_gns_turn_relay_only_guest net_gns_mesh_paths net_gns_lobby_retry
     net_gns_mesh_twice net_gns_mesh_twice_late net_gns_mesh_gave_up gns_mesh_nine_process
@@ -649,6 +694,7 @@ foreach(eawr_hosted_unavailable_test
     net_gns_dependency_smoke
     net_gns_desync_contracts
     net_gns_hash_interval_wan
+    net_gns_introduced_loopback
     net_gns_introduced_paths
     net_gns_lobby_retry
     net_gns_lockstep_contracts

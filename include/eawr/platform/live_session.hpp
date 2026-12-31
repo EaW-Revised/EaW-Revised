@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -120,7 +121,17 @@ struct LiveOrder {
     std::vector<sim::EntityId> units;
     sim::tactical::CommandPayload payload;
     std::optional<std::uint64_t> tick;
+    std::optional<std::uint64_t> issue_sequence{}; // local ordering only, assigned by submit
 };
+
+// Only declined orders return to the producer. Both other outcomes retire their reservations.
+// Commands carry producer keys. Standalone sessions also report the next free sequence after
+// interleaving held orders. Campaign child keys come from the parent session instead.
+struct PausedCommandResult {
+    std::vector<sim::tactical::PlayerCommand> ran, declined, refused;
+    std::map<sim::tactical::PlayerId, std::uint64_t> next_sequence;
+};
+using PausedCommandDone = std::function<void(PausedCommandResult)>;
 
 // The two newest published ticks and when the newest was published. `previous` equals
 // `latest` until a second tick completes.
@@ -423,16 +434,16 @@ public:
         // they carry, never restamped; refusals go to rejected_orders(). It must outlive the
         // simulation thread: stop() the session before destroying what it reads.
         std::function<std::vector<sim::tactical::PlayerCommand>(std::uint64_t next_tick)> command_source{};
-        // #10201 (retail: a reinforcement call-in made while the game is paused runs at once): called on the simulation thread
-        // on every pass while the battle is paused, in a solo session. It returns the queued reinforcement call-ins of the local
+        // TM-10a: called on the simulation thread
+        // on every pass while the battle is paused, in a solo session. It returns the queued purchases, cancels and call-ins of the local
         // player (keyed to the completed tick, in issue order); each runs in the paused frame (TacticalSession::
-        // reinforce_in_paused_frame): the objects exist and count to the population at once and the frame is published again,
+        // execute_in_paused_frame): the new queue, credits and any births appear in a new snapshot,
         // with no world tick. Unset: they wait in command_source for the next tick, as before.
         std::function<std::vector<sim::tactical::PlayerCommand>(std::uint64_t completed_tick)> paused_command_source{};
-        // How the paused frame treated what paused_command_source returned: `ran` ran and are recorded; `declined` could not run
-        // there (a birth that waits for the next tick, a refused admission) and are the source's again, to hand back later.
-        std::function<void(std::vector<sim::tactical::PlayerCommand> ran, std::vector<sim::tactical::PlayerCommand> declined)>
-            paused_command_done{};
+        // Called with the simulation locked before publication. Do not call back into the session.
+        PausedCommandDone paused_command_done{};
+        // Untimed solo economy orders share the UI producer's issue order, including across hand-back.
+        std::function<std::uint64_t()> reserve_issue_sequence{};
         // Scripts beside the world (#79): the world steps inside their scripted session, whose
         // commands join the replay; the tick hashes stay the world's.
         std::shared_ptr<const LiveScripts> scripts{};
@@ -563,6 +574,7 @@ public:
     // #7251: (member, squad root) for every land member of the newest published motion frame, reinforcement companies included.
     [[nodiscard]] std::vector<std::pair<sim::EntityId, sim::EntityId>> land_roster() const;
     // One completed-world read on a land command click only. Never polled by hover.
+    [[nodiscard]] bool land_passenger_exit_open(sim::EntityId host, sim::EntityId occupant) const;
     [[nodiscard]] std::vector<sim::EntityId> land_garrison_units(sim::tactical::PlayerId player,
         sim::EntityId host, sim::tactical::OrderKind order, std::span<const sim::EntityId> selected) const;
     // LR8-20: the answer of TacticalSession::land_garrison_pointer, or nothing while the battle is stepping; a

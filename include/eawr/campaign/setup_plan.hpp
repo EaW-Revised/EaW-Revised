@@ -75,6 +75,10 @@ struct CampaignSetupOptions {
     // WST-D1: the lobby host's agreed story-event rule, copied into GalacticSetup::untagged_story_events; carried as the retreat rule is.
     bool untagged_story_events{};
     bool space_fleet_grouping{};
+    // WAR-01: the lobby host's agreed Auto-resolve "Always", copied into GalacticSetup::auto_resolve_always; carried as the retreat rule is.
+    bool auto_resolve_always{};
+    // #3148: the lobby host's auto-resolve rules, copied into GalacticSetup::auto_resolve_selection.
+    sim::galactic::AutoResolveSelection auto_resolve_selection{};
     // A local game (no network transport) binds the campaign's other types to its space battles for the console's spawn only when
     // this is set (the viewer always sets it: its console is always there). An online game ignores it: its battles follow the agreed
     // cheats flag, the same on every peer. Not part of the campaign identity.

@@ -26,13 +26,15 @@ debug build's draw of a layer, described in our own words, and compared with ori
 
 ## Project policy
 
-- `--eawr-ground-relief on` draws GRL-01 to GRL-08 and GRL-10; the environment variable `EAWR_GROUND_RELIEF=on` does the
-  same for a battle that the front end starts. The default is off: the colour texture under the vertex light, as before. It
-  stays off until the cost is measured. A scene without lights draws no relief.
+- GRL-01 to GRL-08 and GRL-10 are the default. `--eawr-ground-relief off` draws the colour texture under the vertex light
+  instead, and the environment variable `EAWR_GROUND_RELIEF=off` does the same for a battle that the front end starts. Both are
+  for checks; the menu has no option for it. A scene without lights draws no relief.
+- Cost on a GTX 970: 0.7 to 0.8 ms per frame at 1920 x 1080. Graphics memory and loading time: 6 MiB and 0.1 s on the stock map
+  Mandalore, 176 MiB and 2.8 s on a Remake map whose 33 relief textures of 1024 pixels stay unpacked.
 - The normals of GRL-10 are in a table with one texel per grid sample. The layers' values (tile, angles, tint, highlight) stand in
   the rows below, so the relief ground needs four textures and leaves the fifth and last to the live fog of war. The program leans L and H at the three corners of the
   pixel's triangle and blends them (GRL-06).
-- Deviation: the eye direction in H is the pixel's own, not the corner's. The relief-less ground (the default) keeps its vertex
+- Deviation: the eye direction in H is the pixel's own, not the corner's. The ground without relief keeps its vertex
   normal: the slope between the two straight neighbours.
 - Each relief texture is on the card once, at one size for all of a map, and stays block-compressed (BC3) as the files are. A file
   with all its smaller levels is copied. One without them, or of another size or format, gets levels averaged from its unpacked

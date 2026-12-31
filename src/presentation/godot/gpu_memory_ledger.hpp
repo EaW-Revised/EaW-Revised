@@ -3,6 +3,7 @@
 #include "eawr/assets/assets.hpp"
 #include "eawr/assets/texture_digest.hpp"
 #include "eawr/core/load_profile.hpp"
+#include "eawr/presentation/godot/device_budget.hpp"
 #include "texture_mip_tail.hpp"
 
 #include <array>
@@ -176,13 +177,6 @@ using assets::ContentDigest; // the pair keying a texture lives in eawr/assets/t
             blocks ? assets::PixelFormat::bc3 : assets::PixelFormat::rgba8, edge, edge, 0};
 }
 
-// Estimated device bytes of one uploaded surface: position (12), packed
-// normal and tangent (4 + 4), uv (8), colour (4), optional custom0 binormal
-// (12), skin bones and weights (8 + 8), optional second uv (8), 16- or 32-bit indices.
-[[nodiscard]] inline std::uint64_t surface_gpu_bytes(const std::size_t vertices, const std::size_t indices,
-                                                     const bool skinned, const bool binormals, const bool second_uv = false) {
-    const std::uint64_t stride = 32U + (binormals ? 12U : 0U) + (skinned ? 16U : 0U) + (second_uv ? 8U : 0U);
-    return stride * vertices + indices * (vertices > 65535U ? 4U : 2U);
-}
+using presentation::surface_gpu_bytes;
 
 } // namespace eawr::presentation::godot_backend::detail

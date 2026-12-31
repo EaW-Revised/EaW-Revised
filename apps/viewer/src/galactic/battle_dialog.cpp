@@ -10,6 +10,12 @@
 #include <godot_cpp/classes/v_scroll_bar.hpp>
 #include <godot_cpp/classes/style_box_texture.hpp>
 #include <godot_cpp/core/binder_common.hpp>
+#include <godot_cpp/classes/atlas_texture.hpp>
+#include <godot_cpp/classes/canvas_item_material.hpp>
+#include <godot_cpp/classes/polygon2d.hpp>
+#include <godot_cpp/classes/text_server.hpp>
+#include <godot_cpp/classes/viewport.hpp>
+#include <godot_cpp/variant/utility_functions.hpp>
 #include <sstream>
 
 using namespace godot;
@@ -86,6 +92,7 @@ bool BattleDialog::blocks_world(Vector2 point) const {
 std::vector<BuiltGadget>& BattleDialog::gadgets() { return pending_ ? pending_->gadgets : dialog_->gadgets; }
 const std::vector<BuiltGadget>& BattleDialog::gadgets() const { return pending_ ? pending_->gadgets : dialog_->gadgets; }
 void BattleDialog::restart() {
+    hover_ = {}; drawn_.reset();
     view_ = {};
     submitted_ = false; scroll_ = {}; listed_at_ = -1; dismissed_conflict_ = 0;
     pressed_refusal_ = viewer::galactic::BattleClickRefusal::none;
@@ -97,17 +104,20 @@ void BattleDialog::present(viewer::galactic::BattleDialogView view) {
         const auto* saved = ActiveSettings::get();
         view.solo_pending_retreat = saved ? saved->gameplay.pending_retreat_button : eawr::campaign::pending_retreat_default_on;
     }
+    viewer::galactic::keep_land_prompt(view, view_);
     if (view == view_ && size_ == root_->get_size()) return;
     summary_rows_dirty_ = true;
     const bool changed = view.conflict != view_.conflict || view.phase != view_.phase || view.single_button != view_.single_button
-        || view.join != view_.join || view.join_waiting != view_.join_waiting || view.passive != view_.passive;
+        || view.land_prompt != view_.land_prompt || view.join != view_.join || view.join_waiting != view_.join_waiting || view.passive != view_.passive;
     if (changed) { submitted_ = false; scroll_ = {}; listed_at_ = -1; pressed_refusal_ = viewer::galactic::BattleClickRefusal::none; }
     if (view.choice_ready && (view.response_revision != view_.response_revision
         || (!view_.choice_ready && view.choice_ready) || view.refusal != view_.refusal)) submitted_ = false;
     if (viewer::galactic::battle_join_latch_clears(view_, view)) submitted_ = false;
+    viewer::galactic::refresh_drawn_forecast(drawn_, view_, view);
+    if (changed) hover_ = {};
     view_ = std::move(view);
     // A dead press explains itself until the view changes; a button that works again clears its transient reason.
-    if (view_.fight_refusal == viewer::galactic::BattleClickRefusal::none && view_.auto_refusal == viewer::galactic::BattleClickRefusal::none
+    if ((view_.land_prompt || view_.fight_refusal == viewer::galactic::BattleClickRefusal::none) && view_.auto_refusal == viewer::galactic::BattleClickRefusal::none
         && pressed_refusal_ != viewer::galactic::BattleClickRefusal::already_sent) pressed_refusal_ = viewer::galactic::BattleClickRefusal::none;
     show_notice();
     advisor_->set_position(Vector2(16, 4));
@@ -131,6 +141,13 @@ void BattleDialog::show_notice() {
     };
     for (const auto& line : view_.advisor) append(line);
     append(view_.refusal);
+    if (view_.forecast_changed) {
+        const auto key = campaign::forecast_changed;
+        const auto message = style_.forecast_text ? style_.forecast_text("changed") : std::string{};
+        append(message.empty() || message == key.key ? key.english : std::string_view(message));
+    }
+    advisor_->set_clip_text(view_.forecast_changed);
+    advisor_->set_text_overrun_behavior(view_.forecast_changed ? TextServer::OVERRUN_TRIM_ELLIPSIS : TextServer::OVERRUN_NO_TRIMMING);
     if (view_.phase == BattleDialogPhase::choice) {
         const auto standing = battle_prompt_notice_key(view_);
         const auto key = !standing.empty() ? standing : battle_refusal_text_key(pressed_refusal_);
@@ -138,15 +155,17 @@ void BattleDialog::show_notice() {
     }
     advisor_->set_text(String::utf8(advisor_text.c_str()));
 }
-void BattleDialog::service_layout() {
+void BattleDialog::service_layout(double delta, bool menu_open) {
     if (!visible()) return;
     // GUI picking uses sibling order. Later fleet publications add controls
     // after the dialog; keep its choices in front for input as well as art.
     if (auto* parent = root_->get_parent(); parent && root_->get_index() + 1 != parent->get_child_count())
         parent->move_child(root_, parent->get_child_count() - 1);
-    if (size_ == root_->get_size()) return;
-    advisor_->set_size(Vector2(root_->get_size().x - 32, 30));
-    rebuild(); refresh();
+    if (size_ != root_->get_size()) {
+        advisor_->set_size(Vector2(root_->get_size().x - 32, 30));
+        rebuild(); refresh();
+    }
+    service_forecast(delta, menu_open);
 }
 void BattleDialog::caption(BuiltGadget& gadget, std::string_view value) {
     const String text = String::utf8(value.data(), static_cast<int64_t>(value.size()));
@@ -249,6 +268,8 @@ void BattleDialog::scroll(std::size_t side, double value) {
 }
 void BattleDialog::rebuild() {
     summary_rows_dirty_ = true;
+    forecast_button_ = nullptr;
+    forecast_panel_ = nullptr; // owned by the outgoing pending frame
     graph_state_.clear(); // the graph controls are rebuilt
     using namespace viewer::galactic;
     if (dialog_ && dialog_->frame) {
@@ -261,9 +282,33 @@ void BattleDialog::rebuild() {
 
     relays_.clear(); dialog_.reset(); pending_.reset(); hero_counts_ = {}; unit_counts_ = {}; size_ = root_->get_size();
     if (view_.phase == BattleDialogPhase::choice) {
-        auto built = style_.pending ? style_.pending(size_, view_.single_button, view_.passive, view_.join && !view_.join_waiting) : BuiltPendingBattleHud{};
+        const auto build = [&](bool single) {
+            return style_.pending ? style_.pending(size_, single, view_.passive, view_.join && !view_.join_waiting, view_.land_prompt) : BuiltPendingBattleHud{};
+        };
+        // #14112: a land prompt has one choice of its own, so it takes the shell with one button; a mod without a usable one
+        // shows the ordinary shell's Auto-Resolve.
+        auto built = build(view_.single_button || view_.land_prompt);
+        if (view_.land_prompt) {
+            const std::string_view needed = view_.passive ? "pending_title" : "auto";
+            if (std::none_of(built.gadgets.begin(), built.gadgets.end(), [&](const auto& gadget) { return gadget.id == needed; })) {
+                if (built.frame) memdelete(built.frame);
+                built = build(false);
+            }
+        }
         if (!built.frame) return;
         pending_ = std::move(built); root_->add_child(pending_->frame);
+        // "Call off the attack" is longer than the captions the shell's buttons are made for: its button grows about its centre.
+        if (view_.land_prompt) for (auto& gadget : pending_->gadgets) {
+            auto* button = gadget.id == "pending_retreat" ? Object::cast_to<EawrHudButton>(gadget.control) : nullptr;
+            if (!button) continue;
+            const Vector2 size = button->get_size();
+            const float width = std::max(size.x, std::ceil(button->kit_text_width()));
+            const float shift = (width - size.x) / 2;
+            button->set_position(button->get_position() - Vector2(shift, 0));
+            button->set_size(Vector2(width, size.y));
+            button->set_hit_rect({{}, button->get_size()});
+            gadget.rect.x -= shift; gadget.rect.width = width;
+        }
     } else {
         const auto resource = view_.phase == BattleDialogPhase::summary ? "IDD_BATTLE_END_DIALOG"
             : advanced_ ? "IDD_AUTO_RESOLVE_DIALOG" : "IDD_AUTO_RESOLVE_DIALOG_LITE";
@@ -341,6 +386,7 @@ void BattleDialog::rebuild() {
             caption(gadget, style_.text("TEXT_BUTTON_RETURN_TO_GALACTIC"));
             action(gadget, [this] { activate(BattleChoice::continue_galaxy); });
         } else if (gadget.id == "fight" || gadget.id == "auto") {
+            if (gadget.id == "auto") forecast_button_ = Object::cast_to<BaseButton>(gadget.control);
             const auto choice = gadget.id == "fight" ? BattleChoice::fight : BattleChoice::auto_resolve;
             action(gadget, [this, choice] {
                 activate(view_.join ? (choice == BattleChoice::fight ? BattleChoice::join_first : BattleChoice::join_second) : choice, true);
@@ -582,9 +628,270 @@ void BattleDialog::refresh() {
             }
         }
     }
+    if (pending_) forecast_dirty_ = true;
     if (relist) listed_at_ = view_.elapsed_seconds;
     summary_rows_dirty_ = false;
 }
+// Log transitions only. Neither ticket contents nor enemy observations belong in the log.
+void BattleDialog::forecast_status(std::uint64_t conflict, std::string_view status) {
+    if (forecast_conflict_ == conflict && ticket_status_ == status) return;
+    forecast_conflict_ = conflict;
+    ticket_status_ = status;
+    card_status_ = {};
+    UtilityFunctions::print(String::utf8(("Forecast ticket: " + std::string(status)).c_str()));
+}
+
+void BattleDialog::card_status(std::string_view stage) {
+    if (card_status_ == stage) return;
+    card_status_ = stage;
+    UtilityFunctions::print(String::utf8(("Forecast card: " + std::string(stage)).c_str()));
+}
+
+void BattleDialog::service_forecast(double delta, bool menu_open) {
+    if (!pending_ || !forecast_button_ || (!view_.forecast && !view_.forecast_waiting) || !root_->is_visible_in_tree()) {
+        if (pending_) card_status(!forecast_button_ ? "no button" : !root_->is_visible_in_tree() ? "prompt hidden" : "off");
+        if (forecast_panel_) forecast_panel_->hide();
+        hover_ = {};
+        return;
+    }
+    const auto& skin = style_.skin;
+    // A private desktop can deliver a GUI hover without moving the system cursor.
+    const bool inside = skin.trigger == "always" || (forecast_button_->is_visible_in_tree()
+        && (forecast_button_->is_hovered() || forecast_button_->get_viewport()->gui_get_hovered_control() == forecast_button_));
+    const auto previous = hover_.opacity;
+    hover_.advance(inside, delta * 1000, skin, menu_open);
+    if (!previous && !hover_.opacity) {
+        card_status(inside ? "opening delay" : "not hovered");
+        return;
+    }
+    if (hover_.opacity == 0) {
+        if (forecast_panel_) forecast_panel_->hide();
+        if (style_.card_sound) style_.card_sound(false);
+        return;
+    }
+    if (forecast_dirty_ || !forecast_panel_) refresh_forecast();
+    if (!forecast_panel_) { card_status("no panel"); return; }
+    card_status(view_.forecast_waiting ? "visible waiting" : "visible ready");
+    if (!previous && style_.card_sound) style_.card_sound(true);
+    if (!forecast_panel_->is_visible()) forecast_panel_->show();
+    if (previous != hover_.opacity || previous < 1)
+        forecast_panel_->set_modulate(Color(1, 1, 1, static_cast<float>(hover_.opacity)));
+    drawn_ = view_.forecast;
+}
+
+void BattleDialog::refresh_forecast() {
+    using namespace viewer::galactic;
+    if (forecast_panel_) {
+        forecast_panel_->hide();
+        forecast_panel_->queue_free();
+    }
+    forecast_dirty_ = false;
+    const auto& s = style_.skin;
+    const auto disclosure = forecast_disclosure(view_, s);
+    const bool concealed = disclosure.hidden;
+    const auto* ticket = view_.forecast.get();
+    const auto ours = forecast_grid(ticket ? ticket->player.units.size() : 0, s);
+    const auto theirs = forecast_grid(disclosure.cells, s);
+    const auto rows = static_cast<int>(std::max(ours.rows, theirs.rows));
+    const float w = static_cast<float>(s.width);
+    const float h = static_cast<float>(s.min_height + (rows - 1) * s.row_step);
+    const auto anchor = s.anchor == "droid" && style_.advisor_point ? style_.advisor_point() : std::nullopt;
+    if (s.anchor == "droid" && !anchor)
+        UtilityFunctions::print("Forecast card: no advisor anchor, using button");
+    const float inset = static_cast<float>(s.safe_inset);
+    float bottom = 0;
+    for (const auto& gadget : pending_->gadgets)
+        if (gadget.control && gadget.control->is_visible())
+            bottom = std::max(bottom, gadget.control->get_position().y + gadget.control->get_size().y);
+    const float available = anchor ? anchor->y : size_.y - bottom - s.button_gap;
+    const auto scale = forecast_scale(s, size_.x, size_.y, available, h);
+    const auto button = forecast_button_->get_rect().get_center();
+    Vector2 origin = anchor ? *anchor - Vector2(0, h * scale) : Vector2(button.x - w * scale / 2, bottom + s.button_gap);
+    origin.x = std::clamp(origin.x + s.offset_x * scale, inset, std::max(inset, size_.x - w * scale - inset));
+    origin.y = std::clamp(origin.y + s.offset_y * scale, inset, std::max(inset, size_.y - h * scale - inset));
+    auto* panel = memnew(Control);
+    forecast_panel_ = panel;
+    pending_->frame->add_child(panel);
+    panel->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+    panel->set_name("AutoResolveForecast");
+    panel->set_size(Vector2(w, h));
+    panel->set_position(origin);
+    panel->set_scale(Vector2(scale, scale));
+
+    const auto image = [&](const std::string& name, Rect2 box, bool fit = false, float alpha = 1.0F) -> TextureRect* {
+        if (!style_.texture || name.empty() || box.size.x <= 0 || box.size.y <= 0) return nullptr;
+        auto* node = memnew(TextureRect);
+        panel->add_child(node);
+        node->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+        node->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE);
+        if (fit) node->set_stretch_mode(TextureRect::STRETCH_KEEP_ASPECT_CENTERED);
+        node->set_texture(style_.texture(name));
+        node->set_position(box.position);
+        node->set_size(box.size);
+        node->set_modulate(Color(1, 1, 1, alpha));
+        return node;
+    };
+    const Rect2 body(0, 0, w, h);
+    if (auto* glow = image(s.glow, body.grow(static_cast<float>(s.glow_grow)))) {
+        Ref<CanvasItemMaterial> additive;
+        additive.instantiate();
+        additive->set_blend_mode(CanvasItemMaterial::BLEND_MODE_ADD);
+        glow->set_material(additive);
+        glow->set_modulate(popup_glow_tint(1));
+    }
+    image(s.edge, body.grow(static_cast<float>(s.edge_grow)));
+    if (style_.body_underlay > 0) image(s.body, body, false, style_.body_underlay);
+    auto* background = image(s.body, body, false, s.body_opacity * .01F);
+    if (!background || background->get_texture().is_null())
+        UtilityFunctions::print("Forecast card: no body texture");
+    if (anchor) {
+        PackedVector2Array points;
+        PackedColorArray colours;
+        popup_connector(body, static_cast<float>(s.reference_height) / 800.0F, 1, points, colours);
+        auto* beam = memnew(Polygon2D);
+        panel->add_child(beam);
+        beam->set_polygon(points);
+        beam->set_vertex_colors(colours);
+    }
+    enum class CardFace { header, verdict, count };
+    const auto label = [&](float x, float y, float width, const std::string& value, int pixels,
+                           HorizontalAlignment align, Color ink, CardFace role = CardFace::header) {
+        if (value.empty() || width <= 0) return;
+        auto* node = memnew(Label);
+        panel->add_child(node);
+        node->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+        node->set_text_overrun_behavior(TextServer::OVERRUN_NO_TRIMMING);
+        node->set_horizontal_alignment(align);
+        node->set_vertical_alignment(VERTICAL_ALIGNMENT_CENTER);
+        const auto& face = role == CardFace::verdict ? style_.verdict_face
+            : role == CardFace::count ? style_.count_face : style_.face;
+        if (face.is_valid()) node->add_theme_font_override("font", face);
+        const int outline = role == CardFace::count ? s.outline : 0;
+        node->add_theme_font_size_override("font_size", pixels);
+        node->add_theme_color_override("font_color", ink);
+        if (outline) {
+            node->add_theme_constant_override("outline_size", outline);
+            node->add_theme_color_override("font_outline_color", Color(0, 0, 0));
+        }
+        node->set_text(String::utf8(value.c_str()).replace("\n", " ").replace("\r", " "));
+        const auto natural = node->get_combined_minimum_size();
+        const auto height = static_cast<float>(role == CardFace::count ? s.count_height : s.header_height);
+        const auto fit = forecast_label_scale(width, height, natural.x, natural.y);
+        node->set_scale(Vector2(fit, fit));
+        node->set_position(Vector2(x, y - natural.y * fit / 2));
+        node->set_size(Vector2(width / fit, natural.y));
+    };
+    const auto translate = [&](campaign::ForecastText entry) {
+        if (entry.key.empty()) return std::string{};
+        const auto value = style_.text ? style_.text(entry.key) : std::string{};
+        return value.empty() || value == entry.key ? std::string(entry.english) : value;
+    };
+    const auto text = [&](std::string_view slot, std::string_view key = {}, const std::string& replacement = {}) {
+        std::string value = style_.forecast_text ? style_.forecast_text(slot) : std::string(slot);
+        if (!key.empty()) if (const auto at = value.find(key); at != std::string::npos) value.replace(at, key.size(), replacement);
+        return value;
+    };
+    const auto ink = style_.ink;
+    const auto muted = ink * Color(s.muted_percent * .01F, s.muted_percent * .01F, s.muted_percent * .01F);
+    const auto left = HORIZONTAL_ALIGNMENT_LEFT, right = HORIZONTAL_ALIGNMENT_RIGHT, centre = HORIZONTAL_ALIGNMENT_CENTER;
+    const float pad = static_cast<float>(s.heading_x);
+    const float width = w - 2 * pad;
+    float verdict_x = static_cast<float>(s.verdict_x);
+    const auto heading = text("heading");
+    if (style_.face.is_valid()) verdict_x = std::max(verdict_x, std::min(w / 2,
+        pad + style_.face->get_string_size(String::utf8(heading.c_str()), left, -1, s.label_size).x + s.header_inset));
+    label(pad, s.heading_y, verdict_x - pad - s.header_inset, heading, s.label_size, left, muted);
+    if (!ticket) {
+        label(pad, s.loss_y, width, text("wait"), s.label_size, centre, ink);
+        return;
+    }
+    label(verdict_x, s.heading_y, w - verdict_x - pad, translate(ticket->verdict), s.verdict_size, left, ink, CardFace::verdict);
+    const bool stronger = ticket->player.strength_share > ticket->enemy.strength_share;
+    const auto word = concealed ? "uncertain" : ticket->even ? "even" : stronger ? "stronger" : "weaker";
+    const auto comment = concealed ? std::string{} : translate(disclosure.comment);
+    const float word_width = comment.empty() ? width : static_cast<float>(s.strength_width);
+    label(pad, s.comment_y, width - word_width - s.header_inset, comment, s.label_size, left, muted);
+    label(w - pad - word_width, s.comment_y, word_width, text("strength", "{word}", text(word)), s.label_size, right, ink);
+    const auto share = static_cast<double>(ticket->player.strength_share.raw()) / sim::math::Fixed::scale;
+    const auto track = [&](const std::string& name, float x, float length, float alpha = 1) {
+        image(name, Rect2(pad + x, s.bar_y, length, s.bar_height), false, alpha);
+    };
+    if (!concealed || s.without_intel == "range") track(s.track, 0, width);
+    if (!concealed) track(ticket->even ? s.even : stronger ? s.stronger : s.weaker, 0, width * static_cast<float>(share));
+    else if (s.without_intel == "range") {
+        const auto zone = forecast_interval(share, view_.conflict, static_cast<int>(width),
+            disclosure.partial ? s.partial_half_pp : s.unknown_half_pp);
+        track(s.blue, 0, zone.solid);
+        track(s.blue, zone.solid, zone.end - zone.solid, s.zone_percent * .01F);
+    }
+    const auto ours_loss = text("yours", "{band}", translate(ticket->player.losses));
+    const auto their_loss = text("enemy", "{band}", concealed ? text("unknown") : translate(disclosure.losses));
+    const auto slot_width = [&](const std::string& value) {
+        const float limit = static_cast<float>(s.loss_width);
+        if (!style_.face.is_valid()) return limit;
+        return std::min(limit, std::ceil(style_.face->get_string_size(
+            String::utf8(value.c_str()), left, -1, s.label_size).x) + s.header_inset);
+    };
+    const float own_slot = slot_width(ours_loss), enemy_slot = slot_width(their_loss);
+    label(pad, s.loss_y, own_slot, ours_loss, s.label_size, left, ink);
+    label(pad + own_slot, s.loss_y, width - own_slot - enemy_slot, text("expected_losses"), s.label_size, centre, muted);
+    label(w - pad - enemy_slot, s.loss_y, enemy_slot, their_loss, s.label_size, right, ink);
+    image(s.divider, Rect2(s.padding, s.divider_y, w - 2 * s.padding, s.divider_height));
+    for (const bool enemy : {false, true}) {
+        const auto grid = enemy ? theirs : ours;
+        const int stride = style_.plain_headers && s.cells_across > 1
+            ? std::clamp((s.column_step - s.unframed_gap - s.icon_size) / (s.cells_across - 1),
+                std::min(s.icon_size, s.cell_step), s.cell_step) : s.cell_step;
+        const float x = static_cast<float>(s.padding + (enemy ? s.column_step : 0));
+        const float column = w - 2 * s.padding - s.column_step;
+        const bool badge = enemy && disclosure.population > 0;
+        const float title_y = s.header_y + s.header_height * .5F;
+        const float indent = static_cast<float>(s.header_inset + (badge ? s.header_height : 0));
+        if (badge && style_.texture) {
+            // Preserve the round badge at the left of the strip. Crop the plain
+            // right end instead of stretching it to the column width.
+            const auto bar = style_.texture(s.population);
+            if (bar.is_valid() && bar->get_height() > 0) {
+                Ref<AtlasTexture> crop;
+                crop.instantiate();
+                crop->set_atlas(bar);
+                crop->set_region(Rect2(0, 0, column * bar->get_height() / s.header_height, bar->get_height()));
+                if (auto* node = image(s.population, Rect2(x, s.header_y, column, s.header_height))) node->set_texture(crop);
+            }
+            label(x, title_y, s.header_height, std::to_string(disclosure.population),
+                s.label_size, centre, Color(1, 215.0F / 255, 56.0F / 255));
+        } else image(s.header, Rect2(x, s.header_y, column, s.header_height));
+        std::size_t total{};
+        if (!enemy) total = forecast_unit_count(ticket->player.units);
+        else if (!concealed) total = forecast_unit_count(view_.opposition);
+        const std::string title = std::string(view_.pending_land ? "land_" : "") + (enemy ? (concealed ? "enemy_fleet" : total == 1 ? "enemy_single" : "enemy_total")
+            : total == 1 ? "own_single" : "own_total");
+        label(x + indent, title_y, column - indent, text(title, "{count}", std::to_string(total)), s.label_size, left, ink);
+        const auto icon_size = static_cast<float>(s.icon_size);
+        for (std::size_t i = 0; i < grid.shown + (grid.omitted ? 1U : 0U); ++i) {
+            const float u = x + s.icon_x + (static_cast<int>(i) % s.cells_across) * stride;
+            const float v = static_cast<float>(s.first_row_y + (static_cast<int>(i) / s.cells_across) * s.row_step);
+            if (i == grid.shown) {
+                label(u, v + icon_size / 2, stride, text("more", "{count}", std::to_string(grid.omitted)), s.count_size, centre, ink);
+                break;
+            }
+            const auto& player = ticket->player.units;
+            const auto count = enemy ? view_.opposition[i].count : player[i].count;
+            const bool hero = enemy ? view_.opposition[i].hero : player[i].hero;
+            auto icon = enemy ? view_.opposition[i].icon : i < view_.forecast_icons.size() ? view_.forecast_icons[i] : std::string{};
+            if (icon == "i_button_unknown.tga") icon = s.unknown;
+            if (icon.empty() || icon == "i_button_temporary.tga") icon = s.missing;
+            const Rect2 box(u, v, icon_size, icon_size);
+            if (hero) image(s.hero_frame, box, true);
+            image(icon, box, true);
+            if (hero) image(enemy ? s.enemy_hero : s.own_hero,
+                Rect2(u + s.medal_x, v + s.medal_y, s.medal_size, s.medal_size), true);
+            if (count > 1) label(u + icon_size - s.count_width, v + icon_size - s.count_height * .5F, s.count_width,
+                text("multiplier", "{count}", std::to_string(count)), s.count_size, right, Color(1, 1, 1), CardFace::count);
+        }
+    }
+}
+
 std::string BattleDialog::report_json() const {
     using galactic_detail::json;
     std::ostringstream out;
@@ -594,6 +901,7 @@ std::string BattleDialog::report_json() const {
         << ",\"show_animation\":" << json(pending_ ? pending_->animation : "")
         << ",\"animated_pose\":" << (pending_ && pending_->animated_pose ? "true" : "false")
         << ",\"placement_seam\":" << json(pending_ ? "GHUD-S75" : "")
+        << ",\"forecast\":" << json(forecast_visible() ? (view_.forecast_waiting ? "waiting" : "ready") : "hidden")
         << ",\"overlay_z\":" << root_->get_z_index()
         << ",\"tactical_admission\":" << viewer::galactic::battle_tactical_report_json(view_, json)
         << ",\"progress\":" << viewer::galactic::auto_resolve_progress(view_.elapsed_seconds, view_.display_seconds)
@@ -612,6 +920,8 @@ std::string BattleDialog::report_json() const {
             << ",\"visible\":" << (gadget.control->is_visible_in_tree() ? "true" : "false")
             << ",\"disabled\":" << (button && button->is_disabled() ? "true" : "false")
             << ",\"rect\":[" << rect.position.x << ',' << rect.position.y << ',' << rect.size.x << ',' << rect.size.y << "]";
+        if (const auto* hud_button = Object::cast_to<EawrHudButton>(gadget.control); hud_button && hud_button->has_kit_face())
+            out << ",\"kit_text_width\":" << hud_button->kit_text_width();
         if (auto* list = Object::cast_to<ItemList>(gadget.control)) {
             out << ",\"items\":[";
             for (int item = 0; item < list->get_item_count(); ++item)

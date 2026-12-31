@@ -609,8 +609,10 @@ bool TacticalSession::Impl::shared_controller_type(const TypeId type) const {
     const auto* footprint = motion.footprint(type);
     const bool mobile = motion.find(type) || (footprint && footprint->locomotor)
         || motion.squadrons.find_squadron(type) || motion.squadrons.find_craft(type);
+    // A ship may carry the build-pad behaviour (a mod's flagship): it stays its commander's unless it is a capture point.
+    const auto* pad = economy.pads.point(type);
     return (profile && (profile->star_base || profile->planetary_weapon))
-        || economy.pads.point(type) != nullptr
+        || (pad != nullptr && (pad->captures || !mobile))
         || std::any_of(economy.pads.construction.begin(), economy.pads.construction.end(),
             [&](const auto& row) { return row.type == type || row.constructed == type; })
         || (!mobile && std::any_of(economy.menus.begin(), economy.menus.end(),
@@ -664,7 +666,7 @@ core::Result<void> TacticalSession::Impl::transfer_owner(LiveUnit& unit, const P
 }
 
 core::Result<void> TacticalSession::Impl::apply_bonuses(LiveUnit& unit, const CombatBonuses& bonuses,
-    const BonusAdjustment adjustment, const DurabilityProfile* const previous) const {
+    const BonusAdjustment adjustment, const DurabilityProfile* const previous, const DifficultyScale* replacement) const {
         using Void = core::Result<void>;
         if (unit.upgrade_bonuses == bonuses && previous == nullptr) return Void::success();
         const auto* base = base_profile(unit.state.owner, unit.state.type_id);
@@ -695,7 +697,14 @@ core::Result<void> TacticalSession::Impl::apply_bonuses(LiveUnit& unit, const Co
             };
             // WNO-23/42: owner notifications update maxima before restoring percentages.
             // Use one rounded ratio, including the zero-shield case.
-            const auto restore = [](const math::Fixed current, const math::Fixed before, const math::Fixed after) {
+            const auto restore = [replacement](const math::Fixed current, const math::Fixed before, const math::Fixed after,
+                const bool shields = false) {
+                if (replacement) {
+                    // Human supplies unity. A different AI type applies its own factor even if the maxima match.
+                    math::Fixed scaled;
+                    if (!math::try_multiply(current, shields ? replacement->shield : replacement->health, scaled)) return after;
+                    return std::clamp(scaled, math::Fixed{}, after);
+                }
                 if (before.raw() <= 0 || after.raw() <= 0) return math::Fixed{};
                 std::int64_t raw{};
                 static_cast<void>(math::detail::rounded_divide_to_raw(math::detail::SignedWide::product(
@@ -708,7 +717,7 @@ core::Result<void> TacticalSession::Impl::apply_bonuses(LiveUnit& unit, const Co
             state.shields = adjust(state.shields, old.max_shields, changed.max_shields);
             if (adjustment == BonusAdjustment::ownership) {
                 state.hull = restore(unit.durability->hull, old.max_hull, changed.max_hull);
-                state.shields = restore(unit.durability->shields, old.max_shields, changed.max_shields);
+                state.shields = restore(unit.durability->shields, old.max_shields, changed.max_shields, true);
             }
             state.energy = adjust(state.energy, old.max_energy, changed.max_energy);
             const auto ratio = math::divide(math::Fixed::from_raw(math::Fixed::scale + bonuses[0].raw()),
@@ -822,7 +831,7 @@ std::vector<EconomyView> TacticalSession::Impl::economy_views(
     }
 
 bool TacticalSession::Impl::allied(const PlayerId left, const PlayerId right) const {
-        return players_allied(snapshot_players, left, right);
+        return players_allied(snapshot_players, left, right, &combat);
     }
 
 bool TacticalSession::Impl::special_weapons_enabled(const PlayerId player,
@@ -1085,9 +1094,9 @@ const BuildOption* TacticalSession::Impl::build_option(const LiveUnit& station, 
             if (row != rows.end() && row->type == type && (upgrade || option->kind == BuildKind::upgrade)) {
                 if (option->kind != BuildKind::upgrade || option->queue != BuildQueue::upgrades
                     || option->requirements.current_allies != 1U) return nullptr;
-                // WPR-33 / LR5-10. Deployment uses the producer's normal prerequisites.
+                // WPR-33 / LR5-10 / LBS-04. Deployment and base shields use the producer's normal prerequisites.
                 // Only Secure Area requires an owned, eligible capture point.
-                if (!economy.deploy_upgrade(type)
+                if (!economy.deploy_upgrade(type) && !economy.base_shield_upgrade(type)
                     && (!economy.capture_upgrade(type) || !capture || !capture->captures
                         || buyer != station.state.owner || !owner->commandable() || capture->radius.raw() <= 0
                         || !std::binary_search(capture->affiliation.begin(), capture->affiliation.end(),
@@ -1096,10 +1105,14 @@ const BuildOption* TacticalSession::Impl::build_option(const LiveUnit& station, 
                 && (!upgrade || (!upgrade->increments_tech && upgrade->bonuses.empty()
                     && upgrade->income_modifiers.empty() && upgrade->ability_enables.empty()))) return nullptr;
         }
+        // A station's queue makes no capture point, and on land no pad. In space it may make a ship that carries the
+        // build-pad behaviour (LC-92).
+        const auto* product = economy.pads.point(type);
+        const bool no_product = product != nullptr && (product->captures || setup.domain != BattleDomain::space);
         // WBP-33: capture ownership does not make an ordinary producer a construction pad.
         return menu != nullptr && menu->station_producer && (capture == nullptr || !capture->build_pad)
             && economy.pads.child(station.state.type_id) == nullptr && economy.pads.child(type) == nullptr
-            && economy.pads.point(type) == nullptr
+            && !no_product
             && option != nullptr && option->kind != BuildKind::structure && option->available ? option : nullptr;
     }
 
@@ -1680,13 +1693,15 @@ std::optional<core::Result<void>> execute_economy_production(auto& impl, const P
         const ConstructionProfile* child = nullptr;
         math::Fixed price;
         std::optional<math::Vec3> socket;
+        // EX-60: the AI's pad execution and a script's Build start the construction at once and charge nothing here.
+        const bool direct = player->ai || build->scripted;
         if (!builder || !impl.allied(source.owner, issuer) || impl.economy.disabled_types.contains(build->type)
             || (state != stage.pads.end() && (state->second.under_construction || state->second.constructed
                 || tick < state->second.cooldown_until))) return finish(RejectReason::cannot_produce);
         if (seller) {
             // WBP-09/10: use the actual member again after combat and on delayed
             // delivery. No reservation, station queue, AI shortcut or second fog scan.
-            if (profile || !builder->commandable() || player->ai || command.origin == CommandOrigin::engine
+            if (profile || !builder->commandable() || direct || command.origin == CommandOrigin::engine
                 || (impl.setup.controllers && source.control != UnitControl::mobile)
                 || session_detail::controller_admission(impl.setup, command, source) != RejectReason::none)
                 return finish(RejectReason::unit_not_controlled);
@@ -1730,14 +1745,14 @@ std::optional<core::Result<void>> execute_economy_production(auto& impl, const P
                 return finish(RejectReason::cannot_produce);
             price = impl.setup.campaign && option ? option->price : child->price;
         }
-        if (!player->ai && ledger->credits < price) return finish(RejectReason::insufficient_credits);
-        if (!player->ai && !executing_pad) {
+        if (!direct && ledger->credits < price) return finish(RejectReason::insufficient_credits);
+        if (!direct && !executing_pad) {
             // WBP-09: schedule the human event; WBP-10 rechecks after command delivery.
             stage.pad_requests.push_back(command);
             return finish(RejectReason::none);
         }
         // WBP-10: debit precedes creation and has no cancellation/refund transaction.
-        if (!player->ai) ledger->credits = math::Fixed::from_raw(ledger->credits.raw() - price.raw());
+        if (!direct) ledger->credits = math::Fixed::from_raw(ledger->credits.raw() - price.raw());
         const auto* health = impl.durability.find(child->type);
         const auto seconds = !player->ai ? child->seconds
             : scaled_ai_seconds(child->seconds, player->ai_build_time_multiplier);
@@ -1771,7 +1786,8 @@ std::optional<core::Result<void>> execute_economy_production(auto& impl, const P
         const std::array<EntityId, 1> created_defaults{id};
         if (auto defaults = impl.request_creation_defaults(created_defaults, staged, stage, tick); !defaults) return defaults;
         if (!executing_pad) events.push_back(event);
-        events.push_back(Event{tick, EventKind::pad_construction_started, issuer, 0, id});
+        // EX-60: sequence 1 marks a script's start, which gives the owner no local build cue.
+        events.push_back(Event{tick, EventKind::pad_construction_started, issuer, build->scripted ? 1U : 0U, id});
         return Void::success();
     }
     if (const auto* buy = std::get_if<BuyPayload>(&command.payload)) {
@@ -2283,7 +2299,7 @@ core::Result<void> TacticalSession::Impl::execute_economy(const PlayerCommand& c
                 return finish(RejectReason::none);
             }
             if (ledger == nullptr || !player || setup.domain != BattleDomain::space || owner == nullptr
-                || profile == nullptr || profile->level_up || !profile->bounties.empty()
+                || profile == nullptr || !profile->script_creatable()
                 || economy.disabled_types.contains(created->type)) {
                 if (command.debug) return finish(RejectReason::cannot_produce);
                 return Void::failure(detail::diagnostic(diagnostic_codes::invalid_command,

@@ -1,4 +1,5 @@
 #pragma once
+#include "eawr/campaign/auto_resolve_forecast.hpp"
 
 #include "eawr/data/retail_values.hpp"
 #include "eawr/campaign/pending_retreat.hpp"
@@ -183,11 +184,25 @@ inline bool campaign_bounty_visible(const std::optional<CampaignBounty>& bounty)
 }
 // The conflict owner supplies permissions and elapsed time. This view never
 // drives the solver, guesses admission, or adds a simulation delay (GFC-24).
+struct ForecastCell {
+    std::string icon;
+    std::size_t count{};
+    bool hero{}, anonymous{}, station{};
+    friend bool operator==(const ForecastCell&, const ForecastCell&) = default;
+};
 struct BattleDialogView {
+    campaign::ForecastTicket forecast{};
+    bool forecast_waiting{}, forecast_changed{};
+    std::vector<std::string> forecast_icons{};
+    std::vector<ForecastCell> opposition{};
+    int opposing_population{};
+    bool incomplete_intel{true};
     std::uint64_t conflict{}, response_revision{}; // owner increments on a new choice response
     BattleDialogPhase phase{BattleDialogPhase::hidden};
     std::string planet;
     bool pending_land{}, pending_multiplayer{};
+    // #14112: a waiting land conflict of the modern rules: Auto-Resolve and, for the invader, "Call off the attack"; no Begin.
+    bool land_prompt{};
     std::optional<std::uint64_t> pending_countdown;
     std::array<BattleDialogSide, 2> sides; // defender, invader (WAR-67)
     bool pending_visible{true}, single_button{}, waiting_for_opponent{}, roster_complete{};
@@ -202,7 +217,7 @@ struct BattleDialogView {
     // solo prompt follows the local Options > Tweaks choice (`solo_pending_retreat`, filled by the dialog from the player settings).
     // The room rule defaults to true here: until the room-rule change fills it from the session, a multiplayer prompt shows the
     // button exactly as it does today (the solo tweak never touches multiplayer).
-    bool pending_retreat_room_rule{true}, solo_pending_retreat{};
+    bool pending_retreat_room_rule{true}, solo_pending_retreat{}, solo_story_link{};
     std::string refusal;
     // #8802: the reason each prompt button does nothing (none while it works), from the same publication that gates it.
     BattleClickRefusal fight_refusal{}, auto_refusal{};
@@ -240,9 +255,11 @@ struct BattleDialogView {
     if (view.join && view.join_closed && !view.join_waiting) return "TEXT_EAWR_BATTLE_JOIN_TIME_UP";
     for (const auto reason : {view.fight_refusal, view.auto_refusal})
         switch (reason) {
+        case BattleClickRefusal::side_voted_auto:
+            if (view.land_prompt) return "TEXT_EAWR_BATTLE_LAND_SIDE_CHOSE_AUTO"; // no side can choose Begin there
+            [[fallthrough]];
         case BattleClickRefusal::read_only:
         case BattleClickRefusal::side_voted_begin:
-        case BattleClickRefusal::side_voted_auto:
         case BattleClickRefusal::timeout_passed:
         case BattleClickRefusal::forced_tactical: return battle_refusal_text_key(reason);
         default: break;
@@ -347,12 +364,14 @@ inline bool battle_auto_enabled(const BattleDialogView& view, bool submitted) {
     }
     return "TEXT_EAWR_PENDING_RETREAT_UNAVAILABLE";
 }
-// Whether the prompt carries a Retreat button at all: multiplayer reads the room rule, solo the local tweak.
+// Whether the prompt carries a Retreat button at all: multiplayer reads the room rule, solo the local tweak. "Call off the attack"
+// of a land prompt (#14112) takes its place, follows neither of them and belongs to the invader alone.
 inline bool pending_retreat_switched_on(const BattleDialogView& view) {
+    if (view.land_prompt) return view.local_invader;
     return view.pending_multiplayer ? view.pending_retreat_room_rule : view.solo_pending_retreat;
 }
 inline bool pending_retreat_visible(const BattleDialogView& view) {
-    return !view.join && view.involved && pending_retreat_switched_on(view);
+    return !view.join && !view.solo_story_link && view.involved && pending_retreat_switched_on(view);
 }
 inline bool pending_retreat_enabled(const BattleDialogView& view, bool submitted) {
     return view.phase == BattleDialogPhase::choice && pending_retreat_visible(view) && !view.passive
@@ -360,10 +379,29 @@ inline bool pending_retreat_enabled(const BattleDialogView& view, bool submitted
 }
 inline std::string pending_retreat_tooltip(const BattleDialogView& view,
     const std::function<std::string(std::string_view)>& text) {
+    if (view.land_prompt && view.pending_retreat.refusal == campaign::PendingRetreatRefusal::none)
+        return text("TEXT_EAWR_CALL_OFF_ATTACK_TIP");
     auto result = text(pending_retreat_text_key(view.pending_retreat.refusal));
     if (view.pending_retreat.refusal == campaign::PendingRetreatRefusal::enemy_interdict && !view.pending_retreat_source.empty())
         result += " " + view.pending_retreat_source;
     return result;
+}
+
+[[nodiscard]] constexpr std::string_view pending_retreat_caption_key(bool land_prompt) noexcept {
+    return land_prompt ? "TEXT_EAWR_CALL_OFF_ATTACK" : "TEXT_EAWR_PENDING_RETREAT";
+}
+// The advisor line of a prompt says why its battle cannot be fought, unless it already shows a refusal. A land prompt offers no
+// fight (#14112), so that reason is never its business.
+inline void show_tactical_refusal(BattleDialogView& view, const std::string_view reason) {
+    if (view.phase == BattleDialogPhase::choice && !view.land_prompt && view.refusal.empty()) view.refusal = reason;
+}
+// #14112: once answered, a land conflict stays published until its result: it keeps the prompt it had, so no Begin flashes up.
+inline void keep_land_prompt(BattleDialogView& view, const BattleDialogView& previous) {
+    if (view.land_prompt || !previous.land_prompt || view.conflict != previous.conflict || !view.pending_land
+        || view.phase != BattleDialogPhase::choice) return;
+    view.land_prompt = true;
+    view.fight_allowed = false;
+    if (view.refusal == view.tactical_refusal) view.refusal.clear();
 }
 
 // Latch only accepted dispatches; a click-time refusal permits an immediate retry.

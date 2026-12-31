@@ -51,6 +51,7 @@ void Loader::bind_land_payload(Object& object, UnitType& unit, Ability& ability,
             std::numeric_limits<std::uint32_t>::max()));
     };
     const auto ticks = [](Fixed seconds, std::int64_t rounding = 0) {
+        if (!rounding) return truncated_frames(seconds, sim::tactical::max_ability_frames);
         constexpr auto rate = sim::tactical::logical_frames_per_second;
         return static_cast<std::uint32_t>((std::clamp<std::int64_t>(seconds.raw(), 0,
             Fixed::scale * sim::tactical::max_ability_frames / rate) * rate + rounding) / Fixed::scale);
@@ -443,8 +444,8 @@ void Loader::load_unit_abilities(Object& object, UnitType& unit) {
 
 void Loader::load_bounty_ability(UnitType& unit, const AbilityFields& child_text) {
     const auto& node = child_text.node;
-    // Campaign sources, and the held land skirmish research (the Underworld palace card).
-    if ((input_.campaign_scene || (input_.domain == sim::tactical::BattleDomain::land && iequals(unit.xml_type, "UpgradeObject")))
+    // Campaign sources, and the held skirmish research (on land the Underworld palace card).
+    if ((input_.campaign_scene || iequals(unit.xml_type, "UpgradeObject"))
         && iequals(node.name, "Bounty_On_Faction_Ability")) {
         Production::Bounty bounty;
         bounty.percentage = std::max(Fixed{}, real(unit.id, "Bounty_Percentage_Amount", child_text("Bounty_Percentage_Amount")).value_or(Fixed{}));
@@ -496,7 +497,7 @@ void Loader::load_buzz_droids_ability(UnitType& unit, const std::string& name, c
         buzz.enemy_damage_per_second = read("Enemy_Damage_Per_Second");
         buzz.own_damage_per_second = read("Own_Damage_Per_Second");
         buzz.activation_seconds = read("Activation_Time_In_Seconds");
-        // WAB-70 (debug build, Validate_Data): each of these five resets to 0 when negative, and a damage radius larger than the
+        // WAB-70 (debug build, the load check): each of these five resets to 0 when negative, and a damage radius larger than the
         // chase radius trades places with it. A radius the data leaves out is not compared.
         for (const auto& [tag, value] : {std::pair{"Activation_Min_Range", &buzz.min_range}, std::pair{"Activation_Max_Range", &buzz.max_range},
                  std::pair{"Activation_Time_In_Seconds", &buzz.activation_seconds}, std::pair{"Chase_Radius", &buzz.chase_radius},
@@ -549,15 +550,13 @@ bool Loader::load_special_ability(UnitType& unit, const std::string& name, const
         special.service_interval = sim::tactical::special_service_interval(special_kind);
         if (special_kind == sim::tactical::SpecialAbilityKind::sensor_jamming) {
             special.initially_enabled = true; // WRB-05: absent Initially_Enabled is taken as on; unverified.
+            special.jamming_owner_particle = child_text("Owner_Particle_Effect"); // WJM-02
             const auto duration = child_text("Duration_In_Secs");
             if (!duration.empty()) {
                 const auto parsed = real(unit.id, "Duration_In_Secs", duration);
                 if (parsed && parsed->raw() < 0) report_.note(unit.id, "Duration_In_Secs", duration, "negative duration: the jamming window stays unset");
                 else if (parsed) {
-                    const auto raw = static_cast<std::uint64_t>(parsed->raw());
-                    constexpr auto scale = static_cast<std::uint64_t>(Fixed::scale);
-                    const auto count = (raw / scale) * sim::tactical::logical_frames_per_second
-                        + (raw % scale) * sim::tactical::logical_frames_per_second / scale;
+                    const auto count = sim::tactical::truncated_frames(*parsed);
                     // LSL-P1: a duration beyond the frame field (a saturated authored value) is held at the limit, so the
                     // jammer still activates for an effectively permanent window.
                     if (count > std::numeric_limits<std::uint32_t>::max()) {
@@ -597,9 +596,7 @@ bool Loader::load_special_ability(UnitType& unit, const std::string& name, const
             if (special_kind == Kind::force_sight) {
                 constexpr auto tag = "Force_Sight_Duration_In_Secs";
                 const auto seconds = real(unit.id, tag, child_text(tag)).value_or(Fixed{});
-                const auto bounded = std::clamp(seconds.raw(), std::int64_t{0},
-                    Fixed::scale * sim::tactical::max_ability_frames / sim::tactical::logical_frames_per_second);
-                channel.active_frames = static_cast<std::uint32_t>(bounded * sim::tactical::logical_frames_per_second / Fixed::scale);
+                channel.active_frames = truncated_frames(seconds, sim::tactical::max_ability_frames);
             } else {
                 const auto member = child_text("Team_Member_With_Ability");
                 if (!member.empty()) channel.team_member = assets::object_type_crc(member);
@@ -827,9 +824,10 @@ void Loader::load_land_attacks(Object& object, UnitType& unit) {
         const auto frames = [&](const char* tag, bool truncate = false) {
             const auto raw = read(tag).value_or(Fixed{}).raw();
             if (raw <= 0) return std::uint32_t{};
+            if (truncate) return truncated_frames(Fixed::from_raw(raw), std::numeric_limits<std::uint32_t>::max());
             constexpr auto rate = sim::tactical::logical_frames_per_second;
-            const auto count = raw / Fixed::scale * rate + (raw % Fixed::scale * rate + (truncate ? 0 : Fixed::scale / 2)) / Fixed::scale;
-            return static_cast<std::uint32_t>(std::clamp<std::int64_t>(count, truncate ? 0 : 1, std::numeric_limits<std::uint32_t>::max()));
+            const auto count = raw / Fixed::scale * rate + (raw % Fixed::scale * rate + Fixed::scale / 2) / Fixed::scale;
+            return static_cast<std::uint32_t>(std::clamp<std::int64_t>(count, 1, std::numeric_limits<std::uint32_t>::max()));
         };
         attack.range.activation_min = read("Activation_Min_Range");
         attack.range.activation_max = read("Activation_Max_Range");
@@ -943,6 +941,7 @@ void Loader::load_land_attacks(Object& object, UnitType& unit) {
             attack.shield_damage = flag(*missile, "Projectile_Does_Shield_Damage", true).value_or(false);
             attack.hitpoint_damage = flag(*missile, "Projectile_Does_Hitpoint_Damage", true).value_or(false);
             if (saber) {
+                attack.saber_name = projectile;
                 attack.damage_frame = land_ability_clip_frames(unit, object, "sword_throw");
                 attack.catch_distance = read("Catch_Dist").value_or(Fixed{});
                 attack.radius = missile->fixed("Projectile_Stun_Radius", report_, false).value_or(Fixed{});
@@ -1063,9 +1062,7 @@ void Loader::load_land_ability_sounds(Object& object, UnitType& unit) {
             constexpr auto tag = "Spray_Time_In_Secs";
             const auto time = read(tag);
             const auto seconds = time.empty() ? Fixed{} : real(unit.id, tag, time).value_or(Fixed{});
-            constexpr auto rate = sim::tactical::logical_frames_per_second;
-            sounds.loop_frames = static_cast<std::uint32_t>(std::clamp<std::int64_t>(seconds.raw(), 0,
-                Fixed::scale * sim::tactical::max_ability_frames / rate) * rate / Fixed::scale);
+            sounds.loop_frames = truncated_frames(seconds, sim::tactical::max_ability_frames);
         }
         unit.land_ability_sounds.push_back(std::move(sounds));
     }

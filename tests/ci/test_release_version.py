@@ -110,7 +110,7 @@ class ReleaseVersionTests(unittest.TestCase):
             text = (tree / "b/out" / name).read_text(encoding="utf-8")
             self.assertIn("FILEVERSION " + fields.replace(".", ","), text)
             self.assertIn("PRODUCTVERSION " + fields.replace(".", ","), text)
-            self.assertIn(f'VALUE "FileVersion", "{version}"', text)
+            self.assertIn(f'VALUE "FileVersion", "{version}-preview.2.kit.6"', text)
             self.assertIn(f'VALUE "ProductVersion", "{version}-preview.2.kit.6"', text)
             self.assertNotIn("@", text)
         manifest = (tree / "b/out/eawr_launcher.manifest").read_text(encoding="utf-8")

@@ -29,6 +29,7 @@
 #include "galactic_mode.hpp"
 #include "galactic_mouse_drag.hpp"
 #include "galactic_lan_disconnect.hpp"
+#include "galactic_lan_door.hpp"
 #include "galactic_lan_roster.hpp"
 #include <godot_cpp/classes/input_event_key.hpp>
 #include <godot_cpp/classes/theme.hpp>
@@ -301,6 +302,7 @@ struct GalacticMode::State final {
     std::string difficulty{"Normal_Default"}; // the preview and direct-start default; a solo start sets the staging level's entry, a restored save names its own
     std::optional<platform::LiveSaveCampaign> restore_campaign; // #3035: identity of options.restore_save
     std::optional<bool> restore_grouping;
+    eawr::sim::galactic::AutoResolveSelection restore_auto_resolve{};
     std::optional<std::uint64_t> restore_seed; // #10153: its header seed
     [[nodiscard]] bool resolve_restore_save();
     std::vector<std::string> layers;
@@ -472,6 +474,7 @@ struct GalacticMode::State final {
         godot::Control* button{};
         godot::Vector2 hud_size;
         godot::Ref<godot::Theme> theme;
+        bool came_in{};                     // this player joined the running match as a new person
         std::uint64_t synced_seen{};        // GalacticLanRejoin::synced_count already announced
         std::uint64_t synced_until_ms{};    // the "back in the match" line stays until then (presentation clock)
         std::uint64_t pressed_count{};
@@ -510,6 +513,35 @@ struct GalacticMode::State final {
         bool words_loaded{};
     } lan_disconnect;
     galactic_view::LanDisconnectModel lan_disconnect_model;
+    // Hot join C5: the host's question about somebody who wants to join. Built once per request and HUD size.
+    struct LanDoorUi {
+        godot::Control* root{};
+        godot::Control* panel{};
+        godot::Control* title{};
+        godot::Control* detail{};
+        godot::Control* timing{};
+        godot::Control* accept{};
+        godot::Control* refuse{};
+        std::uint32_t number{};
+        godot::Vector2 hud_size;
+        godot::Ref<godot::Theme> theme;
+        std::string shown_title, shown_detail, shown_timing;
+        bool words_loaded{};
+    } lan_door;
+    galactic_view::LanDoorModel lan_door_model;
+    // Under the notices "<name> is joining: waiting for the battle to end": the host's Refuse for each of them, over the galaxy and the battle.
+    struct LanEntryUi {
+        godot::Control* root{};
+        std::vector<galactic_view::LanDoorWaiting> people;
+        std::vector<godot::Control*> refuse; // one for each of `people`
+        godot::Vector2 hud_size;
+    } lan_entry;
+    void service_lan_entry(const std::vector<galactic_view::LanDoorWaiting>& people);
+    void service_lan_door(const galactic_view::LanDoorDialog& dialog);
+    [[nodiscard]] std::vector<galactic_view::LanDoorSeat> lan_door_seats(const GalacticLanView& view) const;
+    // `--eawr-galactic-door-fixture host|host-progress|host-battle|stayer|newcomer`: what each of them sees, on a map without a match, for pictures.
+    void service_lan_door_fixture();
+    void show_lan_notice(const std::string& text);
     // The layer of the two network dialogs: over the galaxy and the battle HUD, under the Escape menu.
     godot::CanvasLayer* lan_dialog_layer{};
     [[nodiscard]] godot::Control* lan_dialog_root(const char* name);
@@ -574,6 +606,22 @@ struct GalacticMode::State final {
         std::optional<std::chrono::steady_clock::time_point> ended_at;
     } rejoin_watch;
     void service_lan_rejoin_watch();
+    // Hot join A3, qualification only (EAWR_GC_NEWCOMER_TICK, on every viewer of the run): at that tick the host's viewer writes
+    // newcomer.request, on which the viewer outside the match asks for a seat, and then answers yes to it. That viewer chooses the first
+    // faction the match offers, or (hot join A4, EAWR_GC_NEWCOMER_FACTION=computer) on the first one the computer plays. Every viewer
+    // records what it sees in newcomer.jsonl, with pictures; also when a computer's seat comes to rest.
+    struct NewcomerAcceptance {
+        bool loaded{}, armed{}, called{}, entering{}, finished{}, computer{};
+        std::uint64_t tick{}, stage{}, joined{};
+        std::map<sim::SeatId, bool> computers; // the computer's seats: whether each acts
+        bool builds{}; // the new person's own first purchase is in a queue
+        std::uint64_t bought_tick{}, bought_type{}, bought_planet{};
+        std::uint32_t request{};
+        unsigned shown_frames{};
+        std::shared_ptr<std::ofstream> log;
+        std::vector<std::pair<std::string, unsigned>> shots;
+    } newcomer_acceptance;
+    void service_lan_newcomer_acceptance();
     // Also a watching viewer that lost its connection itself: it may still return by itself, so its ended match is not the end of the
     // run for four minutes.
     [[nodiscard]] bool lan_rejoin_acceptance_pending() {
@@ -859,6 +907,7 @@ struct GalacticMode::State final {
     presentation::ui::ProductionHoverCache queue_hover;
     sim::galactic::PlanetId queue_hover_planet{};
     assets::Vec2f encyclopedia_anchor{};
+    bool advisor_anchor_present{};
     std::uint64_t encyclopedia_wall_time{};
     sim::galactic::TypeId encyclopedia_type{};
     sim::galactic::PlanetId encyclopedia_planet{};
@@ -874,7 +923,9 @@ struct GalacticMode::State final {
     bool encyclopedia_existing_object{};
     // GBT-21: the hover card of the build tray's "+N" slot, kept while it fades out.
     std::optional<presentation::ui::UnitCardLooks> queue_overflow_looks;
+    GalacticQueueStrip::Overflow queue_overflow_content;
     std::string queue_overflow_key;
+    std::uint64_t queue_overflow_revision{};
     bool encyclopedia_ability{}, encyclopedia_weather{}; // the special popup is the weather one
     bool encyclopedia_corruption{}; // the special popup is a per-type corruption icon's (WGCI-1)
     std::uint8_t encyclopedia_corruption_type{};
@@ -960,7 +1011,8 @@ struct GalacticMode::State final {
     galactic_view::ObjectId choice_planet{};
     [[nodiscard]] godot::Ref<godot::Texture2D> command_texture(std::string_view name);
     [[nodiscard]] godot::Ref<godot::Texture2D> missing_shell_texture();
-    [[nodiscard]] godot::Ref<godot::Texture2D> shell_texture(std::string_view name, bool standalone_first = true);
+    [[nodiscard]] godot::Ref<godot::Texture2D> shell_texture(std::string_view name, bool standalone_first = true,
+        std::string_view model = {});
     [[nodiscard]] godot::Ref<godot::Texture2D> radar_view_texture(std::string_view name);
     // Same lookup for a probe whose miss is an expected, handled fallback (no unresolved-texture warning).
     [[nodiscard]] godot::Ref<godot::Texture2D> command_texture_optional(std::string_view name);
@@ -1002,6 +1054,8 @@ struct GalacticMode::State final {
     void update_command_bar_pips(const presentation::ui::ShellPlacement& placement,
         const sim::galactic::GalacticClock& clock, bool fiscal_available);
     [[nodiscard]] bool build_command_bar();
+    using CommandBarFingerprint = std::map<std::string, std::uint64_t>;
+    [[nodiscard]] std::optional<CommandBarFingerprint> refresh_command_bar();
     void update_command_bar();
     [[nodiscard]] galactic_view::ClockGates clock_gates() const;
     [[nodiscard]] bool local_tutorial_player() const; // WST-146
@@ -1120,6 +1174,8 @@ struct GalacticMode::State final {
     std::shared_ptr<const sim::galactic::GalacticSnapshot> fleet_popup_publication;
     void build_fleet_stack_popup();
     void service_fleet_stack_popup();
+    sim::galactic::FleetIntelligence popup_fleets(const sim::galactic::GalacticSnapshot&, sim::galactic::PlanetId);
+    void forecast_opposition(galactic_view::BattleDialogView&, const platform::LiveGameFrame&);
     [[nodiscard]] presentation::ui::UnitCardLooks fleet_stack_looks(const FleetStackBadge& badge);
     std::map<galactic_view::ObjectId, std::vector<godot::TextureButton*>> visible_fleet_badges;
     std::shared_ptr<const sim::galactic::GalacticSnapshot> fleet_publication;
@@ -1419,7 +1475,7 @@ struct GalacticMode::State final {
     // --eawr-galactic-hud-verify: a pass that ignores every retained fact, and the counters of the comparison.
     bool hud_facts_cold{};
     std::uint64_t hud_verify_checks{}, hud_verify_mismatches{}, hud_fact_changes{};
-    [[nodiscard]] std::map<std::string, std::uint64_t> command_bar_fingerprint() const;
+    [[nodiscard]] CommandBarFingerprint command_bar_fingerprint() const;
     std::string hud_verify_detail; // the first difference a verification run found
     [[nodiscard]] std::uint64_t weapon_action_fingerprint() const;
     // #9774: the build choices are built for the selected planet only, from that planet's rows of the publication
@@ -1519,6 +1575,7 @@ struct GalacticMode::State final {
     std::uint64_t cached_profile_generation{};
     galactic_view::ObjectId selected_planet{};
     galactic_view::MapInput map_input;
+    galactic_view::StartHome start_home; // online: the start selection while the player's faction has discovered nothing yet
     galactic_view::GalacticPingGate ping_gate;
     std::optional<double> ping_lifetime;
     std::map<std::string, std::optional<double>, std::less<>> ping_lifetimes;
@@ -1585,6 +1642,8 @@ struct GalacticMode::State final {
         std::unique_ptr<GodotRenderer> renderer;
         std::vector<sim::RenderInstance> instances;
         std::size_t submitted_instances{};
+        std::optional<FixedCamera> applied_camera;
+        std::optional<galactic_view::SurfaceSelection> applied_surfaces;
         std::unordered_map<sim::EntityId, bool> applied_visibility;
         std::unordered_set<sim::AssetId> timed_assets;
         std::unordered_set<sim::AssetId> visible_timed_assets;

@@ -61,7 +61,8 @@ struct AutoResolveCategory {
 struct AutoResolveCombatant {
     sim::EntityId id{};
     std::string type; // WAR-20 resolved type; empty for a land planet without a base (WAR-22)
-    bool planet{}, transport{}, named_hero{}, tactical{};
+    bool planet{}, transport{}, named_hero{}, tactical{}; // transport and named_hero describe the final combat type
+    bool transport_object{}; // WAR-38/45/48, derived from the roster even on checkpoint restore
     std::uint32_t tech{};
     std::string hero_type, bonus_type;
     bool has_special_abilities{};

@@ -443,10 +443,11 @@ void contracts() {
         "direct clip outputs follow the active projection Y orientation and both reversed depth intervals");
     // A shadow pass runs the same vertex stage with the light's (orthographic) matrices: the camera-derived clip position would
     // leave the surface out of its own shadow map, so that pass takes the engine's transform of the vertex (legacy #3824).
-    check(source.find("if (abs(PROJECTION_MATRIX[2][3]) < 0.5) {") != std::string::npos
+    // The camera of the water's mirror picture (its layer alone) takes the same way (LWD-15).
+    check(source.find("if (abs(PROJECTION_MATRIX[2][3]) < 0.5 || CAMERA_VISIBLE_LAYERS == 262144u) {") != std::string::npos
         && source.find("POSITION = PROJECTION_MATRIX * MODELVIEW_MATRIX * vec4(VERTEX, 1.0);") != std::string::npos
         && source.find("vec4(VERTEX, 1.0);\n    } else {\n        POSITION = eawr_va2") != std::string::npos
-        && source.find("if (abs(PROJECTION_MATRIX[2][3]) < 0.5) {") < source.find("POSITION = eawr_va2"),
+        && source.find("if (abs(PROJECTION_MATRIX[2][3]) < 0.5 || CAMERA_VISIBLE_LAYERS == 262144u) {") < source.find("POSITION = eawr_va2"),
         "a shadow pass (orthographic projection) writes the engine's own position, the scene camera's clip position stays for the camera passes");
     constexpr std::array<float, 3U> input_depth{0.0F, 0.5F, 1.0F};
     for (const bool compatibility : {false, true}) {

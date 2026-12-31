@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <limits>
+#include <tuple>
+#include <utility>
 
 namespace eawr::sim::galactic {
 namespace {
@@ -496,59 +498,66 @@ void GalacticSession::Impl::clear_planet_site(std::size_t index) {
     refresh_ground_base_level(index);
     dirty[static_cast<std::size_t>(StateSection::control)] = true;
 }
-core::Result<void> GalacticSession::Impl::retreat_planet_forces(PlanetId planet, std::size_t index,
-    std::optional<PlayerId> only_owner, std::vector<GalacticEvent>& events) {
-    const auto& presence = control->planets[index];
-    // Orbit-list order is the order the fleets entered orbit (WGM-61 traverses it in reverse for the departure).
-    struct Orbiting { std::uint64_t entry{}; FleetId id{}; PlayerId owner{}; };
-    std::vector<Orbiting> orbiting;
+core::Result<void> GalacticSession::Impl::retreat_landed_forces(PlanetId planet, std::size_t index, PlayerId owner,
+    std::vector<GalacticEvent>& events) {
+    const auto& landed = control->planets[index].landed;
+    if (std::none_of(landed.begin(), landed.end(), [&](const auto& force) { return force.owner == owner; }))
+        return core::Result<void>::success();
+    auto destination = select_retreat_destination(sorted_planets(), &*control, sorted_fleets(), movement_inputs.get(), actor_inputs(), planet, owner, true);
+    if (!destination) return core::Result<void>::failure(destination.error());
+    // WGM-140/141: where the destination is this planet the force still leaves the surface, into a fleet that stays in this orbit.
+    return retreat_departure(owner, planet, destination.value(), true, {}, {}, events);
+}
+core::Result<void> GalacticSession::Impl::retreat_orbiting_forces(PlanetId planet, PlayerId owner, std::vector<GalacticEvent>& events) {
+    // WGM-61: the reverse of the order in which the fleets entered the orbit.
+    std::vector<std::pair<std::uint64_t, FleetId>> orbiting;
     for (const auto& [id, handle] : fleets) {
         const auto& fleet = registry.get<session_detail::FleetData>(handle);
-        if (fleet.orbit == planet && !fleet.motion.transit) orbiting.push_back({fleet.motion.orbit_entry, id, fleet.owner});
+        if (fleet.owner == owner && fleet.orbit == planet && !fleet.motion.transit) orbiting.emplace_back(fleet.motion.orbit_entry, id);
     }
-    std::sort(orbiting.begin(), orbiting.end(), [](const auto& a, const auto& b) { return std::pair{a.entry, a.id} < std::pair{b.entry, b.id}; });
+    if (orbiting.empty()) return core::Result<void>::success();
+    std::sort(orbiting.rbegin(), orbiting.rend());
+    std::vector<FleetId> leaving;
+    for (const auto& row : orbiting) leaving.push_back(row.second);
+    auto destination = select_retreat_destination(sorted_planets(), &*control, sorted_fleets(), movement_inputs.get(), actor_inputs(), planet, owner, false);
+    if (!destination) return core::Result<void>::failure(destination.error());
+    if (destination.value() == planet) { count_retreats(leaving); return core::Result<void>::success(); } // WGM-99 cancels the equal-endpoint orbital fallback
+    return retreat_departure(owner, planet, destination.value(), false, leaving, {}, events);
+}
+core::Result<void> GalacticSession::Impl::revolt_planet_forces(PlanetId planet, std::size_t index, std::vector<GalacticEvent>& events) {
+    // A galaxy without live movement inputs has no movement system to retreat through (the departure needs them).
+    if (!setup.movement || !setup.fleet_control || !graph) return core::Result<void>::success();
+    // WGCH-17: the distinct owners, from the orbit in the order the fleets entered it, then from the ground.
+    std::vector<std::tuple<std::uint64_t, FleetId, PlayerId>> orbiting;
+    for (const auto& [id, handle] : fleets) {
+        const auto& fleet = registry.get<session_detail::FleetData>(handle);
+        if (fleet.orbit == planet && !fleet.motion.transit) orbiting.emplace_back(fleet.motion.orbit_entry, id, fleet.owner);
+    }
+    std::sort(orbiting.begin(), orbiting.end());
     std::vector<PlayerId> owners;
     const auto note = [&](PlayerId owner) { if (owner && std::find(owners.begin(), owners.end(), owner) == owners.end()) owners.push_back(owner); };
-    for (const auto& fleet : orbiting) note(fleet.owner);
-    for (const auto& force : presence.landed) note(force.owner);
-    if (only_owner) std::erase_if(owners, [&](PlayerId owner) { return owner != *only_owner; });
-    const auto landed_by = [&](PlayerId owner) {
-        return std::any_of(presence.landed.begin(), presence.landed.end(), [&](const auto& force) { return force.owner == owner; });
-    };
-    // A galaxy without live movement inputs has no movement system to retreat through (the departure needs them).
-    const bool can_retreat = setup.movement && setup.fleet_control && graph;
+    for (const auto& row : orbiting) note(std::get<2>(row));
+    for (const auto& force : control->planets[index].landed) note(force.owner);
     for (const auto owner : owners) {
-        if (!can_retreat) break;
-        const auto planets_now = sorted_planets(); const auto fleets_now = sorted_fleets();
-        if (landed_by(owner)) {
-            auto destination = select_retreat_destination(planets_now, &*control, fleets_now, movement_inputs.get(), actor_inputs(), planet, owner, true);
-            if (!destination) return core::Result<void>::failure(destination.error());
-            // WGM-140/141: with no other planet the force still leaves the surface, into a fleet that stays in this orbit.
-            auto departed = retreat_departure(owner, planet, destination.value(), true, {}, {}, events);
-            if (!departed) return departed;
-        }
-        std::vector<FleetId> leaving;
-        for (auto at = orbiting.rbegin(); at != orbiting.rend(); ++at) {
-            const auto found = fleets.find(at->id);
-            if (found == fleets.end()) continue;
-            const auto& fleet = registry.get<session_detail::FleetData>(found->second);
-            if (fleet.owner == owner && fleet.orbit == planet && !fleet.motion.transit) leaving.push_back(at->id);
-        }
-        if (leaving.empty()) continue;
-        auto destination = select_retreat_destination(sorted_planets(), &*control, sorted_fleets(), movement_inputs.get(), actor_inputs(), planet, owner, false);
-        if (!destination) return core::Result<void>::failure(destination.error());
-        if (destination.value() == planet) { count_retreats(leaving); continue; } // WGM-99 cancels the equal-endpoint orbital fallback
-        auto departed = retreat_departure(owner, planet, destination.value(), false, leaving, {}, events);
-        if (!departed) return departed;
+        // Surface first (#7983): a lifted force that stays in this orbit leaves with the orbital retreat.
+        if (auto left = retreat_landed_forces(planet, index, owner, events); !left) return left;
+        if (auto left = retreat_orbiting_forces(planet, owner, events); !left) return left;
     }
     return core::Result<void>::success();
 }
-core::Result<void> GalacticSession::Impl::depart_planet_forces(PlanetId planet, std::size_t index, PlayerId previous,
+core::Result<void> GalacticSession::Impl::faction_change_forces(PlanetId planet, std::size_t index, PlayerId previous,
     std::vector<GalacticEvent>& events) {
+    if (!previous || !setup.movement || !setup.fleet_control || !graph) return core::Result<void>::success();
+    // WST-42 (#7983): orbit first, so a lifted force stays in the orbit when nobody else holds it.
+    if (auto left = retreat_orbiting_forces(planet, previous, events); !left) return left;
+    return retreat_landed_forces(planet, index, previous, events);
+}
+core::Result<void> GalacticSession::Impl::depart_planet_forces(PlanetId planet, std::size_t index, PlayerId previous,
+    std::vector<GalacticEvent>& events, PlayerId incoming) {
     const auto& landed = control->planets[index].landed;
     const bool reserved = std::any_of(landed.begin(), landed.end(), [&](const auto& force) { return force.owner == previous; });
     const auto before = next_id;
-    const auto owner = registry.get<session_detail::PlanetData>(planets.at(planet)).owner; // the change is already made
+    const auto owner = incoming ? incoming : registry.get<session_detail::PlanetData>(planets.at(planet)).owner;
     if (auto left = remove_planet_forces(planet, index, previous, owner, events); !left) return left;
     if (reserved && next_id == before) ++next_id;
     return core::Result<void>::success();
@@ -560,7 +569,7 @@ core::Result<void> GalacticSession::Impl::remove_planet_forces(PlanetId planet, 
     // campaign) has nobody to schedule a destroyed hero's return, so it only sends the old owner's forces away.
     if (!setup.ability_host || !ability_consumption_handler || std::any_of(seats.begin(), seats.end(),
             [&](const Seat& row) { return row.kind == SeatKind::human && row.player == previous; }))
-        return retreat_planet_forces(planet, index, previous, events);
+        return faction_change_forces(planet, index, previous, events);
     const auto& landed = control->planets[index].landed;
     bool forces = std::any_of(landed.begin(), landed.end(), [&](const auto& force) { return force.owner != new_owner; });
     for (const auto& fleet : sorted_fleets())
@@ -597,7 +606,7 @@ core::Result<void> GalacticSession::Impl::corruption_revolt(PlanetId planet, con
         line.colour_player = registry.get<session_detail::PlanetData>(owned->second).owner;
         advise(line, 0, events.size());
     }
-    if (auto retreated = retreat_planet_forces(planet, index, std::nullopt, events); !retreated) return retreated;
+    if (auto retreated = revolt_planet_forces(planet, index, events); !retreated) return retreated;
     presence.transition_modifiers.clear();
     const auto neutral = std::find_if(control->players.begin(), control->players.end(), [](const auto& player) { return player.neutral; });
     dirty[static_cast<std::size_t>(StateSection::control)] = true;

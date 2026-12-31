@@ -13,7 +13,11 @@
 #include "../../galactic/workshop_mod_folder.hpp"
 #include "../../support/env.hpp"
 #include "../../support/result.hpp"
+#include "../../support/temp_dir.hpp"
 #include "eawr/core/text.hpp"
+#include "eawr/data/xml.hpp"
+#include "eawr/skirmish/start.hpp"
+#include "eawr/units/unit_tables.hpp"
 #include "eawr/script/script_text.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/platform/sim_workers.hpp"
@@ -25,13 +29,16 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -577,6 +584,254 @@ void object_turn_pad_contents() {
     }
 }
 
+// LC-92, WBP-01: pads, menus and construction children as the production space loader and economy builder give them.
+struct LoadedPads {
+    tactical::EconomyRules rules;
+    std::map<tactical::TypeId, std::pair<std::string, std::string>> types; // name in upper case, Lua_Script
+};
+
+std::optional<LoadedPads> load_pads(const eawr::vfs::Vfs& files, const std::vector<std::string>& types,
+    const std::vector<std::string>& placed, const std::string& faction) {
+    namespace skirmish = eawr::skirmish;
+    const auto catalog = eawr::data::load_catalog(files, eawr::data::Profile::foc);
+    expect(catalog.has_value(), "LC-92: the pad data loads");
+    if (!catalog) return std::nullopt;
+    eawr::units::LoadInput input;
+    input.catalog = &catalog.value().catalog;
+    input.filesystem = &files;
+    input.types = types;
+    input.obstacles = placed;
+    input.script_named_types = false;
+    const auto tables = eawr::units::load_unit_tables(input);
+    expect(tables.has_value(), "LC-92: the pad types load");
+    if (!tables) return std::nullopt;
+    skirmish::StartInputs inputs;
+    inputs.tables = &tables.value();
+    skirmish::StartFaction owner;
+    owner.name = faction;
+    owner.playable = true;
+    skirmish::StartFaction neutral;
+    neutral.name = "Neutral";
+    neutral.neutral = true;
+    inputs.factions = {owner, neutral};
+    skirmish::SkirmishStart start;
+    start.setup.players = {{1, 1, skirmish::faction_id(faction), tactical::player_flag_commandable},
+        {3, 3, skirmish::faction_id("Neutral"), 0}};
+    auto rules = skirmish::economy_rules(start, inputs, tables.value(), true);
+    expect(rules.has_value(), "LC-92: the pad economy builds");
+    if (!rules) { std::cerr << rules.error().message << '\n'; return std::nullopt; }
+    LoadedPads out;
+    out.rules = std::move(rules).value();
+    for (const auto& unit : tables.value().units)
+        out.types.try_emplace(skirmish::type_id(unit.id), eawr::core::to_upper(unit.id), unit.lua_script);
+    return out;
+}
+
+// #12263 (EX-60, SOS-48): a battle whose one pad runs a script that starts `structure` on it in its object turn. With
+// `loaded`, the pad, its menu and its construction children are the loader's; otherwise they are written out here.
+struct PadScript {
+    std::string pad, structure, module;
+    std::map<std::string, std::string> modules;
+    unsigned frames{};
+    const LoadedPads* loaded{};
+    std::string faction{};
+};
+struct PadBuild {
+    std::vector<std::string> hashes;
+    std::size_t starts{}, diagnostics{};
+    std::int64_t paid{};
+    eawr::sim::EntityId child{};
+    tactical::PlayerId owner{};
+};
+std::optional<PadBuild> pad_build_battle(const std::size_t workers, const bool ai, const PadScript& script) {
+    namespace m = eawr::sim::math;
+    const auto whole = [](std::int64_t value) { return m::Fixed::from_integer(value).value(); };
+    const LoadedPads* loaded = script.loaded;
+    const tactical::TypeId pad_type = loaded ? eawr::skirmish::type_id(script.pad) : 20;
+    // Type, name and script, in type order.
+    std::map<tactical::TypeId, std::pair<std::string, std::string>> types;
+    if (loaded) {
+        std::set<tactical::TypeId> used{pad_type};
+        for (const auto& child : loaded->rules.pads.construction) { used.insert(child.type); used.insert(child.constructed); }
+        for (const auto type : used) {
+            const auto found = loaded->types.find(type);
+            expect(found != loaded->types.end(), "LC-92: the pad and its children are loaded types: " + script.pad);
+            if (found == loaded->types.end()) return std::nullopt;
+            // Only the pad's own script runs here.
+            types.emplace(type, std::pair{found->second.first, type == pad_type ? found->second.second : std::string{}});
+        }
+    } else {
+        types = {{20, {script.pad, script.module}}, {30, {script.structure, ""}}, {40, {"SATELLITE", ""}}};
+    }
+    tactical::TacticalSetup setup;
+    setup.seed = 12263;
+    setup.players = {{1, 1, loaded ? eawr::skirmish::faction_id(script.faction) : 100, tactical::player_flag_commandable}, {3, 3, 300, 0}};
+    setup.units = {{1, pad_type, 1}};
+    tactical::TacticalContent content;
+    auto& rules = content.economy;
+    rules.players = {{1, whole(1000), 20, ai}, {3, whole(1000), 20}};
+    if (loaded) {
+        rules.menus = loaded->rules.menus;
+        rules.pads = loaded->rules.pads;
+    } else {
+        rules.menus = {{20, 100, {{30, tactical::BuildKind::structure, tactical::BuildQueue::units, whole(100), 30, 30, 0, true}}, 0, false}};
+        rules.pads.neutral = 3;
+        rules.pads.capture = {{20, whole(100), whole(1), {100}, false, true, true}};
+        rules.pads.construction = {{30, 40, whole(100), 1, 1}};
+        rules.pads.influence = {{20, false}, {30, false}, {40, false}};
+    }
+    for (const auto& entry : types) {
+        const auto type = entry.first;
+        tactical::DurabilityProfile profile;
+        profile.type_id = type;
+        profile.max_hull = whole(300);
+        content.durability.profiles.push_back(profile);
+        content.sensors.push_back({type, whole(500)});
+    }
+    foc::AiSetup ai_setup;
+    ai_setup.seed = setup.seed;
+    ai_setup.players = {{1, "EMPIRE", false, ai, ai ? "Probe" : ""}, {3, "NEUTRAL", true, false, ""}};
+    ai_setup.freestore_module = "Data/Scripts/FreeStore/ObjFree.lua";
+    ai_setup.bounds = foc::AiBounds{eawr::script::numeric::LuaNumber(-1000), eawr::script::numeric::LuaNumber(1000),
+        eawr::script::numeric::LuaNumber(1000), eawr::script::numeric::LuaNumber(-1000)};
+    ai_setup.xml = {{"data/xml/gameconstants.xml", "<Root/>"},
+        {"data/xml/ai/players/probe.xml", "<AIPlayerType><Name>Probe</Name></AIPlayerType>"},
+        {"data/xml/ai/perceptualequations/objectprobe.xml", "<Root><PlainEq>7</PlainEq></Root>"}};
+    for (const auto& entry : types) {
+        foc::AiType type;
+        type.type_id = entry.first;
+        type.name = entry.second.first;
+        type.lua_script = entry.second.second;
+        ai_setup.content.types.push_back(type);
+    }
+    auto modules = script.modules;
+    std::erase_if(modules, [](const auto& module) { return eawr::core::iequals(module.first, "Data/Scripts/Library/PGAICommands.lua"); });
+    modules["Data/Scripts/Library/PGAICommands.lua"] = "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end";
+    modules["Data/Scripts/FreeStore/ObjFree.lua"] =
+        "function Base_Definitions() ServiceRate=0; UnitServiceRate=0 end\n"
+        "function main() while true do coroutine.yield(true) end end\n";
+    auto world = tactical::TacticalSession::create(setup, content);
+    expect(world.has_value(), "EX-60: the pad world creates");
+    if (!world) return std::nullopt;
+    auto session = foc::create_session(std::move(world).value(), ai_setup, modules);
+    expect(session.has_value(), "EX-60: the pad script session creates");
+    if (!session) { std::cerr << session.error().message << '\n'; return std::nullopt; }
+    const eawr::platform::ThreadWorkerAdapter executor(workers);
+    PadBuild out;
+    for (unsigned frame = 0; frame < script.frames; ++frame) {
+        auto tick = session.value().step(executor);
+        expect(tick.has_value(), "EX-60: the pad's turn completes");
+        if (!tick) { std::cerr << tick.error().message << '\n'; return std::nullopt; }
+        out.hashes.push_back(tick.value().state_sha256);
+        for (const auto& diagnostic : tick.value().scripts.diagnostics) {
+            ++out.diagnostics;
+            std::cerr << "EX-60: unexpected diagnostic: " << diagnostic.code << ' ' << diagnostic.message << '\n';
+        }
+    }
+    const auto& last = session.value().world();
+    for (const auto& command : last.record().commands)
+        if (std::holds_alternative<tactical::PadBuildPayload>(command.payload)) ++out.starts;
+    out.paid = 1000 - last.ledgers().front().credits.raw() / whole(1).raw();
+    if (const auto pad = last.pads().find(1); pad != last.pads().end())
+        out.child = pad->second.constructed != 0 ? pad->second.constructed : pad->second.under_construction;
+    for (const auto& unit : last.units()) if (unit.entity_id == 1) out.owner = unit.owner;
+    return out;
+}
+
+// The pad's owner is an AI, then a human. `paid` is what the script itself pays; the start charges nothing.
+void expect_pad_build(const PadScript& script, const std::int64_t paid) {
+    for (const bool ai : {true, false}) {
+        const std::string owner = script.pad + (ai ? ", an AI's pad" : ", a human's pad");
+        std::optional<PadBuild> golden;
+        for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+            const auto outcome = pad_build_battle(workers, ai, script);
+            expect(outcome.has_value(), "EX-60: the run completes: " + owner);
+            if (!outcome) continue;
+            expect(outcome->diagnostics == 0, "EX-60: the script's own Build raises no diagnostic: " + owner);
+            expect(outcome->child != 0 && outcome->starts == 1, "EX-60: the script's structure stands on its pad: " + owner);
+            expect(outcome->paid == paid, "EX-60: Build charges nothing: " + owner + " (paid " + std::to_string(outcome->paid) + ")");
+            expect(outcome->owner == 1, "LC-92: the pad stays with its owner: " + owner);
+            if (!golden) golden = outcome;
+            else expect(golden->hashes == outcome->hashes, "EX-60: hashes equal on 1/2/4/8 workers: " + owner);
+        }
+    }
+}
+
+// The script pays one credit for the answer `true`.
+void object_turn_pad_build() {
+    PadScript script{"PAD", "UC", "OBJ_BUILDS", corpus(), 10};
+    for (const auto name : {"PGCommands", "PGBase", "PGDebug", "PGEvents", "PGTaskForce"})
+        script.modules.emplace(std::string("Data/Scripts/Library/") + name + ".lua", "");
+    script.modules["Data/Scripts/GameObject/OBJ_BUILDS.lua"] =
+        "function Base_Definitions() ServiceRate=0; LastService=0; done=false end\n"
+        "function main()\n  while true do\n    if not done then\n      done = true\n"
+        "      if Object.Build('UC') == true then Object.Get_Owner().Give_Money(-1) end\n"
+        "    end\n    coroutine.yield(true)\n  end\nend\n";
+    expect_pad_build(script, 1);
+
+    // The same script on a pad from the production loader, in the shape of a mod's: a variant that is a build pad and no
+    // capture point. It is once a requested type and once only placed on the map.
+    const auto dir = std::filesystem::temp_directory_path()
+        / ("eawr-space-pad-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto write = [&dir](const char* name, const std::string& text) {
+        std::filesystem::create_directories(dir / "XML");
+        std::ofstream(dir / "XML" / name) << text;
+    };
+    write("GameObjectFiles.xml", "<Game_Object_Files><File>pads.xml</File></Game_Object_Files>");
+    write("FactionFiles.xml", "<Faction_Files><File>factions.xml</File></Faction_Files>");
+    write("factions.xml", "<Factions><Faction Name=\"Rebel\"/><Faction Name=\"Empire\"/>"
+        "<Faction Name=\"Neutral\"><Is_Neutral>Yes</Is_Neutral></Faction></Factions>");
+    write("pads.xml", "<Objects><SpaceBuildable Name=\"Pad_Base\">"
+        "<Behavior> SPACE_OBSTACLE, TACTICAL_BUILD_OBJECTS, REVEAL, HIDE_WHEN_FOGGED </Behavior>"
+        "<Affiliation>Neutral, Rebel, Empire</Affiliation><Tactical_Health>1200</Tactical_Health>"
+        "<Tactical_Buildable_Objects_Campaign>Empire, UC</Tactical_Buildable_Objects_Campaign>"
+        "<Capture_Point_Radius>350</Capture_Point_Radius><Influences_Capture_Point>False</Influences_Capture_Point>"
+        "<Capture_Point_Transition_Time_Seconds>8.0</Capture_Point_Transition_Time_Seconds>"
+        "<Destroy_When_Child_Dies>True</Destroy_When_Child_Dies><Lua_Script>OBJ_BUILDS</Lua_Script></SpaceBuildable>"
+        "<SpaceBuildable Name=\"Pad\"><Variant_Of_Existing_Type>Pad_Base</Variant_Of_Existing_Type>"
+        "<Tactical_Buildable_Objects_Campaign>Rebel, UC</Tactical_Buildable_Objects_Campaign></SpaceBuildable>"
+        "<SpaceBuildable Name=\"Pad_Bare\"><Behavior>TACTICAL_BUILD_OBJECTS</Behavior><Affiliation>Rebel</Affiliation></SpaceBuildable>"
+        "<SpaceBuildable Name=\"Pad_Capture\"><Variant_Of_Existing_Type>Pad_Base</Variant_Of_Existing_Type>"
+        "<Behavior>SPACE_OBSTACLE, TACTICAL_BUILD_OBJECTS, CAPTURE_POINT</Behavior></SpaceBuildable>"
+        "<SpaceBuildable Name=\"UC\"><Behavior>SPACE_OBSTACLE, TACTICAL_UNDER_CONSTRUCTION, SELECTABLE</Behavior>"
+        "<Affiliation>Rebel</Affiliation><Tactical_Health>1200</Tactical_Health>"
+        "<Tactical_Buildable_Constructed>Satellite</Tactical_Buildable_Constructed>"
+        "<Tactical_Build_Cost_Multiplayer>875</Tactical_Build_Cost_Multiplayer>"
+        "<Tactical_Build_Cost_Campaign>400</Tactical_Build_Cost_Campaign>"
+        "<Tactical_Build_Time_Seconds>1</Tactical_Build_Time_Seconds></SpaceBuildable>"
+        "<SpaceBuildable Name=\"Satellite\"><Behavior>SPACE_OBSTACLE, SELECTABLE</Behavior><Affiliation>Rebel</Affiliation>"
+        "<Tactical_Health>1200</Tactical_Health></SpaceBuildable></Objects>");
+    {
+        const std::array mounts{eawr::vfs::MountSpec{"synthetic", dir, "data", {}}};
+        const auto files = eawr::vfs::Vfs::mount(mounts);
+        expect(files.has_value(), "LC-92: the pad data mounts");
+        if (files) for (const bool placed : {false, true}) {
+            const std::vector<std::string> pads{"Pad", "Pad_Bare", "Pad_Capture"};
+            const auto loaded = load_pads(files.value(), placed ? std::vector<std::string>{"Satellite"} : pads,
+                placed ? pads : std::vector<std::string>{}, "Rebel");
+            if (!loaded) break;
+            const auto whole = [](std::int64_t value) { return eawr::sim::math::Fixed::from_integer(value).value(); };
+            const auto profile = [&](const char* name) { return loaded->rules.pads.point(eawr::skirmish::type_id(name)); };
+            const auto* pad = profile("Pad");
+            expect(pad != nullptr && pad->build_pad && !pad->captures && pad->affiliation.empty() && pad->radius == whole(350)
+                    && pad->destroy_when_child_dies, "LC-92: a space build pad without CAPTURE_POINT is a pad that never captures");
+            const auto* bare = profile("Pad_Bare");
+            expect(bare != nullptr && bare->build_pad && !bare->captures && bare->radius == whole(200),
+                "LC-92: a pad that authors no radius has the type constructor's 200");
+            const auto* capture = profile("Pad_Capture");
+            expect(capture != nullptr && capture->build_pad && capture->captures && !capture->affiliation.empty(),
+                "WBP-01: a build pad with CAPTURE_POINT still captures");
+            expect(profile("Satellite") == nullptr, "LC-92: a type with neither behaviour is no pad");
+            script.pad = "PAD";
+            script.structure = "UC";
+            script.loaded = &*loaded;
+            script.faction = "Rebel";
+            expect_pad_build(script, 1);
+        }
+    }
+    eawr::testing::remove_temp_directory(dir);
+}
+
 } // namespace
 
 // #11904: the pad script of an installed mod (workshop 1397421866), unmodified, on a synthetic campaign battle. It switches the
@@ -614,7 +869,21 @@ int installed_mod_pad_script(const std::string& id) {
         load(library.canonical_path, "Data/Scripts/Library/" + std::filesystem::path(library.canonical_path).filename().string());
     const std::string pad_module = "Data/Scripts/GameObject/ObjectScript_DefenseSatellite.lua";
     load("data/scripts/gameobject/objectscript_defensesatellite.lua", pad_module);
+    load("data/scripts/gameobject/objectscript_deployable_turret.lua", "Data/Scripts/GameObject/ObjectScript_Deployable_Turret.lua");
     if (failures != 0) return 1;
+    // #12263: the mod's turret script and pads, unmodified. The pads are no capture points; the script knows its pad by the
+    // type's name and starts the matching satellite.
+    for (const std::string faction : {"Rebel", "Empire"}) {
+        const std::string pad = faction + "_Galleon_Defense_Satellite_Pad";
+        const auto loaded = load_pads(files.value(), {pad, pad + "_Timed"}, {}, faction);
+        if (!loaded) return 1;
+        for (const std::string kind : {"", "_Timed"}) {
+            const auto* profile = loaded->rules.pads.point(eawr::skirmish::type_id(pad + kind));
+            expect(profile != nullptr && profile->build_pad && !profile->captures, "LC-92: the mod's pad is a pad and no capture point: " + pad + kind);
+            expect_pad_build({eawr::core::to_upper(pad + kind), eawr::core::to_upper(faction + "_Galleon_Defense_Satellite_UC" + kind),
+                "ObjectScript_Deployable_Turret", installed, 90, &*loaded, faction}, 0);
+        }
+    }
     installed[pad_module] += "\nlocal authored_init = State_Init\nfunction State_Init(message)\n"
         "  if message == OnEnter then while Object.Get_Build_Pad_Contents() == nil do Sleep(0.1) end Sleep(1.5) end\n"
         "  authored_init(message)\nend\n";
@@ -1046,7 +1315,7 @@ std::optional<ContextOutcome> run_context_battle(const ContextBattle& battle, co
     const std::optional<unsigned> reload_at = {}, const std::function<foc::AiSetup()>& reloaded = {}) {
     auto world = tactical::TacticalSession::create(battle.setup, battle.content);
     expect(world.has_value(), "#13332: the world creates");
-    if (!world) return std::nullopt;
+    if (!world) { std::cerr << world.error().message << '\n'; return std::nullopt; }
     auto session = foc::create_session(std::move(world).value(), battle.ai, battle.modules);
     expect(session.has_value(), "#13332: the session creates");
     if (!session) { std::cerr << session.error().message << '\n'; return std::nullopt; }
@@ -1373,11 +1642,11 @@ void object_turn_human_enemy() {
             // The first question comes after the objects changed hands and, in the loaded battle, after the load: 1200 credits for
             // the enemy with 25000 credits (player 1), 1100 for the one with 12500 (player 3).
             const auto question = asking_script("EvaluatePerception('EnemyEq', owner)", 8, 12500);
-            battle.add(10, 2, question);
             if (start == Start::attacker_without || start == Start::attacker_with) battle.add(5, 1, idle);
             if (start == Start::attacker_with) battle.add(6, 3, idle);
             if (start == Start::attacker_later) battle.add(6, 1, handed_to("HUTTS")); // player 1 keeps nothing, player 3 gets its first
             if (start == Start::nobody) battle.add(6, 2, handed_to("EMPIRE")); // player 1 gets its first
+            battle.add(10, 2, question); // last: a battle's objects stand in the order of their ids
             const auto outcome = run_context_battle(battle, workers, reload ? std::optional{6U} : std::nullopt);
             if (!outcome) continue;
             const auto paid = [&](const std::size_t player, const std::int64_t expected, const char* rule) {
@@ -1474,6 +1743,7 @@ void script_evaluator_contracts() {
     object_turn_human_profile();
     object_turn_human_enemy();
     object_turn_pad_contents();
+    object_turn_pad_build();
     goal_pass();
     // Equal inputs, equal results: two independent hosts agree call by call.
     const auto first = sequence();

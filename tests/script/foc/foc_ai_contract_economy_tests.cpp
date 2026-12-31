@@ -934,6 +934,21 @@ void tactical_activation_estimate() {
         if (allowed) expect(goal.potential->units == std::vector<t::TypeId>{50}
             && goal.potential->sources == std::vector<std::uint8_t>{2},
             "SAE-09: selected new production survives a positive delay limit below its duration");
+        if (scenario == 0) {
+            foc::AiPlayer buyer{1, "LOCAL", false, true, ""};
+            host->players.emplace(1, &buyer);
+            foc::AiType unit;
+            unit.type_id = 50;
+            host->types.emplace(50, &unit);
+            const auto selects = [&](std::vector<std::string> affiliations) {
+                unit.affiliations = std::move(affiliations);
+                ai::PotentialPlan candidate;
+                return ai::EngineContractAccess::selection(engine, player, candidate, 7);
+            };
+            expect(!selects({"FOREIGN"}), "Space skirmish AI skips a foreign unit");
+            expect(!selects({}), "Space skirmish AI skips a unit with no authored affiliation");
+            expect(selects({"FOREIGN", "LOCAL"}), "Space skirmish AI accepts any matching affiliation");
+        }
     }
 }
 
@@ -1509,6 +1524,9 @@ std::vector<std::string> land_plan_purchase(const sim::PartitionExecutor& execut
                 && buyer.assigned.at(id) == force_it->first;
         }) && buyer.reserved_pool_tokens.empty() && buyer.reserved_pool.at(company.type) == 0,
         "WLAI-24: Lua resumes with the exact squad roots, individual members or direct body and releases one purchase");
+    if (scouts && force_it != buyer.taskforces.end())
+        expect(force_it->second.types == std::vector<t::TypeId>(count, company.type),
+            "each scout forms its own team and contributes exactly one company root type to the loss check");
     const auto record = live.record();
     const auto* buy = record.commands.size() == 5 ? std::get_if<t::BuyPayload>(&record.commands[3].payload) : nullptr;
     const auto remainder = requests->buyer.reserved_credits.find(requests->production.id);
@@ -1578,6 +1596,7 @@ void production_lifecycle() {
             {3, 3, 300, 1}, {4, 1, 400, 0}};
         const t::PlayerId owner = scenario == 1 ? 1U : scenario == 12 ? 3U : scenario == 13 ? 4U : 2U;
         setup.units = {{1, 10, owner}};
+        if (scenario == 1) setup.units.push_back({2, 51, 1}); // the buyer's own ship, separate from the purchase
         if (scenario == 0) for (eawr::sim::EntityId id = 1000; id < 1260; ++id)
             setup.units.push_back({id, 10, 3}); // force partitioned preparation; hostile rows never merge
         t::EconomyRules economy;
@@ -1642,7 +1661,8 @@ void production_lifecycle() {
         ai::EngineContractAccess::reindex(ordinary);
         expect(ordinary.plan_of_instance(1) != nullptr, label + ": retained plan instance is indexed before Lua");
         auth::ModuleManifest modules;
-        expect(modules.add("FACTORY.LUA", "function Request(tf) result = tf.Produce_Force() end\n").has_value(), label + ": plan loads");
+        expect(modules.add("FACTORY.LUA", "function Request(tf) result = tf.Produce_Force() end\n"
+            "function Default_Unit_Destroyed(tf) end\nfunction Default_No_Units_Remaining(tf) end\n").has_value(), label + ": plan loads");
         auth::SessionConfig config; config.tick_duration = {1, 30};
         auto scripts = auth::ScriptScheduler::create(config, std::move(modules));
         expect(scripts.has_value(), label + ": scheduler starts");
@@ -1683,9 +1703,31 @@ void production_lifecycle() {
         expect(buyer.tasks.empty() && world.ledgers()[0].pool.size() == 1
             && world.ledgers()[0].credits == q(900) && world.ledgers()[1].credits == q(1000)
             && world.ledgers()[1].pool.empty(), label + ": completion belongs to the AI buyer and only its wallet pays");
+        if (scenario == 1) {
+            for (bool all : {false, true}) {
+                selected_force.join_tactical(2, 51);
+                auth::ServiceReport release;
+                auth::ScriptCommand command; command.issuer = 1; command.verb = ai::verb_ai;
+                command.arguments = {auth::Value::text(all ? "release_all" : "release"), auth::Value{auth::Handle{ai::handle_taskforce, 1}}};
+                if (!all) command.arguments.push_back(auth::Value{auth::Handle{foc::handle_game_object, 2}});
+                release.commands.push_back(std::move(command));
+                expect(ordinary.after_service(release).has_value(), label + ": release applies");
+                const auto notices = ai::EngineContractAccess::take_attachment_events(ordinary);
+                expect(selected_force.units.empty() && selected_force.types == std::vector<t::TypeId>{50}
+                    && (all ? notices.size() == 1 && notices.front().name == "Default_No_Units_Remaining" : notices.empty()),
+                    label + ": both releases keep the finished purchase and only the whole release signals");
+            }
+            selected_force.join_tactical(2, 51);
+            expect(world.stage_remove(2).has_value(), label + ": last ship removal stages");
+        }
         expect(world.stage_remove(1).has_value(), label + ": producer removal stages");
         expect(world.step(pool).has_value(), label + ": producer removal commits");
         refresh();
+        if (scenario == 1) {
+            const auto notices = ai::EngineContractAccess::run_events(ordinary);
+            expect(notices.size() == 1 && notices.front().name == "Default_Unit_Destroyed" && selected_force.units.empty()
+                && selected_force.types == std::vector<t::TypeId>{50}, label + ": the finished purchase prevents an empty notice after loss");
+        }
         ai::EngineContractAccess::pause_planning(ordinary);
         expect(ordinary.before_service(*ordinary_host->ai_world, scripts.value(), sequence, &pool).has_value(), label + ": new input refreshes the index");
         expect(ordinary.producer(1, 50) == 0, label + ": deleted factory is no longer discovered");
@@ -1758,8 +1800,8 @@ void production_lifecycle() {
     expect(engine.producer(1, 50) == 1 && engine.producer_work().entities == 1001 && engine.producer_work().candidates == 1,
         "SAE-03: producer work counters reset and the next service rebuilds once");
 
-    // Rejection, constructor removal, pad destruction and failed final replacement all
-    // finish the block and release its reservation; the ordinary successful build still waits.
+    // Rejection and pad destruction finish the block. After constructor removal and a failed final replacement it waits on while
+    // the pad lives (WBP-48). Each of them releases the reservation; the ordinary successful build still waits.
     // The allied pad owner remains a combatant; neutral capture ownership is a distinct player.
     for (const int scenario : {0, 1, 2, 3, 4}) {
         start.players = {{1, 1, 100, 1}, {2, 1, 200, 1}, {3, 3, 300, 0}};
@@ -1799,25 +1841,37 @@ void production_lifecycle() {
             expect(pad_world.value().step(executor).has_value(), "SAE-03: competing construction occupies pad");
             expect(pad_world.value().submit({{1, 1, 0}, {1}, t::PadBuildPayload{30}}).has_value(), "SAE-03: stale AI request submits for Core rejection");
         } else {
-            expect(pad_world.value().submit({{0, 1, 0}, {1}, t::PadBuildPayload{30}}).has_value(), "SAE-03: pad build submits");
+            expect(pad_world.value().step(executor).has_value(), "SAE-03: the battle reaches the tick of the order");
+            expect(pad_world.value().submit({{1, 1, 0}, {1}, t::PadBuildPayload{30}}).has_value(), "SAE-03: pad build submits");
         }
         expect(pad_world.value().step(executor).has_value(), "SAE-03: pad command delivery completes");
-        if (scenario == 1 || scenario == 2) {
-            const auto victim = scenario == 1 ? pad_world.value().pads().at(1).under_construction : 1;
-            expect(victim != 0 && pad_world.value().submit({{1, 1, 1}, {victim}, t::DamagePayload{q(1000), t::attack_hull}}).has_value(),
-                "SAE-03: constructor or pad destruction submits");
+        const auto strike = [&](const eawr::sim::EntityId victim, const std::uint64_t order) {
+            expect(victim != 0 && pad_world.value().submit({{pad_world.value().completed_tick(), 1, order}, {victim},
+                t::DamagePayload{q(1000), t::attack_hull}}).has_value(), "SAE-03: constructor or pad destruction submits");
             expect(pad_world.value().step(executor).has_value(), "SAE-03: destruction commits");
-        } else if (scenario >= 3) {
+        };
+        if (scenario != 0) {
             host->snapshot = pad_world.value().snapshot();
             host->view = foc::detail::build_view(pad_world.value(), *host->snapshot);
             ai::EngineContractAccess::service(pad_engine, player, 4);
             expect(!pad_engine.block(1)->finished, "SAE-03: accepted construction remains pending while its child lives");
+        }
+        if (scenario == 1 || scenario == 2) strike(scenario == 1 ? pad_world.value().pads().at(1).under_construction : 1, 1);
+        else if (scenario >= 3) {
             for (int frame = 0; frame < 31; ++frame) expect(pad_world.value().step(executor).has_value(), "SAE-03: construction advances");
         }
         host->snapshot = pad_world.value().snapshot();
         host->view = foc::detail::build_view(pad_world.value(), *host->snapshot);
         ai::EngineContractAccess::service(pad_engine, player, 100);
-        expect(player.tasks.empty() && pad_engine.block(1)->finished && pad_engine.block(1)->result == (scenario == 4),
+        if (scenario == 1 || scenario == 3) {
+            expect(player.tasks.size() == 1 && !pad_engine.block(1)->finished && pad_engine.plan(1)->reserved_pads.empty()
+                && !ai::EngineContractAccess::claim(pad_engine, 1), "WBP-48: the block waits on while the pad lives, and the pad is free for another plan");
+            strike(1, 2);
+            host->snapshot = pad_world.value().snapshot();
+            host->view = foc::detail::build_view(pad_world.value(), *host->snapshot);
+            ai::EngineContractAccess::service(pad_engine, player, 101);
+        }
+        expect(player.tasks.empty() && pad_engine.block(1)->finished && pad_engine.block(1)->result,
             "SAE-03: pad outcome completes the production block with the correct result");
         expect(pad_engine.plan(1)->reserved_pads.empty() && player.reserved_credits.at(1) == Real{},
             "SAE-03: completed or failed pad task releases pad and credit reservations");
@@ -2019,7 +2073,7 @@ void spending_pad_refunds() {
             expect(player.tasks.size() == 1 && !engine.block(1)->finished,
                 "WAS-26/WBP-47: pad-only service retains observed station refusal for ordinary execution");
             ai::EngineContractAccess::service(engine, player, 2);
-            expect(player.tasks.empty() && engine.block(1)->finished && !engine.block(1)->result,
+            expect(player.tasks.empty() && engine.block(1)->finished && engine.block(1)->result,
                 "WAS-26: ordinary execution settles the retained station refusal block");
         }
       }
@@ -2463,7 +2517,10 @@ void pad_plans_across_a_load() {
         std::vector<eawr::sim::EntityId> pads{}; // what the pass's Pads call got
         eawr::sim::EntityId struck{};            // after the orders: the ship, or the pad whose unfinished structure goes
         bool removed{};                          // it is taken off the map instead of destroyed
-        std::optional<bool> finished{};          // what the block of the pass's last Rest call says in the same pass
+        std::optional<bool> finished{};          // what the block of the last Rest or Produce call says in this pass (Rest, Check, Produce)
+        bool pad_itself{};                       // `struck` means the pad, not the structure on it
+        bool freed{};                            // after the pass no plan holds pad 1
+        std::optional<std::int64_t> failures{};  // how many Production_Failed calls the plan got so far, each with the type UC
     };
     enum class Ship { none, with_pad, alone }; // First's selection: UC alone, a ship and UC, or a ship and no pad build
     constexpr eawr::sim::EntityId ship = 5;
@@ -2476,8 +2533,16 @@ void pad_plans_across_a_load() {
         bool cooling{}; // pad 1 takes no construction yet
         bool split{};   // pad 1 offers only UC and pad 2 only SECOND
         Ship first{};
+        std::optional<t::BattleDomain> refused_purchases{};
+        bool missing_free{};
+        bool mixed{};
     };
     const std::vector<Case> cases = {
+        {"a refused purchase before two free ships", {{{{0, "Produce", nullptr, 0}}, {}}, {}},
+            false, 0, false, false, Ship::alone, t::BattleDomain::space, false, true},
+        {"three missing free ships", {{{{0, "Produce", nullptr, 0}}, {}}, {}}, false, 0, false, false, Ship::none, t::BattleDomain::space, true},
+        {"three refused space purchases", {{{{0, "Produce", nullptr, 0}}, {}}, {}}, false, 0, false, false, Ship::none, t::BattleDomain::space},
+        {"three refused land purchases", {{{{0, "Produce", nullptr, 0}}, {}}, {}}, false, 0, false, false, Ship::none, t::BattleDomain::land},
         {"a cooling pad refuses and the plan builds on another one", {{{{0, "Request", "UC", 1}}, {}}, {{{0, "Request", "UC", 2}}, {{2, 30}}}}, false, 200, true},
         {"the plan ends right after Build_All", {{{{0, "Last", nullptr, 0}}, {{1, 30}}}}, true, 200},
         {"Build_All of both TaskForces", {{{{0, "Rest", nullptr, 0}, {1, "Rest", nullptr, 0}}, {{1, 30}, {2, 32}}}}, false, 150},
@@ -2494,8 +2559,17 @@ void pad_plans_across_a_load() {
             {{{0, "Rest", nullptr, 0}}, {{2, 30}}}}, false, 150, false, true},
         {"every pad refuses Build_All", {{{{0, "Rest", nullptr, 0}}, {}, {}, 0, false, true}, {{{0, "Request", "UC", 2}}, {{2, 30}}},
             {{{1, "Rest", nullptr, 0}}, {}, {}, 0, false, true}}, false, 200, true},
-        {"a construction is lost", {{{{0, "Rest", nullptr, 0}}, {{1, 30}}, {}, 0, false, false}, {{}, {}, {}, 1}, {{}, {}}, {{}, {}},
+        {"a construction is lost and its pad lives", {{{{0, "Rest", nullptr, 0}}, {{1, 30}}, {}, 0, false, false}, {{}, {}, {}, 1},
+            {{{0, "Check", nullptr, 0}}, {}, {}, 0, false, false, false, true}, {{{0, "Check", nullptr, 0}}, {}, {}, 0, false, false, false, true},
             {{{1, "Rest", nullptr, 0}}, {{2, 32}}}}, false, 150},
+        {"a construction is lost and then its pad", {{{{0, "Rest", nullptr, 0}}, {{1, 30}}, {}, 0, false, false}, {{}, {}, {}, 1},
+            {{{0, "Check", nullptr, 0}}, {}, {}, 0, false, false}, {{{0, "Check", nullptr, 0}}, {}, {}, 1, true, false, true},
+            {{{0, "Check", nullptr, 0}}, {}, {}, 0, false, true, false, true}, {{{1, "Rest", nullptr, 0}}, {{2, 32}}}}, false, 150},
+        {"Produce_Force fails for a pad type, and Build_All still builds it", {{{{0, "Produce", nullptr, 0}}, {}, {}, 0, false, false, false, false, 0},
+            {{{0, "Check", nullptr, 0}}, {}, {}, 0, false, true, false, false, 1}, {{{0, "Check", nullptr, 0}}, {}, {}, 0, false, true, false, false, 1},
+            {{{0, "Rest", nullptr, 0}}, {{1, 30}}, {}, 0, false, false, false, false, 1}}, false, 200},
+        {"Produce_Force after the pad was ordered asks for nothing", {{{{0, "Request", "UC", 1}}, {{1, 30}}},
+            {{{0, "Produce", nullptr, 0}}, {}}, {{{0, "Check", nullptr, 0}}, {}, {}, 0, false, true, false, false, 0}}, false, 200},
         {"a construction is cancelled", {{{{0, "Request", "UC", 1}}, {{1, 30}}}, {{}, {}, {}, 1, true}, {{}, {}}, {{}, {}},
             {{{1, "Rest", nullptr, 0}}, {{2, 32}}}}, false, 150},
         {"a TaskForce with a pad build loses its last ship", {{{{0, "Rest", nullptr, 0}}, {{1, 30}}, {}, 0, false, false}, {{}, {}, {}, 1},
@@ -2515,6 +2589,7 @@ void pad_plans_across_a_load() {
         t::TacticalSetup start; start.players = {{1, 1, 100, 1}, {2, 1, 100, 1}, {3, 3, 300, 0}};
         start.units = {{1, 20, 1}, {2, item.split ? 21U : 20U, 1}, {3, 20, 1}};
         if (item.first != Ship::none) start.units.push_back({ship, ship_type, 2});
+        if (item.mixed) start.units.push_back({ship + 1, 51, 2});
         t::EconomyRules rules; rules.players = {{1, q(1000), 20}, {2, q(1000), 20, true}};
         const t::BuildOption uc{30, t::BuildKind::structure, t::BuildQueue::units, q(300), 30, 30, 0, true};
         const t::BuildOption second{32, t::BuildKind::structure, t::BuildQueue::units, q(200), 30, 30, 0, true};
@@ -2524,19 +2599,25 @@ void pad_plans_across_a_load() {
         rules.pads.neutral = 3;
         rules.pads.construction = {{30, 40, q(300), 100, 100}, {32, 40, q(200), 40, 40}};
         rules.pads.influence = {{20, false}, {21, false}, {30, false}, {32, false}, {40, false}, {ship_type, false}};
+        if (item.mixed) rules.pads.influence.push_back({51, false});
         t::DurabilityTable health;
-        for (const t::TypeId type : {t::TypeId{20}, t::TypeId{21}, t::TypeId{30}, t::TypeId{32}, t::TypeId{40}, ship_type}) {
+        for (const t::TypeId type : {t::TypeId{20}, t::TypeId{21}, t::TypeId{30}, t::TypeId{32}, t::TypeId{40}, ship_type, t::TypeId{51}}) {
             t::DurabilityProfile row; row.type_id = type; row.max_hull = q(300); health.profiles.push_back(row);
         }
         auto made = t::TacticalSession::create(start, {}, health, {}, {}, {}, {}, {}, rules);
         expect(static_cast<bool>(made), label + ": the fixture starts"); if (!made) return;
         auto world = std::move(made).value(); auto host = ai::make_tactical_host(); host->world = &world;
+        if (item.refused_purchases) host->setup.domain = *item.refused_purchases;
         host->setup.players = {{1, "SYNTHETIC", false, false, ""}, {2, "SYNTHETIC", false, true, "PADS"}, {3, "NEUTRAL", true, false, ""}};
         for (const auto& row : host->setup.players) host->players.emplace(row.player, &row);
         foc::AiType first; first.type_id = 30; first.name = "UC"; first.tactical_cost = q(100);
         foc::AiType other; other.type_id = 32; other.name = "SECOND"; other.tactical_cost = q(50);
         foc::AiType vessel; vessel.type_id = ship_type; vessel.name = "SHIP"; vessel.unit_ai = vessel.locomotor = true;
         host->setup.content.types = {first, other, vessel};
+        if (item.mixed) {
+            vessel.type_id = 51; vessel.name = "ESCORT";
+            host->setup.content.types.push_back(vessel);
+        }
         for (const auto& type : host->setup.content.types) {
             host->types.emplace(type.type_id, &type); host->types_by_name.emplace(type.name, &type);
         }
@@ -2549,7 +2630,7 @@ void pad_plans_across_a_load() {
             auto equations = ai::EquationSet::parse({{"pads.xml", "<Root><Zero>0</Zero></Root>"}}, converters);
             if (!equations) throw std::runtime_error("pad plan fixture equations failed");
             ai::AiData data; data.equations = std::move(equations).value();
-            ai::GoalType goal; goal.name = "PADS"; goal.mode = "SPACE"; goal.application = {"GLOBAL"};
+            ai::GoalType goal; goal.name = "PADS"; goal.mode = host->ai_world->goal_mode(); goal.application = {"GLOBAL"};
             data.goals.emplace(goal.name, goal); data.function_sets["PADS"] = {{"PADS", "Zero"}};
             ai::PlayerType type; type.name = "PADS"; type.function_sets = {"PADS"}; data.players.emplace(type.name, type);
             ai::PlanDef plan; plan.name = "PADS"; plan.module = "PADS.LUA"; plan.goals = {"PADS"};
@@ -2565,7 +2646,11 @@ void pad_plans_across_a_load() {
             "function Second_Thread() while true do coroutine.yield(true) end end\n"
             "function Default_No_Units_Remaining(tf) _ScriptExit() end\n"
             "function Request(tf,pad,type) tf.Build(type,pad) end\n"
-            "function Rest(tf) local block = tf.Build_All() done = block.IsFinished() end\n"
+            "failures = 0\n"
+            "function Default_Production_Failed(tf,type) failures = failures + 1 failed = type end\n"
+            "function Check(tf) done = block.IsFinished() if done then answer = block.Result() end end\n"
+            "function Rest(tf) block = tf.Build_All() Check(tf) end\n"
+            "function Produce(tf) block = tf.Produce_Force() Check(tf) end\n"
             "function Release(tf,unit) tf.Release_Unit(unit) end\n"
             "function Pads(tf) local left = tf.Get_Reserved_Build_Pads() count = table.getn(left) pad = left[1] end\n"
             "function Last(tf) tf.Build_All() _ScriptExit() end\n").has_value(), label + ": the plan loads");
@@ -2589,8 +2674,17 @@ void pad_plans_across_a_load() {
                 selection.sources.push_back(static_cast<std::uint8_t>(pad != 0 ? 2 : 0)); selection.pool_tokens.push_back(0);
                 selection.contrast_indices.push_back(0); selection.taskforce_of_unit.push_back(force); selection.team_of_unit.push_back(0);
             };
-            if (item.first != Ship::none) select(ship_type, ship, 0, 0);
-            if (item.first != Ship::alone) select(30, 0, 1, 0);
+            if (item.first != Ship::none && !item.mixed) select(ship_type, ship, 0, 0);
+            if (item.mixed) {
+                select(ship_type, 0, 0, 0); selection.sources.back() = 2;
+                select(51, ship + 1, 0, 0);
+                select(ship_type, ship, 0, 0);
+            } else if (item.refused_purchases) {
+                for (int i = 0; i < 3; ++i) {
+                    select(ship_type, 0, 0, 0); // no producer offers this type
+                    if (!item.missing_free) selection.sources.back() = 2;
+                }
+            } else if (item.first != Ship::alone) select(30, 0, 1, 0);
             select(32, 0, 2, 1);
             player.active.push_back(std::move(goal));
             ai::EngineContractAccess::reserve(*engine, player, player.active.back());
@@ -2617,15 +2711,19 @@ void pad_plans_across_a_load() {
             refresh();
             return built;
         };
-        const auto reload = [&] {
-            const auto brain = engine->save_tactical_native(identity, scripts.value());
+        const auto reload_battle = [&] {
             const auto battle = world.save_checkpoint_state();
-            expect(brain.has_value() && battle.has_value(), label + ": the battle and its AI save");
-            if (!brain || !battle) { if (!brain) std::cerr << brain.error().message << '\n'; return false; }
+            expect(battle.has_value(), label + ": the battle saves"); if (!battle) return false;
             auto resumed = t::TacticalSession::from_replay(world.record(), {}, health, {}, std::nullopt, {}, {}, {}, rules);
             expect(resumed && resumed.value().load_checkpoint_state(battle.value()).has_value()
                 && resumed.value().state_sha256() == world.state_sha256(), label + ": the battle loads"); if (!resumed) return false;
             world = std::move(resumed).value(); refresh();
+            return true;
+        };
+        const auto reload = [&] {
+            const auto brain = engine->save_tactical_native(identity, scripts.value());
+            expect(brain.has_value(), label + ": the battle's AI saves"); if (!brain) { std::cerr << brain.error().message << '\n'; return false; }
+            if (!reload_battle()) return false;
             auto restored = make_engine();
             const auto loaded = restored->restore_tactical_native(brain.value(), identity, scripts.value());
             expect(loaded.has_value(), label + ": the AI loads"); if (!loaded) { std::cerr << loaded.error().message << '\n'; return false; }
@@ -2634,7 +2732,11 @@ void pad_plans_across_a_load() {
             engine = std::move(restored); host->engine = engine.get();
             return true;
         };
-        if (item.cooling) const_cast<std::map<eawr::sim::EntityId, t::PadState>&>(world.pads()).at(1).cooldown_until = 1000;
+        if (item.cooling) {
+            // The battle keeps its state in two copies that take turns, and this writes into one of them; a load brings it into both.
+            const_cast<std::map<eawr::sim::EntityId, t::PadState>&>(world.pads()).at(1).cooldown_until = 1000;
+            if (!reload_battle()) return;
+        }
         bool ended = false;
         Built all;
         for (std::size_t pass = 0; pass < item.passes.size(); ++pass) {
@@ -2645,6 +2747,23 @@ void pad_plans_across_a_load() {
             ai::EngineContractAccess::service(*engine, ai::EngineContractAccess::checked_player(*engine, 2),
                 static_cast<std::int64_t>(world.completed_tick()));
             auto later = ai::EngineContractAccess::take_attachment_events(*engine);
+            if (item.refused_purchases && pass == 1) {
+                std::string notices;
+                for (const auto& event : later) {
+                    if (event.name == "Default_Production_Failed" && event.arguments.size() == 2
+                        && std::get<auth::Handle>(event.arguments.back().data) == auth::Handle{foc::handle_type, ship_type}) notices += 'F';
+                    else if (event.name == "Default_No_Units_Remaining") notices += 'N';
+                    else notices += '?';
+                }
+                states.push_back(notices);
+                if (!item.mixed) {
+                    expect(notices == "FFNFN" && !engine->taskforce(forces.front())->has_types(),
+                        step + ": three equal refusals signal empty after the second and third failures");
+                    break; // inspect all notices before the first empty handler exits the script
+                }
+                expect(notices == "F", step + ": only the refused purchase reports failure");
+                // Finish this script tick before saving the settled roster so its barrier matches the AI frame.
+            }
             std::move(later.begin(), later.end(), std::back_inserter(events));
             const auto tick = scripts.value().completed_tick() + 1;
             for (auto& event : events) {
@@ -2652,9 +2771,8 @@ void pad_plans_across_a_load() {
                 expect(scripts.value().submit_event(std::move(event)).has_value(), step + ": an engine event submits");
             }
             ai::EngineContractAccess::bind_scripts(*engine, scripts.value(), sequence);
-            std::uint64_t place = 0;
             for (const auto& call : item.passes[pass].calls) {
-                auth::ScriptEvent event; event.key = {tick, auth::first_simulation_producer, instance, place++};
+                auth::ScriptEvent event; event.key = {tick, auth::first_simulation_producer, instance, sequence++};
                 event.target = instance; event.kind = auth::ScriptEvent::Kind::call; event.name = call.function;
                 event.arguments = {auth::Value{auth::Handle{ai::handle_taskforce, forces[call.force]}}};
                 if (call.type != nullptr) {
@@ -2670,8 +2788,14 @@ void pad_plans_across_a_load() {
             // The orders are given here, in the script's own barrier; no execution service follows before they are delivered.
             expect(engine->after_service(report.value()).has_value(), step + ": the engine takes the service");
             if (load && !reload()) return;
+            if (item.mixed && pass == 1) {
+                const auto* force = engine->taskforce(forces.front());
+                expect(force && force->units.size() == 2 && force->types == std::vector<t::TypeId>{0, 51, 0},
+                    step + ": failure skips the escort and removes both matching entries in plan order");
+                break;
+            }
             if (const auto struck = item.passes[pass].struck; struck != 0) {
-                const auto target = struck == ship ? ship : world.pads().at(struck).under_construction;
+                const auto target = struck == ship || item.passes[pass].pad_itself ? struck : world.pads().at(struck).under_construction;
                 expect(target != 0 && world.unit_state(target).has_value(), step + ": the object is there");
                 if (item.passes[pass].removed) expect(world.stage_remove(target).has_value(), step + ": the object is taken off the map");
                 else expect(world.submit({{world.completed_tick(), 2, sequence++}, {target}, t::DamagePayload{q(1000), t::attack_hull}}).has_value(),
@@ -2682,8 +2806,20 @@ void pad_plans_across_a_load() {
             expect(built == item.passes[pass].built, step + ": its pad orders");
             if (const auto& finished = item.passes[pass].finished) {
                 const auto done = scripts.value().read_global(instance, "done");
+                if (*finished) {
+                    const auto answer = scripts.value().read_global(instance, "answer");
+                    expect(answer && answer.value() && std::get<bool>(answer.value()->data), step + ": finished production returns true");
+                }
                 expect(done && done.value() && std::holds_alternative<bool>(done.value()->data) && std::get<bool>(done.value()->data) == *finished,
-                    step + (*finished ? ": Build_All's block is finished at once" : ": Build_All's block waits"));
+                    step + (*finished ? ": the block is finished" : ": the block waits"));
+            }
+            if (item.passes[pass].freed) expect(!ai::EngineContractAccess::claim(*engine, 1), step + ": another plan may build on the pad");
+            if (const auto& failures = item.passes[pass].failures) {
+                const auto told = scripts.value().read_global(instance, "failures");
+                expect(told && told.value() && std::get<Real>(told.value()->data) == ai::real(*failures), step + ": the plan hears of each failed production once");
+                const auto type = scripts.value().read_global(instance, "failed");
+                if (*failures != 0) expect(type && type.value() && std::holds_alternative<auth::Handle>(type.value()->data)
+                    && std::get<auth::Handle>(type.value()->data) == auth::Handle{foc::handle_type, 30}, step + ": it is told the type");
             }
             const auto& calls = item.passes[pass].calls;
             if (std::any_of(calls.begin(), calls.end(), [](const Call& call) { return std::string_view(call.function) == "Pads"; })) {
@@ -2696,6 +2832,11 @@ void pad_plans_across_a_load() {
                     && std::get<auth::Handle>(held.value()->data).id == pads.front(), step + ": the pad that is left");
             }
             all.insert(all.end(), built.begin(), built.end());
+        }
+        if (item.refused_purchases) {
+            if (baseline[index].empty()) baseline[index] = states;
+            else expect(states == baseline[index], label + ": identical across workers and a save before refusal");
+            continue;
         }
         expect(ended == item.ends, label + (item.ends ? ": the plan's script ended" : ": the plan's script goes on"));
         for (const auto& [pad, type] : all) {
@@ -2721,6 +2862,247 @@ void pad_plans_across_a_load() {
             expect(world.step(executor).has_value() && world.step(executor).has_value(), label + ": a human's order is answered");
             expect((world.pads().at(3).under_construction != 0) == (type == 30U), label + ": a human builds only what the menu offers");
         }
+    }
+}
+
+
+// EX-40, WBP-48: a plan whose target is the capturable pad 1 orders a structure there with Build_All, and the pad changes hands. The
+// battle is real, and so are the pad's turn to neutral with the lost construction and the cooldown after it. A pass is one tick. With
+// `load` the AI and the battle are saved and loaded in every pass, after the script service. Type 30 becomes 40 and 32 becomes 41.
+void pad_target_changes_owner() {
+    namespace t = eawr::sim::tactical;
+    using Access = ai::EngineContractAccess;
+    using eawr::sim::EntityId;
+    const auto q = [](std::int64_t value) { return eawr::sim::math::Fixed::from_integer(value).value(); };
+    enum class Way {
+        ends,        // the default handler ends the plan; the pad is recaptured, and after the cooldown a new plan orders there
+        own,         // the plan's own handler goes before the default one, so it stays
+        silent,      // neither function: the plan stays
+        steady,      // another pad changes owner, the target does not
+        twice,       // two changes in one tick
+        unseen,      // a change that the battle names in no event of this tick, as when a leaving player's objects go to an ally
+        other_type,  // the plan's own player finishes another structure on the pad
+        other_owner, // another player finishes one there
+        cancelled    // the construction is taken off the map, which is no loss: the pad keeps its owner
+    };
+    const std::array names{"the default handler ends the plan", "the plan's own handler", "no handler", "the target keeps its owner",
+        "two changes in one tick", "a change without an event", "another type ends the wait", "another owner ends the wait", "a cancelled construction"};
+    const std::string identity(64, 'a');
+    std::array<std::vector<std::string>, 9> baseline;
+    for (const auto workers : {1U, 2U, 4U, 8U}) for (const bool load : {false, true}) for (std::size_t index = 0; index < names.size(); ++index) {
+        const auto way = static_cast<Way>(index);
+        const std::string label = std::string("EX-40: ") + names[index] + (load ? ", loaded in every pass" : "");
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        t::TacticalSetup start; start.players = {{1, 1, 100, 1}, {2, 1, 100, 1}, {3, 3, 300, 0}};
+        start.units = {{1, 20, 2}, {2, 20, 2}};
+        t::EconomyRules rules; rules.players = {{1, q(1000), 20}, {2, q(1000), 20, true}};
+        rules.menus = {{20, 100, {{30, t::BuildKind::structure, t::BuildQueue::units, q(300), 30, 30, 0, true},
+            {32, t::BuildKind::structure, t::BuildQueue::units, q(200), 30, 30, 0, true}}, 0, false}};
+        t::CaptureProfile point{20, q(100), q(1), {100}, true, true, true}; point.rebuild_frames = 20;
+        rules.pads.capture = {point}; rules.pads.neutral = 3;
+        rules.pads.construction = {{30, 40, q(300), 1, 1}, {32, 41, q(200), 1, 1}};
+        t::DurabilityTable health;
+        for (const t::TypeId type : {20U, 30U, 32U, 40U, 41U}) {
+            rules.pads.influence.push_back({type, false});
+            t::DurabilityProfile row; row.type_id = type; row.max_hull = q(300); health.profiles.push_back(row);
+        }
+        auto made = t::TacticalSession::create(start, {}, health, {}, {}, {}, {}, {}, rules);
+        expect(static_cast<bool>(made), label + ": the fixture starts"); if (!made) return;
+        auto world = std::move(made).value(); auto host = ai::make_tactical_host(); host->world = &world;
+        host->setup.players = {{1, "SYNTHETIC", false, false, ""}, {2, "SYNTHETIC", false, true, "PADS"}, {3, "NEUTRAL", true, false, ""}};
+        for (const auto& row : host->setup.players) host->players.emplace(row.player, &row);
+        foc::AiType uc; uc.type_id = 30; uc.name = "UC"; uc.tactical_cost = q(100);
+        foc::AiType place; place.type_id = 20; place.name = "PAD"; place.space_evaluator = true; // a target of the plans
+        host->setup.content.types = {uc, place};
+        for (const auto& type : host->setup.content.types) { host->types.emplace(type.type_id, &type); host->types_by_name.emplace(type.name, &type); }
+        const auto refresh = [&] {
+            host->snapshot = world.snapshot(); host->view = foc::detail::build_view(world, *host->snapshot, &executor);
+            host->credit_changes.clear();
+        };
+        const auto make_engine = [&] {
+            const ai::ConverterFunction converters = [](std::string_view, std::string_view) -> std::optional<Real> { return std::nullopt; };
+            auto equations = ai::EquationSet::parse({{"pads.xml", "<Root><Zero>0</Zero></Root>"}}, converters);
+            if (!equations) throw std::runtime_error("pad target fixture equations failed");
+            ai::AiData data; data.equations = std::move(equations).value();
+            ai::GoalType goal; goal.name = "PADS"; goal.mode = "SPACE"; goal.application = {"GLOBAL"};
+            data.goals.emplace(goal.name, goal); data.function_sets["PADS"] = {{"PADS", "Zero"}};
+            ai::PlayerType type; type.name = "PADS"; type.function_sets = {"PADS"}; data.players.emplace(type.name, type);
+            ai::PlanDef plan; plan.name = "PADS"; plan.module = "PADS.LUA"; plan.goals = {"PADS"};
+            ai::TaskForceDef force; force.name = "First"; force.teams.resize(1); plan.taskforces.push_back(std::move(force));
+            return std::make_unique<ai::Engine>(host, std::move(data), std::vector<ai::PlanDef>{plan});
+        };
+        expect(world.step(executor).has_value(), label + ": the first tick completes"); refresh();
+        // The handler that hears a change keeps both owners of the first two; `heard` says which function it was.
+        const std::string hears = "(tf, old, new) changes = changes + 1 if changes == 1 then old1 = old new1 = new else old2 = old new2 = new end";
+        std::string source = "function Base_Definitions() end\nfunction First_Thread() while true do coroutine.yield(true) end end\n"
+            "changes = 0 heard = 'nothing'\n"
+            "function Rest(tf) block = tf.Build_All() done = block.IsFinished() end\n"
+            "function Check(tf) done = block.IsFinished() end\n";
+        if (way != Way::silent) source += "function Default_Original_Target_Owner_Changed" + hears + " heard = 'default' _ScriptExit() end\n";
+        if (way != Way::silent && way != Way::ends) source += "function First_Original_Target_Owner_Changed" + hears + " heard = 'own' end\n";
+        auth::ModuleManifest manifest;
+        expect(manifest.add("PADS.LUA", source).has_value(), label + ": the plan loads");
+        auth::SessionConfig config; config.tick_duration = {1, 30};
+        auto created = auth::ScriptScheduler::create(config, std::move(manifest));
+        expect(static_cast<bool>(created), label + ": the scheduler starts"); if (!created) return;
+        auto& scripts = created.value();
+        std::vector<eawr::core::Diagnostic> errors;
+        foc::detail::register_plan_bindings(scripts, host, errors);
+        expect(errors.empty(), label + ": the bindings register");
+        auto engine = make_engine(); host->engine = engine.get();
+        std::uint64_t sequence = 0;
+        expect(engine->before_service(*host->ai_world, scripts, sequence, &executor).has_value(), label + ": the engine starts");
+        std::uint64_t instance = 0, force = 0;
+        const auto attach = [&] {
+            auto& player = Access::checked_player(*engine, 2);
+            const auto* target = engine->target_of_object(1);
+            expect(target != nullptr, label + ": the pad is a target"); if (target == nullptr) return false;
+            ai::Goal goal; goal.id = player.next_goal_id++; goal.active = true; goal.target = target->id; goal.potential.emplace();
+            auto& selection = *goal.potential; selection.valid = true; selection.cost = ai::real(100);
+            selection.units = {30}; selection.freestore = {0}; selection.producers = {1}; selection.sources = {2}; selection.pool_tokens = {0};
+            selection.contrast_indices = {0}; selection.taskforce_of_unit = {0}; selection.team_of_unit = {0};
+            player.active.push_back(std::move(goal));
+            Access::reserve(*engine, player, player.active.back());
+            const bool attached = Access::attach(*engine, player, player.active.back(), scripts, sequence).has_value();
+            const auto* plan = attached ? engine->plan(player.active.back().plan) : nullptr;
+            expect(plan != nullptr && plan->target_object == 1 && plan->taskforces.size() == 1, label + ": the plan attaches with the pad as its target");
+            if (plan == nullptr || plan->taskforces.size() != 1) return false;
+            instance = plan->instance; force = plan->taskforces.front();
+            return true;
+        };
+        if (!attach()) return;
+        std::vector<std::string> states;
+        bool ended = false;
+        using Command = std::pair<t::PlayerId, std::pair<EntityId, t::CommandPayload>>;
+        // One tick: the engine's events and its execution, the script with an optional call, a load, then the orders and `extra` in the
+        // battle. `ticks` battles go by before the AI looks again; more than one hides the events of all but the last.
+        const auto pass = [&](const char* call, const std::vector<Command>& extra = {}, const unsigned ticks = 1) {
+            auto events = Access::take_attachment_events(*engine);
+            static_cast<void>(Access::run_events(*engine));
+            Access::service(*engine, Access::checked_player(*engine, 2), static_cast<std::int64_t>(world.completed_tick()));
+            auto later = Access::take_attachment_events(*engine);
+            std::move(later.begin(), later.end(), std::back_inserter(events));
+            const auto tick = scripts.completed_tick() + 1;
+            for (auto& event : events) {
+                event.key.tick = tick; event.key.sequence = sequence++;
+                expect(scripts.submit_event(std::move(event)).has_value(), label + ": an engine event submits");
+            }
+            Access::bind_scripts(*engine, scripts, sequence);
+            if (call != nullptr) {
+                auth::ScriptEvent event; event.key = {tick, auth::first_simulation_producer, instance, sequence++};
+                event.target = instance; event.kind = auth::ScriptEvent::Kind::call; event.name = call;
+                event.arguments = {auth::Value{auth::Handle{ai::handle_taskforce, force}}};
+                expect(scripts.submit_event(std::move(event)).has_value(), label + ": a call submits");
+            }
+            auto report = scripts.service(executor);
+            expect(report && report.value().diagnostics.empty(), label + ": the script service has no error"); if (!report) return false;
+            ended = ended || !report.value().removed_instances.empty();
+            expect(engine->after_service(report.value()).has_value(), label + ": the engine takes the service");
+            if (load) {
+                const auto brain = engine->save_tactical_native(identity, scripts);
+                const auto battle = world.save_checkpoint_state();
+                expect(brain.has_value() && battle.has_value(), label + ": the battle and its AI save"); if (!brain || !battle) return false;
+                auto resumed = t::TacticalSession::from_replay(world.record(), {}, health, {}, std::nullopt, {}, {}, {}, rules);
+                expect(resumed && resumed.value().load_checkpoint_state(battle.value()).has_value(), label + ": the battle loads"); if (!resumed) return false;
+                world = std::move(resumed).value(); refresh();
+                auto restored = make_engine();
+                const auto loaded = restored->restore_tactical_native(brain.value(), identity, scripts);
+                expect(loaded.has_value(), label + ": the AI loads"); if (!loaded) { std::cerr << loaded.error().message << '\n'; return false; }
+                const auto again = restored->save_tactical_native(identity, scripts);
+                expect(again && again.value() == brain.value(), label + ": the loaded AI saves the same state");
+                engine = std::move(restored); host->engine = engine.get();
+            }
+            for (const auto& command : report.value().commands) {
+                const auto order = foc::tactical_ai_detail::translate_order(command);
+                expect(order && world.submit({{world.completed_tick(), order.value().issuer, sequence++}, order.value().units, order.value().payload}).has_value(),
+                    label + ": an order submits");
+            }
+            for (const auto& [issuer, order] : extra)
+                expect(world.submit({{world.completed_tick(), issuer, sequence++}, {order.first}, order.second}).has_value(), label + ": a command submits");
+            for (unsigned count = 0; count < ticks; ++count) {
+                if (count != 0) expect(scripts.service(executor).has_value(), label + ": the scripts keep pace with the battle");
+                const auto stepped = world.step(executor);
+                expect(stepped.has_value(), label + ": the battle goes on"); if (!stepped) return false;
+                states.push_back(stepped.value().state_sha256);
+            }
+            refresh();
+            return true;
+        };
+        const auto text = [&](const char* name) {
+            const auto value = scripts.read_global(instance, name);
+            const auto* found = value && value.value() ? std::get_if<std::string>(&value.value()->data) : nullptr;
+            return found ? *found : std::string{};
+        };
+        const auto number = [&](const char* name) {
+            const auto value = scripts.read_global(instance, name);
+            return value && value.value() && std::holds_alternative<Real>(value.value()->data) ? std::get<Real>(value.value()->data) : ai::real(-1);
+        };
+        const auto player_is = [&](const char* name, const t::PlayerId player) {
+            const auto value = scripts.read_global(instance, name);
+            const auto* found = value && value.value() ? std::get_if<auth::Handle>(&value.value()->data) : nullptr;
+            return found && *found == auth::Handle{foc::handle_player, player};
+        };
+        const auto done = [&] {
+            const auto value = scripts.read_global(instance, "done");
+            const auto* found = value && value.value() ? std::get_if<bool>(&value.value()->data) : nullptr;
+            return found && *found;
+        };
+        const auto owner = [&](const EntityId id) { return world.unit_state(id)->owner; };
+        const auto site = [&] { return world.pads().at(1).under_construction; };
+        const auto give = [](const EntityId pad, const t::PlayerId player) { return Command{2, {pad, t::ScriptChangeOwnerPayload{player}}}; };
+
+        if (!pass("Rest") || !pass("Check")) return;
+        expect(site() != 0 && !done() && text("heard") == "nothing", label + ": the structure is begun and the block waits");
+        if (way == Way::steady || way == Way::twice || way == Way::unseen) {
+            if (way == Way::steady && !pass(nullptr, {give(2, 1)})) return;
+            if (way == Way::twice && !pass(nullptr, {give(1, 1), give(1, 3)})) return;
+            if (way == Way::unseen && !pass(nullptr, {give(1, 1)}, 2)) return;
+            expect(owner(1) == (way == Way::steady ? 2U : way == Way::twice ? 3U : 1U) && owner(2) == (way == Way::steady ? 1U : 2U), label + ": the pads have their new owners");
+            if (!pass(nullptr) || !pass(nullptr)) return;
+            const auto changes = way == Way::steady ? 0 : way == Way::twice ? 2 : 1;
+            expect(number("changes") == ai::real(changes) && text("heard") == (changes ? "own" : "nothing") && !ended, label + ": each change is told once");
+            if (changes) expect(player_is("old1", 2) && player_is("new1", 1), label + ": the first change has its own owners");
+            if (changes == 2) expect(player_is("old2", 1) && player_is("new2", 3), label + ": so has the second");
+        } else {
+            const bool cancelled = way == Way::cancelled;
+            if (!pass(nullptr, {{2, {site(), cancelled ? t::CommandPayload{t::ScriptDespawnPayload{}}
+                    : t::CommandPayload{t::DamagePayload{q(1000), t::attack_hull}}}}})) return;
+            if (site() != 0 && !pass(nullptr)) return;
+            expect(site() == 0 && owner(1) == (cancelled ? 2U : 3U), label + ": the construction is gone, and only a lost one turns the pad neutral");
+            if (!pass(nullptr)) return;
+            if (cancelled || way == Way::silent) expect(text("heard") == "nothing" && !ended, label + ": the plan hears nothing");
+            else
+                expect((way == Way::ends) == ended && (ended || (text("heard") == "own" && number("changes") == ai::real(1) && player_is("old1", 2) && player_is("new1", 3))),
+                    label + ": the plan hears once that its pad went from it to neutral");
+            if (way != Way::ends && (!pass("Check") || !pass("Check"))) return;
+            if (way != Way::ends) expect(!ended && !done() && !Access::claim(*engine, 1), label + ": the plan stays, its block waits and the pad is free for others");
+            if (way == Way::other_type || way == Way::other_owner) {
+                const t::PlayerId builder = way == Way::other_type ? 2 : 1;
+                const t::TypeId type = way == Way::other_type ? 32 : 30;
+                if (!pass(nullptr, {give(1, builder)})) return;
+                for (unsigned wait = 0; wait < 20; ++wait) if (!pass(nullptr)) return;
+                if (!pass(nullptr, {{builder, {1, t::PadBuildPayload{type}}}}) || !pass(nullptr) || !pass("Check") || !pass("Check")) return;
+                expect(site() != 0 && world.unit_state(site())->type_id == type && !done(), label + ": starting another construction does not end the wait");
+                for (unsigned wait = 0; wait < 30; ++wait) if (!pass(nullptr)) return;
+                if (!pass("Check") || !pass("Check")) return;
+                const auto finished = world.pads().at(1).constructed;
+                expect(finished != 0 && world.unit_state(finished)->type_id == (type == 32 ? 41U : 40U) && owner(finished) == builder && done(),
+                    label + ": its end does, whatever its type and owner");
+            }
+            if (way == Way::ends) {
+                Access::pump_plans(*engine, Access::checked_player(*engine, 2), scripts);
+                const auto& player = Access::checked_player(*engine, 2);
+                expect(player.running.empty() && player.active.size() == 1 && player.active.front().finished, label + ": the plan and its goal are over");
+                Access::checked_player(*engine, 2).active.clear(); // the goal service does this for a finished goal
+                if (!pass(nullptr, {give(1, 2)})) return;
+                for (unsigned wait = 0; wait < 21; ++wait) if (!pass(nullptr)) return;
+                expect(owner(1) == 2, label + ": the pad is recaptured");
+                if (!attach() || !pass("Rest") || !pass("Check") || !pass("Check")) return;
+                expect(site() != 0 && world.unit_state(site())->type_id == 30 && owner(site()) == 2 && !done(), label + ": after the cooldown a new plan orders there");
+            }
+        }
+        if (baseline[index].empty()) baseline[index] = states;
+        else expect(states == baseline[index], label + ": equal on 1/2/4/8 workers, with and without the loads");
     }
 }
 
@@ -3015,17 +3397,26 @@ void allied_resource_upgrade_selection() {
         expect(engine.evaluate("Resources", player_id, nullptr) == ai::real(1)
             && engine.evaluate("Desire", player_id, nullptr) == ai::real(1),
             "SAE-12: human's resource enables both allied AI upgrade desires");
+        foc::AiPlayer buyer{player_id, "LOCAL", false, true, ""};
+        host->players.emplace(player_id, &buyer);
+        auto& affiliations = host->setup.content.types.back().affiliations;
+        affiliations = std::vector<std::string>{"LOCAL"};
         ai::PlayerAi player; player.player = player_id;
         ai::PotentialPlan potential;
         expect(ai::EngineContractAccess::selection(engine, player, potential, 7)
             && potential.units == std::vector<t::TypeId>{50} && potential.sources == std::vector<std::uint8_t>{2},
             "SAE-12: each AI can select research from the human's shared station");
+        affiliations = std::vector<std::string>{"FOREIGN"};
+        ai::PotentialPlan foreign;
+        expect(!ai::EngineContractAccess::selection(engine, player, foreign, 7),
+            "Space skirmish AI skips a foreign upgrade even at a shared station");
         host->setup.perception.campaign_game = true;
         ai::PlayerAi campaign_player; campaign_player.player = player_id;
         ai::PotentialPlan campaign;
         expect(ai::EngineContractAccess::selection(engine, campaign_player, campaign, 7)
             && campaign.units == std::vector<t::TypeId>{50} && campaign.sources == std::vector<std::uint8_t>{2},
             "SAE-14: a campaign battle offers the same production candidates");
+        host->players.erase(player_id);
         host->setup.perception.campaign_game = false;
     }
     eawr::sim::InlineExecutor executor;

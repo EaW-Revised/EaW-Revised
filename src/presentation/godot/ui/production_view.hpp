@@ -86,6 +86,9 @@ public:
         double progress{1.0};
         std::optional<std::string> percent;
         std::uint64_t entry_id{};
+        std::size_t count{1}, hidden{};
+        std::int64_t refund{};
+        bool stacked{};
         bool operator==(const QueueView&) const = default;
     };
     struct PoolView final {
@@ -182,6 +185,7 @@ private:
                    godot::HorizontalAlignment align, const data::ui::Rgba8& colour, std::int32_t points, bool outline,
                    bool emboss = false);
     void update_text();
+    void update_queue_shadows();
     void prepare_art();
     void place_art();
     void show_button(std::size_t layer, bool visible, float level, bool shifted);
@@ -222,6 +226,20 @@ private:
     };
     std::vector<DialArt> dial_art_;
     std::vector<godot::Ref<godot::Texture2D>> queue_icons_;
+    struct QueueShadow {
+        godot::Ref<godot::Texture2D> texture;
+        godot::Vector2 origin;
+    };
+    std::vector<QueueShadow> queue_shadows_;
+    std::vector<godot::Rect2> queue_behind_, shadow_probe_;
+    double shadow_delay_{};
+    struct CountLabel {
+        std::size_t count{}, hidden{};
+        godot::Rect2 box;
+        bool valid{};
+    };
+    std::vector<CountLabel> count_labels_;
+    bool shadows_dirty_{true};
     BuildQueueDialRenderer dial_renderer_;
     std::optional<presentation::ui::ShellPlacement> art_placement_;
     std::uint64_t art_builds_{};
@@ -238,7 +256,7 @@ private:
     std::uint64_t flashes_started_{};
     std::uint64_t flash_frames_{};
     std::uint32_t dials_drawn_{};
-    std::vector<std::unique_ptr<KitText>> queue_texts_;
+    std::vector<std::unique_ptr<KitText>> queue_texts_, queue_counts_;
     std::vector<std::unique_ptr<KitText>> pool_texts_;
     KitText population_text_;
     godot::Rect2 pane_population_rect_;

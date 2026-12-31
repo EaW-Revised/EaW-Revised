@@ -614,11 +614,13 @@ void kind_scope_contracts() {
     expect(value(Kind::directory_open) == directory_kind_first && value(Kind::directory_admitted) == directory_kind_last, "The directory scope is Kind 20..33");
     expect(value(Kind::room_open) == room_kind_first && value(Kind::room_ack) <= room_kind_last, "The room scope is Kind 34..49");
     expect(value(Kind::menu_open) == menu_kind_first && value(Kind::menu_page) <= menu_kind_last, "The menu scope is Kind 50..57");
-    expect(directory_kind_last < room_kind_first && room_kind_last < menu_kind_first, "The Kind scopes do not overlap");
+    expect(directory_kind_last < room_kind_first && room_kind_last < menu_kind_first && menu_kind_last < claim_kind_first, "The Kind scopes do not overlap");
     for (const auto kind : {Kind::menu_open, Kind::menu_chat, Kind::menu_poll, Kind::menu_page}) {
         expect(menu_kind(value(kind)) && !room_kind(value(kind)) && !directory_kind(value(kind)), "Menu kinds belong to the menu scope only");
     }
     for (unsigned kind = directory_kind_first; kind <= room_kind_last; ++kind) expect(!menu_kind(kind), "No directory or room Kind is a menu Kind");
+    for (unsigned kind = claim_kind_first; kind <= claim_kind_last; ++kind)
+        expect(claim_kind(kind) && !menu_kind(kind) && !room_kind(kind) && !directory_kind(kind), "Seat claims have a scope of their own");
 }
 void menu_loopback(const std::string& certificate, const std::string& key) {
     RelayServerOptions options; Fixture f(options, certificate, key, false);
@@ -648,9 +650,9 @@ void menu_loopback(const std::string& certificate, const std::string& key) {
       expect(number(raw.exchange(menu_open_request("Mixed"))) == 1540, "A directory connection cannot enter the menu"); }
     { Raw raw(f.client); expect(menu_is_page(raw.exchange(menu_open_request("Raw"))), "Raw menu open");
       expect(number(raw.exchange(listing())) == 1540, "A menu connection cannot use the directory"); }
-    // What a relay without the channel answers to a kind it does not know (a menu kind is unknown to an old relay, 58 is unknown to every
+    // What a relay without the channel answers to a kind it does not know (a menu kind is unknown to an old relay, the one after the last is unknown to every
     // relay): the legacy refusal the client reads as "not available".
-    { Raw raw(f.client); auto unknown = message(Kind::ping); unknown[1] = static_cast<std::uint8_t>(menu_kind_last + 1);
+    { Raw raw(f.client); auto unknown = message(Kind::ping); unknown[1] = static_cast<std::uint8_t>(claim_kind_last + 1);
       expect(number(raw.exchange(std::move(unknown))) == 1521, "An unknown kind on a fresh connection gets the legacy 1521"); }
     until([&] { return require(alice.menu_poll(0, 0)).members.size() == 1; }, "Raw menu members leave with their connections");
 }

@@ -168,7 +168,7 @@ struct UniformDeclaration final {
 // not declare), and the renderer binds BaseTexture itself. The fog texture is
 // bound by the fog backend, and engine-supplied samplers by Godot.
 [[nodiscard]] std::optional<std::string> binding_problem(const MaterialDescription& source,
-    const std::vector<ReflectedUniform>& uniforms, const std::vector<std::string>& tokens) {
+    const std::vector<ReflectedUniform>& uniforms) {
     const bool legacy_route = source.route == MaterialRoute::legacy_effect;
     for (std::size_t index = 0; index < source.bindings.size(); ++index) {
         const MaterialBinding& binding = source.bindings[index];
@@ -188,11 +188,13 @@ struct UniformDeclaration final {
         }
     }
     for (const ReflectedUniform& uniform : uniforms) {
-        if (!is_sampler(uniform) || engine_supplied_sampler(tokens, uniform.name)) continue;
+        if (!is_sampler(uniform) || uniform.engine_supplied) continue;
         if (uniform.name == GodotFogBackend::texture_parameter) continue;
         if (legacy_route && uniform.name == "BaseTexture") continue;
         // The renderer binds the scene's sky cube itself (apply_sky_cube_params); no material binding names it.
         if (uniform.name == "eawr_sky_cube") continue;
+        // And the scene's mirror picture (apply_mirror_params).
+        if (uniform.name == "eawr_mirror") continue;
         // A sampler of a family with a retail rule for an unset texture reads the rule's texel (bound in configure_material).
         if (legacy_route && legacy::unbound_sampler(source, uniform.name) != legacy::UnboundSampler::refused
             && legacy::bindings::count(source, uniform.name) == 0) continue;
@@ -205,6 +207,23 @@ struct UniformDeclaration final {
     return std::nullopt;
 }
 
+void annotate_engine_supplied(std::vector<ReflectedUniform>& uniforms, const std::vector<std::string>& tokens) {
+    // Same value the old binding check read straight from the tokens: engine_supplied_sampler is reached only for a
+    // sampler there, so a non-sampler stays false.
+    for (ReflectedUniform& uniform : uniforms)
+        uniform.engine_supplied = is_sampler(uniform) && engine_supplied_sampler(tokens, uniform.name);
+}
+
+std::size_t engine_supplied_mismatches(
+    const std::string& source, const std::vector<ReflectedUniform>& uniforms) {
+    const auto tokens = shader_tokens(source).value_or(std::vector<std::string>{});
+    std::size_t mismatches{};
+    for (const ReflectedUniform& uniform : uniforms) {
+        const bool old_answer = is_sampler(uniform) && engine_supplied_sampler(tokens, uniform.name);
+        if (old_answer != uniform.engine_supplied) ++mismatches;
+    }
+    return mismatches;
+}
 
 // The comment-free tokens of shader text: each identifier or number is one
 // token and every other non-space character is its own token. nullopt for an

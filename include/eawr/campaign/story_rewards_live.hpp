@@ -30,6 +30,8 @@ struct GalacticScriptOrder; // galactic_world_immediate_host.hpp
 // Call it after install_story: it also tells the plots of the campaign's starting forces (starting_creation_notices).
 // WST-40: how many of the `found` objects a CHANGE_OWNER reward takes, from its third parameter.
 [[nodiscard]] std::size_t change_owner_count(std::string_view parameter, std::size_t found);
+// Pay a live direct transfer after its count. Replay uses the existing credits entry.
+[[nodiscard]] core::Result<void> pay_story_capture(sim::galactic::GalacticSession&, sim::galactic::PoliticalControlEffect, bool scripted = false);
 // The native journal entry of one applied planet owner change, which a replay applies as the reward's.
 [[nodiscard]] std::vector<std::uint8_t> story_planet_faction_journal(sim::galactic::PlayerId, sim::galactic::PlanetId);
 // A story script's Change_Owner journals its two halves apart (GA-20).
@@ -53,6 +55,26 @@ struct ScriptedInvasionOrder {
     std::vector<sim::EntityId> transports;
 };
 [[nodiscard]] std::optional<ScriptedInvasionOrder> answered_scripted_invasion(std::span<const sim::galactic::NativeEffect> effects);
+// #13296: the entries of the completed frontier from the point of view of one author in a replay, a script service or the story, as far as
+// the recording says who wrote them. This is the one place that decides whose an entry is; where it does not know, the callers go by the
+// kind and the order of the entries, as for an older recording.
+class RepeatedAuthors {
+public:
+    RepeatedAuthors(const sim::galactic::GalacticSession&, sim::galactic::NativeAuthor mine);
+    // Surely not this author's: another one's, or an entry without a mark beside marked ones of the same part of the step. A build that marks
+    // one script's entry marks all of them, and a save, which can change the build, lies only between the story and the resident scripts.
+    [[nodiscard]] bool elsewhere(const sim::galactic::NativeEffect&) const;
+    // How many entries of the frontier this author found in the journal. None when the recording does not say.
+    [[nodiscard]] std::optional<std::size_t> found() const noexcept { return found_; }
+private:
+    const sim::galactic::GalacticSession* world_;
+    sim::galactic::NativeAuthor mine_;
+    std::optional<std::size_t> found_;
+    bool marked_{};
+};
+// A native invasion waits that a replay's script orders only later: its landing entry has not been passed. No battle was pending for what
+// the scripts do before that call.
+[[nodiscard]] bool landing_to_come(const sim::galactic::GalacticSession&);
 // A replay's script ordered this landing again: its operation 8 entry of the completed frontier is passed, when there is one.
 void pass_repeated_invasion(sim::galactic::GalacticSession&, sim::galactic::PlanetId, std::span<const sim::EntityId> transports);
 // A replay's script made this technology call again (SET_TECH_LEVEL, LOCK_TECH or UNLOCK_TECH): the next such entry of its player at the
@@ -87,10 +109,18 @@ void pass_repeated_technology_reward(sim::galactic::GalacticSession&, const sim:
 // The sequence of the last technology or type-lock entry of that kind before a resident script's next landing: its service found it and all
 // before it in the world, for its reads too (#13295). 0 for another service, or without such an entry.
 [[nodiscard]] std::uint64_t entries_before_resident(const sim::galactic::GalacticSession&);
-// A technology call that the live game takes and whose write it then declines, so that it has no entry: a level past the highest supported one,
-// a faction without an active player or account, a type that the reward provider or the production registry does not know. The rule bound
+// A technology call that the live game takes and whose write it then declines, so that it has no entry: a faction without an
+// active player or account, a type that the reward provider or the production registry does not know. The rule bound
 // to the galaxy says so, which is the live write's own check (#13477); without a provider, the galaxy's part of it for a level.
 [[nodiscard]] bool writes_no_entry(const sim::galactic::GalacticSession&, const GalacticScriptOrder&);
+// #13530: a script's technology call reaches the reward provider as an event of no plot, whose name is this and the call. By that the
+// provider tells a script's level, which is held at the player's maximum, from the SET_TECH_LEVEL reward, which raises the maximum first.
+inline constexpr std::string_view script_effect_event = "SCRIPT_";
+// #13530: the player whose level a Set_Tech_Level writes and the level it leaves, for the reads after the call in its own service. `found` is
+// the world as that service found it. None for another call, and for one whose write is declined.
+struct ScriptTechnologyLevel { sim::galactic::PlayerId player{}; std::int64_t level{}; };
+[[nodiscard]] std::optional<ScriptTechnologyLevel> script_technology_level(const sim::galactic::GalacticSession&,
+    const sim::galactic::GalacticSnapshot& found, const GalacticScriptOrder&);
 
 // WST-20: a reward that told the story something is followed in the journal by one entry that names it (its trigger's sequence)
 // and says how many of the entries before it are its own. `effects` is the effect a replay is repeating and those after it: the

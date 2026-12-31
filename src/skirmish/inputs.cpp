@@ -149,6 +149,8 @@ static core::Result<DataIdentity> read_data_identity_impl(const vfs::Vfs& filesy
     });
     std::vector<std::uint8_t> listing;
     for (const auto& record : xml.value()) {
+        // Only modern galactic battles consume this overlay. Their lobby compares all layers by name.
+        if (record.canonical_path == "data/xml/revisedautoresolve.xml") continue;
         auto selected = record;
         if (record.layer_id == vfs::revised_layer_id && std::find(vfs::revised_presentation_xml.begin(),
             vfs::revised_presentation_xml.end(), record.canonical_path) != vfs::revised_presentation_xml.end()) {
@@ -694,6 +696,11 @@ MapBoundsBits map_bounds_bits(const assets::Map& map) {
         return std::all_of(values.begin(), values.end(), [](const std::uint32_t bits) { return (bits & 0x7FFFFFFFU) == 0U; });
     };
     if (camera_low && camera_high && !(zero(*camera_low) && zero(*camera_high))) result.camera_box = box(7, 8);
+    const auto land_low = corner(5);
+    const auto land_high = corner(6);
+    if (land_low && land_high && !zero(*land_low) && !zero(*land_high))
+        result.land_camera_box = std::array<std::uint32_t, 6>{(*land_low)[0], (*land_low)[1], (*land_low)[2],
+            (*land_high)[0], (*land_high)[1], (*land_high)[2]};
     return result;
 }
 
@@ -791,6 +798,13 @@ core::Result<void> read_start_factions(StartInputs& inputs, const data::Catalog&
         }
         const auto resolved = catalog.resolve(name, data::Category::faction);
         if (resolved) {
+            auto& relations = faction.relations.emplace();
+            for (const auto& [tag, list] : {std::pair{"Allies", &relations.allies}, std::pair{"Enemies", &relations.enemies}}) {
+                const auto* field = resolved.value().value(tag);
+                if (!field || data::retail::is_placeholder(field->value.raw_text)) continue;
+                data::tag_trace::used(field->value);
+                *list = detail::tokens(field->value.raw_text);
+            }
             const auto read_pair = [&](const char* tag, StartFaction::CorruptionPair& pair) -> Result {
                 const auto* field = resolved.value().value(tag);
                 if (!field || data::retail::is_placeholder(field->value.raw_text)) return Result::success(); // AU-80
@@ -1123,6 +1137,7 @@ core::Result<StartInputs> read_start_inputs(
     const bool reuse = cache.common.has_value() && !data::tag_trace::enabled();
     StartInputs inputs = reuse ? *cache.common : StartInputs{};
     inputs.map = fixture.map;
+    inputs.fitted_space_fog = fixture.fitted_space_fog;
     inputs.tables = &tables;
 
     inputs.script_manifest_digest = identity.script_manifest_digest;
@@ -1212,6 +1227,29 @@ core::Result<StartInputs> read_start_inputs(
             cache.common->placements.clear();
             cache.common->placement_load_notes.clear();
             cache.common->map_extents.reset();
+        }
+    }
+    // V-18: the fog cell size is known only after the start rules.
+    if (map.kind != assets::MapKind::land && inputs.fitted_space_fog && inputs.map_extents) {
+        const auto width = detail::q24_from_binary32_bits(inputs.map_extents->first);
+        const auto height = detail::q24_from_binary32_bits(inputs.map_extents->second);
+        const auto cell = inputs.fog_cell_size.raw();
+        if (width && height && *width > 0 && *height > 0 && cell > 0) {
+            const auto fitted = detail::fitted_fog_spacing(*width, *height, cell);
+            if (fitted.width != fitted.height) {
+                core::LoadNote note;
+                note.code = "EAWR-LOAD-0461";
+                note.file = fixture.map;
+                note.tag = "DesiredSpaceFOWCellSize";
+                note.authored_value = "Q24 raw " + std::to_string(cell);
+                note.action = core::LoadAction::default_used;
+                note.effective_value = note.authored_value;
+                note.diagnostic_code = std::string(diagnostic_codes::input);
+                note.message = "space fog cells fitted to this map would differ in width and height (Q24 raw "
+                    + std::to_string(fitted.width) + " and " + std::to_string(fitted.height)
+                    + "); the authored square size is kept";
+                inputs.placement_load_notes.push_back(std::move(note));
+            }
         }
     }
     return Result::success(std::move(inputs));

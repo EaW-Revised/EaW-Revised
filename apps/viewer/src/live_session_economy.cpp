@@ -206,9 +206,10 @@ std::optional<ui::OcclusionSilhouetteStyle> LiveSessionView::occlusion_silhouett
     if (const auto faction = ui::faction_colour(silhouette_settings_, player_faction(owner))) {
         // OS-05: the owner faction's resolver colour, as the unit icon tint takes it (WGUI-187).
         const auto* saved = ActiveSettings::get();
-        const ui::TacticalColourInput colour_input{silhouette_settings_, player_faction(owner),
+        ui::TacticalColourInput colour_input{silhouette_settings_, player_faction(owner),
             options_.view_only ? std::string{} : local_faction(), static_cast<bool>(options_.borrowed_battle),
             observer_multiplayer(), saved && saved->gameplay.simplified_faction_colours};
+        if (battle_frame_.latest) colour_input.apply_relations(*battle_frame_.latest, player_, owner);
         const auto resolved = ui::tactical_row_colour(colour_input, *faction);
         input.faction_colour = std::array<std::uint8_t, 3>{resolved.r, resolved.g, resolved.b};
     }
@@ -217,9 +218,11 @@ std::optional<ui::OcclusionSilhouetteStyle> LiveSessionView::occlusion_silhouett
 
 ui::TacticalColourInput LiveSessionView::tactical_colour_input(const tactical::PlayerId player) const {
     const auto* saved = ActiveSettings::get();
-    return {faction_colours_, player_faction(player),
+    ui::TacticalColourInput input{faction_colours_, player_faction(player),
         options_.view_only ? std::string{} : local_faction(), static_cast<bool>(options_.borrowed_battle),
         observer_multiplayer(), saved && saved->gameplay.simplified_faction_colours};
+    if (battle_frame_.latest) input.apply_relations(*battle_frame_.latest, player_, player);
+    return input;
 }
 
 std::optional<std::array<std::uint8_t, 3>> LiveSessionView::drag_box_colour() const {
@@ -414,6 +417,8 @@ std::optional<std::array<std::uint8_t, 3>> LiveSessionView::model_colour_of_type
 
 bool LiveSessionView::is_ally_of_local(const tactical::PlayerId owner) const {
     if (owner == player_) return true;
+    if (options_.borrowed_battle && battle_frame_.latest)
+        return battle_frame_.latest->relations().allied(player_, owner);
     const auto own = team_of_player_.find(player_);
     const auto other = team_of_player_.find(owner);
     return own != team_of_player_.end() && other != team_of_player_.end() && own->second == other->second;
@@ -700,7 +705,8 @@ const tactical::EconomyView* LiveSessionView::local_economy() const {
     for (const tactical::EconomyView& view : battle_frame_.latest->economy()) {
         if (view.player != player_) continue;
         const auto revision = pending_revision();
-        if (pending_economy_state_.tick != battle_frame_.latest->completed_tick()
+        if ((options_.borrowed_feed ? pending_economy_state_.tick != battle_frame_.latest->completed_tick()
+                                    : pending_economy_state_.snapshot.lock() != battle_frame_.latest)
             || pending_economy_state_.revision != revision) {
             const auto rows = scheduler_ ? scheduler_->reservations() : std::vector<ui::PendingCommand>{};
             if (rows.empty()) pending_economy_state_.view.reset();
@@ -714,6 +720,7 @@ const tactical::EconomyView* LiveSessionView::local_economy() const {
                 return nullptr;
             }, battle_frame_.latest->completed_tick(), economy_.pay_as_you_go);
             pending_economy_state_.tick = battle_frame_.latest->completed_tick();
+            pending_economy_state_.snapshot = battle_frame_.latest;
             pending_economy_state_.revision = revision;
         }
         return pending_economy_state_.view ? &*pending_economy_state_.view : &view;
@@ -735,7 +742,7 @@ ui::BuildOptionState LiveSessionView::build_menu_state(const tactical::BuildOpti
         if (!land_research || !state.enabled || !snapshot) return state;
         const auto* seller = space::find_instance(*snapshot, producer);
         const auto allied = [&](const tactical::PlayerId left, const tactical::PlayerId right) {
-            return tactical::players_allied(snapshot->players(), left, right);
+            return snapshot->relations().allied(left, right);
         };
         state.enabled = seller && allied(player_, seller->owner)
             && !tactical::redundant_land_research(economy_, snapshot->economy(), option.type, player_, seller->owner, allied);

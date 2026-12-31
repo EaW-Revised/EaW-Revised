@@ -66,6 +66,18 @@ std::uint64_t total_physical_memory_bytes() {
     return pages > 0 && page_size > 0 ? static_cast<std::uint64_t>(pages) * static_cast<std::uint64_t>(page_size) : 0ULL;
 #endif
 }
+
+// The open water of a land map is drawn by a cheaper step than wanted; the map loads all the same.
+void publish_water_note(std::string message) {
+    core::LoadNote note;
+    note.code = "EAWR-LOAD-1243";
+    note.classification = core::LoadCategory::unknown_degrade;
+    note.action = core::LoadAction::runtime_degraded;
+    note.phase = core::LoadPhase::runtime;
+    note.object = "water plane";
+    note.message = std::move(message);
+    publish_viewer_load_notes({std::move(note)}, {}, true);
+}
 } // namespace
 } // namespace eawr::presentation::godot_backend
 
@@ -95,10 +107,15 @@ bool MapMode::State::fail_ready(std::string message) {
 void MapMode::State::parse_ready_arguments(std::string& lighting_argument, std::string& shadows_argument, std::string& environment_argument, std::string& bloom_argument, std::string& fog_argument_error) {
     State& state = *this;
     // The environment switch reaches a battle that the front end starts; the option wins over it.
-    state.ground_relief = OS::get_singleton()->get_environment("EAWR_GROUND_RELIEF") == String("on");
+    state.ground_relief = OS::get_singleton()->get_environment("EAWR_GROUND_RELIEF") != String("off");
+    if (OS::get_singleton()->get_environment("EAWR_GROUND_COLOURS") == String("unpacked"))
+        state.ground_colours = GodotRenderer::TextureArrayStorage::unpacked;
     if (const auto look = land_look::parse_water_look(OS::get_singleton()->get_environment("EAWR_LAND_WATER").utf8().get_data())) {
         state.water_look = *look;
     }
+    // For measuring only: the size of the mirror picture instead of the game's.
+    state.water_mirror_edge = static_cast<std::uint32_t>(std::max<int64_t>(
+        OS::get_singleton()->get_environment("EAWR_LAND_WATER_MIRROR").to_int(), 0));
     {
         const PackedStringArray arguments = viewer_profile_arguments();
         for (int64_t index = 0; index < arguments.size(); ++index) {
@@ -218,10 +235,12 @@ void MapMode::State::parse_ready_arguments(std::string& lighting_argument, std::
                 continue;
             }
             if (argument == String("--eawr-map-water")) {
-                const auto look = has_value
-                    ? land_look::parse_water_look(String(arguments[++index]).utf8().get_data()) : std::nullopt;
+                const String value = has_value ? arguments[++index] : String();
+                const auto look = land_look::parse_water_look(value.utf8().get_data());
+                state.water_refusal = land_look::parse_water_refusal(value.utf8().get_data());
                 if (look) state.water_look = *look;
-                else fog_argument_error = "--eawr-map-water expects standard, stand-in, none, 0 or 1";
+                else if (state.water_refusal != land_look::WaterRefusal::none) state.water_look = land_look::WaterLook::mirror;
+                else fog_argument_error = "--eawr-map-water expects standard, stand-in, none, 0, 1, 2, refused, refused-tile or refused-setup";
                 continue;
             }
             if (argument == String("--eawr-map-water-time")) {
@@ -322,6 +341,14 @@ void MapMode::State::parse_ready_arguments(std::string& lighting_argument, std::
                     || state.ground_relief_refusal != GodotRenderer::PairRefusal::none;
                 if (!state.ground_relief && value != String("off"))
                     fog_argument_error = "--eawr-ground-relief expects on, off, unpacked, refused or refused-normals";
+                continue;
+            }
+            if (argument == String("--eawr-ground-colours")) {
+                const String value = has_value ? arguments[++index] : String();
+                state.ground_colours = value == String("compressed") ? GodotRenderer::TextureArrayStorage::blocks
+                    : GodotRenderer::TextureArrayStorage::unpacked;
+                if (value != String("compressed") && value != String("unpacked"))
+                    fog_argument_error = "--eawr-ground-colours expects compressed or unpacked";
                 continue;
             }
             if (argument == String("--eawr-map-effects") && has_value) {
@@ -533,6 +560,7 @@ bool MapMode::State::configure_ready_options(std::string& lighting_argument, std
             state.live_options.model_volumes.push_back(layer);
     }
     if (state.options.attract) {
+        gpu_memory_trace.forget_picture();
         // MAT-08, MAT-09: a demo map starts at once, spectated, with every unit drawn.
         state.live_options.fixture = live_session::attract_fixture;
         state.live_options.attract_ai = state.options.attract->ai;
@@ -1533,6 +1561,23 @@ struct MapMode::State::ReadyLoad final {
             startup_trace.texture_census_probe(state.renderer->texture_census_probe());
             state.renderer->set_scene_bloom(state.scene_bloom);
             state.scene_bloom_applied = state.renderer->scene_bloom_active();
+            state.water_drawn = land_look::drawn_water_look(state.water_look, terrain::water_plane(map));
+            if (state.water_drawn == land_look::WaterLook::mirror) {
+                auto mirror = land_look::mirror_for(*state.filesystem, map, catalog, state.water_mirror_edge);
+                state.water_mirror_made = mirror ? std::clamp<std::uint32_t>(mirror->edge, 256U, 1024U) : 0; // LWD-14
+                bool refused = mirror && !state.renderer->set_mirror(std::move(*mirror));
+                if (mirror && state.water_refusal == land_look::WaterRefusal::picture) {
+                    state.renderer->drop_mirror();
+                    refused = true;
+                }
+                if (refused) {
+                    // Water keeps its waves and ice its own rules, both without the picture.
+                    state.water_drawn = land_look::cheaper_water_look(state.water_drawn, terrain::water_plane(map)->family);
+                    state.water_mirror_made = 0;
+                    publish_water_note("the graphics card refused the mirror picture, the plane is drawn without it (step "
+                        + std::string(land_look::water_look_name(state.water_drawn)) + ")");
+                }
+            }
             if (state.fog) {
                 // Land units use every accepted legacy family, so each gets a derived
                 // fog stage (#28); the BatchMesh passes keep their fixed variants.
@@ -1603,10 +1648,10 @@ struct MapMode::State::ReadyLoad final {
                 context.land_blend.emplace(std::move(blend.value()));
                 try {
                     context.land_blend_job = std::async(std::launch::async, [&context, relief = state.draws_ground_relief(),
-                                                                               storage = state.relief_storage()] {
+                                                                               storage = state.relief_storage(), colours = state.ground_colours] {
                         const auto normals = relief ? terrain::corner_normals(*context.map) : std::vector<assets::Vec3f>{};
                         return land_look::prepare_terrain_blend(*context.land_blend, context.map->terrain->materials,
-                            context.land_texture, main_thread_chain_threads(), normals, storage);
+                            context.land_texture, main_thread_chain_threads(), normals, storage, colours);
                     });
                 } catch (const std::exception& error) {
                     return state.fail_ready(std::string("terrain blend worker failed: ") + error.what());
@@ -1617,7 +1662,7 @@ struct MapMode::State::ReadyLoad final {
             auto blend_bindings = land_look::register_terrain_blend(*state.renderer, blend.value(),
                 map.terrain->materials, context.land_texture, main_thread_chain_threads(), state.terrain_blend,
                 state.draws_ground_relief() ? terrain::corner_normals(map) : std::vector<assets::Vec3f>{}, state.relief_storage(),
-                state.ground_relief_refusal);
+                state.ground_relief_refusal, state.ground_colours);
             split("register_blend");
             if (!blend_bindings) return state.fail_ready(core::format_diagnostic(blend_bindings.error()));
             return finish_terrain_blend(context, std::move(blend_bindings.value()));
@@ -1651,20 +1696,22 @@ struct MapMode::State::ReadyLoad final {
                     next_asset, next_entity, instances, state.policy != lighting::Policy::off,
                     state.water_capture_time,
                     state.fog.has_value(), context.land_fog_rgb,
-                    state.cloud_readers ? &*state.cloud_readers : nullptr, state.water_look,
+                    state.cloud_readers ? &*state.cloud_readers : nullptr, state.water_drawn,
                     state.environment_record < map.environments.size()
-                        ? land_look::sky_background(map.environments[state.environment_record]) : assets::Vec3f{0.3F, 0.3F, 1.0F})) {
+                        ? land_look::sky_background(map.environments[state.environment_record]) : assets::Vec3f{0.3F, 0.3F, 1.0F},
+                    state.water_refusal)) {
                 state.water = std::move(water.value());
                 if (!state.water.refused.empty()) {
-                    core::LoadNote note;
-                    note.code = "EAWR-LOAD-1243";
-                    note.classification = core::LoadCategory::unknown_degrade;
-                    note.action = core::LoadAction::runtime_degraded;
-                    note.phase = core::LoadPhase::runtime;
-                    note.object = "water plane";
-                    note.message = "the plane's own program was refused, one even sheet is drawn: " + state.water.refused;
-                    publish_viewer_load_notes({std::move(note)}, {}, true);
+                    publish_water_note("a program of the plane was refused, " + (state.water.look == land_look::WaterLook::stand_in
+                        ? std::string("one even sheet is drawn") : "step " + std::string(land_look::water_look_name(state.water.look)) + " is drawn")
+                        + " instead: " + state.water.refused);
                 }
+                // A cheaper step does not read the picture: its camera pass goes.
+                if (state.water_drawn == land_look::WaterLook::mirror && state.water.look != land_look::WaterLook::mirror) {
+                    state.renderer->drop_mirror();
+                    state.water_mirror_made = 0;
+                }
+                state.water_drawn = state.water.look;
                 state.water_status = state.water.status;
                 state.water_cause = state.water.cause;
             } else {

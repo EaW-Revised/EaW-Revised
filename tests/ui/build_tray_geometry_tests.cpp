@@ -362,9 +362,22 @@ void test_header_labels_sit_above_their_row_and_off_the_frames() {
         "without a lift the header box is the strip right above its icons, as before");
 }
 
+// HCB-09a, legacy #12970: more layers than the engine keeps in order without an index (16), each above the one before it and
+// all below the control's first child node, whose index is 0.
+void test_the_layers_have_a_draw_order_of_their_own() {
+    constexpr std::size_t layers = 40;
+    for (std::size_t layer = 0; layer < layers; ++layer) {
+        expect(tray::layer_draw_index(layer, layers) < 0, "a layer lies below every child node");
+        if (layer > 0)
+            expect(tray::layer_draw_index(layer, layers) > tray::layer_draw_index(layer - 1, layers),
+                "a later layer lies on the earlier ones");
+    }
+}
+
 } // namespace
 
 int main() {
+    test_the_layers_have_a_draw_order_of_their_own();
     test_the_band_pieces();
     test_the_widest_panel();
     test_entries_sit_inside_the_panel_on_their_rows();

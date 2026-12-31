@@ -225,6 +225,61 @@ gc::GalacticSetup commit_fixture() {
 }
 const gc::GalacticSession::NativeProductionRequest production_request{1, 2, 1, f(4)};
 const gc::GalacticSession::NativeProductionRequest force_request{1, 2, 1, {}};
+// A reserved AI identity can arrive after a larger one. The blocker query runs
+// during creation, before the finished movement table reaches a snapshot.
+void native_force_payload_order() {
+    auto config = commit_fixture();
+    config.production->fleet_blockers.emplace();
+    auto world = take(gc::GalacticSession::create(config));
+    const auto transports = [](auto first) {
+        Placement result;
+        result.next_id = first + 3;
+        result.fleets.push_back({first, 1, 2, {{first + 1, 2}, {first + 2, 2}}});
+        result.contents = {{first + 2, {}}, {first + 1, {}}};
+        for (auto id = first; id < result.next_id; ++id) {
+            gc::CensusObject actor;
+            actor.id = id;
+            actor.original_type = actor.current_type = id == first ? 1 : 2;
+            actor.owner = 1;
+            actor.planet = 2;
+            actor.container = id == first ? 2 : first;
+            actor.combat_role = id == first ? gc::ActorCombatRole::fleet : gc::ActorCombatRole::transport;
+            result.originals.push_back(actor);
+        }
+        return result;
+    };
+    const auto reserved = world.next_entity_id();
+    take(world.reserve_native_identity_frontier(reserved, reserved + 3));
+    const auto fleet = world.next_entity_id();
+    (void)take(world.create_native_force(force_request, [&](const auto&, auto first) {
+        return eawr::core::Result<Placement>::success(transports(first));
+    }));
+    const auto snapshot = world.snapshot();
+    expect(!take(snapshot->fleet_combat_skip(fleet)), "empty transports participate in combat after creation");
+    const auto& rows = snapshot->movement()->contents;
+    expect(rows.size() == config.movement->contents.size() + 2 && rows[rows.size() - 2].container == fleet + 1
+        && rows.back().container == fleet + 2, "both out-of-order payloads are retained in identity order");
+
+    // A later AI admission fills the earlier reservation after the larger IDs are live.
+    const auto invasion = world.next_native_invasion_id();
+    auto force = std::make_shared<Shadow::Force>(Shadow::Force{force_request, transports(reserved)});
+    const Shadow::IntentRecord intent{Shadow::ForceRequest{force, {reserved}}, reserved, reserved + 3, invasion, invasion};
+    const eawr::sim::InlineExecutor executor;
+    const auto receipt = take(world.readmit_native_force(intent, [&](const auto&, auto first) {
+        return OptionalPlacement::success(transports(first));
+    }, executor));
+    const auto after = world.snapshot();
+    const auto& merged = after->movement()->contents;
+    expect(receipt.admitted && world.next_entity_id() == fleet + 3 && merged.size() == rows.size() + 2
+        && merged[merged.size() - 4].container == reserved + 1 && merged[merged.size() - 3].container == reserved + 2
+        && merged[merged.size() - 2].container == fleet + 1 && merged.back().container == fleet + 2,
+        "readmission merges lower payload identities without disturbing the live fleet or allocator");
+    expect(!take(after->fleet_combat_skip(reserved)) && !take(after->fleet_combat_skip(fleet)),
+        "both fleets retain their cargo rows after the reserved identities arrive");
+    const auto& blockers = *after->production()->fleet_blockers;
+    expect(blockers.size() == 2 && blockers[0].fleet == reserved && blockers[1].fleet == fleet,
+        "the earlier reservation's fleet blocker goes before the later fleet's, as a restore requires");
+}
 gc::GalacticSession::NativeProductionPayment no_payment() { return {}; }
 
 Placement placement_at(eawr::sim::EntityId first, const std::vector<Fixed>& special) {
@@ -1540,6 +1595,206 @@ void lane_creation_replays() {
     }
 }
 
+ga::NativeActions::Placement hero_plan_placement(const gc::GalacticSetup& setup) {
+    return [special = setup.control->planets[1].special_control](const ga::ActionRequest& action, const auto&, auto first) {
+        auto result = placement_at(first, special);
+        result.structures.front().type = action.type;
+        result.originals.front().original_type = result.originals.front().current_type = action.type;
+        return eawr::core::Result<Placement>::success(std::move(result));
+    };
+}
+
+void leader_creation_with_cash_replays() {
+    using eawr::campaign::GameSession;
+    namespace auth = eawr::script::authoritative;
+    namespace foc = eawr::script::foc;
+    auto config = commit_fixture();
+    auto& victory = config.victory.emplace();
+    victory.context.players = {{1, "First", false, true, false, true}, {2, "Second"}, {3, "Third"}};
+    auto& owner = victory.context.players.front();
+    owner.leader_company = owner.leader_unit_type = 3;
+    owner.leader_unit = "Leader";
+    for (const auto& planet : config.control->planets) victory.context.planets.push_back({planet.planet, planet.type});
+    gc::GalacticVictoryCondition credits;
+    credits.kind = gc::VictoryKind::credits; credits.player = 1; credits.parameters.credits = 150;
+    victory.installed.push_back(credits);
+    const auto place = hero_plan_placement(config);
+    for (const bool waiting : {true, false}) {
+        std::vector<std::uint8_t> reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            auto live = take(GameSession::create(config));
+            if (waiting) {
+                gc::HeroDefeat defeat; defeat.named = true; defeat.id = 40; defeat.owner = 1;
+                defeat.type = defeat.respawn_type = 3; defeat.planet = 2; defeat.seconds = f(1);
+                expect(take(live.schedule_hero_defeat(defeat, executor)).scheduled, "the plan's leader awaits return");
+                const auto& rows = live.galaxy().snapshot()->victory()->context.leaders;
+                expect(rows.size() == 1 && rows.front().scheduled_return, "victory sees the pending leader before creation");
+            }
+            const auto before = take(live.save_return_state());
+            const auto first = live.galaxy().next_entity_id();
+            take(live.configure_native_replay_owners([&](gc::GalacticSession& world) {
+                auto funding = std::make_shared<foc::ai::GalacticFunding>();
+                foc::ai::EvaluatedFundingTemplate policy; policy.equations = {{1, f(1)}};
+                take(funding->initialize(1, std::span(&policy, 1), world.snapshot()->player_economy()->players.front().credits));
+                ga::NativeActions actions(world, funding, place, {{1, f(1)}}, {}, &executor);
+                auto host = actions.immediate_host([&](const auto& action, const auto&, auto id) {
+                    return place(action, *world.snapshot(), id);
+                }, 8);
+                auto batch = take(host->capture());
+                const auth::Value player{auth::Handle{foc::handle_player, 1}};
+                const auth::Value planet{auth::Handle{foc::handle_game_object, 2}};
+                const auth::Value type{auth::Handle{foc::handle_type, 3}};
+                if (waiting)
+                    take(batch->apply("galactic.magic_force", {player, planet, auth::Value{auth::ValueList{type}}}));
+                else
+                    take(batch->apply("galactic.spawn_unit", {player, planet, type}));
+                take(batch->apply("galactic.give_money", {player, auth::Value::number(ga::Number(50))}));
+                return host->publish(std::move(batch));
+            }));
+            auto replay = take(GameSession::from_replay(live.record()));
+            take(replay.restore_return_state(before));
+            take(replay.configure_native_replay_owners([&](gc::GalacticSession& world) {
+                ga::NativeActions::bind_economic_replay_owners(world, place);
+                return eawr::core::Result<void>::success();
+            }));
+            take(replay.finish_native_reconstruction(executor));
+            for (const auto* game : {&live, &replay}) {
+                const auto snapshot = game->galaxy().snapshot();
+                const auto& state = snapshot->victory().value();
+                const auto& rows = state.context.leaders;
+                expect(game->return_state().heroes.empty() && rows.size() == 1 && !rows.front().scheduled_return
+                    && rows.front().object == first, "only the newly active leader counts immediately after payment");
+                expect(snapshot->player_economy()->players.front().credits == f(150) && state.pending
+                    && state.pending->kind == gc::VictoryKind::credits, "the same batch still registers credit victory");
+                const auto bytes = game->galaxy().canonical_state_bytes();
+                if (reference.empty()) reference = bytes;
+                expect(bytes == reference, "leader and cash state agrees in live play and replay at every worker count");
+            }
+        }
+    }
+}
+
+void legacy_plan_creation_replays() {
+    using eawr::campaign::GameSession;
+    const auto setup = commit_fixture();
+    const auto place = hero_plan_placement(setup);
+    ga::ActionRequest request; request.kind = ga::ActionKind::magic;
+    request.player = 1; request.target = 2; request.type = 3;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto live = take(GameSession::create(setup));
+        gc::HeroDefeat defeat; defeat.named = true; defeat.id = 40; defeat.owner = request.player;
+        defeat.type = defeat.respawn_type = request.type; defeat.planet = request.target; defeat.seconds = f(1);
+        expect(take(live.schedule_hero_defeat(defeat, executor)).scheduled, "the legacy plan's hero is waiting to return");
+        const auto pending = take(live.save_return_state());
+        // Before bit 62, a plan announced construction but neither its request nor its journal entry cancelled returns.
+        take(live.configure_native_replay_owners([&](gc::GalacticSession& world) {
+            const gc::GalacticSession::NativeAuthorScope author(world, {gc::NativeWriter::ai, 0});
+            const auto made = take(world.create_native_force({request.player, request.target, request.type, {}},
+                [&](const auto& snapshot, auto first) {
+                    auto placed = place(request, snapshot, first);
+                    if (placed) placed.value().announce_construction = true;
+                    return placed;
+                }));
+            expect(made.size() == 1, "the legacy plan creates one hero");
+            return world.append_native_effect(gc::NativeEffectKind::magic, ga::economic_replay::magic(request, made, true, false));
+        }));
+        std::array<std::string, 3> hashes;
+        for (auto& hash : hashes) {
+            hash = take(live.step(executor)).state_hash.get();
+            expect(!hash.empty() && take(live.save_return_state()) == pending, "the legacy game keeps the pending return");
+        }
+        const auto recording = take(gc::parse_replay(take(gc::write_replay(live.record()))));
+        constexpr auto count_high_byte = 5 * sizeof(std::uint64_t) - 1;
+        expect(recording.native_effects.at(0).payload.at(count_high_byte) == (ga::economic_replay::magic_announces >> 56),
+            "only the story announcement is set in the legacy actor count");
+        auto replay = take(GameSession::from_replay(recording));
+        take(replay.restore_return_state(pending));
+        take(replay.configure_native_replay_owners([&](gc::GalacticSession& world) {
+            ga::NativeActions::bind_economic_replay_owners(world, place);
+            return eawr::core::Result<void>::success();
+        }));
+        for (const auto& hash : hashes) {
+            expect(take(replay.step(executor)).state_hash.get() == hash, "the legacy plan replay matches each live step");
+            expect(take(replay.save_return_state()) == pending, "playback without bit 62 keeps the pending return");
+        }
+    }
+}
+
+// The defeat is supplied by the campaign in all three runs. Only the creation goes through the native journal.
+void magic_cancels_named_return() {
+    using eawr::campaign::GameSession;
+    namespace ck = eawr::checkpoint;
+    const auto setup = commit_fixture();
+    ga::ActionRequest request; request.kind = ga::ActionKind::magic;
+    request.player = 1; request.target = 2; request.type = 3;
+    const auto place = hero_plan_placement(setup);
+    for (const auto workers : {1U, 2U, 4U, 8U}) for (const bool scripted : {false, true}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto live = take(GameSession::create(setup));
+        gc::HeroDefeat defeat; defeat.named = true; defeat.id = 40; defeat.owner = request.player;
+        defeat.type = defeat.respawn_type = request.type; defeat.planet = request.target;
+        expect(take(live.schedule_hero_defeat(defeat, executor)).scheduled, "named hero waits for the next return service");
+        defeat.id = 41; defeat.owner = 3; defeat.planet = 3;
+        expect(take(live.schedule_hero_defeat(defeat, executor)).scheduled, "another player waits for the same type");
+        defeat.id = 42; defeat.named = false; defeat.structure = 1; defeat.owned_structures = 1;
+        expect(take(live.schedule_hero_defeat(defeat, executor)).scheduled, "a structure also supplies this type");
+        const auto pending = take(live.save_return_state());
+        const auto identities = ck::game_identities(live.galaxy().setup());
+        const auto bytes = take(ck::save_game_checkpoint(live, identities));
+        auto loaded = take(ck::load_game_checkpoint(bytes, identities, {}, executor));
+        for (auto* game : {&live, &loaded.session}) {
+            expect(take(game->save_return_state()) == pending, "the checkpoint keeps all pending returns");
+            take(game->configure_native_replay_owners([&](gc::GalacticSession& world) {
+                ga::NativeActions actions(world, {}, place, {}, {}, &executor);
+                if (scripted) {
+                    namespace auth = eawr::script::authoritative;
+                    namespace foc = eawr::script::foc;
+                    auto host = actions.immediate_host([&](const auto& action, const auto&, auto first) {
+                        return place(action, *world.snapshot(), first);
+                    }, 8);
+                    auto batch = take(host->capture());
+                    const auto made = take(batch->apply("galactic.spawn_unit", {auth::Value{auth::Handle{foc::handle_player, request.player}},
+                        auth::Value{auth::Handle{foc::handle_game_object, request.target}}, auth::Value{auth::Handle{foc::handle_type, request.type}}}));
+                    expect(made.size() == 1, "the AI script receives its spawned hero");
+                    take(host->publish(std::move(batch)));
+                } else expect(take(actions.admit(request)).admitted, "the plan creates its named hero");
+                return eawr::core::Result<void>::success();
+            }));
+        }
+        const auto recording = live.record();
+        expect(recording.native_effects.size() == 1 && recording.native_effects.front().kind == gc::NativeEffectKind::magic,
+            "both creation paths use one magic entry");
+        auto replay = take(GameSession::from_replay(recording));
+        take(replay.restore_return_state(pending));
+        take(replay.configure_native_replay_owners([&](gc::GalacticSession& world) {
+            ga::NativeActions::bind_economic_replay_owners(world, place);
+            return eawr::core::Result<void>::success();
+        }));
+        take(replay.finish_native_reconstruction(executor));
+        for (auto* game : {&live, &loaded.session, &replay}) {
+            if (scripted) {
+                expect(take(game->save_return_state()) == pending, "Spawn_Unit preserves every pending return in live play and replay");
+                continue;
+            }
+            const auto& returns = game->return_state().heroes;
+            expect(returns.empty(), "the plan cancels every return of this type, including another player's and a structure's");
+            std::vector<gc::PlayerId> placed;
+            game->set_hero_placement([&](const auto& hero, auto) {
+                placed.push_back(hero.owner);
+                return eawr::core::Result<bool>::success(true);
+            });
+            take(game->step(executor));
+            expect(placed.empty(), "no player receives a second hero at the return service");
+            const auto actors = game->galaxy().snapshot()->commissioned_originals();
+            expect(std::count_if(actors.begin(), actors.end(), [&](const auto& actor) {
+                return actor.owner == request.player && actor.original_type == request.type;
+            }) == 1, "one hero remains after the return service");
+        }
+    }
+}
+
 // A window owns a fixed identity block: allocating past its end refuses the command, deterministically, and the world stays usable.
 struct BlockRun { bool first{}, second{}, third{}; std::vector<std::uint8_t> after; eawr::sim::EntityId live_after_window{}, end{}; };
 BlockRun block_run() {
@@ -2253,6 +2508,10 @@ void lane_published_batch_leaves_once() {
     expect(cash == 1, "a published Give_Money is one cash intent, got " + std::to_string(cash));
     expect(forces == 1, "a published magic force is one force intent, got " + std::to_string(forces));
     expect(told.empty(), "the story hears nothing before the slice applies");
+    auto saved = take(ga::decode_outbox_state(take(ga::encode_outbox_state(outbox, 0))));
+    outbox.restore(saved.frontier, saved.floor, std::move(saved.slices));
+    std::vector<gc::TypeId> cancelled;
+    world.set_free_creation_handler([&](gc::TypeId type) { cancelled.push_back(type); });
     ga::IntentCommitOptions options; options.refuse_stale_identities = true;
     options.identity_floor = outbox.lane_floor(); options.invasion_floor = outbox.lane_invasion_floor();
     const auto actors = world.snapshot()->actor_records().size();
@@ -2262,6 +2521,7 @@ void lane_published_batch_leaves_once() {
     }
     expect(credits().raw() - before.raw() == f(50).raw(), "the world pays the published amount once");
     expect(world.snapshot()->actor_records().size() == actors + 1, "the world creates the published force once");
+    expect(cancelled == std::vector<gc::TypeId>{1}, "the saved plan's force still cancels returns when the slice applies");
     expect(told == std::vector<gc::TypeId>{1}, "WST-33 (#12770) the story hears a magic plan's force as a construction, once");
     auto replay = take(gc::GalacticSession::from_replay(world.record()));
     std::vector<gc::TypeId> retold;
@@ -2547,6 +2807,208 @@ end
     }
 }
 
+// #11911, WST-98: Assemble_Fleet in the AI's scripts. The script has the fleet at the call; its merges and lifts leave with the AI's
+// other decisions of the turn, the world journals each one once, and a refused call leaves nothing behind.
+void lane_script_assembles_fleets() {
+    namespace auth = eawr::script::authoritative;
+    namespace foc = eawr::script::foc;
+    using Id = eawr::sim::EntityId;
+    const std::array<gc::PlayerId, 2> players{1, 2};
+    // Player 1: fleet 10 (20, 21, 31) and fleet 12 (24) over planet 2 with transport 51 on its surface, fleet 13 (25) over planet 1.
+    const auto fixture = [] {
+        auto config = commit_fixture();
+        config.fleets.push_back({12, 1, 2, {{24, 1}}}); config.fleets.push_back({13, 1, 1, {{25, 1}}});
+        for (const auto& [unit, fleet, planet] : {std::tuple{Id{24}, Id{12}, Id{2}}, std::tuple{Id{25}, Id{13}, Id{1}}}) {
+            gc::CensusObject actor; actor.id = unit; actor.original_type = actor.current_type = 1; actor.owner = 1;
+            actor.planet = planet; actor.container = fleet; actor.combat_role = gc::ActorCombatRole::ordinary;
+            config.census->objects.push_back(actor);
+        }
+        std::sort(config.census->objects.begin(), config.census->objects.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+        return config;
+    };
+    const auto fleet_of = [](const gc::GalacticSession& world, Id unit) -> Id {
+        const auto snapshot = world.snapshot();
+        for (const auto& fleet : snapshot->fleets())
+            if (std::any_of(fleet.members.begin(), fleet.members.end(), [&](const auto& member) { return member.id == unit; })) return fleet.id;
+        return 0;
+    };
+    const auto exists = [](const gc::GalacticSession& world, Id id) {
+        const auto snapshot = world.snapshot();
+        return std::any_of(snapshot->fleets().begin(), snapshot->fleets().end(), [&](const auto& fleet) { return fleet.id == id; });
+    };
+    struct Run { Id answer{}, again{}, first_new{}; std::string error; std::size_t intents{}; std::vector<gc::NativeEffectKind> journal;
+        std::vector<Id> merged; std::vector<std::uint8_t> before, state; std::map<Id, Id> parent; std::map<Id, Id> fleet; bool gone{};
+        bool operator==(const Run&) const = default;
+    };
+    struct Plan { std::vector<Id> units; bool moving{}, reloaded{}, once{}; };
+    const auto run = [&](const Plan& plan, const eawr::sim::PartitionExecutor& executor) {
+        const eawr::sim::InlineExecutor serial;
+        Run out;
+        auto world = take(gc::GalacticSession::create(fixture()));
+        if (plan.moving) expect(take(world.admit_native_fleet(1, gc::MoveFleet{13, {1, 2}, {}}, false)).admitted, "fleet 13 is under way");
+        ga::NativeActions actions(world, {}, {}, {});
+        actions.bind_admission_gate([] { return false; });
+        // The free store hears of the changes on the batch's own copy, with the facts of the batch.
+        const auto facts = [](const gc::CensusObject& actor) {
+            ga::FreestoreFacts row; row.object.id = actor.id; row.object.type = row.current_type = actor.current_type; row.object.owner = actor.owner;
+            row.object.planet = actor.planet; row.parent = actor.container;
+            row.parent_is_planet = row.object.directly_parented_to_planet = actor.container == actor.planet;
+            row.object.kind = ga::FreestoreKind::unit; row.object.safe = true; row.qualified = true; row.unit_ai = true;
+            return row;
+        };
+        actions.bind_freestore_validation([](const auto&) { return eawr::core::Result<void>::success(); });
+        actions.bind_freestore_births([&facts](ga::QualifiedFreestore& store, const auto&, const Shadow& shadow, auto changes, const auto& workers) {
+            return eawr::campaign::apply_galactic_ai_actor_changes(store, changes, [&](auto id) {
+                const auto* actor = shadow.actor(id);
+                if (!actor) throw std::runtime_error("a changed actor has no row in its batch");
+                return eawr::core::Result<ga::FreestoreFacts>::success(facts(*actor));
+            }, workers);
+        });
+        {
+            const auto snapshot = world.snapshot();
+            for (const auto& actor : snapshot->actor_records())
+                if (actor.owner == 1) take(actions.qualified_freestore().update(ga::ordinary_freestore_birth(facts(actor))));
+            take(actions.qualified_freestore().initialize(1, {}));
+        }
+        auth::ModuleManifest manifest;
+        take(manifest.add("Rescue.lua", R"(
+function Rescue(once, a, b, c)
+    local units = {}
+    if a then table.insert(units, a) end
+    if b then table.insert(units, b) end
+    if c then table.insert(units, c) end
+    Answer = Assemble_Fleet(units)
+    if not once then Again = Assemble_Fleet(units) end
+end
+)"));
+        auth::SessionConfig config; config.tick_duration = {1, 30};
+        auto scripts = take(auth::ScriptScheduler::create(config, std::move(manifest)));
+        take(ga::register_assemble_fleet_binding(scripts));
+        const auto host = actions.immediate_host({}, 16);
+        take(scripts.set_immediate_effect_host(host, 1));
+        take(scripts.create_instance(1, "Rescue.lua"));
+        auto journaled = world.native_effects().size();
+        auth::ValueList units;
+        for (const auto id : plan.units) units.push_back(auth::Value{auth::Handle{foc::handle_game_object, id}});
+        ga::IntentOutbox outbox(ga::standard_async_schedule);
+        outbox.bind_hooks([](gc::PlayerId, const Shadow::IntentRecord&) { return ga::IntentHooks{}; });
+        const auto start = outbox.begin_batch(100, {world.next_entity_id(), world.next_native_invasion_id()});
+        out.first_new = start.id;
+        {
+            gc::GalacticSession::NativeBarrierOptions options;
+            options.first_id = start.id; options.first_invasion = start.invasion; options.intent_sink = outbox.sink(); options.lane = true;
+            options.id_end = outbox.frontier().id; options.invasion_end = outbox.frontier().invasion;
+            take(world.reserve_native_frontiers(world.next_entity_id(), options.id_end, world.next_native_invasion_id(), options.invasion_end));
+            // The lane reserves its block even for a call that issues no orders. Start both comparisons after that setup.
+            expect(world.native_effects().size() == journaled + 1 && world.native_effects().back().kind == gc::NativeEffectKind::identity_reservation,
+                "the assembly batch reserves its identities once");
+            journaled = world.native_effects().size();
+            out.before = world.canonical_state_bytes();
+            auto barrier = take(world.begin_native_barrier(players, 64, std::move(options)));
+            take(barrier->begin_players());
+            outbox.begin_virtual_tick(1);
+            take(barrier->select_player(1));
+            // A service attempt that is dropped and run again starts from the same world: the same answer, and nothing of the first stays.
+            std::optional<Id> dropped;
+            {
+                auto attempt = take(host->capture());
+                const auto tried = attempt->apply("galactic.assemble_fleet", {auth::Value{std::vector<auth::Value>(units.begin(), units.end())}});
+                if (tried && !tried.value().empty()) dropped = std::get<auth::Handle>(tried.value().front().data).id;
+            }
+            auth::ScriptEvent event; event.key = {1, auth::first_simulation_producer, 1, 0};
+            event.target = 1; event.kind = auth::ScriptEvent::Kind::call; event.name = "Rescue"; event.arguments = units;
+            event.arguments.insert(event.arguments.begin(), auth::Value{plan.once});
+            take(scripts.submit_event(std::move(event)));
+            const auto report = take(scripts.service(serial));
+            if (!report.diagnostics.empty()) out.error = report.diagnostics.front().message;
+            const auto read = [&](const char* name) -> Id {
+                const auto value = scripts.read_global(1, name); // a script error may have ended the instance
+                const auto* handle = value && value.value() ? std::get_if<auth::Handle>(&value.value()->data) : nullptr;
+                return handle ? handle->id : 0;
+            };
+            out.answer = read("Answer"); out.again = read("Again");
+            expect(dropped.value_or(0) == out.answer, "a repeated service attempt answers the same fleet");
+            for (const auto& command : report.commands) {
+                expect(command.verb == foc::ai::verb_ai && command.arguments.size() == 3, "the call tells the AI engine of merged fleets only");
+                for (const auto& fleet : std::get<std::vector<auth::Value>>(command.arguments.at(2).data))
+                    out.merged.push_back(std::get<auth::Handle>(fleet.data).id);
+            }
+            take(barrier->begin_tail());
+            take(barrier->discard());
+        }
+        outbox.end_batch();
+        expect(world.canonical_state_bytes() == out.before, "nothing reaches the world before the slice applies");
+        for (const Id id : {20, 24, 51}) if (const auto* row = actions.qualified_freestore().facts(id)) out.parent[id] = row->parent;
+        ga::IntentCommitOptions options; options.refuse_stale_identities = true;
+        options.identity_floor = outbox.lane_floor(); options.invasion_floor = outbox.lane_invasion_floor();
+        // A save and load right after the call: the waiting orders come back from the saved form.
+        auto due = plan.reloaded ? take(ga::decode_outbox_state(take(ga::encode_outbox_state(outbox, 0)))).slices : outbox.take_due(1000);
+        for (auto& slice : due) {
+            out.intents += slice.intents.size();
+            take(ga::commit_ordered_intents(world, std::move(slice.intents), executor, options));
+        }
+        for (std::size_t at = journaled; at < world.native_effects().size(); ++at) out.journal.push_back(world.native_effects()[at].kind);
+        for (const Id id : {20, 21, 24, 25, 51}) out.fleet[id] = fleet_of(world, id);
+        out.gone = !exists(world, 12);
+        out.state = world.canonical_state_bytes();
+        auto replay = take(gc::GalacticSession::from_replay(world.record()));
+        const auto replayed = replay.replay_native_barrier(executor);
+        expect(replayed && replay.canonical_state_bytes() == out.state,
+            "the journal replays the assembly" + (replayed ? std::string{} : ": " + replayed.error().message));
+        return out;
+    };
+    using Kind = gc::NativeEffectKind;
+    const eawr::sim::InlineExecutor serial;
+    // Two fleets over one planet, named by a unit and by the fleet itself.
+    const auto merged = run({.units = {20, 24}}, serial);
+    expect(merged.error.empty() && merged.answer == 10 && merged.again == 10, "WST-98 the first unit's fleet is the answer, twice: " + merged.error);
+    expect(merged.intents == 1 && merged.journal == std::vector<Kind>{Kind::fleet} && merged.merged == std::vector<Id>{12},
+        "two calls over the same units merge once, and the engine hears of the merged fleet once");
+    expect(merged.fleet.at(24) == 10 && merged.fleet.at(21) == 10 && merged.gone, "the world holds one fleet with the units of both");
+    expect(merged.parent.at(24) == 10 && merged.parent.at(20) == 10, "the free store holds the merged unit in its new fleet");
+    // The units survive the merge, but the source fleet does not. Reusing its handle aborts the whole service.
+    const auto fleets = run({.units = {10, 12}, .once = true}, serial);
+    expect(fleets.error.empty() && fleets.answer == 10 && fleets.intents == 1 && fleets.journal == merged.journal
+        && fleets.merged == merged.merged && fleets.state == merged.state, "the fleets themselves assemble like their units");
+    const auto stale = run({.units = {10, 12}}, serial);
+    expect(stale.answer == 10 && !stale.again && stale.error.find("dead object") != std::string::npos
+        && !stale.intents && stale.journal.empty() && stale.merged.empty() && stale.state == stale.before,
+        "a second call naming the merged-away fleet rolls back the first merge");
+    expect(run({.units = {20, 24}, .reloaded = true}, serial).state == merged.state, "a save and load right after the call lands on the same world");
+    // Units of one fleet need no order.
+    const auto same = run({.units = {20, 21}}, serial);
+    expect(same.error.empty() && same.answer == 10 && !same.intents && same.journal.empty() && same.state == same.before, "units of one fleet change nothing");
+    // A unit on the surface joins the fleet in play, or gets a new one.
+    const auto joined = run({.units = {20, 51}}, serial);
+    expect(joined.error.empty() && joined.answer == 10 && joined.fleet.at(51) == 10 && joined.parent.at(51) == 10
+        && joined.intents == 1 && joined.journal == std::vector<Kind>{Kind::launch} && joined.merged.empty(),
+        "a landed unit is lifted into the fleet in play: " + joined.error);
+    // Creating a fleet rewinds the identity counter to the lane's ID for the launch, then restores it before the merge.
+    const auto lifted = run({.units = {51, 24}}, serial);
+    expect(lifted.error.empty() && lifted.answer == lifted.first_new && lifted.fleet.at(51) == lifted.answer && lifted.fleet.at(24) == lifted.answer
+        && lifted.intents == 2 && lifted.merged == std::vector<Id>{12}
+        && lifted.journal == std::vector<Kind>{Kind::identity_reservation, Kind::launch, Kind::identity_reservation, Kind::fleet},
+        "a landed unit named first gets a new fleet, under the identity the script has, and the next fleet merges into it: " + lifted.error);
+    expect(run({.units = {51, 24}, .reloaded = true}, serial).state == lifted.state, "a new fleet keeps its identity over a save and load");
+    // A script error takes the earlier merge back.
+    const auto apart = run({.units = {20, 24, 25}}, serial);
+    expect(apart.error.find("same planet") != std::string::npos && !apart.answer && !apart.intents && apart.merged.empty() && apart.state == apart.before,
+        "WST-98 fleets at two planets are a script error, and nothing of the call stays: " + apart.error);
+    const auto moving = run({.units = {20, 25}, .moving = true}, serial);
+    expect(moving.error.find("in transit") != std::string::npos && !moving.intents && moving.state == moving.before,
+        "WST-98 a unit of a fleet in transit is a script error: " + moving.error);
+    const auto skipped = run({.units = {13, 20}, .moving = true}, serial);
+    expect(skipped.error.empty() && skipped.answer == 10 && !skipped.intents, "WST-98 a fleet in transit itself is passed over: " + skipped.error);
+    expect(run({}, serial).error.find("is empty") != std::string::npos, "WST-98 an empty table is a script error");
+    for (const auto workers : lane_worker_counts()) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        expect(run({.units = {20, 24}}, executor) == merged && run({.units = {51, 24}}, executor) == lifted
+            && run({.units = {10, 12}, .once = true}, executor) == fleets && run({.units = {10, 12}}, executor) == stale
+            && run({.units = {20, 21}}, executor) == same && run({.units = {20, 51}}, executor) == joined,
+            "assembly results, orders, journal and world agree at " + std::to_string(workers) + " workers");
+    }
+}
+
 // The lane's stage delivers what it decided; the readmission is told not to deliver it again, but a LOSS the world causes while it
 // readmits (a landing consumes its fleet) was never in the stage and must still reach the retained owner.
 void readmit_keeps_losses() {
@@ -2694,7 +3156,11 @@ int case_galactic_ai_intent_commit_tests() {
         outbox_state();
         deferred_lane();
         rewind_closes_at_counter();
+        native_force_payload_order();
         lane_creation_replays();
+        magic_cancels_named_return();
+        leader_creation_with_cash_replays();
+        legacy_plan_creation_replays();
         overlay_stale_fleet();
         overlay_projection_equals_applied();
         lane_isolation();
@@ -2703,6 +3169,7 @@ int case_galactic_ai_intent_commit_tests() {
         lane_published_batch_leaves_once();
         lane_script_replaces_a_unit();
         lane_replacement_plan_runs_to_its_end();
+        lane_script_assembles_fleets();
         readmit_keeps_losses();
         refused_creation_is_reported();
         refused_moves_are_reported();

@@ -2,6 +2,7 @@
 // the saved choice, the Godot command line and the whole flow against a
 // fake UI and a fake process runner. No game, no Godot, no retail bytes: fixtures are empty folders
 // and a few made-up bytes.
+#include "engine_home.hpp"
 #include "mods_start.hpp"
 #include "helper_role.hpp"
 #include "install_discovery.hpp"
@@ -699,6 +700,16 @@ void test_helper_call() {
     const std::vector<const wchar_t*> right = {L"EAWR.exe", L"--eawr-helper", L"2", L"shader", L"10", L"20", L"30", L"C:\\a b\\shader-runtime"};
     const auto good = call(right, true);
     CHECK(good.kind == Kind::shader && good.values[0] == right[4] && good.values[3] == right[7]);
+    auto crash = right;
+    crash[3] = L"crash";
+    CHECK(call(crash, true).kind == Kind::refused);
+    crash[7] = L"crash";
+    CHECK(call(crash, false).kind == Kind::refused);
+#if EAWR_CRASH_WRITER_DEFAULT_PROCESS
+    CHECK(call(crash, true).kind == Kind::crash);
+#else
+    CHECK(call(crash, true).kind == Kind::refused);
+#endif
     auto film = right;
     film[3] = L"film";
     const auto played = call(film, true);
@@ -1095,8 +1106,9 @@ void test_flow_launch_loop() {
         const auto& args = f.runner.args;
         if (f.runner.calls == 1) {
             CHECK(std::find(args.begin(), args.end(), L"--eawr-launch-loop") != args.end());
-            write_file(request, "{\"action\":\"launch-profile\",\"profile\":\"sample\",\"mod_names_file\":" + json_quote(path_to_utf8(names_file)) + "}");
+            write_file(request, "{\"action\":\"launch-profile\",\"profile\":\"sample\",\"arguments\":[\"--once\"],\"mod_names_file\":" + json_quote(path_to_utf8(names_file)) + "}");
         } else if (f.runner.calls >= 2 && f.runner.calls <= 4) {
+            CHECK(has_flag(args, L"--once") == (f.runner.calls == 2));
             const auto names = std::find(args.begin(), args.end(), L"--eawr-mod-names-file");
             if (f.runner.calls == 2) CHECK(names != args.end() && names + 1 != args.end() && *(names + 1) == names_file.wstring());
             else CHECK(names == args.end());
@@ -1221,6 +1233,62 @@ void test_launch_pending_json() {
 }
 
 const char* const kPendingProfile = R"({"format":"eawr-mod-profile","version":1,"id":"sample","launch":{"render_thread":"safe"}})";
+
+void test_flow_profile_arguments() {
+    for (bool player : {true, false}) {
+        FlowFixture f;
+        auto options = f.options();
+        options.game_root = f.game;
+        options.mods = true;
+        options.extra = {player ? L"--eawr-frame-diag" : L"--eawr-camera-test"};
+        write_file(f.package / "launcher/project.godot", "manager");
+        write_file(f.package / "eawr_mods_service.exe", "service");
+        write_file(f.user_data / "mods/profiles/sample.json", kPendingProfile);
+        const auto request = f.user_data / "launcher/next-action.json";
+        const std::string prefix = R"({"action":"launch-profile","profile":"sample","stay_open":true)";
+        f.runner.on_monitored = [&](const auto& poll, const auto& started) {
+            if (!poll) {
+                CHECK(started && started(1234));
+                return;
+            }
+            const auto launch = [&](const std::string& field) {
+                write_file(request, prefix + field + "}");
+                poll();
+                return f.runner.args;
+            };
+            const auto plain = launch("");
+            CHECK(has_flag(plain, L"--eawr-launcher-start") == player);
+            CHECK(has_flag(plain, L"--"));
+            auto expected = plain;
+            if (player) expected.insert(expected.end(), {L"--custom", L"caf\u00e9 with spaces", L""});
+            CHECK(launch(R"(,"arguments":["--custom","caf\u00e9 with spaces",""])") == expected);
+            CHECK(launch("") == plain);
+            CHECK(launch(R"(,"arguments":[])") == plain);
+            CHECK(f.runner.calls == 5);
+            CHECK(f.ui.errors.empty());
+            if (!player) return;
+
+            std::string many = R"(["x")";
+            for (int i = 0; i < 64; ++i) many += R"(,"x")";
+            const std::string large = json_quote(std::string(2048, 'a'));
+            const std::vector<std::string> invalid = {
+                "null", R"("text")", R"(["ok",42])", R"(["a\nb"])", R"(["\u0000"])", R"(["\u007f"])",
+                R"(["\u0085"])", R"(["--eawr-capture"])", many + "]", "[" + json_quote(std::string(2049, 'a')) + "]",
+                "[" + large + "," + large + "," + large + "," + large + R"(,"x"])"
+            };
+            for (const auto& value : invalid) {
+                const auto before = f.ui.errors.size();
+                launch(",\"arguments\":" + value);
+                CHECK(f.runner.calls == 5);
+                CHECK(f.ui.errors.size() == before + 1);
+                if (!f.ui.errors.empty()) CHECK_CONTAINS(f.ui.errors.back(), "Invalid launch arguments");
+                CHECK_CONTAINS(read_file(f.user_data / "launcher/launch-result.json"), R"("status":"failed")");
+            }
+        };
+        CHECK(f.run(options) == kExitOk);
+        CHECK(f.runner.calls == 5);
+    }
+}
 
 // Every pickup path writes launch-pending.json before the game is spawned and removes it afterwards: the default instance's
 // --profile launch, and a (non-stay-open) manager launch that ends the manager and starts the game itself.
@@ -2520,6 +2588,222 @@ void test_engine_match_has_no_flag() {
     CHECK(f.log_text().find(kEngineUnpatchedCode) == std::string::npos);
 }
 
+// #14094: the game is started from one engine copy per Windows user, so one firewall answer lasts across updates.
+struct EngineHomeFixture : FlowFixture {
+    fs::path home = scratch.path() / "Local" / "EaW Revised" / "engine";
+    fs::path copy = home / kStableEngineName;
+    fs::path own = package / "godot" / kGodotExecutableName;
+    Options start_options() const {
+        Options options = this->options();
+        options.game_root = game;
+        options.engine_home = home;
+        return options;
+    }
+    // A version that brings another engine.
+    void update_engine(const std::string& bytes) {
+        write_file(own, bytes);
+        write_runtime_json(package, sha_of(bytes));
+    }
+    std::size_t files_in_home() const {
+        std::size_t count = 0;
+        std::error_code ec;
+        for (fs::directory_iterator it(home, ec), end; !ec && it != end; it.increment(ec)) ++count;
+        return count;
+    }
+    static std::size_t count_of(const std::string& text, const std::string& part) {
+        std::size_t count = 0;
+        for (auto at = text.find(part); at != std::string::npos; at = text.find(part, at + part.size())) ++count;
+        return count;
+    }
+};
+
+void test_game_starts_from_one_engine_copy() {
+    EngineHomeFixture f;
+    CHECK(f.run(f.start_options()) == kExitOk);
+    CHECK(f.runner.exe == f.copy);
+    CHECK(f.runner.cwd == f.package);                        // the version's folder and arguments stay as they were
+    CHECK(read_file(f.copy) == read_file(f.own));
+    CHECK(!has_flag(f.runner.args, L"--eawr-engine-unverified"));
+    CHECK(f.files_in_home() == 1);
+    CHECK_CONTAINS(f.log_text(), "(copied)");
+    // The updater reads the version's folder from this line.
+    CHECK_CONTAINS(f.log_text(), "starting " + path_to_utf8(f.own));
+
+    // The same engine again, also from another version's folder: nothing is written.
+    const auto written = fs::last_write_time(f.copy);
+    CHECK(f.run(f.start_options()) == kExitOk);
+    FlowFixture other;
+    Options options = other.options();
+    options.game_root = other.game;
+    options.engine_home = f.home;
+    CHECK(other.run(options) == kExitOk);
+    CHECK(f.runner.exe == f.copy && other.runner.exe == f.copy);
+    CHECK(fs::last_write_time(f.copy) == written);
+    CHECK(EngineHomeFixture::count_of(f.log_text(), "(copied)") == 1);
+    CHECK(other.log_text().find("(copied)") == std::string::npos);
+
+    // Another engine replaces the copy at the same path; a copy somebody changed is replaced too.
+    f.update_engine("the next engine");
+    CHECK(f.run(f.start_options()) == kExitOk);
+    CHECK(f.runner.exe == f.copy && read_file(f.copy) == "the next engine");
+    write_file(f.copy, "damaged");
+    write_file(f.home / "engine-1-2.tmp", "a copy that was never finished");
+    CHECK(f.run(f.start_options()) == kExitOk);
+    CHECK(f.runner.exe == f.copy && read_file(f.copy) == "the next engine");
+    CHECK(f.files_in_home() == 1);
+}
+
+void test_engine_copy_failure_starts_the_versions_own_engine() {
+    const std::string fallback = "this version's own, not the shared copy";
+    {   // the folder cannot be made: a file is in the way
+        EngineHomeFixture f;
+        write_file(f.home.parent_path(), "a file");
+        CHECK(f.run(f.start_options()) == kExitOk);
+        CHECK(f.runner.calls == 1 && f.ui.errors.empty());
+        CHECK(f.runner.exe == f.own);
+        CHECK(EngineHomeFixture::count_of(f.log_text(), fallback) == 1);
+    }
+    {   // the old copy is in use by a running game
+        EngineHomeFixture f;
+        CHECK(f.run(f.start_options()) == kExitOk);
+        f.update_engine("the next engine");
+        const HANDLE held = CreateFileW(f.copy.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(held != INVALID_HANDLE_VALUE);
+        CHECK(f.run(f.start_options()) == kExitOk);
+        CHECK(f.runner.exe == f.own && f.ui.errors.empty());
+        CHECK(EngineHomeFixture::count_of(f.log_text(), fallback) == 1);
+        CHECK(read_file(f.copy) == "godot stand-in" && f.files_in_home() == 1);   // untouched, nothing left behind
+        if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
+        CHECK(f.run(f.start_options()) == kExitOk);                               // the next start catches up
+        CHECK(f.runner.exe == f.copy && read_file(f.copy) == "the next engine");
+    }
+    {   // an engine that is not the packaged one is never copied, and one named on the command line is started as it is
+        EngineHomeFixture f;
+        write_file(f.own, "an official build");
+        CHECK(f.run(f.start_options()) == kExitOk);
+        CHECK(f.runner.exe == f.own && has_flag(f.runner.args, L"--eawr-engine-unverified") && !fs::exists(f.home));
+        EngineHomeFixture named;
+        Options options = named.start_options();
+        options.godot = named.own;
+        CHECK(named.run(options) == kExitOk);
+        CHECK(named.runner.exe == named.own && !fs::exists(named.home));
+    }
+}
+
+// Security software may refuse programs under the player's local folder: the copy is fine, but Windows does not start it.
+void test_refused_engine_copy_starts_the_versions_own_engine() {
+    const std::string fallback = "this version's own, not the shared copy";
+    const auto refuse_copy = [](EngineHomeFixture& f, std::vector<fs::path>& tried) {
+        f.runner.on_monitored = [&f, &tried](const auto&, const auto& started) {
+            tried.push_back(f.runner.exe);
+            f.runner.result.error = f.runner.exe == f.copy ? "Access is denied." : "";
+            if (f.runner.result.error.empty()) CHECK(started && started(1234));   // a refused start has no process to publish
+        };
+    };
+    {   // a game started from the launch loop
+        EngineHomeFixture f;
+        std::vector<fs::path> tried;
+        refuse_copy(f, tried);
+        CHECK(f.run(f.start_options()) == kExitOk);
+        CHECK((tried == std::vector<fs::path>{f.copy, f.own}));
+        CHECK(f.ui.errors.empty());
+        CHECK(EngineHomeFixture::count_of(f.log_text(), fallback) == 1);
+        CHECK_CONTAINS(f.log_text(), "Access is denied.");
+    }
+    {   // an extra instance: the second start keeps the instance's own folders
+        EngineHomeFixture f;
+        std::vector<fs::path> tried;
+        refuse_copy(f, tried);
+        Options options = f.start_options();
+        options.instance = 2;
+        options.profile = "sample";
+        write_file(f.user_data / "mods/profiles/sample.json", R"({"format":"eawr-mod-profile","version":1,"id":"sample","launch":{}})");
+        CHECK(f.run(options) == kExitOk);
+        CHECK((tried == std::vector<fs::path>{f.copy, f.own}));
+        CHECK(f.ui.errors.empty());
+        const fs::path appdata = f.user_data / "instances" / "2" / "appdata";
+        CHECK((f.runner.appdata_at_start == std::vector<std::optional<fs::path>>{appdata, appdata}));
+        CHECK(EngineHomeFixture::count_of(f.log_text(), fallback)
+              + EngineHomeFixture::count_of(read_file(f.user_data / "instances/2/launcher/launcher.log"), fallback) == 1);
+    }
+    {   // two games from an open Revised Launcher: the refused copy is tried and logged once
+        EngineHomeFixture f;
+        Options options = f.start_options();
+        options.mods = true;
+        write_file(f.package / "launcher/project.godot", "manager");
+        write_file(f.package / "eawr_mods_service.exe", "service");
+        write_file(f.user_data / "mods/profiles/sample.json", R"({"format":"eawr-mod-profile","version":1,"id":"sample","launch":{}})");
+        std::vector<fs::path> tried;
+        f.runner.on_monitored = [&](const auto& poll, const auto& started) {
+            if (poll) {
+                for (int game = 0; game < 2; ++game) {
+                    write_file(f.user_data / "launcher/next-action.json", R"({"action":"launch-profile","profile":"sample","stay_open":true})");
+                    poll();
+                    CHECK_CONTAINS(read_file(f.user_data / "launcher/launch-result.json"), "\"finished\"");
+                }
+                f.runner.result.error.clear();
+                return;
+            }
+            tried.push_back(f.runner.exe);
+            f.runner.result.error = f.runner.exe == f.copy ? "Access is denied." : "";
+            if (f.runner.result.error.empty()) CHECK(started && started(1234));
+        };
+        CHECK(f.run(options) == kExitOk);
+        CHECK((tried == std::vector<fs::path>{f.copy, f.own, f.own}));
+        CHECK(f.ui.errors.empty());
+        CHECK(EngineHomeFixture::count_of(f.log_text(), fallback) == 1);
+    }
+    {   // the version's own engine is refused as well: one error, about that engine
+        EngineHomeFixture f;
+        f.runner.result.error = "Access is denied.";
+        CHECK(f.run(f.start_options()) == kExitError);
+        CHECK(f.runner.calls == 2 && f.runner.exe == f.own);
+        CHECK(f.ui.errors.size() == 1);
+    }
+    {   // the copy did start and was ended again (its running state could not be published): not a refused start
+        EngineHomeFixture f;
+        f.runner.on_monitored = [&](const auto&, const auto& started) {
+            CHECK(started && started(1234));
+            f.runner.result.error = "could not publish the running game state";
+        };
+        CHECK(f.run(f.start_options()) == kExitError);
+        CHECK(f.runner.calls == 1 && f.runner.exe == f.copy);
+        CHECK(EngineHomeFixture::count_of(f.log_text(), fallback) == 0);
+    }
+}
+
+// The viewer finds Revised and shader-runtime from the engine's path when the project folder is not the version's own.
+void test_project_option_starts_the_installed_engine() {
+    EngineHomeFixture f;
+    Options options = f.start_options();
+    options.project = f.scratch.path() / "my project";
+    write_file(*options.project / "project.godot", "config_version=5\n");
+    CHECK(f.run(options) == kExitOk);
+    CHECK(f.runner.calls == 1 && f.runner.exe == f.own);
+    CHECK(f.runner.args.size() > 1 && f.runner.args[1] == options.project->wstring());
+    CHECK(!fs::exists(f.home));
+}
+
+void test_the_launcher_window_keeps_its_own_engine() {
+    EngineHomeFixture f;
+    Options options = f.start_options();
+    options.mods = true;
+    write_file(f.package / "launcher/project.godot", "manager");
+    write_file(f.package / "eawr_mods_service.exe", "service");
+    write_file(f.user_data / "mods/profiles/sample.json", R"({"format":"eawr-mod-profile","version":1,"id":"sample","launch":{}})");
+    std::vector<fs::path> started_from;
+    f.runner.on_monitored = [&](const auto& poll, const auto& started) {
+        started_from.push_back(f.runner.exe);
+        if (poll) {
+            CHECK(!fs::exists(f.home));   // opening the launcher alone copies nothing
+            write_file(f.user_data / "launcher/next-action.json", R"({"action":"launch-profile","profile":"sample","stay_open":true})");
+            poll();
+        } else CHECK(started && started(1234));
+    };
+    CHECK(f.run(options) == kExitOk);
+    CHECK((started_from == std::vector<fs::path>{f.own, f.copy}));
+}
+
 void test_engine_mismatch_flags_and_still_launches() {
     FlowFixture f;
     write_file(f.package / "godot" / kGodotExecutableName, "an official build");
@@ -3328,6 +3612,7 @@ int main(int argc, char** argv) {
     test_flow_launch_loop();
     test_stale_running_state_at_start();
     test_flow_stay_open();
+    test_flow_profile_arguments();
     test_launch_pending_json();
     test_launch_pending_default_instance_paths();
     test_launch_pending_removed_on_exception();
@@ -3378,6 +3663,11 @@ int main(int argc, char** argv) {
     test_file_sha256_streams();
     test_engine_match_has_no_flag();
     test_engine_mismatch_flags_and_still_launches();
+    test_game_starts_from_one_engine_copy();
+    test_engine_copy_failure_starts_the_versions_own_engine();
+    test_refused_engine_copy_starts_the_versions_own_engine();
+    test_project_option_starts_the_installed_engine();
+    test_the_launcher_window_keeps_its_own_engine();
     test_engine_missing_hash_flags();
     test_engine_override_is_hashed_not_blocked();
     test_engine_fallback_order();

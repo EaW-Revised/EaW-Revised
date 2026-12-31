@@ -2,6 +2,7 @@
 #include "galactic_ai_actions.hpp"
 #include "galactic_ai_funding.hpp"
 #include "galactic_ai_world.hpp"
+#include "eawr/sim/galactic/production.hpp"
 #include "eawr/sim/galactic/types.hpp"
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -38,6 +40,30 @@ const GalacticBuildSite* site_at(const GalacticBuildSites& sites, gc::PlanetId p
     const auto at = std::lower_bound(sites.sites.begin(), sites.sites.end(), planet, [](const auto& row, auto id) { return row.planet < id; });
     return at != sites.sites.end() && at->planet == planet ? &*at : nullptr;
 }
+// WGA-161: admission reserves room in the queues. A task update counts only what already exists.
+bool has_room(const gc::ProductionSetup& state, gc::PlayerId player, gc::TypeId type, gc::PlanetId planet) {
+    const auto at = std::ranges::lower_bound(state.planets, planet, {}, &gc::PlanetProduction::planet);
+    const bool known = at != state.planets.end() && at->planet == planet;
+    const auto lookup = [type](const gc::PlanetProduction& site) -> const gc::ProductionOffer* {
+        const auto row = std::ranges::lower_bound(site.offers, type, {}, &gc::ProductionOffer::type);
+        return row != site.offers.end() && row->type == type ? &*row : nullptr;
+    };
+    // A request can still be looking for a producer. Its population and kind belong to the type.
+    const auto* offer = known ? lookup(*at) : nullptr;
+    if (!offer) for (const auto& site : state.planets) if ((offer = lookup(site))) break;
+    if (!offer) return true; // leave unavailable types to the normal producer checks
+    const auto owner = std::ranges::find(state.players, player, &gc::ProductionPlayer::player);
+    if (owner == state.players.end()) throw std::runtime_error("purchase has no production player");
+    const gc::PopulationTotal live{player, owner->population_capacity, owner->population_used, {}, owner->human || owner->uses_population_cap};
+    if (!gc::population_admitted(live, offer->population)) return false;
+    if (!known || offer->kind != gc::ProductionKind::structure) return true;
+    const bool ground = offer->domain == gc::ProductionDomain::ground;
+    const auto level = ground ? at->ground_level : at->space_level;
+    const auto count = level > 0 ? std::ranges::count_if(at->objects, [&](const auto& object) {
+        return object.kind == gc::ProductionKind::structure && object.domain == offer->domain;
+    }) : 0;
+    return count < (ground ? at->ground_slots : at->space_slots);
+}
 // WGA-521: a queue's turns are more than one second apart. The original draws the first turn of every queue at random within the
 // first second; here a fixed offset per planet and queue spreads them, so no draw and no saved table is needed (project choice).
 constexpr std::uint64_t turn_frames = gc::galactic_frames_per_second + 1;
@@ -45,24 +71,48 @@ bool queue_turn(gc::PlanetId planet, std::size_t channel, std::uint64_t last, st
     const auto offset = (static_cast<std::uint64_t>(planet) * 2 + channel) * 7 % turn_frames;
     return (last + offset) / turn_frames != (now + offset) / turn_frames;
 }
+struct Backlog { Real seconds{}; bool busy{}; };
+// WGA-350: the end of the build frees the queue. A built unit that still waits for its group must not hold it: its task is
+// unfinished, its purchase is not. A purchase the world has not taken over yet counts with its whole build time.
+Backlog queue_backlog(const galactic_ai::NativeActions& actions, const std::vector<BuildTask>& tasks, gc::PlanetId planet, std::size_t channel) {
+    Backlog out;
+    std::set<sim::EntityId> entered;
+    const auto snapshot = actions.snapshot();
+    if (snapshot->production()) {
+        const auto& rows = snapshot->production()->planets;
+        const auto at = std::lower_bound(rows.begin(), rows.end(), planet, [](const auto& row, auto id) { return row.planet < id; });
+        if (at != rows.end() && at->planet == planet) for (const auto& entry : at->queues[channel]) {
+            out.seconds = to_single(out.seconds + numeric::from_fixed(entry.last_remaining)); out.busy = true;
+            entered.insert(entry.build_id);
+        }
+    }
+    for (const auto& task : tasks) {
+        if (task.source != 2 || !task.completion || task.associated_producer != planet || entered.contains(task.completion)) continue;
+        const auto purchase = actions.purchases().find(task.completion);
+        if (purchase == actions.purchases().end() || purchase->second.completed || purchase->second.failed
+            || static_cast<std::size_t>(purchase->second.channel) != channel) continue;
+        out.seconds = to_single(out.seconds + numeric::from_fixed(purchase->second.remaining)); out.busy = true;
+    }
+    return out;
+}
+bool waiting_request(const BuildTask& task) {
+    return task.source == 2 && !task.completion && !task.finished && task.galactic_assembly == BuildTask::GalacticAssembly::none;
+}
 } // namespace
 
-// WGA-351: at once, whatever the other purchases of the TaskForce do, or its plan can end as a success. Something is left while the
-// TaskForce has an open task, a finished one whose unit it still holds, a finished result that never joins, or a unit no task brought.
-// A unit whose own task failed does not count.
+// WGA-351: the ordered type list alone decides, even with purchases still open.
 void Engine::signal_production_failed(const PlayerAi& player, const BuildTask& task) {
-    const auto* force = taskforce(task.taskforce);
-    const auto* running = force ? plan(force->plan) : nullptr;
+    auto forces = all_taskforces();
+    const auto found = forces.find(task.taskforce);
+    if (found == forces.end()) return;
+    auto& force = found->second;
+    const auto* running = plan(force.plan);
     if (!running) return;
-    emit_call(*running, *force, "Production_Failed", {Value{authoritative::Handle{handle_type, task.type}}});
-    const auto holds = [&](sim::EntityId unit) { return std::find(force->units.begin(), force->units.end(), unit) != force->units.end(); };
-    const bool left = std::any_of(player.tasks.begin(), player.tasks.end(), [&](const BuildTask& other) {
-        return other.taskforce == force->id && !other.failed && (!other.finished || !other.joined || holds(other.object));
-    }) || std::any_of(force->units.begin(), force->units.end(), [&](sim::EntityId unit) {
-        return std::none_of(player.tasks.begin(), player.tasks.end(), [&](const BuildTask& other) {
-            return other.taskforce == force->id && other.object == unit; });
-    });
-    if (!left) signal_no_units(*force);
+    native_record_changed(player.player, 21, force.id);
+    force.recover_galactic_types(player.tasks, &task);
+    force.fail_type(task.type);
+    emit_call(*running, force, "Production_Failed", {Value{authoritative::Handle{handle_type, task.type}}});
+    if (!force.has_types()) signal_no_units(force);
 }
 
 // WGA-341/345: a purchase beyond the one the proposal paid for gets the plain price of its type out of the goal's money, once, when its
@@ -102,20 +152,51 @@ bool Engine::start_galactic_build(PlayerAi& player, BuildTask& task, const Plan&
     return true;
 }
 
+bool Engine::galactic_free_ship_has_room(const galactic_ai::NativeActions& actions, const PlayerAi& player, const BuildTask& task) const {
+    const auto snapshot = actions.snapshot();
+    const auto& state = snapshot->production();
+    if (!state) return true;
+    const auto owner = std::ranges::find(state->players, player.player, &gc::ProductionPlayer::player);
+    // A ship already in the census must still fit once more when the AI cap is enabled.
+    return owner == state->players.end() || !owner->uses_population_cap || has_room(*state, player.player, task.type, 0);
+}
+
 std::set<std::size_t> Engine::service_galactic_build_queues(PlayerAi& player) {
     std::set<std::size_t> waiting;
     auto* actions = dynamic_cast<galactic_ai::NativeActions*>(host_->galactic_execution.get());
     auto* funding = dynamic_cast<GalacticFunding*>(player.galactic_funding.get());
-    if (!galactic_build_sites_ || !actions || !funding) return waiting;
+    if (!actions) return waiting;
+    const auto completed = actions->snapshot();
+    if (!completed->production()) return waiting;
+    const bool queues = galactic_build_sites_ && funding;
     const auto now = static_cast<std::uint64_t>(frame_);
     std::vector<Request> requests;
     std::uint64_t last = now, order{};
     for (std::size_t index = 0; index < player.tasks.size(); ++index) {
         auto& task = player.tasks[index];
         order = std::max(order, task.request_order); // a request that still looks for a ship (source 0) has its place too
-        if (task.source != 2 || task.completion || task.finished || task.galactic_assembly != BuildTask::GalacticAssembly::none) continue;
+        if (task.source != 2 || task.finished || task.galactic_assembly != BuildTask::GalacticAssembly::none) continue;
         const auto* force = taskforce(task.taskforce); const auto* running = force ? plan(force->plan) : nullptr;
         if (!running || plans_[running->definition].magic || !galactic_goal(player.player, running->goal)) continue;
+        // A waiting request leaves slot availability to the planet's queue turn. Only a placed order has a producer.
+        const auto planet = task.completion ? task.associated_producer : 0;
+        if (!has_room(*completed->production(), player.player, task.type, planet)) {
+            if (task.completion) {
+                // WGA-161 precedes consumption of the finish report. The world keeps the result, the force never takes it.
+                const auto status = required(actions->build_status(player.player, task.completion));
+                if (status.state == GalacticBuildStatus::State::failed) continue; // normal cancellation signal
+                if (status.state == GalacticBuildStatus::State::waiting) required(actions->finish_task(task.completion, task.salvage));
+                else if (status.object) return_galactic_actor(*force, required(actions->build_actor(player.player, task.completion)));
+            }
+            task.request_planet = task.request_until = task.request_order = 0;
+            task.request_score = Real{};
+            task.finished = task.failed = true;
+            task.state_entered = now;
+            mark_galactic_tasks_changed();
+            signal_production_failed(player, task);
+            continue;
+        }
+        if (task.completion || !queues) continue;
         give_extra_price(player, task, *running);
         const auto* goal = find_goal(player, running->goal);
         const auto* at = goal ? target(goal->target) : nullptr;
@@ -123,8 +204,6 @@ std::set<std::size_t> Engine::service_galactic_build_queues(PlayerAi& player) {
         requests.push_back({index, running->goal, at ? at->object : 0, goal ? goal->proposal_frame : 0, goal ? goal->time_estimate : Real{}, {}, {}});
     }
     if (requests.empty()) return waiting;
-    const auto completed = actions->snapshot();
-    if (!completed->production()) return waiting;
     std::vector<gc::PlanetId> planets;
     for (const auto& row : completed->production()->planets)
         if (queue_turn(row.planet, 0, last, now) || queue_turn(row.planet, 1, last, now)) planets.push_back(row.planet);
@@ -162,26 +241,8 @@ std::set<std::size_t> Engine::service_galactic_build_queues(PlayerAi& player) {
         if (!queue_turn(planet, channel, last, now)) continue;
         const auto here = [&](const Request& request) { return static_cast<std::size_t>(request.sites.channel) == channel; };
         // WGA-521: the queue's own work first, then the requests it holds.
-        Real queued{}; bool busy{};
-        std::set<sim::EntityId> entered;
-        const auto snapshot = actions->snapshot();
-        if (snapshot->production()) {
-            const auto& rows = snapshot->production()->planets;
-            const auto at = std::lower_bound(rows.begin(), rows.end(), planet, [](const auto& row, auto id) { return row.planet < id; });
-            if (at != rows.end() && at->planet == planet) for (const auto& entry : at->queues[channel]) {
-                queued = to_single(queued + numeric::from_fixed(entry.last_remaining)); busy = true;
-                entered.insert(entry.build_id);
-            }
-        }
-        // WGA-350: the end of the build frees the queue. A built unit that still waits for its group must not hold it: its task
-        // is unfinished, its purchase is not. A purchase the world has not taken over yet counts with its whole build time.
-        for (const auto& task : player.tasks) {
-            if (task.source != 2 || !task.completion || task.associated_producer != planet || entered.contains(task.completion)) continue;
-            const auto purchase = actions->purchases().find(task.completion);
-            if (purchase == actions->purchases().end() || purchase->second.completed || purchase->second.failed
-                || static_cast<std::size_t>(purchase->second.channel) != channel) continue;
-            queued = to_single(queued + numeric::from_fixed(purchase->second.remaining)); busy = true;
-        }
+        const auto backlog = queue_backlog(*actions, player.tasks, planet, channel);
+        Real queued = backlog.seconds; const bool busy = backlog.busy;
         for (auto* request : ordered([&](const Request& row) { return here(row) && task_of(row).request_until && task_of(row).request_planet == planet; })) {
             const auto* site = site_at(request->sites, planet);
             const Real funds = wait(*request);
@@ -240,5 +301,54 @@ std::set<std::size_t> Engine::service_galactic_build_queues(PlayerAi& player) {
         } else reset(task, true); // the planet refused it after all: wait for another bid
     }
     return waiting;
+}
+// WGA-527: only purchases no queue has started count. A held request with no more time to spare than this one, itself included,
+// is ahead of it.
+Real Engine::goal_production_seconds(const PlayerAi& player, const Goal& goal) const {
+    const auto* actions = dynamic_cast<const galactic_ai::NativeActions*>(host_->galactic_execution.get());
+    auto* funding = dynamic_cast<GalacticFunding*>(player.galactic_funding.get());
+    if (!galactic_build_sites_ || !actions || !funding || goal.plan == 0) return Real{};
+    const auto now = static_cast<std::uint64_t>(frame_);
+    struct Site { GalacticBuildSites sites; Real build_seconds{}; const Goal* goal{}; };
+    const auto site_of = [&](const BuildTask& task, gc::PlanetId planet) -> std::optional<Site> {
+        const auto* force = taskforce(task.taskforce); const auto* running = force ? plan(force->plan) : nullptr;
+        if (!running || plans_[running->definition].magic) return std::nullopt;
+        const auto found = std::find_if(player.active.begin(), player.active.end(), [&](const Goal& row) { return row.id == running->goal; });
+        const Goal* owner = found == player.active.end() ? nullptr : &*found;
+        const auto* at = owner ? target(owner->target) : nullptr;
+        const std::array<gc::PlanetId, 1> asked{planet};
+        Site out{required(galactic_build_sites_(player.player, at ? at->object : 0, task.staging, task.synchronized_staging, task.type,
+            planet ? std::span<const gc::PlanetId>(asked) : std::span<const gc::PlanetId>{})), {}, owner};
+        const auto* site = planet ? site_at(out.sites, planet) : nullptr;
+        out.build_seconds = site ? site->build_seconds : out.sites.build_seconds;
+        return out;
+    };
+    const auto spare = [&](const Site& site) {
+        const auto proposed = site.goal ? site.goal->proposal_frame : 0;
+        const Real age = to_single(real(static_cast<std::int64_t>(now - std::min(now, proposed))) / real(gc::galactic_frames_per_second));
+        return to_single(to_single((site.goal ? site.goal->time_estimate : Real{}) - age) - site.build_seconds);
+    };
+    Real unplaced{}, placed{};
+    for (const auto& task : player.tasks) {
+        if (!waiting_request(task)) continue;
+        const auto* force = taskforce(task.taskforce);
+        if (!force || force->plan != goal.plan) continue;
+        const auto own = site_of(task, task.request_planet);
+        if (!own) continue;
+        if (!task.request_planet) { unplaced = std::max(unplaced, own->build_seconds); continue; }
+        const auto channel = static_cast<std::size_t>(own->sites.channel);
+        const Real slack = spare(*own);
+        Real time = queue_backlog(*actions, player.tasks, task.request_planet, channel).seconds;
+        for (const auto& held : player.tasks) {
+            if (!waiting_request(held) || !held.request_until || held.request_planet != task.request_planet) continue;
+            const auto other = &held == &task ? own : site_of(held, held.request_planet);
+            if (!other || static_cast<std::size_t>(other->sites.channel) != channel || slack < spare(*other)) continue;
+            const Real wait = other->goal ? numeric::from_fixed(required(funding->purchase_wait(player.player, other->goal->id,
+                required(actions->generic_build_cost(held.type))))) : Real{};
+            time = to_single(time + std::max(other->build_seconds, wait));
+        }
+        placed = std::max(placed, to_single(time + own->build_seconds));
+    }
+    return to_single(unplaced + placed);
 }
 } // namespace eawr::script::foc::ai

@@ -769,7 +769,8 @@ void prebattle_autosave(std::size_t workers, const std::string& directory) {
 // #3035: the authored identity rides with the save (unhashed section 0x8002), lists without a
 // restore and survives a restore; a fresh owner of the same campaign restores the same state.
 void campaign_identity(std::size_t workers, const std::string& directory) {
-    const auto initial = setup();
+    auto initial = setup();
+    initial.auto_resolve_selection.difficulty_modifiers = false;
     auto with_identity = options(workers, directory);
     platform::LiveSaveCampaignSource source;
     source.campaign = "Mod Campaign_Outer-Rim"; source.campaign_set = "Mod_Set"; source.difficulty = "Mod_Hard";
@@ -794,6 +795,7 @@ void campaign_identity(std::size_t workers, const std::string& directory) {
     const auto slot = take(platform::read_save_slot(directory, "identity"));
     expect(!slot.diagnostic && slot.campaign == expected && slot.completed_tick == live->completed_tick(),
         "session-free slot read returns the saving seat's authored campaign, set, faction and difficulty");
+    expect(slot.auto_resolve_selection == initial.auto_resolve_selection, "menu reads the campaign auto-resolve rule");
     const auto slots = take(live->save_slots());
     expect(std::any_of(slots.begin(), slots.end(), [&](const auto& row) { return row.name == "identity" && row.campaign == expected; })
         && std::any_of(slots.begin(), slots.end(), [](const auto& row) { return row.name == "galaxy" && !row.campaign && !row.diagnostic; }),
@@ -802,7 +804,9 @@ void campaign_identity(std::size_t workers, const std::string& directory) {
         && !platform::read_save_slot("", "identity"), "slot reads refuse missing slots, paths and no directory");
     // In-campaign load vs a fresh owner of the same campaign (the restore-at-start route).
     auto running = take(live->prepare_load("identity"));
-    auto fresh_owner = take(platform::LiveGameSession::start(initial, with_identity));
+    auto rebuilt = setup();
+    rebuilt.auto_resolve_selection = slot.auto_resolve_selection;
+    auto fresh_owner = take(platform::LiveGameSession::start(rebuilt, with_identity));
     auto at_start = take(fresh_owner->prepare_load("identity"));
     expect(!running->state_sha256().empty() && running->state_sha256() == at_start->state_sha256()
         && running->completed_tick() == at_start->completed_tick(),

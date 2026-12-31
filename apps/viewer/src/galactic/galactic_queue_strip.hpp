@@ -30,9 +30,9 @@ class EawrHudButton;
 class EawrHudText;
 class EawrBuildQueueDial;
 
-// The build tray's queue strip (docs/ui/galactic-build-tray.md, GBT-19 to GBT-23): seven space and seven ground slots on
+// The build tray's queue strip (docs/ui/galactic-build-tray.md, GBT-19 to GBT-23): five or seven slots per lane on
 // the tray's top edge, in place of the bar's own queue slots while the tray replaces the bar. A slot is a copy of the
-// bar's queue button (the mod's art, dial and sounds) at a smaller size; equal entries behind each other are one slot
+// bar's queue button (the mod's art, dial and sounds) scaled to fit. On the extended strip consecutive equals share a slot
 // with a count, and the seventh slot counts what does not fit. Presentation only: a right-click sends the bar's own
 // cancel order for one entry.
 class GalacticQueueStrip final {
@@ -43,6 +43,7 @@ public:
         float edge{};           // the first pixel row of the tray's top border: the strip stands on it
         float centre_gap{};     // kept free in the middle for the tray's handle tab
         bool bordered{};        // the bar draws a border line along its top, which the tray draws on its own edge
+        bool stacked{};
     };
 
     GalacticQueueStrip();
@@ -63,10 +64,17 @@ public:
     // The queued entry the slot under `control` stands for (the one a right-click would remove), for the shared queue
     // hover. Valid until the next call; none over the "+N" slot or any other control.
     [[nodiscard]] const viewer::galactic::QueueComponent* row_under(GalacticMode::State& state, const godot::Control* control);
+    struct Overflow {
+        std::vector<std::pair<sim::galactic::TypeId, std::size_t>> counts;
+        std::uint64_t planet{}, build_id{};
+        sim::galactic::TypeId type{};
+        std::optional<std::int64_t> price;
+        bool cancellable{};
+        bool operator==(const Overflow&) const = default;
+    };
     // GBT-21: what stands behind the "+N" slot under `control` (type and count, first seen first), for its hover card.
     // Empty over any other control or when "+N" is gone.
-    [[nodiscard]] std::vector<std::pair<sim::galactic::TypeId, std::size_t>> overflow_under(GalacticMode::State& state,
-        const godot::Control* control);
+    [[nodiscard]] const Overflow* overflow_under(const godot::Control* control) const;
     // The slot standing for the queued entry `build_id` (a story arrow on a hidden bar queue slot points there), or none.
     [[nodiscard]] godot::Control* slot_holding(std::uint64_t build_id) const;
     // The pointer is over a slot or a mod's queue panel.
@@ -84,6 +92,8 @@ private:
         std::string component;  // the bar queue component this slot copies
         // What it shows: nothing, one stack, or "+N".
         bool shown{};
+        presentation::ui::build_tray::QueuePress pressed;
+        Overflow overflow;
         std::size_t hidden{};
         std::size_t stacked{};
         std::vector<std::uint64_t> build_ids;
@@ -99,14 +109,14 @@ private:
         std::optional<std::uint32_t> alternate;
         presentation::ui::ShellPlacement placement;
         float left{}, right{}, edge{}, gap{};
-        bool bordered{};
+        bool bordered{}, stacked{};
         godot::Vector2 view;
         friend bool operator==(const ArtKey&, const ArtKey&) = default;
     };
     // What the bar shows under its queue places, read once for a bar and faceplate.
     struct Lights final {
         std::optional<std::uint32_t> alternate;
-        std::array<std::vector<presentation::ui::build_tray::QueueLightCell>, 2> cells;  // the seven of a lane, mirrored or not
+        std::array<std::vector<presentation::ui::build_tray::QueueLightCell>, 2> cells;  // the cells of a lane, mirrored or not
         std::array<float, 2> rail{};
     };
     struct HoverKey final {
@@ -119,6 +129,8 @@ private:
     void build(GalacticMode::State& state, godot::Control& layer);
     void release();
     void clear_art();
+    // Gives the art its order, back to front as it was made (HCB-09a), once all of it is there.
+    void order_art();
     void arrange(GalacticMode::State& state, const presentation::ui::build_tray::TrayLayout& layout, const Place& place);
     // The mod's own queue panels (GBT-23), or the bar's queue lights; returns the slot centres' height above the edge.
     [[nodiscard]] float draw_art(GalacticMode::State& state, const presentation::ui::build_tray::TrayLayout& layout,
@@ -153,7 +165,7 @@ private:
     float edge_{};
     std::string art_source_;  // panel, lights or none, for the report
     std::array<float, 2> rail_{};  // how high in its cells each lane's art shows, 0 none to 1; for the report
-    std::vector<godot::Rect2> behind_;  // the interface elements a slot can lie over, layer coordinates
+    std::vector<godot::Rect2> behind_, shadow_probe_;  // the interface elements a slot can lie over, layer coordinates
     std::uint64_t behind_msec_{};
     bool shadows_stale_{};
     viewer::galactic::QueueComponent hover_row_;

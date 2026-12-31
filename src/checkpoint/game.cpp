@@ -1640,7 +1640,7 @@ core::Result<campaign::GameSession> import_oracle_base(std::span<const std::uint
         return core::Result<Session>::failure(phase.error());
     if (boundary.tick != expected.tick || boundary.digest != expected.digest || boundary.last_key != expected.last_key)
         return fail<Session>("section session: history base differs from the earlier save it names", path, diagnostic_codes::inconsistent);
-    auto created = Session::from_recording(recording, options.content, child_scripts, options.script_requirement);
+    auto created = Session::from_checkpoint_recording(recording, options.content, child_scripts, options.script_requirement);
     if (!created) return created;
     auto session = std::move(created).value();
     if (auto phase = bind_checkpoint_services(session, options, prepared_runtime, true); !phase) return core::Result<Session>::failure(phase.error());
@@ -1752,7 +1752,7 @@ static core::Result<GameRestore> load_game_checkpoint_impl(std::span<const std::
     const auto& child_scripts = prepared_runtime && prepared_runtime->child_scripts ? prepared_runtime->child_scripts : options.scripts;
     auto created = windowed_oracle
         ? import_oracle_base(oracle_base, build, options, child_scripts, prepared_runtime, recording.base.at, path)
-        : campaign::GameSession::from_recording(recording, options.content, child_scripts, options.script_requirement);
+        : campaign::GameSession::from_checkpoint_recording(recording, options.content, child_scripts, options.script_requirement);
     if (!created) return core::Result<GameRestore>::failure(created.error());
     auto session = std::move(created).value();
     if (windowed_oracle) {
@@ -1763,6 +1763,10 @@ static core::Result<GameRestore> load_game_checkpoint_impl(std::span<const std::
         return core::Result<GameRestore>::failure(phase.error());
     std::uint64_t resimulated{};
     bool child_restored{};
+    if (has_child) {
+        if (auto prepared = session.prepare_saved_battle_ai_types(ai_save.value()); !prepared)
+            return core::Result<GameRestore>::failure(prepared.error());
+    }
     if (auto phase = restore_checkpoint_frontier(session, saved, direct, completed, active_conflict, child_save, child_log, executor, resimulated, child_restored, offer_pool.value(), path); !phase)
         return core::Result<GameRestore>::failure(phase.error());
     // WGS-57/173: story rewards mutate the active monitor synchronously rather
@@ -1824,7 +1828,7 @@ static core::Result<GameRestore> load_game_checkpoint_impl(std::span<const std::
         return core::Result<GameRestore>::failure(phase.error());
     // #4058: the loaded save is the new history boundary; the first step drops the window it was restored with.
     session.schedule_history_rebase(std::move(boundary));
-    session.clear_auto_resolve_history(); // WAR-63: result reconstruction does not persist the runtime ring.
+    session.clear_auto_resolve_history(true); // WAR-63: discard reconstructed original rows, retain modern records.
     GameRestore result{std::move(session), saved.header, {resimulated, bytes.size()}, {}, {}, {}, {}};
     result.load_notes = std::move(restore_notes);
     for (const auto& host : binding_upgrades) result.load_notes.push_back(binding_upgrade_note(host));

@@ -4,6 +4,7 @@
 #include "eawr/presentation/shader_stage.hpp"
 #include "eawr/presentation/shader_lowering.hpp"
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdlib>
 #include <filesystem>
@@ -568,6 +569,46 @@ void register_rules() {
         else check(diagnostic.phase == DiagnosticPhase::package_load, item.label); // past our own checks, and this session has no package
     }
 }
+// A declaration names what its register means with a number from 0 to 13; 14 and 15 fit into the word, but mean nothing. The library
+// looks the name up without a limit, so these programs must never reach it. They are therefore not part of register_cases(), which
+// library_register_rules() hands to the library itself. Two checks of ours stand in front of it, and each has to refuse them alone.
+// This session has no package: a program that passes our checks ends at package_load, the first step that needs the library.
+void declaration_usages() {
+    using namespace tokens;
+    Runtime runtime;
+    CompilerSession session(std::move(runtime));
+    const auto refused_by_registers = [](const std::vector<std::byte>& code) {
+        try { detail::check_registers(code); return false; }
+        catch (const detail::Failure& failure) { return std::string_view(failure.detail).find("declaration is not on the list") != std::string_view::npos; }
+    };
+    const auto program_with = [](std::uint32_t kind, std::uint32_t usage) {
+        const auto meaning = 0x80000000U | usage;
+        switch (kind) {
+        case 0U: return words({vs2, dcl, meaning, to(v, 0), mov, to(oPos, 0), from(v, 0), end});
+        case 1U: return words({vs3, dcl, position, to(o, 0), dcl, meaning, to(v, 0), mov, to(o, 0), from(v, 0), end});
+        case 2U: return words({vs3, dcl, position, to(o, 0), dcl, meaning, to(o, 1), mov, to(o, 0), from(c, 0), mov, to(o, 1), from(c, 0), end});
+        default: return words({ps3, dcl, meaning, to(v, 0), mov, to(oC, 0), from(v, 0), end});
+        }
+    };
+    for (std::uint32_t kind = 0U; kind < 4U; ++kind) {
+        const auto label = std::array{"version 2 vertex input", "vertex input", "vertex output", "pixel input"}[kind];
+        const auto known = program_with(kind, 13U);
+        const auto program = eawr::assets::read_shader_program(known);
+        check(bool(program) && !refused_by_registers(known), label);
+        const auto accepted = prepare_stage(session, program.value(), options());
+        check(accepted.diagnostics.size() == 1U && accepted.diagnostics.front().phase == DiagnosticPhase::package_load, label);
+        for (std::uint32_t usage = 14U; usage <= 15U; ++usage) {
+            const auto code = program_with(kind, usage);
+            check(!eawr::assets::read_shader_program(code), label); // the reader of the program
+            check(refused_by_registers(code), label);               // the check of its registers
+            auto unread = program.value();                          // a program that did not come from the reader
+            unread.bytes = code;
+            const auto refused = prepare_stage(session, unread, options());
+            check(!refused.request, label);
+            expect_error(refused.diagnostics, DiagnosticPhase::stage_input, DiagnosticReason::malformed_stage);
+        }
+    }
+}
 // The library itself, without our check in front of it: it takes what is valid and refuses the rest.
 void library_register_rules(const std::filesystem::path& package) {
     Runtime runtime;
@@ -961,6 +1002,7 @@ int main(int argc, char **argv) {
             codec();
             reuse();
             register_rules();
+            declaration_usages();
         }
         return 0;
     } catch (const std::exception &e) {

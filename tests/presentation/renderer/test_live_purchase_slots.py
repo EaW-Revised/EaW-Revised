@@ -253,8 +253,10 @@ struct LiveSessionView {
 ''')
     harness += fixture.extract_function(fixture.source_text('apps/viewer/src/live_session_fighters.cpp'),
                                        'void LiveSessionView::release_dead_slots(')
-    death = fixture.extract_function(fixture.source_text('src/presentation/animation/unit_clips.cpp'),
-                                    'std::optional<DeathFrame> death_frame(')
+    clips = fixture.source_text('src/presentation/animation/unit_clips.cpp')
+    # death_frame() asks death_end_tick(), so that one comes first.
+    death = '\n'.join(fixture.extract_function(clips, signature) for signature in (
+        'std::optional<std::uint64_t> death_end_tick(', 'std::optional<DeathFrame> death_frame('))
     harness = harness.replace('__DEATH_FRAME__', death)
     harness += r'''
 int main() {

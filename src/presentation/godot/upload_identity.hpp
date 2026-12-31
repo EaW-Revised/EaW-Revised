@@ -217,8 +217,12 @@ struct UploadIdentityInputs final {
     // Bytes the job keeps alive beyond the uploading call (the pool's admission budget counts them).
     std::size_t cost{};
 
-    [[nodiscard]] UploadIdentity evaluate() const {
+    [[nodiscard]] UploadIdentity evaluate() const { return evaluate([](const ModelView&) {}); }
+
+    template <typename Visit>
+    [[nodiscard]] UploadIdentity evaluate(Visit&& visit) const {
         const ModelView view(*model, surface);
+        visit(view);
         std::vector<NamedDigest> named;
         named.reserve(bindings.size());
         for (const auto& [name, digest] : bindings) named.push_back({name, digest});

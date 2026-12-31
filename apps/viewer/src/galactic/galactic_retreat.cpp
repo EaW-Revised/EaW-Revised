@@ -239,7 +239,7 @@ void GalacticMode::State::service_arrival_cinematic() {
         // Eye-check proof only: show the defender shot from the proof's attacker seat, looking at the opponent's star base.
         request.attacker = false;
         for (const auto& unit : frame.battle->instances()) {
-            if (unit.owner == binding->player || !sim::tactical::players_hostile(frame.battle->players(), binding->player, unit.owner)) continue;
+            if (unit.owner == binding->player || !frame.battle->relations().hostile(binding->player, unit.owner)) continue;
             request.defender = unit.owner;
             break;
         }

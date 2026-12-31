@@ -5,26 +5,7 @@ struct RecoveryBegin {
     net::PeerIndex source{};
     std::promise<RecoveryRefusal> result;
 };
-class RecoveryPair final : public net::MessageTransport {
-public:
-    RecoveryPair(net::MessageTransport& raw, net::PeerIndex source, net::PeerIndex target)
-        : raw_(raw), source_(source), target_(target) {}
-    core::Result<void> send(net::PeerIndex to, std::span<const std::uint8_t> bytes) override {
-        return raw_.send(to == 0 ? source_ : target_, bytes);
-    }
-    std::optional<net::Received> poll() override { return {}; }
-    net::LinkState link(net::PeerIndex peer) const override { return raw_.link(peer == 0 ? source_ : target_); }
-    // #11178: the checkpoint transfer's pacer measures and limits the pair's real link.
-    std::optional<net::LinkStats> link_stats(net::PeerIndex peer) const override { return raw_.link_stats(peer == 0 ? source_ : target_); }
-    net::SendRateReport set_send_rate_limits(net::PeerIndex peer, std::uint32_t min_bps, std::uint32_t max_bps) override {
-        return raw_.set_send_rate_limits(peer == 0 ? source_ : target_, min_bps, max_bps);
-    }
-    net::PeerIndex self() const override { return raw_.self() == source_ ? 0U : 1U; }
-    std::uint32_t peer_count() const override { return 2; }
-private:
-    net::MessageTransport& raw_;
-    net::PeerIndex source_{}, target_{};
-};
+using RecoveryPair = net::GalacticPairStream;
 struct RecoveryIncident {
     RecoveryIncident(net::MessageTransport& raw, net::PeerIndex from, net::PeerIndex to) : source(from), target(to), pair(raw, from, to) {}
     // #11178: the transfer keeps a pointer to `pair` while the pacer pins the returner's link. The link's bounds go back before both
@@ -77,6 +58,10 @@ struct RecoveryIncident {
     bool follow_crossed{};          // that round took the returner across a save
     net::GalacticCatchUpJudge judge;
     std::optional<bool> judged;     // the answer for the frontier staged now: another round
+    std::optional<std::uint64_t> links_wait; // hot join C3, returner: since when it waits for a first link to somebody
+    std::optional<std::uint64_t> stands_since; // source of a new person's return: since when the match stands at the fence
+    std::optional<std::uint64_t> committed_at; // when this peer saw the commit
+    bool refused_by_message{};      // source: the reason this attempt ends with came from another player
     // #10108: why the committed return is being aborted, and that this survivor could not publish and waits for that abort.
     RecoveryRefusal abort{RecoveryRefusal::none};
     bool publication_failed{};
@@ -87,18 +72,41 @@ static constexpr std::uint64_t recovery_whole_limit_ms = 1'800'000, recovery_res
 // there by the recovery gate; it is a recovery control, never a command, so no save file, command table or replay changes.
 struct RecoveryRebase { net::PeerIndex source{}, target{}; std::uint64_t epoch{}, tick{}; };
 std::optional<RecoveryRebase> recovery_rebase_;
-// The attempt (epoch, returner) whose base this survivor took; its fence may open the incident without a newer epoch.
-std::optional<std::pair<std::uint64_t, net::PeerIndex>> recovery_rebased_;
+// A request witnessed on the target's own stream. Its next ordinary input makes the witness obsolete.
+struct RecoveryIntent {
+    net::PeerIndex source{};
+    std::uint64_t epoch{}, next_seal{}, received_at{};
+    net::GalacticRecoveryAnchor anchor;
+};
+std::array<std::optional<RecoveryIntent>, net::max_match_seats> recovery_intents_;
+// Only the source whose base this survivor took may follow it with a fence at the same epoch.
+std::optional<RecoveryRebase> recovery_rebased_;
 std::optional<RecoveryBegin> recovery_begin_;
 std::unique_ptr<RecoveryIncident> recovery_incident_;
 net::GalacticRecoveryWorker recovery_worker_;
 net::GalacticRecoveryAnchor recovery_worker_frontier_;
-std::vector<std::uint64_t> recovery_high_epochs_, recovery_seen_edges_;
+// A request comes from the returner and sets a floor for every source. A source can only advance its own
+// announcements for that returner, even if it announces the largest possible epoch (#12482).
+struct RecoveryEpochs {
+    std::uint64_t requested{};
+    std::array<std::uint64_t, net::max_match_seats> announced{};
+
+    bool accept(const net::GalacticRecoveryControl& control, bool follows_rebase = false) {
+        auto& previous = announced[control.source];
+        if (control.transfer_epoch <= requested || control.transfer_epoch < previous
+            || (control.transfer_epoch == previous && !follows_rebase)) return false;
+        previous = control.transfer_epoch;
+        return true;
+    }
+};
+std::map<net::PeerIndex, RecoveryEpochs> recovery_epochs_;
+std::vector<std::uint64_t> recovery_seen_edges_;
 std::uint64_t recovery_request_epoch_{}, recovery_now_{}, recovery_retry_after_{};
     unsigned recovery_auto_attempts_{};
 
 std::unique_ptr<RecoveryIncident> make_recovery_incident(const net::PeerIndex source, const net::PeerIndex target) {
     auto incident = std::make_unique<RecoveryIncident>(transport_, source, target);
+    incident->transfer.allow_seats(table_seats());
     // The transfer's own lines (first chunk with its rate control, pace, released floors) reach the match log. Nothing of the live
     // game is read here: the last of these lines is written while the incident is being destroyed.
     incident->transfer.set_trace([this, target](const std::string_view event, const std::string& detail) {
@@ -164,6 +172,7 @@ void stop_live_recovery(RecoveryRefusal reason, bool notify = true, unsigned sit
     if (notify) for (net::PeerIndex peer = 0; peer < transport_.peer_count(); ++peer)
         if (peer != transport_.self()) send_recovery_refusal(peer, recovery_incident_->epoch, reason);
     auto incident = std::move(recovery_incident_);
+    newcomer_return_failed(*incident, reason);
     if (incident->result) incident->result->set_value(reason);
 }
 // Hot join PR S (G1): the source's abort before any commit is the decision for everyone. A peer that already voted drops its
@@ -173,6 +182,7 @@ void release_uncommitted_recovery(RecoveryRefusal reason, unsigned site = __buil
     recovery_trace("recovery-release", reason, transport_.self(), site);
     recovery_worker_.cancel();
     auto incident = std::move(recovery_incident_);
+    if (incident) newcomer_return_failed(*incident, reason);
     if (incident && incident->result) incident->result->set_value(reason);
 }
 // #11147: a return of this player is under way here: the source's incident, a base about to be taken for it, or a rejoin the
@@ -185,18 +195,7 @@ void release_uncommitted_recovery(RecoveryRefusal reason, unsigned site = __buil
 // not yet committed ends at the same agreed tick everywhere, and their pair is retired.
 void retire_removed() {
     while (retired_ < view_.removed_by_host.size()) {
-        const auto seat = view_.removed_by_host[retired_++];
-        recovery_quit_seats_.push_back(seat);
-        const auto peer = peer_of(seat);
-        if (!peer || *peer == transport_.self()) continue;
-        if (recovery_rebase_ && recovery_rebase_->target == *peer) recovery_rebase_.reset();
-        if (recovery_incident_ && recovery_incident_->target == *peer && !recovery_incident_->commit_seen
-            && !recovery_incident_->commit_sent && !recovery_incident_->local_published) {
-            if (transport_.self() == recovery_incident_->source)
-                send_recovery_refusal(*peer, recovery_incident_->epoch, RecoveryRefusal::seat_binding);
-            release_uncommitted_recovery(RecoveryRefusal::seat_binding);
-        }
-        if (options_.quarantine_recovery_peer) options_.quarantine_recovery_peer(*peer);
+        if (const auto peer = peer_of(view_.removed_by_host[retired_++])) shut_seat(*peer);
     }
 }
 void quarantine_live_recovery(RecoveryRefusal reason, unsigned site = __builtin_LINE(), bool tell = true) {
@@ -224,16 +223,28 @@ void finish_aborted_recovery(unsigned site = __builtin_LINE()) {
     if (transport_.self() == recovery_incident_->source)
         for (net::PeerIndex peer = 0; peer < transport_.peer_count(); ++peer)
             if (peer != transport_.self()) send_recovery_refusal(peer, recovery_incident_->epoch, reason, {}, site, true);
+    // Hot join C3: the returner's own match has ended for good, so a new person's entry is over here as well.
+    if (auto* entry = entry_of(recovery_incident_->target)) entry->stop = SeatRefusal::entry_refused;
     restore_recovery_rollback();
     release_uncommitted_recovery(reason, site);
+}
+// Source, after the commit: somebody who stayed in the match (this peer included) and is connected has not taken the new core yet.
+[[nodiscard]] bool survivor_not_published(const RecoveryIncident& incident) const {
+    if (!incident.package || !incident.package->session_frontier) return false;
+    const auto& peers = incident.package->session_frontier->peers;
+    for (net::PeerIndex peer = 0; peer < peers.size(); ++peer) {
+        if (peer == incident.target || peers[peer].departed || (incident.removed & (1U << peer))) continue;
+        if (peer == transport_.self() ? !incident.local_published : transport_.link(peer) == net::LinkState::open
+            && (incident.published.size() <= peer || !incident.published[peer])) return true;
+    }
+    return false;
 }
 bool recovery_send_control(const net::GalacticRecoveryControl& control, bool all) {
     const auto bytes = net::encode_galactic_recovery_control(control);
     if (!bytes) return false;
     bool success = true;
     for (net::PeerIndex peer = 0; peer < transport_.peer_count(); ++peer) {
-        if (peer == transport_.self() || (!all && peer != control.source)
-            || (control.stage == RecoveryStage::release && (control.removed & (1U << peer)))) continue;
+        if (peer == transport_.self() || (!all && peer != control.source)) continue;
         // Departed seats outside this transaction are not voters.
         if (peer != control.target && recovery_incident_ && recovery_incident_->package
             && recovery_incident_->package->session_frontier
@@ -243,6 +254,32 @@ bool recovery_send_control(const net::GalacticRecoveryControl& control, bool all
         }
     }
     return success;
+}
+// Source: a connection that is just being made again gets the release when it is open, within the time after the commit. Until then
+// nobody is released, so nobody plays on alone.
+[[nodiscard]] bool release_waits_for_a_link(const RecoveryIncident& incident) const {
+    const auto& peers = incident.package->session_frontier->peers;
+    for (net::PeerIndex peer = 0; peer < peers.size(); ++peer)
+        if (peer != transport_.self() && !(incident.removed & (1U << peer)) && (peer == incident.target || !peers[peer].departed)
+            && transport_.link(peer) == net::LinkState::connecting) return true;
+    return false;
+}
+// Source: the release goes out once. A player it cannot reach, because that player reads nothing and the queue is full, is one whose
+// connection is lost: it is left out and the others are not kept waiting. The returner comes first, so the others hear if it is out.
+void release_recovery(RecoveryIncident& incident) {
+    auto release = *incident.expected; release.stage = RecoveryStage::release;
+    const auto tell = [&](const net::PeerIndex peer) {
+        if (peer == transport_.self() || (incident.removed & (1U << peer))
+            || (peer != incident.target && incident.package->session_frontier->peers[peer].departed)) return;
+        release.removed = incident.removed;
+        const auto bytes = net::encode_galactic_recovery_control(release);
+        if (bytes && transport_.link(peer) == net::LinkState::open && transport_.send(peer, bytes.value())) return;
+        incident.removed = static_cast<std::uint8_t>(incident.removed | (1U << peer));
+        recovery_trace("recovery-release-unsent", RecoveryRefusal::unavailable, peer, __builtin_LINE());
+    };
+    tell(incident.target);
+    for (net::PeerIndex peer = 0; peer < incident.package->session_frontier->peers.size(); ++peer) if (peer != incident.target) tell(peer);
+    incident.release_seen = true;
 }
 // #10113: a base taken for this request is transferred whole, so the tick and state of the base the returner kept do not matter: a player
 // that diverged may hold one taken from its own wrong state. Its seat, campaign and epoch still have to match.
@@ -341,6 +378,7 @@ RecoveryRefusal recovery_snapshot(RecoveryIncident& incident, const bool final_l
 // runs out. Otherwise the rounds go on, without holding anybody, until the limit of the whole attempt. The rounds do not stop at the
 // fence's announcement: the match still plays the margin up to it.
 void fence_or_follow(RecoveryIncident& incident) {
+    if (battle_stops_new_person(incident)) return; // also when the returner's report starts this, before the owner pass
     const auto tick = adapter_->completed_tick();
     bool standing = monitor_->frozen(); // the match is not advancing: there is nothing to follow
     if (!standing) {
@@ -548,10 +586,30 @@ RecoveryRefusal plan_recovery_rebase(RecoveryIncident& incident, bool& announced
     }
     return !returns && session_->out_of_session(peer);
 }
+// #12478: before asking the source, stage the request anchor with the other survivors. Only the source gets the
+// later staged proof of the restored log. A missed notice fails closed on that survivor and the return can retry.
+void announce_recovery_intent(const RecoveryIncident& incident) {
+    const auto bytes = net::encode_galactic_recovery_control({incident.epoch, 0, incident.source, incident.target,
+        RecoveryStage::staged, incident.request.anchor, {}});
+    if (!bytes) return;
+    for (net::PeerIndex peer = 0; peer < transport_.peer_count(); ++peer)
+        if (peer != incident.target && peer != incident.source && transport_.link(peer) == net::LinkState::open)
+            static_cast<void>(transport_.send(peer, bytes.value()));
+}
+[[nodiscard]] bool recovery_requested(const net::GalacticRecoveryControl& control) const {
+    // A departed seat may still be rebuilding its links. Its departure is already known here.
+    if (session_->out_of_session(control.target)) return true;
+    const auto& intent = recovery_intents_[control.target];
+    return intent && intent->source == control.source && intent->epoch == control.transfer_epoch
+        && intent->anchor == control.frontier && intent->next_seal == session_->received_through(control.target)
+        && recovery_now_ - intent->received_at < recovery_whole_limit_ms;
+}
 void receive_live_recovery(net::Received frame) {
     if (frame.frame.empty()) return;
     if (frame.from >= options_.seats.size() || frame.from == transport_.self()) { recovery_notice(RecoveryRefusal::seat_binding); return; }
     const auto kind = frame.frame.front();
+    if (kind == net::gc_table_row_kind) { receive_seat_row(frame); return; }
+    if (net::galactic_join_kind(kind)) { receive_seat_message(frame); net::erase_reconnect_secret(frame.frame); return; }
     if (frame.frame.size() > (kind == net::save_manifest_kind ? net::max_setup_bytes + 256 : net::save_chunk_bytes + 256)) {
         recovery_notice(RecoveryRefusal::limit); return;
     }
@@ -564,12 +622,15 @@ void receive_live_recovery(net::Received frame) {
         if (recovery_incident_ && recovery_incident_->target == frame.from
             && recovery_incident_->source == transport_.self() && recovery_incident_->epoch == request.value().transfer_epoch
             && recovery_incident_->request.anchor == request.value().anchor) return;
+        if (const auto refused = new_person_refusal(frame.from)) {
+            send_recovery_refusal(frame.from, request.value().transfer_epoch, *refused, frame.from); return;
+        }
         // Hot join PR S (G11): a deliberate leave stays final. The seat's departure was agreed as a quit on every peer.
         if (std::find(recovery_quit_seats_.begin(), recovery_quit_seats_.end(), request.value().seat) != recovery_quit_seats_.end()) {
             send_recovery_refusal(frame.from, request.value().transfer_epoch, RecoveryRefusal::seat_binding, frame.from); return;
         }
-        if (recovery_high_epochs_.size() != options_.seats.size()) recovery_high_epochs_.resize(options_.seats.size());
-        if (request.value().transfer_epoch <= recovery_high_epochs_[frame.from]) {
+        auto& epochs = recovery_epochs_[frame.from];
+        if (request.value().transfer_epoch <= epochs.requested) {
             send_recovery_refusal(frame.from, request.value().transfer_epoch, RecoveryRefusal::stale_barrier, frame.from); return;
         }
         if (rejoin_yields_to(frame.from)) stop_live_recovery(RecoveryRefusal::busy);
@@ -579,7 +640,7 @@ void receive_live_recovery(net::Received frame) {
         if (!options_.recovery_offer || !options_.recovery_restore || failed_) {
             send_recovery_refusal(frame.from, request.value().transfer_epoch, RecoveryRefusal::unavailable, frame.from); return;
         }
-        if (monitor_->frozen() && options_.seats.size() == 2) {
+        if (monitor_->frozen() && monitor_->active_peers() < 3) {
             send_recovery_refusal(frame.from, request.value().transfer_epoch, RecoveryRefusal::divergent_epoch, frame.from); return;
         }
         // Two players left: the guest that asks has frozen its match, also when nothing was noticed here. It departs first and is served a
@@ -596,17 +657,19 @@ void receive_live_recovery(net::Received frame) {
         const auto planned = plan_recovery_rebase(*incident, announced);
         if (planned != RecoveryRefusal::none) { send_recovery_refusal(frame.from, incident->epoch, planned, frame.from); return; }
         if (announced) {
-            recovery_high_epochs_[frame.from] = incident->epoch;
+            epochs.requested = incident->epoch;
             recovery_trace("recovery-rebase-announced", RecoveryRefusal::none, frame.from, __builtin_LINE());
             recovery_incident_ = std::move(incident);
             return;
         }
         const auto served = serve_recovery_base(*incident);
         if (served != RecoveryRefusal::none) { send_recovery_refusal(frame.from, incident->epoch, served, frame.from); return; }
-        recovery_high_epochs_[frame.from] = incident->epoch;
+        epochs.requested = incident->epoch;
         recovery_incident_ = std::move(incident);
         return;
     }
+    // Hot join C3: a new person is no part of the match yet; what it says about its own first base is for the entry alone.
+    if (net::GalacticCheckpointTransfer::handles(frame.frame) && receive_first_base(frame)) return;
     const bool outsider = out_of_match(frame.from);
     if (outsider && (!recovery_incident_ || recovery_incident_->target != frame.from)) return;
     if (kind == net::gc_recovery_proof_kind) {
@@ -617,9 +680,23 @@ void receive_live_recovery(net::Received frame) {
         if (control.source >= options_.seats.size() || control.target >= options_.seats.size()) {
             recovery_notice(RecoveryRefusal::seat_binding); return;
         }
+        if (control.stage == RecoveryStage::staged && transport_.self() != control.source && frame.from == control.target) {
+            recovery_intents_[frame.from] = RecoveryIntent{control.source, control.transfer_epoch,
+                session_->received_through(frame.from), recovery_now_, control.frontier};
+            return;
+        }
+        // Check before yielding another return, accepting a base or recording the source's announcement.
+        if ((control.stage == RecoveryStage::rebase || (control.stage == RecoveryStage::fence && !recovery_incident_))
+            && frame.from == control.source && transport_.self() != control.target && !recovery_requested(control)) {
+            send_recovery_refusal(frame.from, control.transfer_epoch, RecoveryRefusal::stale_barrier, control.target); return;
+        }
         // #11147: a removed or departed-for-good player is not prepared for any more, whenever the source's frame arrives.
         if (transport_.self() != control.target && std::find(recovery_quit_seats_.begin(), recovery_quit_seats_.end(),
                 options_.seats[control.target].seat) != recovery_quit_seats_.end()) return;
+        // Hot join C3: the seat is being given to somebody, or its new person is served by another player than the host.
+        if ((control.stage == RecoveryStage::rebase || control.stage == RecoveryStage::fence) && new_person_blocks(control)) {
+            send_recovery_refusal(frame.from, control.transfer_epoch, RecoveryRefusal::busy, control.target); return;
+        }
         // Hot join PR B: the source names the tick of a fresh base. This survivor takes it when it gets there (the recovery gate holds
         // it at that tick); nothing else starts here, the returner's fence opens the incident later.
         if (control.stage == RecoveryStage::rebase) {
@@ -631,29 +708,28 @@ void receive_live_recovery(net::Received frame) {
                 || control.barrier >= options_.final_tick_count) {
                 send_recovery_refusal(frame.from, control.transfer_epoch, recovery_incident_ || recovery_rebase_ ? RecoveryRefusal::busy : RecoveryRefusal::stale_barrier, control.target); return;
             }
-            if (recovery_high_epochs_.size() != options_.seats.size()) recovery_high_epochs_.resize(options_.seats.size());
-            if (control.transfer_epoch <= recovery_high_epochs_[control.target]) {
+            if (!recovery_epochs_[control.target].accept(control)) {
                 send_recovery_refusal(frame.from, control.transfer_epoch, RecoveryRefusal::stale_barrier, control.target); return;
             }
-            recovery_high_epochs_[control.target] = control.transfer_epoch;
             recovery_rebase_ = RecoveryRebase{control.source, control.target, control.transfer_epoch, control.barrier};
             recovery_trace("recovery-rebase-accepted", RecoveryRefusal::none, frame.from, __builtin_LINE());
             return;
         }
         if (control.stage == RecoveryStage::fence && !recovery_incident_) {
-            const bool rebased = recovery_rebased_ && recovery_rebased_->first == control.transfer_epoch && recovery_rebased_->second == control.target;
+            const bool rebased = recovery_rebased_ && recovery_rebased_->source == control.source
+                && recovery_rebased_->target == control.target && recovery_rebased_->epoch == control.transfer_epoch;
             if (frame.from != control.source || transport_.self() == control.target || !recovery_log_
                 || control.frontier.epoch != recovery_log_->frontier().epoch
                 || control.frontier.lineage != recovery_log_->frontier().lineage || recovery_split_ || recovery_rebase_
-                || adapter_->completed_tick() > control.barrier || control.barrier >= options_.final_tick_count) {
+                || adapter_->completed_tick() > control.barrier || control.barrier > adapter_->completed_tick() + 1024
+                || control.barrier >= options_.final_tick_count) {
                 send_recovery_refusal(frame.from, control.transfer_epoch, RecoveryRefusal::stale_barrier, control.target); return;
             }
-            if (recovery_high_epochs_.size() != options_.seats.size()) recovery_high_epochs_.resize(options_.seats.size());
-            if (control.transfer_epoch < recovery_high_epochs_[control.target] || (control.transfer_epoch == recovery_high_epochs_[control.target] && !rebased)) {
+            if (!recovery_epochs_[control.target].accept(control, rebased)) {
                 send_recovery_refusal(frame.from, control.transfer_epoch, RecoveryRefusal::stale_barrier, control.target); return;
             }
+            recovery_intents_[control.target].reset();
             recovery_rebased_.reset();
-            recovery_high_epochs_[control.target] = control.transfer_epoch;
             auto incident = make_recovery_incident(control.source, control.target);
             incident->epoch = control.transfer_epoch;
             incident->started = incident->progress = recovery_now_;
@@ -748,6 +824,9 @@ void receive_live_recovery(net::Received frame) {
     if (!recovery_incident_) { recovery_notice(RecoveryRefusal::unavailable); return; }
     auto& incident = *recovery_incident_;
     if (kind == net::gc_recovery_refusal_kind) {
+        // #12845: until the package tells the returner who still plays, only the chosen source can refuse its request.
+        if (transport_.self() == incident.target && frame.from != incident.source
+            && (!incident.package || !incident.package->session_frontier)) return;
         if (frame.frame.size() != 15 || frame.frame[14] > 2) { recovery_notice(RecoveryRefusal::malformed); return; }
         std::uint64_t epoch{};
         for (unsigned i = 0; i < 8; ++i) epoch |= static_cast<std::uint64_t>(frame.frame[1 + i]) << (8U * i);
@@ -765,7 +844,7 @@ void receive_live_recovery(net::Received frame) {
             incident.settle[frame.from] = frame.frame[14] ? 2 : 1;
             return;
         }
-        const auto named = reason > RecoveryRefusal::cancelled || reason == RecoveryRefusal::none ? RecoveryRefusal::malformed : reason;
+        const auto named = net::galactic_recovery_decision(reason) ? reason : RecoveryRefusal::malformed;
         // #10108: handled by the next recovery pass, never here: the abort replaces the session that is delivering this frame.
         if (frame.frame[14] == 2) {
             if (frame.from != incident.source || transport_.self() == incident.source) { recovery_notice(RecoveryRefusal::malformed); return; }
@@ -775,7 +854,7 @@ void receive_live_recovery(net::Received frame) {
         if (transport_.self() == incident.source && incident.commit_sent && !incident.release_seen && frame.from != incident.target
             && incident.package && incident.package->session_frontier && frame.from < incident.package->session_frontier->peers.size()
             && !incident.package->session_frontier->peers[frame.from].departed) {
-            incident.abort = named; return;
+            incident.refused_by_message = true; incident.abort = named; return;
         }
         if (incident.commit_seen || incident.commit_sent || incident.local_published || (frame.frame[14] && frame.from == incident.source && incident.voted)) {
             incident.commit_seen = true;
@@ -787,10 +866,16 @@ void receive_live_recovery(net::Received frame) {
             release_uncommitted_recovery(named); return;
         }
         // #11427: a source that is busy with another player's return says nothing about this one: it costs no automatic attempt.
-        if (named == RecoveryRefusal::busy && frame.from == incident.source && transport_.self() == incident.target && recovery_auto_attempts_)
+        if ((named == RecoveryRefusal::busy || named == RecoveryRefusal::battle_running) && frame.from == incident.source && transport_.self() == incident.target && recovery_auto_attempts_)
             --recovery_auto_attempts_;
         // The source decides: whichever participant refused, the source's abort goes to every participant, the refuser included (a
-        // refuser that already voted holds its fence for exactly this answer).
+        // refuser that already voted holds its fence for exactly this answer). A refusal is one message per player, so one that was
+        // sent to a player who stayed alone changes nothing there: that player would leave the fence the others stand at.
+        if (frame.from != incident.source && transport_.self() != incident.source && transport_.self() != incident.target
+            && transport_.link(incident.source) == net::LinkState::open) {
+            recovery_notice(named); return;
+        }
+        incident.refused_by_message = true;
         stop_live_recovery(named, transport_.self() == incident.source); return;
     }
     if (kind == net::gc_recovery_log_kind) {
@@ -864,6 +949,10 @@ core::Result<bool> recovery_restore_poll(const net::SaveManifest& manifest,
         if (peer != transport_.self() && transport_.link(peer) == net::LinkState::open) return false;
     return true;
 }
+// Whom this returner may ask. A new person asks the host alone: only the host knows that it was accepted.
+[[nodiscard]] bool may_serve_me(const net::PeerIndex peer) const {
+    return peer != transport_.self() && (!joining_ || peer == 0) && transport_.link(peer) == net::LinkState::open;
+}
 void service_rejoin(std::uint64_t now) {
     std::optional<std::promise<RecoveryRefusal>> pressed;
     { const std::lock_guard lock(mutex_); pressed.swap(rejoin_press_); }
@@ -893,7 +982,7 @@ void service_rejoin(std::uint64_t now) {
     }
     constexpr std::uint64_t wait_limit_ms = 60'000;
     for (net::PeerIndex peer = 0; peer < transport_.peer_count(); ++peer) {
-        if (peer == transport_.self() || transport_.link(peer) != net::LinkState::open) continue;
+        if (!may_serve_me(peer)) continue;
         bool taken = false;
         { const std::lock_guard lock(mutex_);
           if (!recovery_begin_) { recovery_begin_ = RecoveryBegin{peer, std::move(*rejoin_waiting_)}; taken = true; } }
@@ -917,7 +1006,7 @@ void service_rejoin(std::uint64_t now) {
 }
 // Not once this peer has voted on a return: the host may have committed it.
 [[nodiscard]] bool can_continue_alone() const {
-    return guest_of_two() && ((failed_ && recovery_listening_) || waits_for_host()) && !recovery_split_ && session_ && session_->can_continue_alone()
+    return !joining_ && guest_of_two() && ((failed_ && recovery_listening_) || waits_for_host()) && !recovery_split_ && session_ && session_->can_continue_alone()
         && !(recovery_incident_ && (recovery_incident_->voted || recovery_incident_->commit_seen || recovery_incident_->local_published
             || recovery_incident_->publication));
 }
@@ -1045,6 +1134,14 @@ void service_recovery_rebase(platform::LiveGameStepContext& context) {
         if (monitor_->checkpoint_recovery_source()) return settle(RecoveryRefusal::state_hash);
     }
     if (tick > rebase.tick || &adapter_->game() != &context.game) return settle(RecoveryRefusal::stale_barrier);
+    // A battle came up since a new person's base was announced. Every player sees that at this same tick, so nobody takes the base and
+    // nobody has to be told. The host lets the attempt go as soon as it sees the battle, which may be only here.
+    if (new_person_returns(rebase.target) && battle_unsettled()) {
+        recovery_rebase_.reset();
+        recovery_trace("recovery-rebase-dropped", RecoveryRefusal::battle_running, rebase.source, __builtin_LINE());
+        if (recovery_incident_ && recovery_incident_->epoch == rebase.epoch && recovery_incident_->target == rebase.target) stop_live_recovery(RecoveryRefusal::battle_running);
+        return;
+    }
     auto* game = &context.game;
     if (!game->retain_network_resume_state(adapter_->checkpoint_network_state())) return settle(RecoveryRefusal::restore);
     auto captured = checkpoint::capture_game_agreement(*game, checkpoint::game_identities(game->galaxy().setup()));
@@ -1052,7 +1149,7 @@ void service_recovery_rebase(platform::LiveGameStepContext& context) {
     auto shared = std::make_shared<const std::vector<std::uint8_t>>(std::move(captured.value().bytes));
     retain_recovery_checkpoint(shared, BaseOrigin::rejoin);
     if (recovery_log_->checkpoint_anchor().completed_tick != tick || recovery_log_->frontier().completed_tick != tick) return settle(RecoveryRefusal::restore);
-    recovery_rebase_.reset(); recovery_rebased_ = std::pair{rebase.epoch, rebase.target};
+    recovery_rebase_.reset(); recovery_rebased_ = rebase;
     recovery_trace("recovery-rebase-taken", RecoveryRefusal::none, rebase.source, __builtin_LINE());
     if (transport_.self() == rebase.source && recovery_incident_ && recovery_incident_->epoch == rebase.epoch && recovery_incident_->base_wait) {
         const auto served = serve_recovery_base(*recovery_incident_);
@@ -1067,7 +1164,7 @@ void service_live_recovery(platform::LiveGameStepContext& context, std::uint64_t
     if (!recovery_incident_ && recovery_worker_.busy()) static_cast<void>(recovery_worker_.take(recovery_worker_frontier_));
     if (recovery_listening_ && options_.recovery_restore && !recovery_quarantined_ && !recovery_incident_ && !recovery_worker_.busy()) {
         for (net::PeerIndex peer = 0; peer < transport_.peer_count(); ++peer) {
-            if (peer == transport_.self() || transport_.link(peer) != net::LinkState::open) continue;
+            if (!may_serve_me(peer)) continue;
             const auto edge = transport_.edge_identity(peer);
             if (recovery_seen_edges_.size() != options_.seats.size()) recovery_seen_edges_.resize(options_.seats.size());
             if (edge && edge != recovery_seen_edges_[peer]) recovery_auto_attempts_ = 0;
@@ -1084,11 +1181,18 @@ void service_live_recovery(platform::LiveGameStepContext& context, std::uint64_t
         && !recovery_split_ && now >= recovery_retry_after_) {
         if (recovery_auto_attempts_ >= 8) rejoin_wanted_ = false;
         else for (net::PeerIndex peer = 0; peer < transport_.peer_count(); ++peer) {
-            if (peer == transport_.self() || transport_.link(peer) != net::LinkState::open) continue;
+            if (!may_serve_me(peer)) continue;
             ++recovery_auto_attempts_; recovery_retry_after_ = now + 3000;
             static_cast<void>(request_recovery(peer)); break;
         }
     }
+    // #11422: a survivor holding a fence cannot ask for its own repair. At a diagnosed freeze nobody can
+    // reach a later fence to vote. Each survivor drops it here, and the source tells everyone (including
+    // the returner, whose old game cannot diagnose this freeze) to retry.
+    if (recovery_incident_ && transport_.self() != recovery_incident_->target && recovery_incident_->barrier
+        && adapter_->completed_tick() < *recovery_incident_->barrier && !recovery_incident_->voted
+        && recovery_incident_->proofs.empty() && monitor_ && monitor_->ready_for_resync())
+        stop_live_recovery(RecoveryRefusal::busy, transport_.self() == recovery_incident_->source);
     // #11427: this source is the diverged player itself.
     if (recovery_incident_ && monitor_ && monitor_->checkpoint_recovery_source() && rejoin_yields_to(transport_.self()))
         stop_live_recovery(RecoveryRefusal::busy);
@@ -1149,12 +1253,22 @@ void service_live_recovery(platform::LiveGameStepContext& context, std::uint64_t
     // timeout): the source, whose fence started earlier, has decided by then.
     const auto fence_clock = std::max(incident.fence_started, incident.fence_progress_at);
     const bool capped = incident.barrier && now - incident.fence_started >= 4 * options_.completeness_timeout_ms + fence_grace;
-    const bool expired = now < incident.progress || now - incident.started >= recovery_whole_limit_ms
+    // After the commit everybody only has to take the new core. Reports of progress count no more, whoever returns: one timeout from the
+    // commit is all the match still waits. The source decides; everybody else waits half a timeout longer for its release or its abort.
+    if (!incident.committed_at && (incident.commit_seen || incident.commit_sent || incident.local_published)) incident.committed_at = now;
+    const std::uint64_t last_step_ms = options_.completeness_timeout_ms + (transport_.self() == incident.source ? 0 : options_.completeness_timeout_ms / 2);
+    const bool expired = incident.committed_at ? now - std::min(now, *incident.committed_at) >= last_step_ms
+        : now < incident.progress || now - incident.started >= recovery_whole_limit_ms
         || (awaits_source ? capped : now - incident.progress >= 30'000
             || (incident.barrier && (now - fence_clock >= options_.completeness_timeout_ms || capped)));
     if (incident.publication_failed) { // the source's abort ends this; without one, keep the core that runs
         if (expired) release_uncommitted_recovery(RecoveryRefusal::stale_barrier);
         return;
+    }
+    // #10108: only the returner may lose by a return that is not finished. A player who stayed and is still connected may lack a vote that
+    // reached the source alone, so it is not left out: the source ends the attempt, and everybody goes back to the game they ran.
+    if (expired && incident.committed_at && transport_.self() == incident.source && !incident.publication && survivor_not_published(incident)) {
+        incident.abort = RecoveryRefusal::stale_barrier; finish_aborted_recovery(); return;
     }
     if (expired && !incident.local_published && !incident.publication) {
         if (incident.voted && transport_.self() != incident.source) quarantine_live_recovery(RecoveryRefusal::stale_barrier);
@@ -1162,9 +1276,12 @@ void service_live_recovery(platform::LiveGameStepContext& context, std::uint64_t
         return;
     }
     if (recovery_split_) { stop_live_recovery(RecoveryRefusal::divergent_epoch); return; }
+    if (battle_stops_new_person(incident) || hold_stops_new_person(incident)) return;
     if (incident.base_wait) return; // the fresh base is taken at its tick, then served
+    if (drop_stops_new_person(incident)) return;
     if (transport_.self() == incident.target && !incident.request_sent && transport_.link(incident.source) == net::LinkState::open) {
         const auto encoded = net::encode_galactic_recovery_request(incident.request);
+        announce_recovery_intent(incident);
         if (!encoded || !transport_.send(incident.source, encoded.value())) { stop_live_recovery(RecoveryRefusal::unavailable); return; }
         incident.request_sent = true;
     }
@@ -1195,7 +1312,7 @@ void service_live_recovery(platform::LiveGameStepContext& context, std::uint64_t
                 // never opens again, so it must not be closed here.
                 if (peer != incident.target && incident.package->session_frontier->peers[peer].departed) continue;
                 if (transport_.link(static_cast<net::PeerIndex>(peer)) == net::LinkState::closed
-                    || (expired && (incident.published.size() <= peer || !incident.published[peer])))
+                    || ((expired || (peer == incident.target && new_person_gone(incident))) && (incident.published.size() <= peer || !incident.published[peer])))
                     incident.removed = static_cast<std::uint8_t>(incident.removed | (1U << peer));
             }
         } else if (expired && !incident.release_seen) { quarantine_live_recovery(RecoveryRefusal::stale_barrier); return; }
@@ -1203,17 +1320,22 @@ void service_live_recovery(platform::LiveGameStepContext& context, std::uint64_t
         for (std::size_t peer = 0; peer < options_.seats.size(); ++peer)
             if (!(incident.removed & (1U << peer)) && (peer == incident.target || !incident.package->session_frontier->peers[peer].departed)
                 && (incident.published.size() <= peer || !incident.published[peer])) all = false;
-        if (all && transport_.self() == incident.source && !incident.release_seen) {
-            auto release = *incident.expected; release.stage = RecoveryStage::release; release.removed = incident.removed;
-            if (!recovery_send_control(release, true)) { stop_live_recovery(RecoveryRefusal::unavailable); return; }
-            incident.release_seen = true;
-        }
+        if (all && transport_.self() == incident.source && !incident.release_seen && (expired || !release_waits_for_a_link(incident)))
+            release_recovery(incident);
         if (incident.release_seen) {
             for (net::PeerIndex peer = 0; peer < transport_.peer_count(); ++peer)
                 if ((incident.removed & (1U << peer)) && options_.quarantine_recovery_peer) options_.quarantine_recovery_peer(peer);
             if (incident.result) incident.result->set_value(RecoveryRefusal::none);
+            const auto returned = incident.target;
+            newcomer_lost_after_commit(incident);
+            // For a player who was away, and a new person others came in before: which seats nobody plays, as the return agreed it.
+            std::vector<bool> departed;
+            if (returned == transport_.self())
+                for (const auto& peer : incident.package->session_frontier->peers) departed.push_back(peer.departed);
             recovery_incident_.reset();
             recovery_rollback_.reset(); // released: the core before the return is no longer needed
+            seat_plays_again(returned);
+            for (net::PeerIndex peer = 0; peer < departed.size(); ++peer) settle_missed_person(peer, departed[peer]);
         }
         return;
     }
@@ -1221,6 +1343,7 @@ void service_live_recovery(platform::LiveGameStepContext& context, std::uint64_t
         if (!incident.transfer.pump(incident.pair, now)) { stop_live_recovery(RecoveryRefusal::restore); return; }
     }
     if (transport_.self() == incident.target && incident.transfer.view().restored && !incident.initial_ready) {
+        if (waits_for_new_links(incident, now)) return;
         if (!incident.package || !incident.candidate) { stop_live_recovery(RecoveryRefusal::restore); return; }
         const auto encoded = net::encode_galactic_recovery_log(*incident.package);
         if (!encoded) { stop_live_recovery(RecoveryRefusal::malformed); return; }
@@ -1285,9 +1408,15 @@ void service_live_recovery(platform::LiveGameStepContext& context, std::uint64_t
     const bool can_vote = incident.final_log && incident.expected && incident.package
         && (transport_.self() != incident.target || (incident.candidate && incident.candidate->owner));
     if (can_vote && !incident.voted) {
+        if (transport_.self() == incident.target && !return_table_agreed(incident)) { stop_live_recovery(RecoveryRefusal::busy); return; }
         const auto encoded = net::encode_galactic_recovery_log(*incident.package);
         if (!encoded || core::sha256(encoded.value()) != incident.expected->sealed_log
             || incident.package->frontier != incident.expected->frontier) { stop_live_recovery(RecoveryRefusal::state_hash); return; }
+        // WGS-P12: nobody is admitted while a battle is chosen, fought or returned. Every game here is the same, so the source answers for
+        // all of them, before it votes: after the commit there would be no way back.
+        if (transport_.self() == incident.source && !knows_seat(context.game, incident.target) && !seat_admission(context.game, incident.target)) {
+            stop_live_recovery(battle_unsettled() ? RecoveryRefusal::battle_running : RecoveryRefusal::busy); return;
+        }
         auto vote = *incident.expected; vote.stage = RecoveryStage::vote;
         incident.proofs.push_back({transport_.self(), vote.frontier, vote.sealed_log});
         // The first successful pair send can authorize a source commit even if
@@ -1314,9 +1443,17 @@ void service_live_recovery(platform::LiveGameStepContext& context, std::uint64_t
         if (!recovery_send_control(commit, true)) recovery_notice(RecoveryRefusal::unavailable);
     }
     if (!incident.commit_seen) return;
+    if (transport_.self() == incident.target && !take_return_rows(incident)) { quarantine_live_recovery(RecoveryRefusal::restore); return; }
     std::optional<net::SeatInput> rejoin;
     const auto& target = incident.package->session_frontier->peers[incident.target];
-    if (target.departed) {
+    const bool preserve = transport_.self() != incident.target;
+    const auto& frontier_game = preserve ? static_cast<const campaign::GameSession&>(context.game)
+        : static_cast<const net::GalacticSessionAdapter&>(*incident.candidate->owner).game();
+    if (!knows_seat(frontier_game, incident.target)) {
+        auto admission = seat_admission(frontier_game, incident.target);
+        if (!admission) { stop_live_recovery(RecoveryRefusal::seat_binding); return; }
+        rejoin = std::move(admission).value();
+    } else if (target.departed) {
         if (target.producer_sequence && *target.producer_sequence == std::numeric_limits<std::uint64_t>::max()) {
             stop_live_recovery(RecoveryRefusal::limit); return;
         }
@@ -1327,7 +1464,6 @@ void service_live_recovery(platform::LiveGameStepContext& context, std::uint64_t
         rejoin = net::SeatInput{key, std::move(bytes).value()};
     }
     net::GalacticRecoveryWorker::Result candidate;
-    const bool preserve = transport_.self() != incident.target;
     if (preserve) {
         candidate.frontier = incident.package->frontier;
         candidate.owner = std::make_unique<net::GalacticSessionAdapter>(context.game, context.executor,

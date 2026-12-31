@@ -73,7 +73,7 @@ viewer::SavedSeatNames saved_names_of(const GalacticLobbyBackend::CheckpointCand
     return names;
 }
 // #7869: the factions a human may join in the loaded save: every faction that has saved humans, and the playable factions the
-// campaign data lets a human take over while the save holds fewer than two human sides.
+// campaign data lets a human take over.
 std::vector<sim::galactic::MpRosterPlayer> join_choices(const GalacticLobbyBackend& backend, const sim::galactic::MpRoster& roster) {
     const auto& list = backend.campaigns();
     const auto campaign = std::find_if(list.begin(), list.end(), [&](const auto& entry) { return entry.name == roster.campaign; });
@@ -358,7 +358,9 @@ void EawrLanLobby::new_campaign() {
         auto edited = *impl.galactic_options;
         edited.untagged_story_events = ActiveSettings::features().session_value(model::RevisedFeature::untagged_story_events_mp) != 0;
         edited.space_fleet_grouping = local_fleet_grouping();
+        edited.auto_resolve_selection = new_room_auto_resolve_rules(); // #14110: likewise, so a mod's lock holds again
         if ((edited.untagged_story_events != impl.galactic_options->untagged_story_events
+            || edited.auto_resolve_selection != impl.galactic_options->auto_resolve_selection
             || edited.space_fleet_grouping != impl.galactic_options->space_fleet_grouping) && !match_->lobby_galactic_game(edited))
             if (const auto lobby = match_->lobby_state(); lobby && lobby->notice) note_chat(model::ChatKind::error, lobby->notice->message);
     }
@@ -508,6 +510,55 @@ bool EawrLanLobby::recover_fixture(const unsigned battles) {
     return true;
 }
 
+// Fixture for the GPU case (--eawr-lan-do sides_fixture:<sides>): a host with a chosen save of the room's own campaign in which one human
+// plays each of the first <sides> playable factions and the AI the others. The seat list is then the real one, from the real campaign data.
+bool EawrLanLobby::sides_fixture(const unsigned sides) {
+    Impl& impl = *impl_;
+    const auto room = match_->lobby_state();
+    if (!impl.host || !room || room->snapshot.phase != net::LobbyPhase::staging || !impl.galactic_backend || !impl.galactic_options
+        || impl.checkpoint_prepare.active() || sides == 0) return false;
+    const auto& campaigns = impl.galactic_backend->campaigns();
+    const auto campaign = std::find_if(campaigns.begin(), campaigns.end(), [&](const auto& entry) { return entry.name == impl.galactic_options->campaign; });
+    if (campaign == campaigns.end()) return false;
+    GalacticLobbyBackend::CheckpointCandidate candidate;
+    candidate.original_roster.campaign = campaign->name; candidate.original_roster.difficulty = "Normal";
+    std::uint32_t next{};
+    for (const auto& faction : campaign->factions) {
+        sim::galactic::MpRosterPlayer player; player.player = faction.player; player.faction_id = faction.faction_id;
+        player.flags = faction.flags; player.faction = faction.name;
+        candidate.original_roster.players.push_back(player);
+        if (!faction.playable || next == sides) continue;
+        sim::galactic::Seat seat; seat.seat_id = {++next}; seat.player = faction.player; seat.human_side_id = next;
+        candidate.saved.seats.push_back(seat);
+    }
+    if (next != sides) return false;
+    candidate.saved.completed_tick = 3600;
+    impl.checkpoint_candidate = std::move(candidate);
+    impl.checkpoint_bytes = std::make_shared<const std::vector<std::uint8_t>>(std::vector<std::uint8_t>{1});
+    impl.checkpoint_description = "Fixture save"; impl.checkpoint_date = "2026-12-25";
+    impl.checkpoint_bound_peers.clear();
+    for (const auto& held : room->snapshot.seats) impl.checkpoint_bound_peers.push_back(held.peer);
+    impl.checkpoint_bindings = viewer::reconcile_checkpoint_bindings(display_roster(*impl.checkpoint_candidate), {}, {}, impl.checkpoint_bound_peers,
+        lobby_names_of(*room), saved_names_of(*impl.checkpoint_candidate));
+    impl.checkpoint_applied = false; impl.checkpoint_problem.clear(); impl.checkpoint_status.clear();
+    ++impl.checkpoint_request;
+    impl.rows_signature.clear(); impl.checkpoint_signature.clear();
+    return true;
+}
+
+// The first player's saved-seat list, opened as a click would.
+bool EawrLanLobby::open_saved_seat_choices() {
+    auto* panel = EAWR_CONTROL(Control, "EAWR_GC_CHECKPOINT");
+    if (panel == nullptr) return false;
+    const auto combos = panel->find_children("*", "OptionButton", true, false);
+    if (combos.is_empty()) return false;
+    Object* child = combos[0];
+    auto* combo = Object::cast_to<OptionButton>(child);
+    if (combo == nullptr || combo->is_disabled()) return false;
+    combo->show_popup();
+    return true;
+}
+
 bool EawrLanLobby::refuse_fixture(const std::string& code) {
     Impl& impl = *impl_;
     const auto room = match_->lobby_state();
@@ -606,11 +657,7 @@ void EawrLanLobby::apply_checkpoint_selection() {
     for (const auto& binding : impl.checkpoint_bindings) {
         if (binding.seat.value == 0) {
             if (std::none_of(joins.begin(), joins.end(), [&](const auto& join) { return join.player == binding.player; })) {
-                const bool held = std::any_of(saved_roster.seats.begin(), saved_roster.seats.end(), [&](const auto& seat) {
-                    return seat.kind == sim::SeatKind::human && seat.player == binding.player; });
-                const auto known = std::any_of(saved_roster.players.begin(), saved_roster.players.end(), [&](const auto& row) {
-                    return row.player == binding.player; });
-                impl.checkpoint_problem = held || !known ? "checkpoint: extra_seat_faction_unknown" : "checkpoint: third_human_side";
+                impl.checkpoint_problem = "checkpoint: extra_seat_faction_unknown";
                 lobby_line("saved seats refused: " + impl.checkpoint_problem);
                 return;
             }
@@ -907,7 +954,7 @@ void EawrLanLobby::refresh_checkpoint_staging() {
         };
         const auto model = viewer::checkpoint_lobby_model(impl.host, staging, roster, tick, bindings, peers,
             match_->view().seat, transfer, description, date,
-            problem, faction_name, status);
+            problem, faction_name, status, [this](const std::string& key) { return utf8(resolved(resources_->text, key)); });
         if (auto* maps = EAWR_CONTROL(Control, "IDC_STAGING_MAP_LIST")) maps->hide();
         auto* panel = EAWR_CONTROL(Control, "EAWR_GC_CHECKPOINT");
         const auto* area = find_gadget(*state_->dialog, "IDC_STAGING_MAP_LIST");

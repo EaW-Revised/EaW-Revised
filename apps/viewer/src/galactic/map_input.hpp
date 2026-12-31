@@ -202,9 +202,13 @@ struct DroppedAbilities {
     return sim::galactic::DeployGroundAbility{drop.supplied ? drop.supplied : drop.actor, drop.planet};
 }
 
-// WGUI-49/50: resolve the live identity's parents, rather than accepting a
-// widget's cached planet. Fleet shells need not have census rows; their orbit is authoritative.
-[[nodiscard]] inline ObjectId actor_containing_planet(const sim::galactic::GalacticSnapshot& snapshot,
+// WGUI-49/50, WGUI-89-T: a travelling fleet is valid containment but supplies
+// no planet. Both fields are zero for an unresolved chain.
+struct ActorLocation {
+    ObjectId planet{};
+    PlayerId transit_owner{};
+};
+[[nodiscard]] inline ActorLocation actor_location(const sim::galactic::GalacticSnapshot& snapshot,
     ObjectId actor_id) {
     const auto actors = snapshot.actor_records();
     const auto planets = snapshot.planets();
@@ -212,23 +216,27 @@ struct DroppedAbilities {
     for (std::size_t remaining = actors.size() + 1; actor_id && remaining; --remaining) {
         const auto fleet = std::lower_bound(fleets.begin(), fleets.end(), actor_id,
             [](const auto& row, auto id) { return row.id < id; });
-        if (fleet != fleets.end() && fleet->id == actor_id) {
-            const auto record = std::lower_bound(actors.begin(), actors.end(), actor_id,
-                [](const auto& row, auto id) { return row.id < id; });
-            if (record != actors.end() && record->id == actor_id && (record->dead || record->delete_pending)) return 0;
-            if (fleet->motion.transit) return 0;
-            return std::any_of(planets.begin(), planets.end(), [&](const auto& row) { return row.id == fleet->orbit; })
-                ? fleet->orbit : 0;
-        }
         const auto actor = std::lower_bound(actors.begin(), actors.end(), actor_id,
             [](const auto& row, auto id) { return row.id < id; });
-        if (actor == actors.end() || actor->id != actor_id || actor->dead || actor->delete_pending)
-            return 0;
+        const bool recorded = actor != actors.end() && actor->id == actor_id;
+        if (recorded && (actor->dead || actor->delete_pending)) return {};
+        // Fleet shells need not have census rows. Their motion and orbit are authoritative.
+        if (fleet != fleets.end() && fleet->id == actor_id) {
+            if (fleet->motion.transit) return {0, fleet->owner};
+            if (std::any_of(planets.begin(), planets.end(), [&](const auto& row) { return row.id == fleet->orbit; }))
+                return {fleet->orbit};
+            return {};
+        }
+        if (!recorded) return {};
         if (std::any_of(planets.begin(), planets.end(), [&](const auto& row) { return row.id == actor->container; }))
-            return actor->container;
+            return {actor->container};
         actor_id = actor->container;
     }
-    return 0;
+    return {};
+}
+[[nodiscard]] inline ObjectId actor_containing_planet(const sim::galactic::GalacticSnapshot& snapshot,
+    ObjectId actor_id) {
+    return actor_location(snapshot, actor_id).planet;
 }
 [[nodiscard]] inline ObjectId first_hero_planet(const sim::galactic::GalacticSnapshot& snapshot,
     sim::galactic::TypeId type) {
@@ -610,6 +618,24 @@ struct AbilityDropRoute {
     }
     return members;
 }
+
+// The planet the campaign starts on (WGP-42), for a player whose faction has discovered nothing yet: a faction the computer played
+// (hot join, or a loaded save) discovers its planets one tick after the person takes it, and the view before that shows them
+// undiscovered, which clears the start selection. The home planet is selected once it is discovered. The wait ends when the player
+// selects another planet, or when the faction has discovered planets but not its home. Local view only.
+struct StartHome {
+    ObjectId waiting{};
+    // Once per publication, before the selection is checked against it. The planet to select now, or zero.
+    [[nodiscard]] ObjectId service(std::span<const InputPlanet> planets, ObjectId selected) {
+        if (!waiting) return 0;
+        const auto home = waiting;
+        if (selected && selected != home) { waiting = 0; return 0; }
+        if (std::none_of(planets.begin(), planets.end(), [](const auto& row) { return row.discovered; })) return 0;
+        waiting = 0;
+        return !selected && std::any_of(planets.begin(), planets.end(), [&](const auto& row) { return row.id == home && row.discovered; })
+            ? home : 0;
+    }
+};
 
 class MapInput final {
 public:

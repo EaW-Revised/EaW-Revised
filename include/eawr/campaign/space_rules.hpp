@@ -25,6 +25,10 @@ struct SpaceRuleReturn {
     std::span<const std::pair<sim::EntityId, sim::tactical::PlayerId>> gone);
 // GHUD-S88: every player's collected salvage as the battle result keeps it, ascending player ID, zero tallies included.
 [[nodiscard]] std::vector<ReturnedCredits> collected_salvage(std::span<const sim::tactical::PlayerEconomy> ledgers);
+// WGT-30: records in the battle's setup whether the campaign runs over a network, who fights, and whether the conflict switches the
+// overwhelming-odds rule off (a corruption mission or a tutorial battle). A battle on one machine records nothing, so its bytes
+// and hashes stay as they were.
+void record_network_conflict(ConflictRecord& record, bool network);
 // WGT-33/WGA-52: scene/provider supplies the ordinary template/XML; this binds GC context.
 void configure_space_ai(script::foc::AiSetup& ai, const ConflictRecord& conflict);
 

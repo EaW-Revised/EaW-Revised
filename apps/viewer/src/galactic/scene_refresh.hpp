@@ -1,10 +1,33 @@
 #pragma once
 
+#include "eawr/presentation/renderer.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 namespace eawr::viewer::galactic {
+
+// WGP-01a: each layer can have its own depth range and, during resize, projection.
+// Compare exactly so even the smallest camera motion reaches the billboards.
+[[nodiscard]] inline bool change_camera(std::optional<presentation::FixedCamera>& applied,
+                                        const presentation::FixedCamera& camera) noexcept {
+    if (applied && applied->width == camera.width && applied->height == camera.height
+        && applied->vertical_fov_degrees == camera.vertical_fov_degrees
+        && applied->near_plane == camera.near_plane && applied->far_plane == camera.far_plane
+        && applied->eye == camera.eye && applied->target == camera.target && applied->up == camera.up) return false;
+    applied = camera;
+    return true;
+}
+
+// WGUI-05/60/62: a new observer publication can change discovery at the same
+// tick. The camera can change the chosen surface without a publication.
+struct SurfaceSelection final {
+    std::uint64_t publication{}, orders_built{}, transforms_sent{}, target{};
+    int alternate{};
+    friend bool operator==(const SurfaceSelection&, const SurfaceSelection&) = default;
+};
 
 // The world (0) stays live. Each nonworld pass consumes its predecessor's
 // filtered colour, so changing an upstream pass also changes every successor.

@@ -1,4 +1,5 @@
 #include "eawr/net/network_introduction.hpp"
+#include "relay_claim.hpp"
 #include "relay_client_options.hpp"
 #include "relay_directory_codec.hpp"
 #include "relay_https.hpp"
@@ -94,6 +95,12 @@ struct NetworkGnsRoom::Impl {
         Clock::time_point deadline;
     };
     std::optional<RosterLock> roster_lock;
+    // Seat claims, host only. Nothing arrives before the host opted in; at most one claim is open at a time.
+    std::optional<std::pair<bool, std::uint32_t>> claims_wanted, claims_confirmed;
+    SeatOfferList claim_offers; // of claims_wanted, as sent
+    std::uint32_t open_claim{};
+    std::deque<SeatClaimNotice> claim_notices;
+    std::deque<SeatClaimClosed> claims_closed;
     std::string last_refusal;
     std::pair<std::uint64_t, std::string> renewal_failure;
     bool renew_wanted{};
@@ -156,6 +163,12 @@ struct NetworkGnsRoom::Impl {
         lease.expires = now + std::chrono::milliseconds(remaining); hard_ends = now + std::chrono::milliseconds(hard);
         renewable = hard > remaining; admitted = true;
     }
+    void end_claim(std::string reason, PeerIndex seat) {
+        if (open_claim == 0) return;
+        if (claims_closed.size() >= 16) claims_closed.pop_front();
+        claims_closed.push_back({std::exchange(open_claim, 0), std::move(reason), seat});
+        claim_notices.clear(); // a notice nobody read yet is about a claim that is over
+    }
     void roster_frame(Reader& reader) {
         GnsRoomRoster next;
         next.revision = reader.u32(); next.capacity = reader.u32();
@@ -211,6 +224,21 @@ struct NetworkGnsRoom::Impl {
                 const auto reason = reader.u32();
                 if (!reader.done() || !room_error_number(reason)) malformed(); else last_refusal = "EAWR-NET-" + std::to_string(reason);
             }
+        } else if (claims_wanted && kind == Kind::claim_allowed) {
+            const auto on = reader.u32(), seats = reader.u32();
+            if (!reader.done() || on > 1 || seats >= max_match_seats) malformed(); else claims_confirmed = {on == 1, seats};
+        } else if (claims_wanted && kind == Kind::claim_notice) {
+            auto notice = parse_claim_notice(reader);
+            if (!notice) malformed();
+            else {
+                end_claim("EAWR-NET-1829", 0); // the relay has one claim at a time: word of the last one's end was lost
+                open_claim = notice->number; claim_notices.push_back(std::move(*notice));
+            }
+        } else if (claims_wanted && kind == Kind::claim_closed) {
+            const auto number = reader.u32(), reason = reader.u32(), seat = reader.u32();
+            if (!reader.done() || (reason != 0 && !claim_error_number(reason)) || seat >= max_match_seats || (reason == 0) != (seat != 0)) malformed();
+            else if (number == open_claim) end_claim(reason == 0 ? std::string{} : "EAWR-NET-" + std::to_string(reason), seat);
+            // Otherwise the answer to a claim that had already ended.
         } else if (kind == Kind::expiring) {
             const auto warning = parse_expiring(reader);
             if (!warning) malformed();
@@ -258,6 +286,12 @@ struct NetworkGnsRoom::Impl {
             request_kind = Kind::room_reattach; expected_slot = slot;
             failure.reset(); admitted = false; finished = leaving = false;
             turn.reset(); outbound.clear(); inbound.clear(); outbound_bytes = inbound_bytes = 0;
+            end_claim("EAWR-NET-1824", 0); // the relay ends a claim when the host's connection goes
+            if (claims_wanted) {
+                claims_confirmed.reset();
+                outbound.push_back(claim_allow_message(claims_wanted->first, claims_wanted->second, claim_offers));
+                outbound_bytes = outbound.back().size();
+            }
             renew_wanted = false; renew_attempts = 0;
         }
     }
@@ -425,6 +459,38 @@ core::Result<void> NetworkGnsRoom::kick(PeerIndex slot) {
 core::Result<void> NetworkGnsRoom::lock() {
     if (local_slot() != 0) return core::Result<void>::failure(error(room_capability, "Only the host starts the match"));
     return impl_->queue(message(Kind::room_lock));
+}
+core::Result<void> NetworkGnsRoom::allow_claims(const SeatClaimSupport&, bool on, std::uint32_t free_seats, const SeatOfferList& offers) {
+    if (local_slot() != 0 || free_seats >= max_match_seats)
+        return core::Result<void>::failure(error(room_capability, "Only the host lets new players in"));
+    const std::optional wanted{std::pair{on, free_seats}};
+    std::optional<std::pair<bool, std::uint32_t>> before;
+    auto rows = wire_list(offers);
+    auto frame = claim_allow_message(on, free_seats, rows);
+    { std::lock_guard lock(impl_->mutex); before = std::exchange(impl_->claims_wanted, wanted); std::swap(impl_->claim_offers, rows); } // the answer may come at once
+    auto queued = impl_->queue(std::move(frame));
+    if (!queued) { std::lock_guard lock(impl_->mutex); impl_->claims_wanted = before; std::swap(impl_->claim_offers, rows); }
+    return queued;
+}
+std::optional<std::pair<bool, std::uint32_t>> NetworkGnsRoom::claims_allowed() const { std::lock_guard lock(impl_->mutex); return impl_->claims_confirmed; }
+std::optional<SeatClaimNotice> NetworkGnsRoom::next_claim() {
+    std::lock_guard lock(impl_->mutex);
+    if (impl_->claim_notices.empty()) return {};
+    auto notice = std::move(impl_->claim_notices.front()); impl_->claim_notices.pop_front(); return notice;
+}
+std::optional<SeatClaimClosed> NetworkGnsRoom::next_claim_closed() {
+    std::lock_guard lock(impl_->mutex);
+    if (impl_->claims_closed.empty()) return {};
+    auto closed = std::move(impl_->claims_closed.front()); impl_->claims_closed.pop_front(); return closed;
+}
+core::Result<void> NetworkGnsRoom::accept_claim(std::uint32_t number, PeerIndex seat) {
+    if (local_slot() != 0 || number == 0 || seat == 0 || seat >= max_match_seats)
+        return core::Result<void>::failure(error(room_capability, "Only the host gives a seat away"));
+    return impl_->queue(claim_numbers_message(Kind::claim_answer, {number, 1, seat, 0}));
+}
+core::Result<void> NetworkGnsRoom::refuse_claim(std::uint32_t number, SeatClaimRefusal reason) {
+    if (local_slot() != 0 || number == 0) return core::Result<void>::failure(error(room_capability, "Only the host answers a claim"));
+    return impl_->queue(claim_numbers_message(Kind::claim_answer, {number, 0, 0, claim_refusal_number(reason)}));
 }
 core::Result<bool> NetworkGnsRoom::lock_roster(std::uint32_t seats, std::uint64_t revision) {
     using Result = core::Result<bool>;

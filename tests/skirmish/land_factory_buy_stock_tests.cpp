@@ -1146,8 +1146,16 @@ int installed(const bool artillery_only) {
             expect(paid, "a paid construction site was started");
         }
         const auto names = console::BattleNames(facts).names(console::ArgumentType::type);
+        // #10887: buildings that pay their owner are offered with their income.
+        for (const std::string_view name : {"Imperial_Command_Center", "Rebel_Command_Center"}) {
+            expect(std::any_of(names.begin(), names.end(), [&](const auto& entry) { return entry.name == name; }),
+                "the console offers " + std::string(name));
+            expect(expanded.content.economy.earner_stream(skirmish::type_id(name)) != nullptr,
+                std::string(name) + " has its income");
+        }
         // #10887: the original also places a single body and a structure on open ground.
-        for (const auto& name : {"AT_ST_Walker", "Han_Solo", "E_Ground_Barracks"}) {
+        // The last one heals allies around it.
+        for (const auto& name : {"AT_ST_Walker", "Han_Solo", "E_Ground_Barracks", "Empire_Buildable_Bacta_Tank"}) {
             const auto type = skirmish::type_id(name);
             const bool listed = std::any_of(names.begin(), names.end(), [&](const auto& entry) { return entry.name == name; });
             expect(listed, std::string("the console offers ") + name);

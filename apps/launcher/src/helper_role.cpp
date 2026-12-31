@@ -19,8 +19,15 @@ HelperCall helper_call(const int count, const wchar_t* const* const arguments, c
     for (int index = 1; index < count; ++index) named = named || role::role_switch == arguments[index];
     if (!marked && !named) return {};
     if (!marked || count != 8 || role::role_switch != arguments[1] || role::role_number != arguments[2]
-        || (role::role_shader != arguments[3] && role::role_film != arguments[3]) || !is_number(arguments[4]) || !is_number(arguments[5]) || !is_number(arguments[6]) || std::wstring_view(arguments[7]).empty())
+        || !is_number(arguments[4]) || !is_number(arguments[5]) || !is_number(arguments[6]) || std::wstring_view(arguments[7]).empty())
         return {Kind::refused, {}};
+#if EAWR_CRASH_WRITER_DEFAULT_PROCESS
+    if (role::role_crash == arguments[3]) {
+        if (role::role_crash != arguments[7]) return {Kind::refused, {}};
+        return {Kind::crash, {arguments[4], arguments[5], arguments[6], arguments[7]}};
+    }
+#endif
+    if (role::role_shader != arguments[3] && role::role_film != arguments[3]) return {Kind::refused, {}};
     return {role::role_film == arguments[3] ? Kind::film : Kind::shader, {arguments[4], arguments[5], arguments[6], arguments[7]}};
 }
 

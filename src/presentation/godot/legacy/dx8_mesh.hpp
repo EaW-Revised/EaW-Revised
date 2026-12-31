@@ -291,6 +291,21 @@ inline constexpr Family batch_mesh_alpha_family{
     .uniforms = &alpha_uniforms,
 };
 
+// CEM-33: MeshAlpha.fx as some mods ship it, with a programmable sph_t0 in front of the stock technique: the same programs as
+// BatchMeshAlpha's in space, so the shared alpha program with its highlight. A project label, which scene::compiled_effect_alias
+// chooses by the mounted file's fingerprint (docs/behaviour/checked-effects.md).
+inline constexpr Family mesh_alpha_lit_family{
+    .program = "MeshAlphaLit.fx",
+    .technique = "sph_t0",
+    .pass_name = "sph_t0_p0",
+    .opaque = false,
+    .transparent = true,
+    .receives_shadows = false,
+    .shader = &batch_mesh_alpha_shader,
+    .binding_problem = &colour_problem,
+    .uniforms = &alpha_uniforms,
+};
+
 inline constexpr Family mesh_alpha_gloss_family{
     .program = "MeshAlphaGloss.fx",
     .technique = "sph_t0",

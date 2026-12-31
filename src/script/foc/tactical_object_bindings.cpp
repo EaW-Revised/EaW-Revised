@@ -62,7 +62,7 @@ core::Result<std::uint64_t> stage_script_creation(const HostPtr& host, BindingCo
     // deployed space body (SSU-06).
     const auto* hero = host->world != nullptr ? host->world->economy().hero(type->type_id) : nullptr;
     const tactical::TypeId body = hero != nullptr ? hero->deployed : type->type_id;
-    const bool upgrade = type->upgrade_object && profile != nullptr && !profile->level_up && profile->bounties.empty();
+    const bool upgrade = type->upgrade_object && profile != nullptr && profile->script_creatable();
     const bool unit = !type->upgrade_object && host->world != nullptr
         && (host->world->economy().footprint_of(body) != nullptr
             || (units && (host->world->motion().squadrons.find_squadron(body) != nullptr
@@ -223,6 +223,48 @@ void register_battle_object_bindings(authoritative::ScriptScheduler& scripts, co
             ? "Get_Hint: the object carries no hint data" : "Get_Hint: map hint objects are not hosted");
         return none();
     });
+    // WLAI-42, WBP-30..32: Sell() sells a finished pad structure, as its owner's own sale does: the owner gets the refund, the
+    // pad is free again and the child leaves without dying. The simulation checks the pad's lock when the order runs.
+    method("Sell", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        const ViewUnit* unit = live_object(*host, arguments[0]);
+        if (unit == nullptr) return none();
+        if (host->world == nullptr || host->world->economy().pad_sale(unit->type) == nullptr) {
+            context.report(authoritative::codes::unsupported_api, "Sell: the object has no tactical sale");
+            return none();
+        }
+        context.issue_command(std::string(verb_pad_sell), {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), arguments[0]});
+        return none();
+    });
+    // WGA-54: Release_Credits_For_Tactical([amount]) moves more of an AI player's saved campaign balance into its account of
+    // the land battle; a negative amount releases the rest. It is an error outside a land battle, for a human and for an AI
+    // without a campaign account.
+    if (auto added = scripts.register_method(handle_player, "Release_Credits_For_Tactical",
+            [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        const auto refuse = [&](const std::string& message) { return script_error_exit(context, "Release_Credits_For_Tactical -- " + message); };
+        const std::size_t count = arguments.size() - 1;
+        if (count > 1) return refuse("invalid number of parameters.  Expected 0 or 1, got " + std::to_string(count) + ".");
+        std::optional<sim::math::Fixed> amount;
+        if (count == 1) {
+            const auto* value = std::get_if<LuaNumber>(&arguments[1].data);
+            if (value == nullptr) return refuse("invalid type for parameter 1.  Expected number.");
+            const auto fixed = numeric::to_fixed(*value);
+            if (!fixed) return refuse("parameter 1 is out of range.");
+            amount = fixed.value();
+        }
+        if (host->setup.domain != tactical::BattleDomain::land || host->world == nullptr) return refuse("only valid in a land battle.");
+        const auto id = std::get<Handle>(arguments[0].data).id;
+        const auto& economy = host->world->economy();
+        const auto account = std::find_if(economy.players.begin(), economy.players.end(), [&](const auto& row) { return row.player == id; });
+        if (!economy.campaign || account == economy.players.end() || !account->ai || !account->strategic_credits)
+            return refuse("the player has no galactic AI.");
+        if (!amount) {
+            context.report(authoritative::codes::unsupported_api, "Release_Credits_For_Tactical: the amount of a call without one is not known");
+            return none();
+        }
+        context.issue_command(std::string(verb_campaign_credit_release), {number(LuaNumber(static_cast<std::int64_t>(id))), number(numeric::from_fixed(*amount))});
+        return none();
+    }); !added) errors.push_back(added.error());
+
     // Retail ignores arguments and shortens every running recharge countdown to one frame.
     method("Reset_Ability_Counter", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         const ViewUnit* unit = live_object(*host, arguments[0]);

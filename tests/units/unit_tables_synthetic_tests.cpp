@@ -1378,6 +1378,13 @@ void presentation_admission() {
         input.types = {"Test_Frigate"};
         input.obstacles = {"Test_Mouse_Field"};
         auto loaded = eawr::units::load_unit_tables(input);
+        if (tags.find("TACTICAL_BUILD_OBJECTS") != std::string::npos) {
+            // WBP-01 / LC-92: a placed build pad is live, so it has a unit row (with the same mouse rule) and no obstacle row.
+            const auto* pad = loaded ? loaded.value().find("Test_Mouse_Field") : nullptr;
+            expect(pad != nullptr && loaded.value().obstacles.empty() && pad->build_pad && pad->selectable == selectable
+                    && pad->mouse_sensitive == mouse, "WBP-01: a placed build pad is a live type that stays pickable");
+            continue;
+        }
         expect(loaded && loaded.value().obstacles.size() == 1, "map-prop admission profile loads");
         if (!loaded || loaded.value().obstacles.size() != 1) continue;
         const auto& obstacle = loaded.value().obstacles.front();

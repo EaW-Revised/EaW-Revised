@@ -414,6 +414,49 @@ void encode(Encoder& out, const UnitType& unit) {
         encode(out, unit.deployed_weapon->turret);
         encode(out, unit.deployed_weapon->barrel);
     }
+    if (unit.land_rig.data) {
+        const auto& rig = *unit.land_rig.data;
+        out.text("land-weapon-pose-v1");
+        const auto matrix = [&](const auto& m) { for (const auto& row : m.rows) for (auto v : row) out.fixed(v); };
+        matrix(rig.root);
+        out.each(rig.local_bind, matrix);
+        out.fixed(rig.scale);
+        out.fixed(rig.movement_speed);
+        out.fixed(rig.walk_speed);
+        out.fixed(rig.pivot_speed);
+        out.fixed(rig.roll_rate);
+        out.fixed(rig.bank_limit);
+        out.flag(rig.overlay);
+        out.u32(rig.turret);
+        out.u32(rig.barrel);
+        out.each(rig.parents, [&](auto parent) { out.u32(parent); });
+        out.each(rig.muzzles, [&](auto bone) { out.u32(bone); });
+        out.each(rig.mounts, [&](const auto& mount) {
+            out.u32(mount.a);
+            out.u32(mount.b);
+            out.u32(mount.yaw);
+            out.u32(mount.pitch);
+            out.u32(mount.socket);
+            matrix(mount.bind);
+        });
+        const auto encode_clip = [&](const auto& sequence) {
+            out.u32(sequence.frames);
+            out.fixed(sequence.fps);
+            out.each(sequence.tracks, [&](const auto& track) {
+                out.flag(track.base);
+                out.each(track.keys, [&](const auto& key) {
+                    out.vec3(key.translation);
+                    out.vec3(key.scale);
+                    out.fixed(key.rotation.x);
+                    out.fixed(key.rotation.y);
+                    out.fixed(key.rotation.z);
+                    out.fixed(key.rotation.w);
+                });
+            });
+        };
+        for (const auto& sequence : rig.clips) encode_clip(sequence);
+        out.each(rig.further_attacks, encode_clip);
+    }
     if (unit.deploy_poses) {
         // WDP-01: derived from the DEPLOY/UNDEPLOY clips, so a different clip is a different content identity.
         out.text("deploy-poses-v1");
@@ -747,6 +790,16 @@ void encode_core_table_rows(Encoder& out, const UnitTables& tables) {
     };
     out.each(tables.categories, values);
     out.each(tables.properties, values);
+    const bool weapon_walk = std::any_of(tables.units.begin(), tables.units.end(), [](const UnitType& type) {
+        return type.land_rig.data && type.land_rig.data->clips[sim::tactical::LandWeaponAnimation::walk].frames;
+    });
+    for (const auto& constant : tables.land_animation_constants) {
+        if (constant.tag == "IdleWalkBlendTime"
+            || (weapon_walk && (constant.tag == "WalkAnimationCutoff" || constant.tag == "MoveBlendTime"))) {
+            out.text(constant.tag);
+            out.fixed(constant.value);
+        }
+    }
     out.each(tables.constants.scalars, [&](const NamedConstant& constant) {
         out.text(constant.tag);
         out.fixed(constant.value);
@@ -803,8 +856,11 @@ void encode_capture_lifecycle_extensions(Encoder& out, const UnitTables& tables)
             out.flag(unit.community_property);
             out.flag(unit.construction_blocker);
             out.flag(unit.child_persists);
-            out.fixed(unit.capture_radius);
-            out.fixed(unit.capture_seconds);
+            // LC-92: space pads without capture previously had neither field in PADS-v1.
+            // Keep those two absent slots for existing save and replay identities.
+            const bool proximity_only = tables.domain == sim::tactical::BattleDomain::space && unit.build_pad && !unit.capture_point;
+            out.fixed(proximity_only ? std::nullopt : unit.capture_radius);
+            out.fixed(proximity_only ? std::nullopt : unit.capture_seconds);
             out.text(unit.constructed_type);
             encode(out, unit.build_attachment);
         });
@@ -1106,9 +1162,11 @@ void encode_special_ability_extensions(Encoder& out, const UnitTables& tables) {
 }
 
 void encode_production_campaign_extensions(Encoder& out, const UnitTables& tables) {
+    // L2b: only a land table writes the flight layer; a space table's identity ignores every land row it carries.
     const auto tracked = [](const auto& row) { return row.flight_bounds.has_value(); };
-    if (std::any_of(tables.units.begin(), tables.units.end(), tracked)
-        || std::any_of(tables.land_static_objects.begin(), tables.land_static_objects.end(), tracked)) {
+    if (tables.domain == sim::tactical::BattleDomain::land
+        && (std::any_of(tables.units.begin(), tables.units.end(), tracked)
+            || std::any_of(tables.land_static_objects.begin(), tables.land_static_objects.end(), tracked))) {
         out.text("land-flight-layer-v1");
         const auto encode = [&](const auto& row) {
             const auto& box = row.flight_bounds;
@@ -1369,6 +1427,17 @@ void encode_production_campaign_extensions(Encoder& out, const UnitTables& table
                 [&](const BattlefieldBonus& bonus) { out.flag(bonus.planetary_bombardment); });
         });
     }
+    if (std::any_of(tables.units.begin(), tables.units.end(), [](const UnitType& unit) {
+            return unit.consume_after_bombing || std::any_of(unit.production.battlefield_bonuses.begin(),
+                unit.production.battlefield_bonuses.end(), [](const BattlefieldBonus& bonus) { return bonus.bombing_runs; });
+        })) {
+        out.text("land-bombing-card-v1"); // LC-61
+        out.each(tables.units, [&](const UnitType& unit) {
+            out.text(unit.id); out.flag(unit.consume_after_bombing);
+            out.each(unit.production.battlefield_bonuses,
+                [&](const BattlefieldBonus& bonus) { out.flag(bonus.bombing_runs); });
+        });
+    }
     if (!tables.campaign_scene && tables.domain == sim::tactical::BattleDomain::land
         && std::any_of(tables.units.begin(), tables.units.end(),
             [](const UnitType& unit) { return !unit.production.bounties.empty(); })) {
@@ -1480,6 +1549,7 @@ std::vector<std::uint8_t> canonical_encoding(const UnitTables& tables) {
             out.text(company.team_type);
             out.flag(company.team_type_authored);
             out.text(company.team_locomotor); out.fixed(company.team_formation_spacing);
+            if (company.team_prediction_interval) { out.text("team-prediction"); out.fixed(company.team_prediction_interval); }
             out.fixed(company.team_max_speed);
             out.u8(static_cast<std::uint8_t>(company.team_collision_class)); out.fixed(company.team_max_jiggle);
             out.u32(company.container_occupation_width);
@@ -1491,6 +1561,7 @@ std::vector<std::uint8_t> canonical_encoding(const UnitTables& tables) {
                 out.fixed(value.hard_x); out.fixed(value.hard_y);
                 out.fixed(value.collision_x); out.fixed(value.collision_y);
                 out.fixed(value.formation_spacing); out.u8(static_cast<std::uint8_t>(value.collision_class));
+                if (value.prediction_interval) { out.text("member-prediction"); out.fixed(value.prediction_interval); }
                 out.u8(static_cast<std::uint8_t>(value.formation_grouping));
                 out.fixed(value.min_speed_fraction_for_turn); out.fixed(value.close_enough_angle);
                 out.fixed(value.secondary_angle); out.fixed(value.secondary_min);

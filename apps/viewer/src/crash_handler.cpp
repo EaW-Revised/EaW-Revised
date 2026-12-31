@@ -6,24 +6,21 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "crash_writer.hpp"
+#include <string_view>
 #include <windows.h>
-#include <dbghelp.h>
 #include <strsafe.h>
 #include <tlhelp32.h>
 #include <wct.h>
 
 namespace eawr::presentation::godot_backend {
 namespace {
-constexpr DWORD path_capacity = 32768;
-struct CrashState {
-    wchar_t log[path_capacity]{}, directory[path_capacity]{}, dump[path_capacity]{}, report[path_capacity]{};
-    char build[256]{}, home[4096]{}, tail[16384]{}, text[32768]{};
-    DWORD home_size{}, thread_id{}, main_thread{};
+using namespace eawr::crash;
+struct CrashState : Buffers {
+    DWORD main_thread{};
+    Channel writer{};
     HANDLE requested{}, finished{}, worker{};
     volatile LONG claimed{}, stopping{};
-    EXCEPTION_RECORD record{};
-    CONTEXT context{};
-    EXCEPTION_POINTERS pointers{&record, &context};
     LPTOP_LEVEL_EXCEPTION_FILTER previous{};
     void* first_chance{};
 } state;
@@ -52,164 +49,52 @@ LONG CALLBACK keep_raised_context(EXCEPTION_POINTERS* pointers) noexcept {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-// Fixed-size byte writer: no formatting library, locale, heap, or Godot calls.
-struct Text {
-    char* data;
-    DWORD size{}, capacity;
-    void byte(char value) noexcept { if (size < capacity) data[size++] = value; }
-    void literal(const char* value) noexcept { for (; *value; ++value) byte(*value); }
-    void hex(ULONG64 value) noexcept {
-        literal("0x");
-        bool started = false;
-        for (int shift = 60; shift >= 0; shift -= 4) {
-            const auto digit = static_cast<unsigned>((value >> shift) & 15);
-            if (digit || started || !shift) { byte("0123456789abcdef"[digit]); started = true; }
-        }
-    }
-};
-
-char folded(char value) noexcept {
-    if (value == '\\') return '/';
-    return value >= 'A' && value <= 'Z' ? static_cast<char>(value + ('a' - 'A')) : value;
-}
-void redacted(Text& out, const char* input, DWORD count) noexcept {
-    for (DWORD at = 0; at < count;) {
-        bool match = state.home_size != 0;
-        bool partial = false;
-        DWORD end = at;
-        for (DWORD index = 0; match && index < state.home_size; ++index) {
-            // A concurrent log write can leave the tail ending inside a home
-            // path. Hold back that prefix just as we redact a complete path.
-            if (end == count) { partial = index != 0; match = false; break; }
-            match = folded(input[end]) == folded(state.home[index]);
-            if (match) {
-                ++end;
-                // JSON logs may escape each backslash. Consume either spelling.
-                if (state.home[index] == '\\' && end < count && input[end - 1] == '\\' && input[end] == '\\') ++end;
-            }
-        }
-        if (match || partial) { out.literal("<home>"); at = end; }
-        else { const char value = input[at++]; out.byte(value ? value : '?'); }
-    }
-}
-void write_bytes(HANDLE file, const char* bytes, DWORD count) noexcept {
-    while (file != INVALID_HANDLE_VALUE && count) {
-        DWORD written{};
-        if (!WriteFile(file, bytes, count, &written, nullptr) || !written) break;
-        bytes += written; count -= written;
-    }
-}
-void frame(Text& out, DWORD64 address) noexcept {
-    MEMORY_BASIC_INFORMATION memory{};
-    wchar_t module[path_capacity]{};
-    out.hex(address); out.literal(" ");
-    if (VirtualQuery(reinterpret_cast<void*>(address), &memory, sizeof(memory))
-        && GetModuleFileNameW(static_cast<HMODULE>(memory.AllocationBase), module, path_capacity)) {
-        const wchar_t* name = module;
-        for (const wchar_t* at = module; *at; ++at) if (*at == '\\' || *at == '/') name = at + 1;
-        for (; *name; ++name) out.byte(*name < 128 ? static_cast<char>(*name) : '?');
-        out.literal("+"); out.hex(address - reinterpret_cast<DWORD64>(memory.AllocationBase));
-    } else out.literal("<unknown module>");
-    out.literal("\r\n");
-}
-
-void save_crash() noexcept {
-    // Persist the original failure before entering DbgHelp. Even if the OS dump
-    // writer cannot finish in a damaged process, this evidence survives.
-    Text first{state.text, 0, static_cast<DWORD>(sizeof(state.text))};
-    first.literal("EAWR crash report\r\nBuild: "); first.literal(state.build);
-    first.literal("\r\nException: "); first.hex(state.record.ExceptionCode);
-    first.literal("\r\nAddress: "); first.hex(reinterpret_cast<ULONG64>(state.record.ExceptionAddress));
-    first.literal("\r\nDump writer started; files remain local.\r\n");
-    HANDLE initial = CreateFileW(state.report, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    write_bytes(initial, first.data, first.size);
-    if (initial != INVALID_HANDLE_VALUE) { FlushFileBuffers(initial); CloseHandle(initial); }
-    SYSTEMTIME time{}; GetSystemTime(&time);
-    // The filename includes the build identity and a UTC file-time plus PID.
-    FILETIME stamp{}; SystemTimeToFileTime(&time, &stamp);
-    Text name{state.text, 0, 1024};
-    name.literal("crash-");
-    // Keep the filename component within 255 characters even for a maximally
-    // sized identity; the report retains the complete bounded build identity.
-    for (DWORD index = 0; index < 215 && state.build[index]; ++index) name.byte(state.build[index]);
-    name.literal("-");
-    name.hex((static_cast<ULONG64>(stamp.dwHighDateTime) << 32) | stamp.dwLowDateTime);
-    name.literal("-"); name.hex(GetCurrentProcessId()); name.literal(".dmp"); name.byte(0);
-    if (FAILED(StringCchCopyW(state.dump, path_capacity, state.directory))) return;
-    const int prefix = lstrlenW(state.dump);
-    MultiByteToWideChar(CP_UTF8, 0, state.text, -1, state.dump + prefix, static_cast<int>(path_capacity) - prefix);
-    HANDLE dump = CreateFileW(state.dump, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-    DWORD dump_error{};
-    if (dump != INVALID_HANDLE_VALUE) {
-        MINIDUMP_EXCEPTION_INFORMATION exception{state.thread_id, &state.pointers, FALSE};
-        if (!MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), dump,
-                MiniDumpNormal, &exception, nullptr, nullptr)) dump_error = GetLastError();
-        FlushFileBuffers(dump); CloseHandle(dump);
-    } else dump_error = GetLastError();
-
-    Text out{state.text, 0, static_cast<DWORD>(sizeof(state.text))};
-    out.literal("EAWR crash report\r\nBuild: "); out.literal(state.build);
-    out.literal("\r\nException: "); out.hex(state.record.ExceptionCode);
-    out.literal("\r\nAddress: "); out.hex(reinterpret_cast<ULONG64>(state.record.ExceptionAddress));
-    out.literal("\r\nDump error (0 = saved): "); out.hex(dump_error);
-    out.literal("\r\nFiles stay on this computer; share only if you choose.\r\nFrames (module+offset):\r\n");
-    frame(out, reinterpret_cast<DWORD64>(state.record.ExceptionAddress));
-    // The engine's handler closes the process's symbol session when it is done (#10112), and the walk needs its module
-    // list: reopen it, or, when it is still open, pick up modules loaded since healthy startup.
-    if (!SymInitialize(GetCurrentProcess(), "", TRUE)) SymRefreshModuleList(GetCurrentProcess());
-#if defined(_M_X64) || defined(__x86_64__)
-    STACKFRAME64 stack{};
-    CONTEXT context = state.context;
-    stack.AddrPC = {context.Rip, 0, AddrModeFlat};
-    stack.AddrStack = {context.Rsp, 0, AddrModeFlat};
-    stack.AddrFrame = {context.Rbp, 0, AddrModeFlat};
-    HANDLE thread = OpenThread(THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, state.thread_id);
-    if (thread) {
-        for (unsigned index = 0; index < 31; ++index) {
-            if (!StackWalk64(IMAGE_FILE_MACHINE_AMD64, GetCurrentProcess(), thread, &stack,
-                    &context, nullptr, SymFunctionTableAccess64, SymGetModuleBase64, nullptr) || !stack.AddrPC.Offset) break;
-            frame(out, stack.AddrPC.Offset);
-        }
-        CloseHandle(thread);
-    }
+bool use_process_writer() noexcept {
+#if EAWR_CRASH_WRITER_DEFAULT_PROCESS
+    char text[16]{};
+    const DWORD length = GetEnvironmentVariableA("EAWR_CRASH_WRITER", text, static_cast<DWORD>(sizeof(text)));
+    const std::string_view choice = length < sizeof(text) ? std::string_view(text, length) : std::string_view{};
+    return choice != "inside";
+#else
+    // An inside-only build has no matching launcher role, even with an environment override.
+    return false;
 #endif
-    out.literal("\r\nLast log bytes (home redacted):\r\n");
-    HANDLE log = state.home_size ? CreateFileW(state.log, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr) : INVALID_HANDLE_VALUE;
-    if (log != INVALID_HANDLE_VALUE) {
-        LARGE_INTEGER size{}, offset{};
-        if (GetFileSizeEx(log, &size)) {
-            const auto capacity = static_cast<LONGLONG>(sizeof(state.tail));
-            offset.QuadPart = size.QuadPart > capacity ? size.QuadPart - capacity : 0;
-            if (SetFilePointerEx(log, offset, nullptr, FILE_BEGIN)) {
-                DWORD read{};
-                if (ReadFile(log, state.tail, sizeof(state.tail), &read, nullptr)) {
-                    // Drop the partial first line: a truncated home prefix cannot leak.
-                    DWORD begin{};
-                    if (offset.QuadPart) { while (begin < read && state.tail[begin++] != '\n') {} }
-                    redacted(out, state.tail + begin, read - begin);
-                }
+}
+
+void start_process_writer() noexcept {
+    const ULONGLONG deadline = GetTickCount64() + 3000;
+    state.writer = start_writer(deadline);
+    const HANDLE handles[]{state.writer.child, state.writer.ready};
+    const HANDLE self = GetCurrentProcess();
+    const DWORD access = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_TERMINATE | PROCESS_DUP_HANDLE;
+    if (state.writer.child && WaitForMultipleObjects(2, handles, FALSE, remaining_ms(deadline)) == WAIT_OBJECT_0 + 1
+        && DuplicateHandle(self, self, state.writer.child, &state.process, access, FALSE, 0)) return;
+    stop_writer();
+    state.writer = {};
+    state.process = nullptr;
+}
+
+// Only the process writer can enforce the deadline while DbgHelp suspends the viewer.
+void request_report(DWORD code) noexcept {
+    const ULONGLONG deadline = state.started + 20000;
+    const auto& writer = state.writer;
+    if (writer.child && WaitForSingleObject(writer.child, 0) == WAIT_TIMEOUT) {
+        *writer.shared = static_cast<const Request&>(state);
+        if (SetEvent(writer.request)) {
+            const DWORD result = WaitForSingleObject(writer.child, remaining_ms(deadline));
+            // Startup consumed the auto-reset ready event. The helper signals it again
+            // only after validation. Never overwrite evidence from an accepted request.
+            if (result != WAIT_OBJECT_0 || WaitForSingleObject(writer.ready, 0) == WAIT_OBJECT_0) {
+                TerminateProcess(GetCurrentProcess(), code);
+                return;
             }
         }
-        CloseHandle(log);
     }
-    HANDLE report = CreateFileW(state.report, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    write_bytes(report, out.data, out.size);
-    if (report != INVALID_HANDLE_VALUE) { FlushFileBuffers(report); CloseHandle(report); }
-
-    Text notice{state.text, 0, static_cast<DWORD>(sizeof(state.text))};
-    notice.literal("\r\nEAWR crash files (local only): ");
-    const int count = WideCharToMultiByte(CP_UTF8, 0, state.dump, -1, state.tail,
-        sizeof(state.tail), nullptr, nullptr);
-    if (count > 0 && state.home_size) redacted(notice, state.tail, static_cast<DWORD>(count - 1));
-    else notice.literal("beside the active Godot log");
-    notice.literal("; crash-report.txt beside the dump\r\n");
-    log = CreateFileW(state.log, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    write_bytes(log, notice.data, notice.size);
-    if (log != INVALID_HANDLE_VALUE) { FlushFileBuffers(log); CloseHandle(log); }
+    // Inside mode, a dead helper, or a request refused before the helper began writing.
+    // The duplicated process handle is valid only in the helper.
+    state.process = nullptr;
+    SetEvent(state.requested);
+    WaitForSingleObject(state.finished, remaining_ms(deadline));
 }
 // ---- #10067: the quit did not end -------------------------------------------------------------------------------------
 const char* wait_object_name(int type) noexcept {
@@ -273,7 +158,7 @@ void save_exit_hang(const char* last_step) noexcept {
     Text out{state.text, 0, static_cast<DWORD>(sizeof(state.text))};
     out.literal("EAWR exit watchdog: the game did not end in time after quitting\r\nBuild: "); out.literal(state.build);
     out.literal("\r\nLast shutdown step: ");
-    if (last_step && *last_step) redacted(out, last_step, static_cast<DWORD>(lstrlenA(last_step)));
+    if (last_step && *last_step) redacted(state, out, last_step, static_cast<DWORD>(lstrlenA(last_step)));
     else out.literal("none logged");
     out.literal("\r\nThreads (start = module+offset; the .dmp beside this file has every stack):\r\n");
     name.literal(".txt"); name.byte(0);
@@ -309,21 +194,28 @@ void save_exit_hang(const char* last_step) noexcept {
     name.size = stem;
     name.literal(".dmp"); name.byte(0);
     if (!beside_log(name_data)) return;
-    HANDLE dump = CreateFileW(state.dump, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (dump == INVALID_HANDLE_VALUE) return;
-    // Every thread's stack, plus the handle table so a debugger can name what a handle wait is on.
-    MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), dump,
-        static_cast<MINIDUMP_TYPE>(MiniDumpNormal | MiniDumpWithThreadInfo | MiniDumpWithHandleData), nullptr, nullptr, nullptr);
-    FlushFileBuffers(dump); CloseHandle(dump);
+    if (!state.writer.child) {
+        write_exit_dump(GetCurrentProcess(), state.dump, MiniDumpWriteDump);
+        return;
+    }
+    if (FAILED(StringCchCopyW(state.report, path_capacity, state.dump))) return;
+    state.exit_hang = true;
+    state.started = GetTickCount64();
+    request_report(state.record.ExceptionCode);
 }
 DWORD WINAPI dump_worker(void*) noexcept {
     WaitForSingleObject(state.requested, INFINITE);
-    if (!state.stopping) save_crash();
+    if (!state.stopping) {
+        const DebugFunctions local{MiniDumpWriteDump, SymInitialize, SymRefreshModuleList, SymSetOptions,
+            StackWalk64, SymFunctionTableAccess64, SymGetModuleBase64};
+        save_crash(state, &local);
+    }
     SetEvent(state.finished);
     return 0;
 }
 LONG WINAPI crash_filter(EXCEPTION_POINTERS* pointers) noexcept {
     if (InterlockedCompareExchange(&state.claimed, 1, 0)) return EXCEPTION_EXECUTE_HANDLER;
+    state.started = GetTickCount64();
     state.thread_id = GetCurrentThreadId();
     state.record = *pointers->ExceptionRecord;
     state.record.ExceptionRecord = nullptr;
@@ -331,10 +223,14 @@ LONG WINAPI crash_filter(EXCEPTION_POINTERS* pointers) noexcept {
     state.context = kept.address == state.record.ExceptionAddress && kept.code == state.record.ExceptionCode
         ? kept.context
         : *pointers->ContextRecord;
-    SetEvent(state.requested);
-    WaitForSingleObject(state.finished, 20000);
+    request_report(state.record.ExceptionCode);
     return EXCEPTION_EXECUTE_HANDLER;
 }
+}
+
+const char* crash_writer_name() noexcept {
+    if (!state.worker) return "unavailable";
+    return state.writer.child ? "process" : "inside";
 }
 
 bool install_crash_handler(const wchar_t* log_path, const char* build_id) noexcept {
@@ -380,15 +276,18 @@ bool install_crash_handler(const wchar_t* log_path, const char* build_id) noexce
         const int bytes = WideCharToMultiByte(CP_UTF8, 0, home, -1, state.home, sizeof(state.home), nullptr, nullptr);
         if (bytes > 0) state.home_size = static_cast<DWORD>(bytes - 1);
     }
-    state.claimed = 0; state.stopping = 0;
+    state.claimed = 0; state.stopping = 0; state.exit_hang = false;
     state.main_thread = GetCurrentThreadId(); // installed during startup, on the main thread
+    state.process = nullptr;
     state.requested = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     state.finished = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    // All DbgHelp calls are confined to this worker; initialize while healthy.
-    SymSetOptions(SYMOPT_DEFERRED_LOADS | SYMOPT_FAIL_CRITICAL_ERRORS | SYMOPT_NO_PROMPTS);
-    SymInitialize(GetCurrentProcess(), "", TRUE);
     if (state.requested && state.finished) state.worker = CreateThread(nullptr, 1024 * 1024, dump_worker, nullptr, 0, nullptr);
     if (!state.worker) { uninstall_crash_handler(); return false; }
+    if (use_process_writer()) start_process_writer();
+    if (!state.writer.child) {
+        SymSetOptions(SYMOPT_DEFERRED_LOADS | SYMOPT_FAIL_CRITICAL_ERRORS | SYMOPT_NO_PROMPTS);
+        SymInitialize(GetCurrentProcess(), "", TRUE);
+    }
     state.previous = SetUnhandledExceptionFilter(crash_filter);
     // Without it (nullptr) a fault still gets its report, with whatever context reaches the filter.
     state.first_chance = AddVectoredExceptionHandler(1, keep_raised_context);
@@ -404,11 +303,15 @@ void uninstall_crash_handler() noexcept {
         InterlockedExchange(&state.stopping, 1);
         SetEvent(state.requested);
         WaitForSingleObject(state.worker, INFINITE);
-        CloseHandle(state.worker); state.worker = nullptr;
+        CloseHandle(state.worker);
+        state.worker = nullptr;
+        if (state.writer.child) {
+            stop_writer();
+            state.writer = {};
+        } else SymCleanup(GetCurrentProcess());
     }
     if (state.requested) { CloseHandle(state.requested); state.requested = nullptr; }
     if (state.finished) { CloseHandle(state.finished); state.finished = nullptr; }
-    SymCleanup(GetCurrentProcess());
 }
 void deliberate_test_crash() noexcept { RaiseException(0xE0424157, EXCEPTION_NONCONTINUABLE, 0, nullptr); }
 void end_process_now(const int exit_code) noexcept {
@@ -418,7 +321,10 @@ void end_process_now(const int exit_code) noexcept {
 void end_hung_exit(const int exit_code, const char* last_step) noexcept {
     if (state.worker) {
         // Claim the shared buffers like a crash does. A crash already being written gets to finish first.
-        if (!InterlockedCompareExchange(&state.claimed, 1, 0)) save_exit_hang(last_step);
+        if (!InterlockedCompareExchange(&state.claimed, 1, 0)) {
+            state.record.ExceptionCode = static_cast<DWORD>(exit_code);
+            save_exit_hang(last_step);
+        }
         else WaitForSingleObject(state.finished, 20000);
     }
     end_process_now(exit_code);

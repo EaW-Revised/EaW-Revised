@@ -1040,6 +1040,7 @@ void handover_battle(Member& member) {
             member.until([&] {
                 expect(!transport.diagnostic(), "An unannounced identity on one seat never ends the match (main: EAWR-NET-1790)");
                 expect(transport.link(seat) != LinkState::open && !transport.seat_attached(seat), "An unannounced player gets no link");
+                expect(transport.roster_identity(seat) == moved && transport.seat_identity(seat) != moved, "The relay's word and the host's are told apart");
                 expect(transport.seat_kept(seat) && !transport.seat_released(seat), "A set-aside seat still reads as held: the relay alone changes no roster");
                 return Clock::now() >= wait;
             }, 10s, "unannounced seat");
@@ -1175,6 +1176,7 @@ void unannounced_seat(Member& member) {
     const PeerIndex self = config.slot;
     const bool early = scenario.starts_with("handover_early"), taken = scenario == "handover_early_taken";
     const bool low = !scenario.ends_with("_high"); // the stranger sits below the newcomer: the newcomer is the dialler
+    const bool both = scenario == "handover_empty_both"; // the stranger's own list leaves the newcomer out: both were on the way in
     const PeerIndex seat = low ? 3U : 2U, other = low ? 2U : 3U;
     const Joiner first{"new-a", 7, 100}, second{"stranger", 9, 150};
     std::vector<std::string> names{"peer0", "peer1", "", ""};
@@ -1204,7 +1206,16 @@ void unannounced_seat(Member& member) {
         expect(total == 0, "An unannounced player receives no signal, so nobody's network address");
         if (early) return;
         member.barrier(45, 4); // now the host announces it
-        come_in({0, 1, seat}); together(); return;
+        if (!both) { come_in({0, 1, seat}); together(); return; }
+        come_in({0, 1});
+        const auto handover = read_handover(member.next_from(0, "handover from the host"));
+        auto older = handover; --older.epoch;
+        expect(!member.transport().hand_over_seat(older), "An older number than the newcomer's own is refused");
+        require(member.transport().hand_over_seat(handover)); // with the number of its own entry
+        auto again = handover; again.pair_key[0] ^= 1;
+        expect(!member.transport().hand_over_seat(again), "That number is used once");
+        member.until([&] { return member.transport().link(seat) == LinkState::open; }, 60s, "two newcomers reach each other");
+        together(); return;
     }
     const auto watch = [&] {
         auto& transport = member.transport();
@@ -1283,9 +1294,13 @@ void unannounced_seat(Member& member) {
     if (early) return;
     // The host's word may come later than the relay's: the seat that was set aside is then an ordinary handover.
     names[other] = second.identity;
-    announce(second, other, {1, seat});
+    if (both) names[seat].clear();
+    const Joiner pair{second.identity, second.epoch, 200};
+    announce(second, other, both ? std::vector<PeerIndex>{1} : std::vector<PeerIndex>{1, seat});
+    if (both && self == 0) member.queue_to(seat, handover_frame({other, pair.identity, joiner_key(pair, seat), pair.epoch}));
     member.barrier(45, 4);
     let_in(second, other);
+    if (both && self == 0) member.queue_to(other, handover_frame({seat, first.identity, joiner_key(pair, seat), pair.epoch}));
     together();
 }
 

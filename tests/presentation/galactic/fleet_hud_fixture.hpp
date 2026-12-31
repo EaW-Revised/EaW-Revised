@@ -60,7 +60,7 @@ inline void configure_fleet_hud_fixture(sim::galactic::GalacticSetup& setup,
     // fleet-drag-slot is the same orbit with the other owner away: the friendly layout the drag cases drive.
     if (fixture == "fleet-slot" || fixture == "fleet-drag-slot") setup.fleets.push_back({605,observer_player,101,{{7010,1000},{7011,1002}},0});
     // A singleton before a count-two stack lets the drag test free an earlier
-    // cell, then split the stack without giving its remainder an explicit index.
+    // cell, then check a blocked drop keeps the pair together (GHUD-S105).
     if (fixture == "fleet-drag-split")
         setup.fleets[0].members = {{7011,1002},{7001,1000},{7002,1000},{7003,1003}};
     if (fixture == "fleet-drag-autostack") {

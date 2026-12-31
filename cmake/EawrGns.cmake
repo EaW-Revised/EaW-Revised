@@ -67,6 +67,9 @@ elseif(EAWR_GNS_PROVIDER STREQUAL "FETCH")
     # Upstream's native ICE transport does not count the packets it sends, so out_pps read 0 online (#7474).
     include("${CMAKE_CURRENT_LIST_DIR}/EawrGnsIceSentStats.cmake")
     eawr_gns_patch_ice_sent_stats("${eawr_gns_source_SOURCE_DIR}")
+    # Lab runs stay on this machine, so Windows raises no firewall prompt for them (#14094).
+    include("${CMAKE_CURRENT_LIST_DIR}/EawrGnsLoopback.cmake")
+    eawr_gns_patch_loopback("${eawr_gns_source_SOURCE_DIR}")
     if(APPLE)
         include("${CMAKE_CURRENT_LIST_DIR}/EawrGnsMbedTlsCrypto.cmake")
         eawr_gns_patch_mbedtls_crypto("${eawr_gns_source_SOURCE_DIR}")
@@ -103,7 +106,7 @@ elseif(EAWR_GNS_PROVIDER STREQUAL "FETCH")
         string(APPEND _eawr_gns_build_id "-${EAWR_GNS_MBEDTLS_CRYPTO_PATCH_ID}")
     endif()
     string(SUBSTRING "${_eawr_protobuf_revision}" 0 12 _eawr_protobuf_build_id)
-    string(APPEND _eawr_gns_build_id "-${EAWR_GNS_RELAY_ONLY_PATCH_ID}")
+    string(APPEND _eawr_gns_build_id "-${EAWR_GNS_RELAY_ONLY_PATCH_ID}-${EAWR_GNS_LOOPBACK_PATCH_ID}")
     set(_eawr_gns_prefix "${CMAKE_BINARY_DIR}/gns-deps/${_eawr_gns_build_id}-${_eawr_protobuf_build_id}")
     set(_eawr_gns_config "$<IF:$<CONFIG:Debug>,Debug,Release>")
     # Each configuration has its own prefix, including a matching protoc/runtime.

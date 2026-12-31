@@ -301,7 +301,7 @@ void collision_extents() {
 
 
 void engine_disable_durations() {
-    for (const auto duration : {"", "0", "-1", "-0.25", "20", "3601"}) {
+    for (const auto duration : {"", "0", "-1", "-0.25", "2.1", "20", "3601"}) {
         TempTree tree;
         auto xml = units_xml("3600", "Engine_Disable_Test");
         const auto start = xml.find("<Projectile Name=\"Proj_Test_Small\">")
@@ -320,7 +320,7 @@ void engine_disable_durations() {
         if (!combat) continue;
         const auto expected = std::string_view(duration).starts_with('-')
             ? eawr::sim::tactical::indefinite_engine_disable_frames
-            : std::string_view(duration) == "20" ? 600U : std::string_view(duration) == "3601" ? 108030U : 0U;
+            : std::string_view(duration) == "2.1" ? 62U : std::string_view(duration) == "20" ? 600U : std::string_view(duration) == "3601" ? 108030U : 0U;
         bool found = false;
         for (const auto& profile : combat.value().profiles) {
             for (const auto& weapon : profile.weapons) {
@@ -1045,6 +1045,8 @@ int main(const int argc, char** argv) {
         return unit_name_index_installed(std::string_view(argv[1]) == "--name-index-mod");
     if (argc == 2 && (std::string_view(argv[1]) == "--script-named-stock" || std::string_view(argv[1]) == "--script-named-mod"))
         return unit_script_named_installed(std::string_view(argv[1]) == "--script-named-mod");
+    if (argc == 2 && (std::string_view(argv[1]) == "--fleet-stock" || std::string_view(argv[1]) == "--fleet-remake"))
+        return unit_fleet_reversal(std::string_view(argv[1]) == "--fleet-remake");
     if (argc == 2 && (std::string_view(argv[1]) == "--ability-lists-stock" || std::string_view(argv[1]) == "--ability-lists-remake"))
         return unit_ability_lists_installed(std::string_view(argv[1]) == "--ability-lists-remake");
     if (argc == 2 && (std::string_view(argv[1]) == "--name-index-gc-stock" || std::string_view(argv[1]) == "--name-index-gc-mod"))
@@ -1267,7 +1269,7 @@ int main(const int argc, char** argv) {
             const auto begin = xml.find("<Unit_Abilities_Data");
             const auto end = xml.find("</Unit_Abilities_Data>", begin) + std::string_view{"</Unit_Abilities_Data>"}.size();
             const std::string fields = authored
-                ? "<Charge_Up_Seconds>5</Charge_Up_Seconds><Damage_Multiplier>5</Damage_Multiplier>" : "";
+                ? "<Charge_Up_Seconds>2.1</Charge_Up_Seconds><Damage_Multiplier>5</Damage_Multiplier>" : "";
             xml.replace(begin, end - begin, "<Unit_Abilities_Data SubObjectList=\"Yes\"><Unit_Ability><Type>BLAST</Type>"
                 "<Recharge_Seconds>90</Recharge_Seconds><GUI_Activated_Ability_Name>Test_Blast</GUI_Activated_Ability_Name>"
                 "</Unit_Ability></Unit_Abilities_Data><Abilities SubObjectList=\"Yes\"><Blast_Ability Name=\"Test_Blast\">"
@@ -1276,6 +1278,12 @@ int main(const int argc, char** argv) {
             const auto loaded = load(tree.root, models(-40.0F));
             expect(loaded.tables.has_value(), "BLAST required-field fixture loads");
             if (!loaded.tables) continue;
+            if (authored) {
+                const auto* ship = loaded.tables->find("Test_Frigate");
+                expect(ship && !ship->special_abilities.empty() && ship->special_abilities.front().charged_blast
+                        && ship->special_abilities.front().charged_blast->charge_frames == 62,
+                    "TC-05: BLAST charge truncates after binary32 multiplication");
+            }
             for (const auto tag : {"Charge_Up_Seconds", "Damage_Multiplier"}) {
                 expect(has_row(loaded.tables->unresolved, "Test_Frigate", tag) == !authored,
                     "WHE-35/36: absent required BLAST field is reported; authored field has no gap");

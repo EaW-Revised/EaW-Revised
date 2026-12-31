@@ -23,4 +23,6 @@ constexpr std::array<std::string_view, 1> model_suffixes{".alo"};
 [[nodiscard]] std::string trimmed(std::string_view value);
 [[nodiscard]] ModelFacts model_facts(const AssetAccess& access, const std::string& path, bool construction = false);
 
+[[nodiscard]] std::string unmarked_game_effect(const vfs::Vfs& filesystem, std::string_view shader);
+
 } // namespace eawr::scene

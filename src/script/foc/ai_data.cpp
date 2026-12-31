@@ -353,7 +353,7 @@ core::Result<AiData> load_ai_data(
 
 core::Result<AiData> load_ai_data_files(
     const std::map<std::string, std::string, std::less<>>& xml, const ConverterFunction& converters,
-    const std::vector<std::string>& paths) {
+    const std::vector<std::string>& paths, const BadRecord bad_record) {
     using DataResult = core::Result<AiData>;
     AiData data;
     std::unordered_map<std::string, const std::string*> files;
@@ -378,6 +378,9 @@ core::Result<AiData> load_ai_data_files(
             };
             if (const auto* value = constant("AIUsesFogOfWarSpace")) {
                 if (const auto flag = data::retail::boolean(*value)) constants.uses_fog_space = *flag;
+            }
+            if (const auto* value = constant("AIUsesFogOfWarLand")) {
+                if (const auto flag = data::retail::boolean(*value)) constants.uses_fog_land = *flag;
             }
             const auto set = [&](std::string_view tag, Real& field) {
                 if (const auto* value = constant(tag)) {
@@ -515,7 +518,8 @@ core::Result<AiData> load_ai_data_files(
             }
         }
     }
-    auto equations = EquationSet::parse(equation_files, converters);
+    auto equations = EquationSet::parse(equation_files, converters,
+        bad_record == BadRecord::skip ? &data.rejected_records : nullptr);
     if (!equations) return DataResult::failure(equations.error());
     data.equations = std::move(equations).value();
     return DataResult::success(std::move(data));

@@ -108,9 +108,11 @@ built; without memory the effect shows its last complete frame and tries again i
 the next one. Effects of units and of the battle take their full reserve,
 because their memory budget is counted from it.
 
-Space maps keep their sizing (at least 256 per effect, 131072 per map): their
-ambient fields were matched with it, and another reserve changes which particles
-are born.
+Space maps keep their sizing (at least 256 per effect): their ambient fields were
+matched with it, and another reserve changes which particles are born. An effect
+with an emitter on every vertex of a mesh gets one reserve per vertex at least,
+also on a unit (legacy EAWR-13548). There is no total for a space map, as the original
+has none for a scene (PS-20); each effect is bounded by itself.
 
 An effect out of view keeps PS-38: it saves its time up below 0.1 seconds and
 builds nothing for the renderer. No distance rule was found in the original

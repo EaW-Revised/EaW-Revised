@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <bit>
 #include <iterator>
+#include <limits>
+#include <map>
 #include <set>
 
 namespace eawr::skirmish {
@@ -69,6 +71,35 @@ std::optional<sim::math::Quat> hint_yaw_rotation(const sim::math::Fixed yaw_degr
     const auto facing = sim::math::normalize(sim::math::Quat{sim::math::Fixed{}, sim::math::Fixed{}, sim::math::sin_turn(half), sim::math::cos_turn(half)});
     if (!facing) return std::nullopt;
     return facing.value();
+}
+
+// WLAI-15/18: a player token reads any type of the battle by identity (HasUnit, Type.IsType), the map's placed objects
+// (reinforcement points, markers, secondary structures) included. Those have no unit-table row, so each gets a plain row
+// after the unit rows: no combat power, locomotor or category, so neither the grid nor the freestore admits it. GS-11a: a
+// type the battle's reinforcement rules enable reinforcement around is a reinforcement point.
+void add_land_static_types(script::foc::AiSetup& setup, const std::vector<const units::UnitTables*>& sources,
+    const sim::tactical::LandReinforcementRules& reinforcement) {
+    std::set<sim::tactical::TypeId> listed;
+    for (const auto& type : setup.content.types) listed.insert(type.type_id);
+    for (const auto* tables : sources)
+        for (const auto& row : tables->land_static_objects) {
+            const auto id = type_id(row.id);
+            if (!listed.insert(id).second) continue;
+            script::foc::AiType type;
+            type.type_id = id;
+            type.name = upper(row.id);
+            type.capture_point = row.capture_point;
+            type.affiliations.emplace();
+            for (std::size_t from = 0; from < row.affiliation.size();) {
+                const auto begin = row.affiliation.find_first_not_of(", \t\r\n", from);
+                if (begin == std::string::npos) break;
+                const auto end = std::min(row.affiliation.find_first_of(", \t\r\n", begin), row.affiliation.size());
+                type.affiliations->push_back(upper(std::string_view(row.affiliation).substr(begin, end - begin)));
+                from = end;
+            }
+            setup.content.types.push_back(std::move(type));
+        }
+    for (auto& type : setup.content.types) type.reinforcement_point = reinforcement.point(type.type_id) != nullptr;
 }
 
 } // namespace
@@ -269,6 +300,7 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
         type.moves = type.locomotor || ((unit.kind == units::UnitKind::ship || unit.kind == units::UnitKind::craft) && flies);
         type.cancels_hyperspace = unit.cancels_hyperspace;
         type.star_base = unit.star_base;
+        type.ground_structure = unit.ground_structure;
         type.dummy = unit.ai_dummy;
         type.selectable = unit.selectable;
         type.space_special_weapon = unit.planetary_weapon.has_value();
@@ -296,6 +328,9 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
         if (unit.targeting_max_attack_distance) type.max_attack_distance = lua(*unit.targeting_max_attack_distance);
         if (unit.targeting_min_attack_distance) type.min_attack_distance = lua(*unit.targeting_min_attack_distance);
         type.named_hero = unit.named_hero; // PE-39
+        type.generic_hero = unit.generic_hero;
+        type.special_weapon_in_space = unit.special_weapon_in_space;
+        type.lobbing_superweapon = unit.lobbing_superweapon;
         // WTA-36: the hero the type builds; a company member keeps its own authored hero flag.
         // HA-03: the same unit type answers whether a plan treats the type as a hero candidate. The type has a script of its
         // own only with Execute_Script_On_Type (SOS-34); the name alone gives one to each live object.
@@ -475,6 +510,83 @@ void prepare_departure_ai(script::foc::AiSetup& setup, const SkirmishStart& star
     std::sort(setup.departure_players.begin(), setup.departure_players.end());
 }
 
+namespace {
+
+// WLAI-41: a land company (a hero company too) is loaded as a company row, not as a unit row, so ai_setup leaves it out of the
+// type registry. Production plan teams name companies and factories sell them, so each gets a row here, in the type table
+// order of PL-20. As in the debug build, a company takes the union of its members' categories and property flags and, in a
+// battle, the sum of their AI combat power, scaled by min(1, Max_Squad_Size / member count) when its first member creates a
+// team (the same rule as a squadron's, PG-08). Its tech level is the catalog's; its hero identity is its first member's
+// (WTA-36, HA-03).
+void add_land_company_types(script::foc::AiSetup& setup, const std::vector<const units::UnitTables*>& sources) {
+    const auto find = [&](const std::string& id) -> const units::UnitType* {
+        for (const auto* tables : sources)
+            if (const auto* row = tables->find(id)) return row;
+        return nullptr;
+    };
+    std::map<sim::tactical::TypeId, std::uint64_t> order;
+    for (const auto* tables : sources)
+        for (const auto& unit : tables->units) {
+            const auto [at, added] = order.emplace(type_id(unit.id), unit.table_order);
+            if (!added) at->second = std::min(at->second, unit.table_order);
+        }
+    std::set<sim::tactical::TypeId> listed;
+    for (const auto& type : setup.content.types) listed.insert(type.type_id);
+    std::vector<std::pair<std::uint64_t, script::foc::AiType>> rows;
+    for (const auto* tables : sources)
+        for (const auto& company : tables->land_companies) {
+            const auto id = type_id(company.id);
+            if (roster_disabled_types().contains(id) || !listed.insert(id).second) continue;
+            script::foc::AiType type;
+            type.type_id = id;
+            type.name = upper(company.id);
+            if (const auto& levels = setup.content.catalog_tech_levels) {
+                const auto at = std::lower_bound(levels->begin(), levels->end(), id,
+                    [](const auto& entry, const sim::tactical::TypeId wanted) { return entry.first < wanted; });
+                if (at != levels->end() && at->first == id && at->second > 0) type.tech_level = static_cast<std::uint32_t>(at->second);
+            }
+            type.tactical_cost = company.production.build_cost_multiplayer.value_or(sim::math::Fixed{});
+            numeric_value power{};
+            for (const auto& member : company.members) {
+                const auto* body = find(member.type);
+                if (body == nullptr) continue;
+                type.category_bits |= body->category_bits;
+                type.property_bits |= body->property_bits;
+                if (body->ai_combat_power) power = power + lua(*body->ai_combat_power);
+            }
+            if (!company.members.empty() && company.members.front().create_team && company.max_squad_size
+                && *company.max_squad_size < company.members.size()) {
+                power = script::foc::ai::to_single(power * script::foc::ai::to_single(numeric_value(*company.max_squad_size)
+                    / numeric_value(static_cast<std::uint32_t>(company.members.size()))));
+            }
+            type.combat_power = power;
+            if (!company.members.empty()) {
+                const auto& member = company.members.front();
+                const auto* body = find(member.type);
+                type.hero = member.named_hero || (body != nullptr && body->special_weapon_in_space);
+                if (body != nullptr) {
+                    type.hero_object_script = !body->lua_script.empty() && (member.named_hero || member.generic_hero);
+                    type.special_weapon_object_script = !body->lua_script.empty() && body->special_weapon_in_space;
+                    type.hero_candidate = type.hero_object_script && body->script_on_type;
+                    type.special_weapon_candidate = type.special_weapon_object_script && body->script_on_type;
+                }
+            }
+            rows.emplace_back(company.table_order, std::move(type));
+        }
+    if (rows.empty()) return;
+    for (auto& type : setup.content.types) {
+        const auto at = order.find(type.type_id);
+        rows.emplace_back(at != order.end() ? at->second : std::numeric_limits<std::uint64_t>::max(), std::move(type));
+    }
+    // The registry rows first, so a company never passes a row of equal position.
+    std::rotate(rows.begin(), rows.end() - static_cast<std::ptrdiff_t>(setup.content.types.size()), rows.end());
+    std::stable_sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    setup.content.types.clear();
+    for (auto& row : rows) setup.content.types.push_back(std::move(row.second));
+}
+
+} // namespace
+
 script::foc::AiSetup land_ai_setup(const LandStart& land, const LandStartInputs& inputs, const units::UnitTables& tables) {
     // The map's build pads and the structures they construct are decoded apart from the faction forces' tables. The AI type
     // registry (what GameObject.Build and the type queries resolve against) must hold them, exactly as the land start's own
@@ -488,6 +600,14 @@ script::foc::AiSetup land_ai_setup(const LandStart& land, const LandStartInputs&
     }
     auto setup = ai_setup(land.start, inputs.common, with_pads ? merged : tables);
     setup.domain = sim::tactical::BattleDomain::land;
+    // PE-20a: the capture-control-points game type is the land skirmish whose win condition is control point domination.
+    setup.perception.land_control_game = land.start.victory_condition == sim::tactical::VictoryCondition::control_point_domination;
+    // PE-22a: the authored Additional_Population_Capacity the battle's reinforcement rules carry (LC-48).
+    for (const auto& row : land.content.land.reinforcement.capacities) setup.content.population_capacities.emplace(row.type, row.value);
+    // Companies before the map objects: a company that is its own object can also have a static row, and the first row of a type
+    // stays (WLAI-41).
+    add_land_company_types(setup, {with_pads ? &merged : &tables, &inputs.pad_tables});
+    add_land_static_types(setup, {&(with_pads ? merged : tables), &inputs.static_tables}, land.content.land.reinforcement);
     // The playable land rectangle (WLEN-39), once a land start supplies the map box, is the box of the point clamp, the ambush
     // walk and the CELL regions; the threat grid lies over the land fog rectangle instead (PG-01). Left, top, right, bottom.
     if (land.content.land_terrain) {
@@ -496,6 +616,33 @@ script::foc::AiSetup land_ai_setup(const LandStart& land, const LandStartInputs&
         }
     }
     setup.cell_bounds.reset();
+    // WLAI-04: every object whose type has Has_Land_Evaluator is a goal target, whichever table the land start bound it from.
+    for (const auto* list : {&tables, &inputs.pad_tables, &inputs.static_tables}) {
+        for (const auto& unit : list->units)
+            if (unit.has_land_evaluator) setup.land_evaluator_types.push_back(type_id(unit.id));
+        for (const auto& row : list->land_static_objects)
+            if (row.has_land_evaluator) setup.land_evaluator_types.push_back(type_id(row.id));
+    }
+    std::sort(setup.land_evaluator_types.begin(), setup.land_evaluator_types.end());
+    setup.land_evaluator_types.erase(std::unique(setup.land_evaluator_types.begin(), setup.land_evaluator_types.end()),
+        setup.land_evaluator_types.end());
+    // WLAI-05: the map's hint zones over its land cells; a zone without a decoded centre stands at the origin.
+    if (land.content.land_terrain) {
+        const auto& terrain = *land.content.land_terrain;
+        std::vector<script::foc::AiZone> zones;
+        zones.reserve(inputs.map.ai_zones.size());
+        for (const auto& authored : inputs.map.ai_zones) {
+            script::foc::AiZone zone;
+            zone.name = authored.name;
+            if (const auto bits = assets::ai_zone_centre_bits(authored)) {
+                zone.x = lua_float((*bits)[0]);
+                zone.y = lua_float((*bits)[1]);
+            }
+            zone.cells = authored.cells;
+            zones.push_back(std::move(zone));
+        }
+        setup.land_zones = script::foc::make_land_zones(std::move(zones), terrain.spacing(), terrain.width(), terrain.height());
+    }
     return setup;
 }
 

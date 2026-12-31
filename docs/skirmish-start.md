@@ -157,7 +157,7 @@ replay data. It changes the snapshot digest and never the state hash, so a repla
 which binds no sensor table, has the same state hash and a different snapshot digest.
 
 `tests/skirmish/fixtures/m2-start.eawr-replay` is that replay with 30 ticks. Its tick-zero state
-hash is `a9c594f83dbed3a3415d683dabc339f29a2f995d704260a5203bb7ce4e112392`. The CLI test
+hash is `a25114ec0d1ea1ed777978676f3006c407bb4516286653a29861f04ec99c111a`. The CLI test
 recomputes it from the header and setup bytes with the frozen `EAWRTST` encoding; with
 `EAWR_EAW_GAME_ROOT` the start is rebuilt from FoC data and must write the same bytes.
 The recording adds SKSU setup metadata and MTID content domains to the header. These preserve

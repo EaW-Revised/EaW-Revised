@@ -663,6 +663,14 @@ void enemy_chosen_once() {
     }
     ai::Engine engine(world.host, ai::AiData{}, {});
     auto& rebel = ai::EngineContractAccess::add_player(engine, 1);
+    const auto human = [&] { return ai::EngineContractAccess::context_of(engine, rebel).human; };
+    setup.perception.campaign_game = false;
+    expect(human() == 2U, "PE-06: skirmish uses the first non-neutral player without AI");
+    setup.perception.campaign_game = true;
+    expect(!human(), "PE-06: a campaign battle without a human skips all background factions");
+    setup.players[2].human = true;
+    expect(human() == 3U, "PE-06: the human seat follows a background faction in ID order");
+    setup.players[2].human = false;
     const auto enemy = [&] { return ai::EngineContractAccess::context_of(engine, rebel).enemy; };
     const auto chosen = [&] { ai::EngineContractAccess::choose_enemy(engine, rebel); return enemy(); };
     expect(chosen() == 2U, "PE-06: the first hostile, non-neutral player by ID that owns an object is the enemy");
@@ -1290,6 +1298,16 @@ void threat_grid() {
     const ai::Rect corner{ai::real(-1000), ai::real(-1000), ai::real(100), ai::real(100)};
     expect(grid.force(*world.host, *world.view, corner, ~std::uint64_t{0}, 1, false, Real{}, 0) == Real{},
         "PG-02: a zone covers only the cells within its radius");
+
+    World neutral;
+    neutral.host->setup.players.back().neutral = true;
+    ai::ThreatGrid neutral_grid;
+    neutral_grid.partition(bounds, 5, 5, ai::Constants{});
+    neutral_grid.service(*neutral.view, *neutral.host, 0);
+    expect(neutral_grid.total_force(*neutral.host, *neutral.view, ~std::uint64_t{0}, 1, false, Real{}) == ai::real(1000),
+        "PG-06: the unfriendly total includes the neutral owner's combat power");
+    expect(neutral_grid.force(*neutral.host, *neutral.view, all, ~std::uint64_t{0}, 1, false, Real{}, 0) == Real{},
+        "PG-05: rectangle threat still skips that neutral owner");
 }
 
 // WTA-39: Get_Most_Defended_Position answers the centre, at height 0, of the cell with the most force of the player's own

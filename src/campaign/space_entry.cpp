@@ -1,4 +1,5 @@
 #include "eawr/campaign/space_entry.hpp"
+#include "battle_return_internal.hpp"
 #include "eawr/campaign/conflict_policy.hpp"
 #include "eawr/battle/start.hpp"
 #include "eawr/core/gc_profile.hpp"
@@ -47,6 +48,7 @@ std::vector<const battle::MapPlacement*> markers(const skirmish::StartInputs& ma
     for (const auto& p : map.placements) if (p.marker && folded(p.type) == folded(name)) result.push_back(&p);
     return result;
 }
+constexpr std::string_view death_star_marker = "Death_Star_Position"; // WGT-20: the original looks this marker type up by name
 bool complete(const battle::MapPlacement& p) { return p.position && p.orientation_degrees; }
 bool usable(const battle::MapPlacement& p) {
     return p.position && p.orientation_degrees && p.orientation_degrees->x == Fixed{}
@@ -81,6 +83,8 @@ std::vector<gc::TypeId> bucket_walk(const std::vector<const ConflictForce*>& ros
     for (const auto index : population_bucket_order(keys)) walk.push_back(listed[index]);
     return walk;
 }
+} // namespace
+
 // WGT-07/08: type buckets walked in the original's order, last-listed member first. This load-time
 // pass is serial because each admission consumes the same population budget.
 core::Result<std::vector<sim::EntityId>> select_initial_force_ids(const ConflictRecord& record,
@@ -191,6 +195,7 @@ core::Result<std::vector<sim::EntityId>> select_initial_force_ids(const Conflict
     return core::Result<std::vector<sim::EntityId>>::success(std::move(selected));
 }
 
+namespace {
 // WGT-08: the bucket a key falls in before the table mask. The key, widened as a signed value, is mixed with 0xDEADBEEF;
 // its low 31 bits then take one Park-Miller step (multiplier 16807, in Schrage's form with 127773 and 2836).
 std::size_t population_bucket_hash(const std::uint32_t key) {
@@ -520,15 +525,12 @@ core::Result<void> SpaceEntryPreparation::deploy_initial_forces() {
             const auto* type = type_of(input, force->type);
             const auto marker = sequence[cursor]->record;
             auto selected_marker = marker;
-            if (type->superweapon) {
-                const auto death_star = markers(input.map, "Death_Star_Position");
-                if (death_star.empty() || !complete(*death_star.front())) {
-                    auto retained = std::find_if(plan.conflict.forces.begin(), plan.conflict.forces.end(), [id](const auto& f) { return f.id == id; });
-                    if (retained == plan.conflict.forces.end()) return fail<void>("initial force is absent from the planned roster");
-                    retained->role = ForceRole::retained;
-                    continue;
-                }
-                selected_marker = death_star.front()->record; plan.conflict.superweapon = id;
+            if (type->superweapon && !type->transport && !type->squadron) {
+                // WGT-20: a superweapon moves to the map's Death Star marker when it has one, else it stays at its side's own.
+                // A hero's ship that is a galactic transport, or a squadron, takes its own creation branch (WGT-21) instead.
+                const auto death_star = markers(input.map, death_star_marker);
+                if (!death_star.empty() && complete(*death_star.front())) selected_marker = death_star.front()->record;
+                plan.conflict.superweapon = id;
             }
             plan.placements.push_back({id, selected_marker, true, ++creation});
             // WGT-114: advance once for a qualifying transport, after all passengers.
@@ -785,18 +787,26 @@ core::Result<void> SpaceEntryPreparation::bind_scene_owners() {
             const auto relation = relations.find({a, b});
             if (relation == relations.end())
                 return fail<std::vector<skirmish::LobbySlot>>("WGT-123 relationship seam: missing directed scene-owner relationship");
-            if (relation->second->allied && !neutral(a) && !neutral(b)) {
+            // Only a mutual alliance can share vision. A one-way stance is stored separately.
+            const auto reverse = relations.find({b, a});
+            if (relation->second->allied && reverse != relations.end() && reverse->second->allied && !neutral(a) && !neutral(b)) {
                 const auto x = root(a), y = root(b);
+                if ((x == root(record.invader) && y == root(record.defender))
+                    || (y == root(record.invader) && x == root(record.defender))) continue;
                 roots.at(std::max(x, y)) = std::min(x, y);
             }
         }
-        if (root(record.invader) == root(record.defender))
-            return fail<std::vector<skirmish::LobbySlot>>("WGT-123 relationship seam: combatants are in one allied class");
+        const auto seated = [&](gc::PlayerId owner) {
+            return owner == record.invader || owner == record.defender || (story_battle && sides.at(owner)->human);
+        };
         std::map<gc::PlayerId, tt::TeamId> labels{{root(record.invader), 0U}, {root(record.defender), 1U}};
         tt::TeamId next_label = 2;
         for (const auto owner : active) if (!labels.contains(root(owner))) labels.emplace(root(owner), next_label++);
         for (const auto a : active) for (const auto b : active) {
             if (input.relations.empty() || combatant_pair(a, b)) continue;
+            // Keep the map-only fallback and the two-seat contract. Required background
+            // owners no longer need a directed relation to fit a symmetric team label.
+            if (!legacy_map_owners.contains(a) && !legacy_map_owners.contains(b) && (!seated(a) || !seated(b))) continue;
             const auto& relation = *relations.at({a, b});
             const bool allied = a == b || (!neutral(a) && !neutral(b) && labels.at(root(a)) == labels.at(root(b)));
             const bool enemy = !neutral(a) && !neutral(b) && labels.at(root(a)) != labels.at(root(b));
@@ -822,6 +832,54 @@ core::Result<void> SpaceEntryPreparation::bind_scene_owners() {
     if (!binding) return core::Result<void>::failure(binding.error());
     plan.fixture.slots = std::move(binding).value();
     return core::Result<void>::success();
+}
+
+// SSU-11: resolve stand-ins just as on battle return. A live row is authoritative
+// even when neither flag is set. Only pairs absent from the galaxy use faction data.
+std::vector<tt::CampaignRelations> starting_relations(const tt::TacticalSetup& setup, const SpaceEntryInputs& input) {
+    static_assert(tt::max_players <= 64);
+    std::map<gc::PlayerId, std::string> names;
+    for (const auto& side : input.sides) names.emplace(side.player, side.faction);
+    std::map<std::pair<gc::PlayerId, gc::PlayerId>, const SpaceEntryRelation*> live;
+    for (const auto& row : input.relations) live.emplace(std::pair{row.player, row.other}, &row);
+
+    std::vector<tt::CampaignRelations> rows;
+    std::vector<gc::PlayerId> owners;
+    std::vector<const skirmish::StartFaction*> factions;
+    for (const auto& player : setup.players) {
+        const auto faction = std::find_if(input.map.factions.begin(), input.map.factions.end(), [&](const auto& entry) {
+            return battle::faction_id(entry.name) == player.faction_id;
+        });
+        factions.push_back(faction == input.map.factions.end() ? nullptr : &*faction);
+        owners.push_back(campaign_owner(player, names, [](auto) { return true; }));
+        rows.push_back({std::uint64_t{1} << rows.size()});
+    }
+    for (std::size_t i = 0; i < rows.size(); ++i) for (std::size_t j = 0; j < rows.size(); ++j) {
+        const auto& from = setup.players[i];
+        const auto& to = setup.players[j];
+        if (i == j || (from.commandable() && to.commandable()) || !factions[i] || !factions[j]
+            || factions[i]->neutral || factions[j]->neutral) continue;
+        bool ally{}, enemy{};
+        if (const auto row = live.find({owners[i], owners[j]}); row != live.end()) {
+            ally = row->second->allied;
+            enemy = row->second->enemy;
+        } else {
+            if (!factions[i]->relations) continue;
+            const auto names_target = [&](const auto& list) {
+                return std::any_of(list.begin(), list.end(), [&](const auto& name) {
+                    return battle::faction_id(name) == to.faction_id;
+                });
+            };
+            enemy = names_target(factions[i]->relations->enemies);
+            ally = factions[i] == factions[j] || names_target(factions[i]->relations->allies);
+        }
+        rows[i].defined |= rows[j].bit;
+        if (enemy) rows[i].enemies |= rows[j].bit;
+        else if (ally) rows[i].allies |= rows[j].bit;
+    }
+    // A plot can attach at battle start, after the campaign rules have been bound.
+    // Keep the full set in entry content until the story choice is final.
+    return rows;
 }
 
 } // namespace
@@ -989,6 +1047,12 @@ core::Result<SpaceFormationResult> form_space_entry(battle::BattleStart& scene,
             auto* object = find(force->id); if (!object || !registered.insert(force->id).second) continue;
             const auto* binding = type_of(input, force->type); const auto* type = input.map.tables->find(object->type);
             if (!binding || !type) return fail<SpaceFormationResult>("formation registration is unbound");
+            // WGT-20: form-up never registers a superweapon of the roster. Without a Death Star marker it keeps the free space
+            // it was created in at its side's marker; with one, the marker's zero spacing below puts it exactly on it. A
+            // passenger's own ship (WGT-21) and a squadron register whatever their category.
+            const bool superweapon = binding->superweapon && !binding->squadron
+                && (force->role == ForceRole::deployed || placement.escort_object);
+            if (superweapon && folded(marker.type) != folded(death_star_marker)) continue;
             // The prebattle cinematic is about who attacks, not about the class (#6075). The debug build's
             // formation pass (WGT-23) runs its cinematic step over every registered fleet member, whatever class it
             // has: an object with no valid class only misses the bucket switch.
@@ -1013,7 +1077,7 @@ core::Result<SpaceFormationResult> form_space_entry(battle::BattleStart& scene,
                 : ship_class == "FIGHTER" || ship_class == "BOMBER" ? 3U : 1U;
             buckets[bucket].push_back(object);
             // OA-01: every classed form-up member of the attacker arrives by hyperspace, but not a super weapon.
-            if (force->owner == plan.conflict.invader && force->id != plan.conflict.superweapon)
+            if (force->owner == plan.conflict.invader && !superweapon)
                 result.arriving.push_back(object->state.entity_id);
         }
         auto& small = buckets[3];
@@ -1427,6 +1491,7 @@ core::Result<ConflictEntry> build_space_entry(const ConflictRecord& record, cons
     entry.notes.insert(entry.notes.end(), formed.value().notes.begin(), formed.value().notes.end());
     const auto pad_children = create_pad_children(entry.start, input);
     if (!pad_children) return core::Result<ConflictEntry>::failure(pad_children.error());
+    entry.start.setup.story = record.tactical.story;
     entry.start.setup.units.clear();
     for (const auto& u : entry.start.units) entry.start.setup.units.push_back(u.state);
     entry.conflict.tactical = entry.start.setup;
@@ -1436,6 +1501,7 @@ core::Result<ConflictEntry> build_space_entry(const ConflictRecord& record, cons
     auto content = space_entry_content(entry.conflict.tactical, plan.map);
     if (!content) return core::Result<ConflictEntry>::failure(content.error());
     entry.content = std::move(content).value();
+    entry.content.combat.campaign_relations = starting_relations(entry.conflict.tactical, input);
     if (auto standing = stand_pad_children(entry, pad_children.value()); !standing) return core::Result<ConflictEntry>::failure(standing.error());
     entry.controller_policy = record.tactical.controllers;
     phase.emplace(gc_profile::Phase::bld_arrivals);

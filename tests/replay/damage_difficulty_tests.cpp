@@ -123,6 +123,78 @@ void test_difficulty_damage() {
     expect(other_player == normal, "WTA-46: a scale on the target's owner does not change the damage it takes");
 }
 
+void test_story_difficulty() {
+    auto start = setup({unit(1, frigate_type, 2, at(0, 0)), unit(2, frigate_type, 2, at(900, 0))});
+    start.story.emplace();
+    const auto half = scale(2, "0.5", "0.5", "2");
+    auto world = create(start, {half});
+    if (!world) return;
+    const eawr::platform::ThreadWorkerAdapter executor(1);
+    expect(world->submit({{0, 2, 0}, {1}, tactical::DamagePayload{units(75), tactical::hull_target}})
+        && world->submit({{0, 2, 1}, {2}, tactical::DamagePayload{units(15), tactical::hull_target}})
+        && world->step(executor), "damage the hull of one ship and the shields of another");
+    const auto hull = world->durability_state(1).value().hull;
+    const auto shields = world->durability_state(2).value().shields;
+    expect(hull > Fixed{} && hull < units(300) && shields > Fixed{} && shields < units(50), "partly damaged ships");
+
+    const auto old_bytes = tactical::write_replay(world->record()).value();
+    const auto old = tactical::parse_replay(old_bytes).value();
+    auto legacy = create(old.setup, {half});
+    if (!legacy) return;
+    for (const auto& command : old.commands) expect(bool(legacy->submit(command)), "old input submits");
+    expect(legacy->step(executor) && legacy->state_sha256() == world->state_sha256()
+        && tactical::write_replay(legacy->record()).value() == old_bytes, "pre-switch recording retains entry scales and bytes");
+
+    const tactical::PlayerCommand human{{1, 1, 0}, {}, tactical::ScriptStoryPayload{tactical::StoryCommand::switch_control, 2, false}};
+    expect(world->submit(human) && world->step(executor), "Human switch steps");
+    expect(!world->durability().difficulty_of(2) && world->durability_state(1)->hull == hull
+        && world->durability_state(2)->shields == shields && world->durability_state(2)->hardpoints[0] == units(45),
+        "AI to Human keeps the damaged points without filling the larger maxima");
+
+    const auto change_ai = [&](Fixed health, Fixed shield) {
+        tactical::ScriptStoryPayload change{tactical::StoryCommand::switch_control, 2, true};
+        change.difficulty.hull = health;
+        change.difficulty.shields = shield;
+        expect(world->submit({{world->completed_tick(), 1, 0}, {}, change}) && world->step(executor), "AI switch steps");
+    };
+    change_ai(units(2), units(3));
+    expect(world->durability_state(1)->hull.raw() == 2 * hull.raw()
+        && world->durability_state(2)->shields.raw() == 3 * shields.raw()
+        && world->durability_state(2)->hardpoints[0] == units(90), "Human to AI keeps all three fractions");
+    change_ai(decimal("0.5"), decimal("0.25"));
+    const auto replaced_shields = std::min(units(25).raw(), 3 * shields.raw() / 4);
+    expect(world->durability_state(1)->hull == hull && world->durability_state(2)->shields.raw() == replaced_shields
+        && world->durability_state(2)->hardpoints[0] == units(45),
+        "AI replacement multiplies by the new factors alone");
+    change_ai(decimal("0.5"), decimal("0.25"));
+    expect(world->durability_state(1)->hull.raw() == hull.raw() / 2
+        && world->durability_state(2)->shields.raw() == replaced_shields / 4
+        && world->durability_state(2)->hardpoints[0].raw() == units(45).raw() / 2,
+        "distinct types with equal factors still scale the remaining points");
+
+    auto full = create(start, {scale(2, "2", "3", "1")});
+    if (!full) return;
+    auto remove = human; remove.key.tick = 0;
+    expect(full->submit(remove) && full->step(executor) && full->durability_state(1)->hull == units(600)
+        && full->durability_state(1)->shields == units(100) && full->durability_state(1)->hardpoints[0] == units(90),
+        "AI to Human clamps excess points to the unscaled maxima");
+
+    auto bytes = tactical::encode_command_body(human, start).value();
+    expect(bytes.size() == 80 && tactical::decode_command_body(bytes, start).value() == human, "action 10 body round trip");
+    bytes.pop_back();
+    expect(!tactical::decode_command_body(bytes, start), "short switch refused");
+    bytes.insert(bytes.end(), {0, 0});
+    expect(!tactical::decode_command_body(bytes, start), "long switch refused");
+    bytes.pop_back();
+    bytes[25] = 1; // AI flag
+    for (unsigned index = 0; index < 5; ++index) {
+        auto invalid = bytes;
+        invalid[32 + index * 8 + 7] = 0x80; // negative raw multiplier
+        const auto decoded = tactical::decode_command_body(invalid, start);
+        expect(!decoded && decoded.error().message.find("out of range") != std::string::npos, "negative switch factor refused by range");
+    }
+}
+
 void test_difficulty_validation() {
     auto table = durability();
     table.difficulty = {scale(1, "0.4", "0.3", "0.6"), scale(2, "0.75", "0.5", "1.8")};
@@ -160,6 +232,7 @@ void test_difficulty_validation() {
 } // namespace
 
 void test_difficulty() {
+    test_story_difficulty();
     test_difficulty_validation();
     test_difficulty_maxima();
     test_difficulty_reinforcement();

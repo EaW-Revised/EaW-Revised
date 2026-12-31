@@ -297,6 +297,12 @@ struct ScriptedGalacticSession::Impl {
         }
     }
 
+    // The ordered commit of a script service's commands: what it writes is that service's (#13296).
+    core::Result<void> commit_story_commands(ServiceReport& report) {
+        const gc::GalacticSession::NativeAuthorScope author(world, world.last_script_service());
+        return story_command_committer(report);
+    }
+
     core::Result<ServiceReport> service(const sim::PartitionExecutor& executor, const gc::GalacticTick& tick,
         ScriptScheduler& scripts, const std::shared_ptr<GalacticScriptEngine>& engine, const bool is_story) {
         const auto run = [&] { return service_once(executor, tick, scripts, engine, is_story); };
@@ -377,7 +383,7 @@ struct ScriptedGalacticSession::Impl {
         if (is_story && global_value_committer) global_value_committer(report.value());
         if (is_story) part.emplace(gc_profile::Phase::story_commit);
         if (is_story && story_command_committer) {
-            if (auto committed = story_command_committer(report.value()); !committed)
+            if (auto committed = commit_story_commands(report.value()); !committed)
                 return core::Result<ServiceReport>::failure(committed.error());
         }
         part.reset();
@@ -671,7 +677,7 @@ core::Result<ScriptedGalacticTick> ScriptedGalacticSession::step(
                     if (!report) return core::Result<void>::failure(report.error());
                     if (impl.story_engine) if (auto taken = impl.story_engine->after_service(report.value()); !taken) return taken;
                     if (impl.global_value_committer) impl.global_value_committer(report.value());
-                    if (impl.story_command_committer) if (auto committed = impl.story_command_committer(report.value()); !committed) return committed;
+                    if (impl.story_command_committer) if (auto committed = impl.commit_story_commands(report.value()); !committed) return committed;
                     impl.world.add_runtime_load_notes(report.value().load_notes);
                     scoring_reports.push_back(std::move(report).value());
                     return core::Result<void>::success();
@@ -747,6 +753,7 @@ core::Result<ScriptedGalacticTick> ScriptedGalacticSession::step(
             phase = "the AI script service";
             auto serviced = [&] {
                 SnapshotBatch batch(impl.world);
+                const gc::GalacticSession::NativeAuthorScope author(impl.world, {gc::NativeWriter::ai, 0}); // #13296
                 auto result = gc_profile::timed_ai([&] { return impl.service(executor, out.world, impl.ai, impl.ai_engine, false); });
                 batch.finish();
                 return result;
@@ -790,7 +797,7 @@ core::Result<ScriptedGalacticTick> ScriptedGalacticSession::step(
             out.objects = std::move(object_result).value();
             if (impl.global_value_committer) impl.global_value_committer(*out.objects);
             if (impl.story_command_committer) {
-                if (auto committed = impl.story_command_committer(*out.objects); !committed) return abort(committed.error());
+                if (auto committed = impl.commit_story_commands(*out.objects); !committed) return abort(committed.error());
             }
             impl.world.add_runtime_load_notes(out.objects->load_notes);
             impl.invalidate_routing();

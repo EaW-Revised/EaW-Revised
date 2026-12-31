@@ -3,36 +3,33 @@
 
 namespace eawr::presentation::ui {
 void separate_pathfinder(sim::galactic::ObservedFleet& card, const sim::galactic::GalacticSnapshot& snapshot,
-    const sim::EntityId selected, const std::span<const std::pair<sim::EntityId, std::int64_t>> indices,
-    const std::span<const std::uint8_t> slots) {
+    const sim::EntityId selected, const std::span<const std::uint8_t> slots) {
     if (!selected || !card.local) return;
-    const auto key = [&](const sim::galactic::FleetMember& member) {
+    const auto true_type = [&](const sim::galactic::FleetMember& member) {
         auto type = member.type;
         const auto actors = snapshot.actor_records();
         const auto actor = std::lower_bound(actors.begin(), actors.end(), member.id,
             [](const auto& row, auto id) { return row.id < id; });
         if (actor != actors.end() && actor->id == member.id && actor->original_type) type = actor->original_type;
-        std::optional<std::int64_t> index;
-        const auto remembered = std::lower_bound(indices.begin(), indices.end(), member.id,
-            [](const auto& row, auto id) { return row.first < id; });
-        if (remembered != indices.end() && remembered->first == member.id) index = remembered->second;
-        return std::pair{type, index};
+        return type;
     };
-    std::optional<std::pair<sim::galactic::TypeId, std::optional<std::int64_t>>> selected_key;
-    for (const auto& fleet : snapshot.fleets()) for (const auto& member : fleet.members)
-        if (member.id == selected) selected_key = key(member);
-    if (!selected_key) return;
+    // GHUD-S105: the single-ship box takes exactly one member, regardless of saved cell.
+    const auto in_panel = [&](const sim::galactic::Fleet& fleet) {
+        return fleet.owner == card.owner && fleet.orbit == card.planet && !fleet.motion.transit
+            && (!card.orbit_slot || fleet.orbit_slot == *card.orbit_slot)
+            && (slots.empty() || std::find(slots.begin(), slots.end(), fleet.orbit_slot) != slots.end());
+    };
+    std::optional<sim::galactic::TypeId> selected_type;
+    for (const auto& fleet : snapshot.fleets()) if (in_panel(fleet))
+        for (const auto& member : fleet.members) if (member.id == selected) selected_type = true_type(member);
+    if (!selected_type) return;
     for (auto& group : card.groups) {
-        // Mixed orbit panels fold by type across slots, independently of each source GUI index.
-        if (group.type != selected_key->first || (card.orbit_slot && group.gui_index != selected_key->second) || !group.count) continue;
+        if (group.type != selected_type || !group.count) continue;
         --group.count;
         if (group.representative == selected && group.count) {
             for (const auto& fleet : snapshot.fleets()) {
-                if (fleet.owner != card.owner || fleet.orbit != card.planet || fleet.motion.transit
-                    || (card.orbit_slot && fleet.orbit_slot != *card.orbit_slot)
-                    || (!slots.empty() && std::find(slots.begin(), slots.end(), fleet.orbit_slot) == slots.end())) continue;
-                for (const auto& member : fleet.members) if (member.id != selected
-                    && (card.orbit_slot ? key(member) == *selected_key : key(member).first == selected_key->first)) {
+                if (!in_panel(fleet)) continue;
+                for (const auto& member : fleet.members) if (member.id != selected && true_type(member) == *selected_type) {
                     group.representative = member.id; group.fleet = fleet.id; return;
                 }
             }

@@ -97,6 +97,7 @@ int main(int argc, char* argv[]) {
     test_skirmish_automatic_jammer_by_mode();
     test_nebula_exit_ready_once();
     test_sensor_jamming_time();
+    test_jammer_presentation();
     test_projectile_defence_transaction();
     test_impact_shooter_bonus();
     test_fire_range_bonus();

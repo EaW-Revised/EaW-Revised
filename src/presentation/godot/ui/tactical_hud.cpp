@@ -444,7 +444,7 @@ void TacticalHud::set_view_only(const bool on) {
     state.view_only = on;
     if (!on) return;
     for (const auto& entry : state.order_buttons) entry.second->hide();
-    for (Control* control : std::initializer_list<Control*>{state.special_button, state.retreat_button, state.sl_button,
+    for (Control* control : std::initializer_list<Control*>{state.special_button, state.retreat_button, state.pb_button, state.pb_bar, state.sl_button,
             state.sl_card, state.ds_button, state.beacon_button, state.gift_button, state.gift_scroll,
             state.heroes, state.abilities, state.production, state.pause_button, state.fast_forward_button})
         if (control) control->hide();
@@ -467,6 +467,23 @@ void TacticalHud::set_order_shortcut(const std::string_view order, const std::st
     if (found == state_->order_buttons.end()) return;
     const String tooltip = String::utf8(caption.data(), static_cast<int64_t>(caption.size()));
     if (found->second->get_tooltip_text() != tooltip) found->second->set_tooltip_text(tooltip);
+}
+
+void TacticalHud::set_bombardment_handler(std::function<void()> handler) { state_->pb_handler = std::move(handler); }
+void TacticalHud::set_bombardment(const model::SpecialWeaponButton& view) {
+    auto& state = *state_;
+    if (!state.pb_button) return;
+    if (state.pb_view.enabled() != view.enabled()) {
+        state.pb_button->set_special_disabled(!view.enabled());
+        state.pb_button->set_icon_texture(view.enabled() ? state.pb_ready : state.pb_base);
+    }
+    state.pb_button->set_order_selected(view.targeting);
+    state.pb_view = view;
+    const auto charge = static_cast<double>(view.readiness.raw()) / sim::math::Fixed::scale;
+    if (state.pb_bar && state.pb_bar->completion != charge) {
+        state.pb_bar->completion = charge;
+        state.pb_bar->queue_redraw();
+    }
 }
 
 void TacticalHud::set_special_weapon_handler(std::function<void()> handler) { state_->special_handler = std::move(handler); }
@@ -718,6 +735,8 @@ std::optional<std::array<float, 2>> TacticalHud::control_point(const std::string
     if (name == "movie_camera" || name == "b_camera_t") return button_centre(state.movie_button);
     if (name == "beacon" || name == "b_special_weapon2") return button_centre(state.beacon_button);
     if (name == "special_weapon" || name == "b_special_weapon") return button_centre(state.special_button);
+    if (name == "bombardment" || name == "pb_switch") return button_centre(state.pb_button);
+    if (name == "bombing_run" && state.options.land_radar) return button_centre(state.special_button);
     if (name == "sl_switch") return button_centre(state.sl_view.card_slot ? state.sl_card : state.sl_button);
     if (name == "deathstar_switch") return button_centre(state.ds_button);
     if (name == "retreat" || name == "b_retreat") return button_centre(state.retreat_button);
@@ -757,7 +776,7 @@ void TacticalHud::set_objective(const std::string_view text_key) {
         state_->objectives->show_objectives({}, {});
         return;
     }
-    // Rebuild_Objectives: the localized header, then "<n>. <text>" for each objective (the primary one here).
+    // The objective list: the localized header, then "<n>. <text>" for each objective (the primary one here).
     const std::string text = localized_text(text_key, "");
     if (text.empty()) {
         state_->objectives->show_objectives({}, {});

@@ -73,23 +73,51 @@ words. Header fields are the minis of the map's water header.
 ## Project policy
 
 - `--eawr-map-water` chooses how the plane is drawn, and the environment variable `EAWR_LAND_WATER` does the same for a battle
-  that the menus start. `standard` is the default: ice and lava by LWD-21 and LWD-22, water by step `0`. The others are
+  that the menus start. `standard` is the default: water by step `2`, ice and lava by LWD-21 and LWD-22 without a mirror picture (legacy EAWR-13741). The others are
   `stand-in` (one even sheet for all three, the look before that), `none` (no plane, for measuring the ground),
-  `0` and `1`. There is no entry in the options menu.
+  `0`, `1` and `2`, and `refused`: `2` as if the graphics card had refused the mirror picture. `refused-tile` and
+  `refused-setup` refuse the second tile of `2`, before and after its upload. There is no entry in the options menu.
 - `0` is LWD-20 with the soft shore. It writes depth, unlike the original's lowest step, so that tracks, grass and units in the
   water keep one order at every step.
 - `1` is the best step without its mirror picture: the waves, the sky and the view through the water. The mirror picture counts as
   white, the original's own value where nothing is mirrored (LWD-18). It costs one copy of the screen while water is in view.
+  Only this look and `2` read that copy, so only they are cut into tiles of 16 x 16 cells, each an object with its own bounds: the engine
+  makes one copy in a frame that draws any tile and none in a frame without one. Neighbours share the places and the opacity of
+  their common line, and all tiles share one texture and one clock.
+- `2` is `1` with the mirror picture (LWD-14 to LWD-18), for ice too. The camera stands at the eye mirrored at the water and looks
+  straight up, with the water as its near plane, so nothing below the water is drawn. The picture is a map of the water surface
+  and is read by the place where the moved pixel meets the water. That is the original's picture up to the place of its texels.
+  - Drawn: the ground without fog of war, and the objects whose type takes part, each by its own type. No shadows: the picture has a sun of its own
+    without them, so the shadow map is not drawn again. No bloom, effects, tracks or markers. The bloom is a pass of the whole scene, so the mirror camera has
+    a compositor of its own without it.
+  - Unlike LWD-14 it is drawn only while the camera sees a tile of the water; ice is tested by the same tiles.
+  - For water the picture starts white and has no empty places (LWD-18). A surface that only adds light, such as a glowing globe, changes
+    nothing over white, and a half see-through one mixes with white.
+  - For ice the picture starts empty instead, because the sky cube stands where nothing is mirrored, in place of the domes in the
+    picture. So a surface that only adds light counts as solid there and is too dark, and a half see-through one is a little too
+    dark. This is step `2` for ice, which is not the default.
+  - A translated effect that places its vertices as the engine does stands in the picture as it is. One that moves them (a plant in the
+    wind) stands still there. The light and the highlight of a translated effect are those of the scene camera's eye, not of the mirrored one.
+  - Silhouettes behind objects are left out of the picture (LWD-16).
+  - `EAWR_LAND_WATER_MIRROR` sets another size than the game's, for measuring.
+- Graphics memory, measured on a GTX 970 at 1920x1080: the copy of the screen and of its depth takes 33 MB, that is 16 bytes per pixel,
+  so 133 MB at 3840x2160 by calculation. It is there from the first frame, also without water in view. The mirror picture takes 17 MB at
+  the game's size of 512, whatever the size of the screen; 2 MB until water comes into view.
 - The view through the water is the picture already drawn, not a second pass. A place that stands above the water is not taken.
-  Known differences: shadows on the ground stay visible under the water, and see-through things under it are missing. The fog of
+  Known differences: shadows on the ground stay visible under the water, and see-through things under it are missing (missing, not dark:
+  the picture is copied before they are drawn). The fog of
   war is taken out of that part once, because the picture already holds it.
+  LWD-17 is not followed there: rocks and plants under the water that the original leaves out of its below picture are seen (legacy EAWR-12342).
 - The sky cube is made once per battle. We do not draw a light change by script, and a battle starts with the map's first light
   instead of a random one.
 - A turned sky: the original reads the sky cube in the axes of the wave texture (LWD-10), and so do we.
 - Until the sky cube is drawn, and on a light without a drawable sky, the sky background colour of the light (`0x15`) takes its
   place (LWD-18).
-- When a program of the plane is refused, the even sheet is drawn and load note `EAWR-LOAD-1243` says why.
-- Ice and lava follow LWD-21 and LWD-22 at every step and by default. Without a mirror picture ice shows the sky cube along the
+- When the graphics card refuses the mirror picture, water is drawn by step `1` and ice as by default. When a program of the plane is
+  refused, the next cheaper step takes its place: `2`, `1`, `0`, then the even sheet. Ice at an explicit `2` goes to `0` first; ice at
+  the other steps and lava go to the sheet. What the refused step had already uploaded is released. The map loads
+  in every case, a mirror picture that nothing reads is given back, and load note `EAWR-LOAD-1243` says what is drawn and why.
+- Ice and lava follow LWD-21 and LWD-22 at every step and by default. Without a mirror picture, as by default, ice shows the sky cube along the
   mirrored view, bent by the bump.
 - The textures move by the clock of the clouds.
 - LWD-25 holds for our sky cube too, for every surface on land that mirrors the sky. Not followed: the stored tilt and angle of the
@@ -110,6 +138,8 @@ words. Header fields are the minis of the map's water header.
 
 ## Seen in pictures
 
+- The steps beside the original, 29 December, mean difference per patch of 40 pixels on the water for `0`, `1` and `2`: 22.3, 20.1 and
+  13.0 at one house on Naboo, 21.6, 15.6 and 15.4 at the other, 30.8, 11.4 and 8.9 at the lake on Saleucami.
 - Step `0` against the even sheet, both beside the original, on the pixels that the water changes: the mean difference per patch
   of 40 pixels falls from 27.6 to 23.0 and from 33.5 to 23.1 of 255 at two places on Naboo, from 15.9 to 8.0 on Kamino and from
   32.7 to 31.2 on Saleucami and from 15.4 to 7.4 on Honoghr. The lake on Saleucami is red in the original because it mirrors the sky; only step `1` has that (10.7).

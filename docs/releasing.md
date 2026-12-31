@@ -232,7 +232,7 @@ changes, known issues and feedback links alongside it. Do not carry sizes from a
 Standing line while the project is before 1.0 (no save compatibility) (legacy EAWR-8648): "Saves from earlier builds are not loadable."
 The game says so itself: a save from another version is refused with "made by an older (or newer) version of EAWR".
 
-Known issue for the first release that carries launcher 0.3.4, and again in the first stable release that does: launchers up to
+Known issue for the first release that carries launcher 0.3.4 or newer, and again in the first stable release that does: launchers up to
 0.3.3 (v0.3.16-preview.1 and older) can close themselves when they offer an update while another program reads their window,
 and the fix only helps once a player has it (legacy EAWR-11207). Put this in the notes: "If the launcher closes by itself right after
 starting on v0.3.16-preview.1 or older, download this version by hand once and unzip it into a new, empty folder. The old launcher
@@ -345,7 +345,7 @@ The native launcher is required by the player CLI; the former option to omit it 
 The normal layout is `EAWR.exe` (the native launcher) (legacy EAWR-3962) at the root; `godot/` with the pinned patched
 GUI runtime (the patched EAWR fork build, see `third_party/godot/README.md`: its SHA-256 must equal
 `PINNED_GODOT_SHA256` in `tools/release/package_release.py` and its `--version` must
-report `4.7.2.stable.eawr.b6a872469` (Linux: `4.7.2.stable.eawr.5b733a90f`); the console companion is not
+report `4.7.2.stable.eawr.b664db561` (Linux: `4.7.2.stable.eawr.5b733a90f`); the console companion is not
 shipped, so no console window opens); `project/` with the viewer project and its GDExtension; `licenses/`
 with the project, Godot and godot-cpp licence texts, plus `LICENSE` and `THIRD_PARTY_NOTICES.md`;
 `README.md` (this repository's `docs/player-guide.md`); and `runtime.json` (Godot identity and SHA-256, launcher
@@ -637,7 +637,7 @@ it in `signing-receipt.json`; `verify` checks it like the other signed files. Th
   inside it, as in an unzipped copy. The version shown in Apps and features stays the one the setup installed.
 - **Running setup again** (newer or older) removes the files the previous setup wrote and writes its own; `updates\` and
   the shortcuts stay, and the launcher still starts the newest version it has.
-- **Uninstall** removes the files setup wrote, `updates\` and the shortcuts. Settings, saved games, replays, profiles
+- **Uninstall** removes the files setup wrote, `updates\`, the shared engine copy (`%LOCALAPPDATA%\EaW Revised\engine`) and the shortcuts. Settings, saved games, replays, profiles
   (`%APPDATA%\Godot\app_userdata\EAWR Viewer` and `EAWR Mods`) and mods in the game folder stay. A box that is not
   ticked by default removes those two user data folders too (`/REMOVEDATA` with `/S`); mods are never removed. A file
   someone else put into the install folder stays, and then so does the folder.

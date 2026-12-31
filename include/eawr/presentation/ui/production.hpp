@@ -35,6 +35,7 @@ struct ProductionHover final {
     std::uint64_t identity{};
     std::string type;
     bool queue{};
+    std::optional<std::int64_t> refund{};
     bool operator==(const ProductionHover&) const = default;
 };
 
@@ -43,11 +44,13 @@ class ProductionHoverCache final {
 public:
     [[nodiscard]] const ProductionHover* get() const noexcept { return present_ ? &value_ : nullptr; }
     [[nodiscard]] std::uint64_t publications() const noexcept { return publications_; }
-    void publish(const std::uint64_t identity, const std::string_view type, const bool queue) {
-        if (present_ && value_.identity == identity && value_.type == type && value_.queue == queue) return;
+    void publish(const std::uint64_t identity, const std::string_view type, const bool queue,
+                 const std::optional<std::int64_t> refund = std::nullopt) {
+        if (present_ && value_.identity == identity && value_.type == type && value_.queue == queue && value_.refund == refund) return;
         value_.type = type;
         value_.identity = identity;
         value_.queue = queue;
+        value_.refund = refund;
         present_ = true;
         ++publications_;
     }
@@ -138,6 +141,9 @@ using ReinforcementColours = std::array<std::array<float, 3>, 2>; // good, bad
 // PU-61: a button's state, the parameter the command bar gives it (3 normal, 0 queue full,
 // 2 unaffordable). A button that cannot be produced is disabled without its own state.
 enum class BuildButtonState : std::uint8_t { queue_full = 0, unaffordable = 2, normal = 3 };
+
+// PU-11: match whole names in the resolved purchase type's Affiliation.
+[[nodiscard]] bool station_card_affiliated(std::string_view affiliation, sim::tactical::FactionId buyer) noexcept;
 
 struct BuildOptionState {
     bool visible{true};
@@ -248,17 +254,19 @@ inline constexpr std::size_t queue_slot_count = 5; // per queue: tqueue00..04, t
 struct QueueSlot {
     std::size_t component{};            // tqueue<component>
     sim::tactical::BuildQueue queue{sim::tactical::BuildQueue::units};
-    std::size_t index{};                // displayed entry position
+    std::size_t index{};                // first entry of the run
     sim::tactical::TypeId type{};
     double progress{1.0};               // PU-64: the front's completed fraction, 1 for the others
     std::optional<std::string> percent; // PU-64: "<n>%" on the front entry only
     std::uint64_t entry_id{};           // PU-17: the cancel command's stable identity
+    std::size_t count{1}, hidden{};
+    std::int64_t refund{};
 };
 
 // PU-63, PU-64: the queued entries at `frame` (the snapshot's completed tick), front first.
 [[nodiscard]] std::vector<QueueSlot> layout_build_queue(
     const std::array<std::vector<sim::tactical::QueueEntry>, sim::tactical::build_queue_count>& queues,
-    std::uint64_t frame);
+    std::uint64_t frame, std::size_t maximum = queue_slot_count);
 
 inline constexpr std::size_t pool_columns = 4;   // r_RR00..r_RR03
 inline constexpr std::size_t pool_row_limit = 5; // r_00CC..r_04CC

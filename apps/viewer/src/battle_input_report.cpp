@@ -62,6 +62,15 @@ void BattleInput::draw() {
         view.ray = [this](const std::array<float, 2> screen) { return ray(screen[0], screen[1]); };
         view.live = live_;
         view.abilities = ability_state_ != nullptr ? ability_state_ : &ready_abilities_;
+        if (strike_target_ && pointer_) {
+            if (const auto aim = strike_point(*pointer_, *live_)) {
+                const auto coordinate = [](sim::math::Fixed value) {
+                    return static_cast<float>(static_cast<double>(value.raw()) / sim::math::Fixed::scale);
+                };
+                view.strike_preview = WorldUiView::Frame::StrikePreview{*strike_target_,
+                    {coordinate(aim->point.x), coordinate(aim->point.y)}, aim->valid};
+            }
+        }
         if (ability_target_ && pointer_ && live_->tables() && live_->battle_frame().latest) {
             const auto aim = ray((*pointer_)[0], (*pointer_)[1]);
             const auto point = aim ? ground_point(*aim) : std::nullopt;
@@ -276,7 +285,7 @@ void BattleInput::draw() {
 void BattleInput::write_report(std::ostream& output, const BattleCamera& space) const {
     output << "  \"battle_input\": {\"events\": " << events_ << ", \"pickable_units\": " << units_.size();
     output << ", \"special_weapon\": {\"fires\": " << special_fires_ << ", \"cancels\": " << special_cancels_
-        << ", \"invalid\": " << special_invalid_ << ", \"targeting\": " << (special_target_source_ ? "true" : "false") << '}';
+        << ", \"invalid\": " << special_invalid_ << ", \"targeting\": " << (special_target_source_ || strike_target_ ? "true" : "false") << '}';
     output << ", \"cursor\": ";
     cursor_.write_report(output);
     // Legacy #9305: the colour the drag-select box draws in (null: no faction colour, no box).

@@ -88,11 +88,12 @@ struct TacticalSnapshot {
     std::vector<TacticalInstance> rows;
     std::vector<SnapshotPlayer> sides;
     std::span<const TacticalInstance> instances() const { return rows; }
-    std::span<const SnapshotPlayer> players() const { return sides; }
+    const TacticalSnapshot& relations() const { return *this; }
+    bool allied(PlayerId owner, PlayerId target) const;
 };
-bool players_allied(std::span<const SnapshotPlayer> players, PlayerId owner, PlayerId target) noexcept {
+bool TacticalSnapshot::allied(PlayerId owner, PlayerId target) const {
     const auto team = [&](PlayerId id) {
-        for (const auto& player : players) if (player.id == id) return player.team;
+        for (const auto& player : sides) if (player.id == id) return player.team;
         return -1;
     };
     return team(owner) == team(target);

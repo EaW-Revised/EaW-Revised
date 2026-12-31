@@ -127,6 +127,12 @@ void test_death_clone_type() {
     expect(clips::death_clone_type(walker, "Damage_Fire", 7) == "Other", "a single fallback entry needs no draw");
     expect(clips::death_leftover_type(walker, "Walker", false, true, true, false, {}, 1) == "Fall_1",
            "the drawn alternative is what the unit leaves");
+    const std::vector<std::string> ship{"Damage_Normal, Quiet", "Damage_Normal, Loud", "Damage_Misc, Debris"};
+    expect(clips::wreck_effect_key(ship, "Hull", {}, 0) == "quiet"
+        && clips::wreck_effect_key(ship, "Hull", {}, 3) == "loud"
+        && clips::wreck_effect_key(ship, "Hull", "Damage_Fire", 3) == "debris"
+        && clips::wreck_effect_key(none, "Hull", {}, 3) == "hull",
+        "UA-17: explosion and sound use the selected wreck, including a silent one, then the own-type fallback");
     expect(clips::death_clone_types(none).empty(), "no usable entry, no alternative");
     // The walkers list three falls for one kind: the draw picks among those alone.
     const std::vector<std::string> falls{"Damage_Cable_Attack, Tripped", "Damage_Normal, A", "Damage_Normal, B", "Damage_Normal, C"};
@@ -210,7 +216,7 @@ void test_death_frame() {
 
 void test_death_start() {
     // #363 review 2: Specific_Death_Anim_Type names the clip type; Remove_Upon_Death alone removes
-    // a clone whose clip does not start (DeathBehavior::Init).
+    // a clone whose clip does not start (death handling).
     expect(clips::clip_type_index("DIE") == clips::clip_types::die && clips::clip_type_index(" die\t") == clips::clip_types::die,
            "DIE, case and blanks ignored");
     expect(clips::clip_type_index("Crushed") && clips::clip_type_names[*clips::clip_type_index("Crushed")] == "CRUSHED",
@@ -236,19 +242,19 @@ void test_clone_attached_art() {
     pose[1].visible = true;   // a piece bone
     pose[2].visible = true;   // the attach bone, before the clip hides it
     constexpr std::uint32_t attach_bone = 2U;
-    expect(clips::clone_attached_art_shown(true, attach_bone, pose), "a clone's art shows while its bone is visible");
+    expect(clips::attached_art_shown(attach_bone, pose), "a clone's art shows while its bone is visible");
     pose[2].visible = false;  // the DIE clip's last frame
-    expect(!clips::clone_attached_art_shown(true, attach_bone, pose),
+    expect(!clips::attached_art_shown(attach_bone, pose),
            "a clone's art leaves with its bone: no hull is left on the map");
     pose[1].visible = false;
     pose[2].visible = true;
-    expect(clips::clone_attached_art_shown(true, attach_bone, pose), "another bone hidden does not hide the art");
+    expect(clips::attached_art_shown(attach_bone, pose), "another bone hidden does not hide the art");
     pose[2].visible = false;
-    expect(clips::clone_attached_art_shown(false, attach_bone, pose),
-           "a live ship's art is gated by its hardpoint state, not by bone visibility");
-    expect(clips::clone_attached_art_shown(true, std::nullopt, pose), "art without an attach bone shows");
-    expect(clips::clone_attached_art_shown(true, 7U, pose), "a bone the pose does not hold shows");
-    expect(clips::clone_attached_art_shown(true, attach_bone, std::span<const clips::BonePose>{}),
+    expect(!clips::attached_art_shown(attach_bone, pose),
+           "an intact mount is hidden when its bone is hidden");
+    expect(clips::attached_art_shown(std::nullopt, pose), "art without an attach bone shows");
+    expect(clips::attached_art_shown(7U, pose), "a bone the pose does not hold shows");
+    expect(clips::attached_art_shown(attach_bone, std::span<const clips::BonePose>{}),
            "a clone not yet sampled shows its art");
 }
 

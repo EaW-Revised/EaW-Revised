@@ -85,6 +85,14 @@ LandClip land_turn_end(const LandClip active) noexcept {
     }
 }
 
+bool LandClipInputs::turns_left() const noexcept {
+    // LR13-15/16. Desired minus actual yaw is positive on the left,
+    // including for walkers without an opening. A half turn wraps right.
+    if (heading_degrees == 0 && pre_turn) return land_turn_end(active) == LandClip::turn_left_end;
+    if (infantry) return heading_degrees < 0;
+    return heading_degrees >= 0 && heading_degrees < 180;
+}
+
 LandClipChoice select_land_clip(const LandClipInputs& i, const std::optional<bool> tracking) noexcept {
     LandClipChoice result;
     if (i.bike) {
@@ -105,6 +113,10 @@ LandClipChoice select_land_clip(const LandClipInputs& i, const std::optional<boo
     // UA-15: a shot that replaces no clip cannot hold the opening stride back.
     const bool aligning = i.motion == LandMotion::stopped && i.aligning_start && !tracking.value_or(false)
         && (i.ticks_since_shot > land_attack_hold_ticks || (!i.has_attack && !i.has_attack_idle));
+    // WLAN-04/06. After braking, the departure blend starts with the
+    // first moving sample. Keep the same planted leg throughout alignment.
+    if (i.walk_transition && aligning && i.active == LandClip::stop && i.stop_variant && i.stop_variant <= i.stop_clip_count)
+        return {LandClip::stop, 0, 0, LandStartFrame::carried, false, i.stop_variant - 1U};
     if (i.walk_transition && (i.motion == LandMotion::starting || aligning))
         return {LandClip::start, i.move_speed != 0 ? i.maximum_speed / i.move_speed : 1, 0.2F, LandStartFrame::zero, false};
     if (i.walk_transition && i.motion == LandMotion::stopping && i.stop_point && i.stop_clip_count != 0) {
@@ -127,8 +139,7 @@ LandClipChoice select_land_clip(const LandClipInputs& i, const std::optional<boo
                     LandStartFrame::zero, false};
             }
         }
-        const bool left = i.heading_degrees < 0 || (i.pre_turn && i.heading_degrees == 0
-            && land_turn_end(i.active) == LandClip::turn_left_end);
+        const bool left = i.turns_left();
         LandClip clip = left ? LandClip::turn_left : LandClip::turn_right;
         if (i.pre_turn) {
             if (i.turn_phase != LandTurnPhase::main) {

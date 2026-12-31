@@ -1,5 +1,6 @@
 #include "relay_stats.hpp"
 #include "relay_protocol.hpp"
+#include "relay_secret.hpp"
 #include "eawr/platform/relay_stat_files.hpp"
 
 #ifdef _WIN32
@@ -10,10 +11,8 @@
 #include <bcrypt.h>
 #elif defined(EAWR_RELAY_TLS_MBEDTLS) && EAWR_RELAY_TLS_MBEDTLS
 #include <mbedtls/md.h>
-#include <mbedtls/platform_util.h>
 #include <stdlib.h>
 #else
-#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
@@ -39,15 +38,6 @@ bool secure_random(std::array<std::uint8_t, 32>& key) {
     return true;
 #else
     return RAND_bytes(key.data(), static_cast<int>(key.size())) == 1;
-#endif
-}
-void wipe(std::span<std::uint8_t> bytes) {
-#ifdef _WIN32
-    SecureZeroMemory(bytes.data(), bytes.size());
-#elif defined(EAWR_RELAY_TLS_MBEDTLS) && EAWR_RELAY_TLS_MBEDTLS
-    mbedtls_platform_zeroize(bytes.data(), bytes.size());
-#else
-    OPENSSL_cleanse(bytes.data(), bytes.size());
 #endif
 }
 // HMAC-SHA256, shortened to 16 bytes.
@@ -105,7 +95,10 @@ std::string unique_text(const DayStatistics& day) {
     if (!day.unique_min || !day.unique_max) return "unknown";
     auto text = std::to_string(*day.unique_min);
     if (day.unique_capped) return text + "+";
-    if (*day.unique_max != *day.unique_min) text += "-" + std::to_string(*day.unique_max);
+    if (*day.unique_max != *day.unique_min) {
+        text += '-'; // two appends: GCC 12 warns -Wrestrict on a literal plus std::to_string (#13932)
+        text += std::to_string(*day.unique_max);
+    }
     return text;
 }
 RelayTotals sum(const RelayTotals& a, const RelayTotals& b) {

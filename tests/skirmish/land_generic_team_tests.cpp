@@ -522,6 +522,29 @@ void spawn_rows_layout() {
     }
     expect(minimum >= whole(2), "WLPA-86 no two spawned members overlap");
 
+    // WLPA-84/95: the first search moves the row-zero anchor off a closed tile. The
+    // rear soldiers can still stand on their authored spots, two rows behind the entry.
+    // The box is measured from the mapped rows even when the feet are farther apart.
+    auto picture = std::vector<std::string>(40, std::string(40, '.'));
+    picture[10][10] = '#';
+    auto closed = make_field(picture);
+    auto displaced = content(closed, false, 9);
+    auto& binding = displaced.land.companies.front();
+    binding.company.team_type_authored = true;
+    for (auto& m : binding.members) m.hard_x = m.hard_y = whole(6);
+    auto start = initial;
+    start.units[0].position = {whole(200), whole(200), {}};
+    auto shifted = take(TacticalSession::create(start, displaced));
+    const auto& parent = shifted.land_movement()->squads().front();
+    const auto soldiers = shifted.land_movement()->members();
+    expect(soldiers.size() == 9 && parent.position.x > whole(210)
+        && std::any_of(soldiers.begin(), soldiers.end(), [](const auto& m) { return m.position.x == whole(176); }),
+        "the anchor moves to open ground without dragging the rear row with it");
+    expect(parent.rear_extent == whole(24) && std::all_of(soldiers.begin(), soldiers.end(), [](const auto& m) {
+        return (m.slot.x == Fixed{} || m.slot.x == whole(-12) || m.slot.x == whole(-24))
+            && (m.slot.y == whole(-12) || m.slot.y == Fixed{} || m.slot.y == whole(12));
+    }), "a displaced soldier cannot inflate the three by three squad box");
+
     // The entry rule holds for any row geometry: three members of one squad (two in row 0, one in row 1) whose single
     // row-1 member is nearer the layout centre than either row-0 member. The anchor is still a row-0 member, on the entry.
     auto odd = content(field, false, 3);

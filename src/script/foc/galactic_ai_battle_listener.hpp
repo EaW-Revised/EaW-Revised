@@ -69,7 +69,7 @@ std::function<core::Result<void>(const campaign::GalacticAiBattleFacts&)> moveme
 // Recreate the exact parent-owner closures before installing/restoring native AI.
 inline auto retained_movement_battle_listener(std::shared_ptr<NativeActions> actions,
     std::shared_ptr<ai::Engine> engine, std::function<authoritative::ScriptScheduler*()> scheduler) {
-    return movement_battle_listener(actions,
+    auto movements = movement_battle_listener(actions,
         [actions, engine](std::uint64_t request) {
             if (!actions) return false;
             const auto found = actions->movements().find(request);
@@ -82,7 +82,7 @@ inline auto retained_movement_battle_listener(std::shared_ptr<NativeActions> act
             return engine ? movement_subscribed(*actions, *engine, request)
                 : found != actions->movements().end() && found->second.registered;
         },
-        [actions, engine, scheduler = std::move(scheduler)](std::uint64_t request, bool begin, const campaign::GalacticAiBattleFacts& notice) -> core::Result<void> {
+        [actions, engine, scheduler](std::uint64_t request, bool begin, const campaign::GalacticAiBattleFacts& notice) -> core::Result<void> {
             if (!actions || !actions->movements().contains(request)) {
                 core::Diagnostic error; error.code = std::string(authoritative::codes::invalid_request);
                 error.message = "battle delivery requires its retained native movement owner";
@@ -122,6 +122,23 @@ inline auto retained_movement_battle_listener(std::shared_ptr<NativeActions> act
         [actions](std::uint64_t request, const core::Diagnostic& diagnostic) {
             if (actions) actions->note_battle_delivery(request, diagnostic);
         });
+    // Deliver all subscribed movements first. One retreat can retire several requests,
+    // including siblings whose listeners have not yet seen the return.
+    return [movements = std::move(movements), engine, scheduler](const campaign::GalacticAiBattleFacts& notice) {
+        auto result = movements(notice);
+        if (!result || !engine || !scheduler || notice.kind != campaign::GalacticAiBattleKind::returned
+            || notice.conflict.layer != campaign::BattleLayer::space || !notice.result || !notice.result->retreat_player) return result;
+        const auto player = *notice.result->retreat_player;
+        if (auto* scripts = scheduler()) engine->galactic_assembly_retreat(player, [&](sim::EntityId fleet) {
+            return std::any_of(notice.conflict.forces.begin(), notice.conflict.forces.end(), [&](const auto& force) {
+                if (force.owner != player || (force.id != fleet && force.parent != fleet && force.carrier != fleet)) return false;
+                return std::any_of(notice.result->forces.begin(), notice.result->forces.end(), [&](const auto& row) {
+                    return row.id == force.id && row.disposition == campaign::ForceDisposition::retreated;
+                });
+            });
+        }, *scripts);
+        return result;
+    };
 }
 inline auto retained_movement_battle_listener(std::shared_ptr<NativeActions> actions,
     std::shared_ptr<ai::Engine> engine, std::shared_ptr<authoritative::ScriptScheduler> scripts) {

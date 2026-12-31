@@ -16,6 +16,8 @@
     <Feature Id="space_pauses_galactic" Offered="Yes" Default="Yes"/>
     <Feature Id="galactic_build_tray" Offered="Yes" Default="replace_bar"/> <!-- off, tray, replace_bar -->
     <Feature Id="energy_bars" Offered="Yes" Default="No"/>
+    <Feature Id="modern_auto_resolve" Offered="Yes" Default="original"/> <!-- original or modern, solo campaigns -->
+    <Feature Id="auto_resolve_difficulty" Offered="Yes" Default="Yes"/>
     <Feature Id="pending_battle_retreat" Offered="Yes" Default="Yes"/> <!-- multiplayer: the host's value -->
     <Feature Id="gc_battle_colours" Offered="Yes" Default="faction"/> <!-- faction, player -->
     <Feature Id="unit_icon_colours" Offered="Yes" Default="tinted"/> <!-- tinted, frame_only -->

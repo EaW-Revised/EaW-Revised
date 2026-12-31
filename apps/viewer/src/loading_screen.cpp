@@ -347,7 +347,7 @@ bool EawrLoadingScreen::build_layout(const Vector2 size) {
         const Vector2 position(static_cast<float>(gadget.rect.x) - origin.x, static_cast<float>(gadget.rect.y) - origin.y);
         const Vector2 extent(static_cast<float>(gadget.rect.width), static_cast<float>(gadget.rect.height));
         if (framed) {
-            // The retail frames a map picture (Image_Enable_Frames): the small frame's rim round it.
+            // The retail frames a map picture: the small frame's rim round it.
             auto* rim = memnew(EawrUiFrame);
             rim->set_small(true);
             rim->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);

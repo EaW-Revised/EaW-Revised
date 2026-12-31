@@ -23,7 +23,13 @@ std::string utc_now() {
     const auto day = std::chrono::floor<std::chrono::days>(time);
     const std::chrono::year_month_day date{day};
     const std::chrono::hh_mm_ss clock{time - day};
-    const auto two = [](long long value) { return (value < 10 ? "0" : "") + std::to_string(value); };
+    // Two appends: GCC 12 warns -Wrestrict on a literal plus std::to_string (#13932).
+    const auto two = [](long long value) {
+        std::string text;
+        if (value < 10) text += '0';
+        text += std::to_string(value);
+        return text;
+    };
     return std::to_string(static_cast<int>(date.year())) + "-" + two(static_cast<unsigned>(date.month())) + "-" + two(static_cast<unsigned>(date.day()))
         + "T" + two(clock.hours().count()) + ":" + two(clock.minutes().count()) + ":" + two(clock.seconds().count()) + "Z";
 }

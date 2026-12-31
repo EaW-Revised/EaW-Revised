@@ -1,4 +1,5 @@
 #include "galactic/command_press.hpp"
+#include "galactic/story_gui_properties.hpp"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -132,6 +133,43 @@ int case_galactic_command_press_tests() {
             && drops[3].component == "plain" && drops[3].reason.find("more forced clicks") != std::string::npos);
         presses.drain(requests, hud, 2, report); // the same pairs again: pressed again, reported no more
         assert(drops.size() == 4 && hud.pressed.size() == 4);
+    }
+    {
+        // SGC-18: show, press, hide differs from show, hide, press. The surface supplies visibility
+        // at each press, including the parent page. Neither hidden case may clear the selected tab.
+        CommandPresses presses;
+        ControlStates states;
+        states.add("A", {"Choice"}, false, true);
+        states.add("B", {"Choice"}, false, true);
+        Recorder hud(presses, states);
+        hud.listened = {"B"};
+        std::vector<CommandPresses::Drop> drops;
+        StoryGuiProperties page;
+        const auto show = [&](bool visible) {
+            page.record_shell({eawr::sim::galactic::story::Consumer::gui, "GUI_Component_Visibility",
+                {"Page", visible ? "1" : "0"}});
+        };
+        const auto press_b = [&](bool tab_visible) {
+            const bool shown = story_shell_visibility_effect(page.requests().front()).value();
+            hud.controls["B"] = {true, false, shown && tab_visible};
+            return presses.drain(std::vector<std::string>{"B"}, hud, 1,
+                [&](const CommandPresses::Drop& drop) { drops.push_back(drop); });
+        };
+        states.press("A");
+        show(true);
+        assert(press_b(true) == 1);
+        show(false);
+        show(true);
+        assert(states.selected_names() == std::vector<std::string>{"B"});
+        states.press("A");
+        show(false);
+        assert(press_b(true) == 0);
+        show(true);
+        assert(states.selected_names() == std::vector<std::string>{"A"});
+        assert(press_b(false) == 0);
+        assert(states.selected_names() == std::vector<std::string>{"A"});
+        assert(hud.actions == std::vector<std::string>{"B"} && hud.clicks.empty());
+        assert(drops.size() == 1 && drops.front().component == "B");
     }
     {
         // A press that asks for another drain gets none: the guard is part of the press path.

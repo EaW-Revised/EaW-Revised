@@ -905,8 +905,8 @@ void staged_orbit_recheck() {
         expect(tick.script_input.size() == 2 && tick.script_input[0].accepted && tick.script_input[1].accepted
             && std::holds_alternative<gc::RecheckOrbit>(tick.script_input[0].accepted->payload), "Lua rechecks route as recorded typed commands");
         const auto snapshot = host.world().snapshot();
-        expect(snapshot->fleets()[1].orbit == 3 && !snapshot->fleets()[1].motion.transit
-            && snapshot->fleets()[1].motion.position.x == f(42), "staged recheck gathers inbound fleet through the existing planet orbit");
+        expect(!snapshot->fleets()[1].orbit && snapshot->fleets()[1].motion.transit
+            && snapshot->fleets()[1].motion.transit->hop == 0, "Lua orbit recheck leaves the inbound fleet on its route");
         expect(std::any_of(snapshot->events().begin(), snapshot->events().end(), [](const auto& event) {
             return event.kind == gc::GalacticEventKind::movement_conflict;
         }), "recheck conflict event survives into the command tick's conflict tail");

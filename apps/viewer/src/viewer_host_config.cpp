@@ -1,4 +1,5 @@
 #include "viewer_host_internal.hpp"
+#include "gpu_memory_trace.hpp"
 #include "audio_output.hpp"
 #include "startup_trace.hpp"
 #include "eawr/mods/game_layout.hpp"
@@ -161,6 +162,31 @@ void ViewerHost::read_host_options(const PackedStringArray& arguments) {
             } else {
                 GodotRenderer::set_device_memory_override(mebibytes << 20U);
             }
+        } else if (argument == "--eawr-battle-memory") {
+            // #13663: less detail only before a battle loads, nothing made smaller while it runs. On by default; off for comparisons.
+            const auto value = index + 1 < arguments.size() ? utf8(arguments[++index]) : std::string{};
+            if (value != "on" && value != "off") options_->profile_error = "--eawr-battle-memory expects on or off";
+            else {
+                GodotRenderer::set_memory_rule(value == "on");
+                rest_battle_memory();
+            }
+        } else if (argument == "--eawr-battle-memory-overflow") {
+            const auto value = index + 1 < arguments.size() ? utf8(arguments[++index]) : std::string{};
+            std::uint64_t mebibytes{};
+            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), mebibytes);
+            if (value.empty() || parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || mebibytes > (1U << 20U))
+                options_->profile_error = "--eawr-battle-memory-overflow expects whole MiB";
+            else {
+                battle_overflow_switch() = mebibytes << 20U;
+                rest_battle_memory();
+            }
+        } else if (argument == "--eawr-battle-memory-estimate") {
+            const auto value = index + 1 < arguments.size() ? utf8(arguments[++index]) : std::string{};
+            std::uint64_t percent{};
+            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), percent);
+            if (value.empty() || parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || percent > 1000)
+                options_->profile_error = "--eawr-battle-memory-estimate expects 0 to 1000 percent";
+            else battle_estimate_percent() = percent;
         } else if (argument == "--eawr-texture-mip-drop") {
             // GM-04: the texture detail setting, top mips left out of every texture.
             const auto value = index + 1 < arguments.size() ? utf8(arguments[++index]) : std::string{};

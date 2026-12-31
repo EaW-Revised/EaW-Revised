@@ -1,6 +1,7 @@
 #include "../support/check.hpp"
 #include "eawr/net/tcp_transport.hpp"
 #include "eawr/net/lan_directory.hpp"
+#include "eawr/net/seat_claim.hpp"
 #include "../../src/net/platform_socket.hpp"
 
 #include <algorithm>
@@ -1041,11 +1042,226 @@ void staged_gap_freeze_after_departure_before_start() {
     room.send_all_pairs(2);
 }
 
+// ---- Hot join on a LAN: a seat of a started room (tcp_transport_claims.inc) ----
+const std::vector<SeatOffer> claim_offers{{1, "REBEL", SeatOfferKind::free_seat}, {2, "EMPIRE", SeatOfferKind::beside_players}, {3, "UNDERWORLD", SeatOfferKind::computer}};
+const SeatOfferList claim_list{"Outer Rim", "tcp-test-build", "files-1", claim_offers};
+struct ClaimRoom : StagedRoom {
+    std::vector<std::unique_ptr<TcpTransport>> people;
+    ClaimRoom() : StagedRoom(4, {1, 2, 3}) {
+        attach(); start();
+        for (PeerIndex i = 0; i < 4; ++i) require(bool(peers[i]->repair_closed_links(staged_repair_auth(i, 4))), "Arm the match's keys");
+    }
+    void all() { pump(); for (auto& person : people) if (person) static_cast<void>(person->poll()); }
+    TcpTransport& ask(const std::string& identity, const std::uint32_t faction = 1, std::optional<SeatOfferKind> kind = {}) {
+        if (!kind) kind = faction >= 1 && faction <= claim_offers.size() ? claim_offers[faction - 1].kind : SeatOfferKind{};
+        auto config = options(); config.keepalive = 20ms;
+        auto opened = TcpTransport::claim_seat("127.0.0.1", peers[0]->port(), config, {identity, "Nova", "files-1", faction, *kind});
+        require(bool(opened), "Dial the started host"); people.push_back(std::move(opened).value());
+        return *people.back();
+    }
+    std::string refused(TcpTransport& person) { until([&] { all(); return person.diagnostic().has_value(); }); return person.diagnostic()->code; }
+    SeatClaimNotice notice() {
+        std::optional<SeatClaimNotice> heard; until([&] { all(); heard = peers[0]->next_claim(); return heard.has_value(); }); return *heard;
+    }
+    SeatClaimClosed closed() {
+        std::optional<SeatClaimClosed> heard; until([&] { all(); heard = peers[0]->next_claim_closed(); return heard.has_value(); }); return *heard;
+    }
+    void lose(PeerIndex seat) { peers[seat].reset(); until([&] { all(); return std::all_of(peers.begin(), peers.end(), [&](const auto& peer) { return !peer || peer->link(seat) != LinkState::open; }); }); }
+};
+RejoinNonce claim_key(std::uint8_t tag) { RejoinNonce key{}; key.fill(tag); return key; }
+void claimed_seat_of_a_started_room() {
+    ClaimRoom room; auto& host = *room.peers[0];
+    require(room.refused(room.ask("nova-0")) == "EAWR-NET-1820", "Nobody comes in before the host opens the door");
+    host.allow_claims(true, 0, claim_list); require(room.refused(room.ask("nova-0")) == "EAWR-NET-1545", "Nor without a free seat");
+    room.lose(2); host.allow_claims(true, 1, claim_list);
+    require(room.refused(room.ask("lan-1")) == "EAWR-NET-1774", "An identity of the room is refused");
+    auto& nova = room.ask("nova-1");
+    const auto asked = room.notice();
+    require(asked.identity == "nova-1" && asked.name == "Nova" && asked.content == "files-1" && asked.build == "tcp-test-build", "The host hears who asks");
+    until([&] { room.all(); return nova.seat_parked(); });
+    require(!nova.seat_granted() && room.refused(room.ask("orion-1")) == "EAWR-NET-1821", "One person at a time");
+    host.accept_claim(asked.number, 1); auto end = room.closed();
+    require(end.number == asked.number && end.reason == "EAWR-NET-1825" && room.refused(nova) == "EAWR-NET-1825", "A seat somebody plays is never given away");
+    auto& orion = room.ask("orion-2");
+    const auto next = room.notice(); host.accept_claim(next.number, 2); end = room.closed();
+    require(end.reason.empty() && end.seat == 2 && host.roster_identity(2) == "orion-2" && host.seat_identity(2) == "lan-2" && host.link(2) != LinkState::open,
+        "The room shows the new person; the pair is still the former one's until the match hands it over");
+    until([&] { room.all(); return orion.seat_granted() && room.peers[1]->roster_identity(2) == "orion-2" && room.peers[3]->roster_identity(2) == "orion-2"; });
+    require(orion.self() == 2 && orion.peer_count() == 4 && orion.link(0) == LinkState::open && orion.link(1) == LinkState::closed, "Only the host's link is open at first");
+    require(!room.peers[1]->hand_over_seat({2, "somebody", claim_key(21), 5}) && !room.peers[1]->hand_over_seat({2, "orion-2", claim_key(21), 0}), "Another person or an old number is no handover");
+    // The match's part: fresh keys for the seat's three pairs, one epoch.
+    for (const PeerIndex peer : {0U, 1U, 3U}) {
+        require(bool(room.peers[peer]->hand_over_seat({2, "orion-2", claim_key(static_cast<std::uint8_t>(20 + peer)), 5})), "Hand the seat over");
+        auto auth = staged_repair_auth(peer, 4); auth.seat_tokens[2] = claim_key(static_cast<std::uint8_t>(20 + peer));
+        require(bool(room.peers[peer]->repair_closed_links(auth)), "The other players open their pair");
+    }
+    require(host.link(2) == LinkState::open && bool(host.send(2, Bytes{109})), "The host's stream is there at once");
+    std::optional<Received> first; until([&] { room.pump(); first = orion.poll(); return first.has_value(); });
+    require(first->from == 0 && first->frame == Bytes{109}, "The entry travels on it");
+    auto keys = staged_repair_auth(2, 4);
+    for (const PeerIndex peer : {0U, 1U, 3U}) keys.seat_tokens[peer] = claim_key(static_cast<std::uint8_t>(20 + peer));
+    require(!orion.enter_match(keys, 5, {"lan-0", "lan-1", "somebody", "lan-3"}), "A list without this person is refused");
+    require(bool(orion.enter_match(keys, 5, {"lan-0", "lan-1", "orion-2", "lan-3"})), "Enter");
+    const auto met = [&] {
+        room.all();
+        for (const PeerIndex peer : {0U, 1U, 3U}) if (orion.link(peer) != LinkState::open || room.peers[peer]->link(2) != LinkState::open) {
+            static_cast<void>(orion.repair_closed_links()); static_cast<void>(room.peers[peer]->repair_closed_links()); return false; }
+        return true;
+    };
+    until(met);
+    require(bool(orion.send(3, Bytes{7})) && bool(room.peers[1]->send(2, Bytes{8})), "Both ways");
+    std::optional<Received> there, here;
+    until([&] { static_cast<void>(host.poll()); if (!there) there = room.peers[3]->poll(); static_cast<void>(room.peers[1]->poll()); if (!here) here = orion.poll(); return there && here; });
+    require(there->from == 2 && there->frame == Bytes{7} && here->from == 1 && here->frame == Bytes{8}, "Every pair knows the seat");
+    require(bool(orion.close_peer(0)) && bool(orion.close_peer(3)), "The new person loses two links"); until([&] { room.all(); return host.link(2) != LinkState::open && room.peers[3]->link(2) != LinkState::open; });
+    until(met);
+    require(host.link(1) == LinkState::open && room.peers[1]->link(3) == LinkState::open, "The other pairs never noticed");
+}
+// The host said yes and the person is gone before the match handed the seat over: nothing of its former player has changed, who returns.
+void grant_that_nobody_uses() {
+    ClaimRoom room; auto& host = *room.peers[0]; auto& former = *room.peers[2];
+    for (const PeerIndex peer : {0U, 1U, 3U}) require(bool(former.close_peer(peer)), "The seat's player drops out");
+    until([&] { room.all(); return host.link(2) != LinkState::open && room.peers[1]->link(2) != LinkState::open && room.peers[3]->link(2) != LinkState::open; });
+    host.allow_claims(true, 1, claim_list);
+    auto& nova = room.ask("nova-1"); const auto asked = room.notice(); host.accept_claim(asked.number, 2);
+    require(room.closed().seat == 2, "The seat is given");
+    until([&] { room.all(); return nova.seat_granted() && room.peers[1]->roster_identity(2) == "nova-1" && room.peers[3]->roster_identity(2) == "nova-1"; });
+    room.people.clear();
+    for (unsigned pass = 0; pass < 100; ++pass) { room.all(); std::this_thread::sleep_for(2ms); }
+    require(!host.hand_over_seat({2, "nova-1", claim_key(20), 5}), "Nobody is there to hand it over to");
+    require(host.roster_identity(2) == "lan-2" && host.seat_identity(2) == "lan-2", "The room shows the former player again");
+    until([&] {
+        room.all();
+        bool met = true;
+        for (const PeerIndex peer : {0U, 1U, 3U}) if (former.link(peer) != LinkState::open || room.peers[peer]->link(2) != LinkState::open) {
+            static_cast<void>(former.repair_closed_links()); static_cast<void>(room.peers[peer]->repair_closed_links()); met = false; }
+        return met;
+    });
+    require(host.link(1) == LinkState::open && room.peers[1]->link(3) == LinkState::open, "The other pairs never noticed");
+}
+// Two people come in together: neither was named to the other, and their pair is made once both can take it.
+void two_people_claim_seats() {
+    ClaimRoom room; auto& host = *room.peers[0];
+    room.lose(2); room.lose(3); host.allow_claims(true, 2, claim_list);
+    const auto come = [&](const std::string& identity, const PeerIndex seat, const std::uint64_t epoch, const std::uint8_t tag) -> TcpTransport& {
+        auto& person = room.ask(identity);
+        host.accept_claim(room.notice().number, seat); require(room.closed().reason.empty(), "Both get a seat");
+        until([&] { room.all(); return person.seat_granted() && room.peers[1]->roster_identity(seat) == identity; });
+        for (const PeerIndex peer : {0U, 1U}) require(bool(room.peers[peer]->hand_over_seat({seat, identity, claim_key(static_cast<std::uint8_t>(tag + peer)), epoch})), "Hand the seat over");
+        return person;
+    };
+    const auto enter = [&](TcpTransport& person, const PeerIndex seat, const std::uint64_t epoch, const std::uint8_t tag, std::vector<std::string> names) {
+        auto keys = staged_repair_auth(seat, 4);
+        for (const PeerIndex peer : {0U, 1U}) keys.seat_tokens[peer] = claim_key(static_cast<std::uint8_t>(tag + peer));
+        require(bool(person.enter_match(keys, epoch, std::move(names))), "Enter");
+    };
+    auto& nova = come("nova-1", 2, 5, 40);
+    enter(nova, 2, 5, 40, {"lan-0", "lan-1", "nova-1", ""});
+    auto& orion = come("orion-1", 3, 6, 50);
+    until([&] { room.all(); return nova.roster_identity(3) == "orion-1" && orion.roster_identity(2) == "nova-1"; }); // the room's word, before its entry
+    enter(orion, 3, 6, 50, {"lan-0", "lan-1", "", "orion-1"});
+    require(orion.link(2) != LinkState::open && nova.link(3) != LinkState::open, "They are not connected before the host's word");
+    require(!orion.hand_over_seat({2, "nova-1", claim_key(60), 5}), "An older number than its own is refused");
+    require(bool(nova.hand_over_seat({3, "orion-1", claim_key(60), 6})) && bool(orion.hand_over_seat({2, "nova-1", claim_key(60), 6})), "The later one's number on both sides");
+    require(!orion.hand_over_seat({2, "somebody", claim_key(61), 6}), "The number is used once");
+    until([&] {
+        room.all();
+        for (auto* person : {&nova, &orion}) static_cast<void>(person->repair_closed_links());
+        return nova.link(3) == LinkState::open && orion.link(2) == LinkState::open;
+    });
+    require(bool(nova.send(3, Bytes{9})), "Send"); std::optional<Received> heard;
+    until([&] { static_cast<void>(nova.poll()); heard = orion.poll(); return heard && heard->from == 2; });
+    require(heard->frame == Bytes{9}, "The two hear each other");
+}
+// Two seats are given away and the first person never comes to the handover. Taking that seat back leaves the second one as it is, also for the
+// two players who were away meanwhile: they hear where its new person is, with the secret of their own pair. One of them is the player whose
+// seat was given back.
+void unused_grant_leaves_a_later_one() {
+    ClaimRoom room; auto& host = *room.peers[0]; auto& other = *room.peers[1]; auto& former = *room.peers[2];
+    for (auto* person : {&other, &former}) for (PeerIndex peer = 0; peer < 4; ++peer) static_cast<void>(person->close_peer(peer));
+    room.lose(3);
+    until([&] { room.all(); return host.link(1) != LinkState::open && host.link(2) != LinkState::open; });
+    host.allow_claims(true, 2, claim_list);
+    static_cast<void>(room.ask("nova-1")); host.accept_claim(room.notice().number, 2); require(room.closed().seat == 2, "The first seat is given");
+    auto& orion = room.ask("orion-1"); host.accept_claim(room.notice().number, 3); require(room.closed().seat == 3, "The second one too");
+    until([&] { room.all(); return room.people[0]->seat_granted() && orion.seat_granted(); });
+    room.people.front().reset();
+    for (unsigned pass = 0; pass < 100; ++pass) { room.all(); std::this_thread::sleep_for(2ms); }
+    require(!host.hand_over_seat({2, "nova-1", claim_key(40), 5}), "The first person is gone: the seat is given back");
+    require(host.roster_identity(2) == "lan-2" && host.roster_identity(3) == "orion-1", "Only the first seat is as it was");
+    require(bool(host.hand_over_seat({3, "orion-1", claim_key(50), 6})), "The second one is handed over");
+    const auto come_back = [&](const auto& done) {
+        until([&] { room.all(); if (done()) return true; for (const PeerIndex peer : {0U, 1U, 2U}) static_cast<void>(room.peers[peer]->repair_closed_links()); return false; });
+    };
+    come_back([&] { return other.roster_identity(3) == "orion-1" && former.roster_identity(3) == "orion-1"; });
+    auto keys = staged_repair_auth(3, 4);
+    for (const PeerIndex peer : {0U, 1U, 2U}) keys.seat_tokens[peer] = claim_key(static_cast<std::uint8_t>(50 + peer));
+    for (const PeerIndex peer : {1U, 2U}) require(bool(room.peers[peer]->hand_over_seat({3, "orion-1", claim_key(static_cast<std::uint8_t>(50 + peer)), 6})), "Those who were away take the seat's new person");
+    require(bool(orion.enter_match(keys, 6, {"lan-0", "lan-1", "lan-2", "orion-1"})), "Enter");
+    come_back([&] {
+        static_cast<void>(orion.repair_closed_links());
+        return orion.link(0) == LinkState::open && orion.link(1) == LinkState::open && orion.link(2) == LinkState::open && other.link(3) == LinkState::open && former.link(3) == LinkState::open;
+    });
+}
+// The person chooses the faction: it reads the host's list first, and may choose again when somebody else was faster.
+void claim_names_a_faction() {
+    ClaimRoom room; auto& host = *room.peers[0]; room.lose(3); host.allow_claims(true, 3, claim_list);
+    const auto look = [&](const std::string& identity) {
+        auto& person = room.ask(identity, 0); until([&] { room.all(); return person.seat_offers().has_value(); });
+        const auto offers = *person.seat_offers(); require(!person.seat_parked() && !person.seat_granted(), "A look is no request"); room.people.pop_back(); return offers;
+    };
+    SeatOfferList largest{std::string(128, 'C'), std::string(128, 'B'), std::string(128, 'D'), {}};
+    for (std::uint32_t id = 1; id <= max_seat_offers; ++id) largest.rows.push_back({id, std::string(seat_offer_name_max, 'F'), {}});
+    host.allow_claims(true, 3, largest);
+    require(look("full-list") == largest, "Even a full modded faction list fits in the bounded LAN reply");
+    host.allow_claims(true, 3, claim_list);
+    require(look("nova-1") == claim_list && !host.next_claim(), "What the host offers, and the host is not asked");
+    require(room.refused(room.ask("nova-2", 9)) == "EAWR-NET-1825" && !host.next_claim(), "A faction that is not on offer never reaches the host");
+    require(room.refused(room.ask("nova-7", 3, SeatOfferKind::beside_players)) == "EAWR-NET-1825" && !host.next_claim(), "Nor does one that was on offer in another way");
+    auto& nova = room.ask("nova-3", 3); const auto asked = room.notice(); require(asked.faction == 3 && asked.kind == SeatOfferKind::computer, "The host hears which faction, and how it was on offer");
+    until([&] { room.all(); return nova.seat_parked(); });
+    require(look("orion-1") == claim_list, "Somebody else may look while one is asking");
+    auto fewer = claim_list; fewer.rows.pop_back(); host.allow_claims(true, 2, fewer); host.refuse_claim(asked.number, SeatClaimRefusal::faction_taken);
+    require(room.closed().reason == "EAWR-NET-1825" && room.refused(nova) == "EAWR-NET-1825", "The faction is gone");
+    require(look("nova-4").rows.size() == 2, "The new list, without a wait");
+    static_cast<void>(room.ask("nova-5", 2)); const auto again = room.notice(); require(again.faction == 2, "And another choice");
+    host.refuse_claim(again.number, SeatClaimRefusal::refused); static_cast<void>(room.closed());
+    require(room.refused(room.ask("nova-6", 0)) == "EAWR-NET-1547", "After the host's own no a look waits too");
+    require(room.peers[0]->link(1) == LinkState::open && room.peers[1]->link(2) == LinkState::open, "None of it touches the match");
+}
+// Whoever only looks asks nobody: the address has a limit of its own, as at the relay.
+void looks_at_a_started_room_have_a_limit() {
+    ClaimRoom room; auto& host = *room.peers[0]; room.lose(3); host.allow_claims(true, 3, claim_list);
+    for (int i = 0; i < 9; ++i) {
+        auto& person = room.ask("nova-" + std::to_string(i), 0); until([&] { room.all(); return person.seat_offers().has_value(); }); room.people.pop_back();
+    }
+    require(room.refused(room.ask("nova-9", 9)) == "EAWR-NET-1825", "What is not on offer counts too"); room.people.clear();
+    require(room.refused(room.ask("nova-10", 0)) == "EAWR-NET-1547" && room.refused(room.ask("nova-11", 9)) == "EAWR-NET-1547" && !host.next_claim(), "Then the address waits");
+    static_cast<void>(room.ask("nova-12")); require(room.notice().identity == "nova-12", "But it may still ask the host");
+}
+void claims_that_end() {
+    ClaimRoom room; auto& host = *room.peers[0]; room.lose(3); host.allow_claims(true, 1, claim_list);
+    auto& nova = room.ask("nova-1"); const auto first = room.notice();
+    host.refuse_claim(first.number, SeatClaimRefusal::other_content);
+    require(room.closed().reason == "EAWR-NET-1827" && room.refused(nova) == "EAWR-NET-1827", "The host's no names its reason");
+    require(room.refused(room.ask("nova-2")) == "EAWR-NET-1547", "Its address waits a minute");
+    host.accept_claim(first.number, 3); require(room.closed().reason == "EAWR-NET-1829" && host.roster_identity(3) == "lan-3", "A late answer changes nothing");
+    ClaimRoom other; other.lose(3); other.peers[0]->allow_claims(true, 1, claim_list);
+    static_cast<void>(other.ask("nova-3")); const auto second = other.notice(); other.people.clear();
+    const auto end = other.closed();
+    require(end.number == second.number && end.reason == "EAWR-NET-1829", "The host hears that the person left");
+    require(other.refused(other.ask("nova-4")) == "EAWR-NET-1547", "Who withdraws waits too");
+    ClaimRoom shut; shut.lose(3); shut.peers[0]->allow_claims(true, 1, claim_list);
+    auto& late = shut.ask("nova-5"); static_cast<void>(shut.notice()); shut.peers[0]->allow_claims(false, 0, claim_list);
+    require(shut.refused(late) == "EAWR-NET-1820" && shut.closed().reason == "EAWR-NET-1820", "Closing the door ends the open request");
+    require(shut.peers[0]->link(1) == LinkState::open && shut.peers[1]->link(2) == LinkState::open, "None of it touches the match");
+}
 }
 int main() {
     try {
         staging_capacity_roster(); pair_secret_source_failure(); staging_refill_and_join_race(); staging_freeze_departure_and_bootstrap();
         staged_mesh_repair_with_gap(); staged_two_human_room_repair(); staged_start_join_gate_and_departure_before_start(); staged_gap_freeze_after_departure_before_start();
+        claimed_seat_of_a_started_room(); grant_that_nobody_uses(); two_people_claim_seats(); unused_grant_leaves_a_later_one(); claim_names_a_faction(); looks_at_a_started_room_have_a_limit(); claims_that_end();
         authenticated_repair(); close_unproved_repair(); repair_retry();
         join_endpoints(); resolved_loopback(); resolution_errors(); text_contracts(); open_probe_refusals(); stale_probe_echoes(); frames(); roundtrip(); link_measurement(); probe_under_backpressure(); crossing_probe_close(); mismatch(false); mismatch(true); lifecycle(); backpressure(); receive_capacity();
         unread_close(); host_lifecycle(); close_failed_join(); fixed_port_rehost(); slow_frame(); invalid_options();

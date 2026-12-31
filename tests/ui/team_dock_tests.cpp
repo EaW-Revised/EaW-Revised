@@ -134,7 +134,7 @@ int main() {
         "a mod's ordinary research in the units queue is included through metadata");
     players[1].team_id = 8;
     expect(model.refresh(view, upgrades) && model.rows().size() == 1 && !model.team_game(), "FFA shows own research");
-    view.players = std::span(players).first(2);
+    view.players = tactical::SnapshotRelations::teams(std::span(players).first(2));
     expect(!model.refresh(view, upgrades) && model.rows().size() == 1, "1v1 shows own research");
     policy.require_teammate = false;
     expect(model.refresh(view, upgrades, policy) && model.rows().empty(), "policy still excludes the local ledger when requested");

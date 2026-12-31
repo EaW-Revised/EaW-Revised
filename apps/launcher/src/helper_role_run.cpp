@@ -5,6 +5,9 @@
 #include "../../viewer/bink_helper/serve.hpp"
 #include "../../viewer/shader_helper/serve.hpp"
 
+#if EAWR_CRASH_WRITER_DEFAULT_PROCESS
+#include "../../viewer/src/crash_writer.hpp"
+#endif
 #include <windows.h>
 #include <cstdlib>
 #include <string_view>
@@ -23,6 +26,9 @@ std::optional<int> run_as_helper() noexcept {
     if (call.kind == HelperCall::Kind::launcher) return std::nullopt;
     const volatile std::uint32_t& offered = helper_role_record.role;
     if (call.kind == HelperCall::Kind::refused || offered != role::role_version) return kExitHelperRefused;
+#if EAWR_CRASH_WRITER_DEFAULT_PROCESS
+    if (call.kind == HelperCall::Kind::crash) return crash::serve(call.values[0], call.values[1], call.values[2]);
+#endif
     if (call.kind == HelperCall::Kind::film) return bink_helper::serve(call.values[0], call.values[1], call.values[2], call.values[3]);
     return shader_helper::serve(call.values[0], call.values[1], call.values[2], call.values[3]);
 }

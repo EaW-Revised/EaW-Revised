@@ -772,24 +772,25 @@ net::LobbyHooks TcpLanMatch::lobby_hooks() {
                 // The setup
                 // stream is dense (host first, roster order); the pair diagnostics belong to the transport slots.
                 net::MeshIncidentOptions mesh;
-                std::vector<net::PeerIndex> slots;
-                for (const auto& seat : staged.seats) slots.push_back(seat.peer);
+                const auto slots = std::make_shared<std::vector<net::PeerIndex>>(); // a match that takes a newcomer adds a row
+                for (const auto& seat : staged.seats) slots->push_back(seat.peer);
+                mesh_slots_ = slots;
                 mesh.relay_failed = [this, slots](net::PeerIndex dense) {
-                    return dense >= slots.size() || !io_->transport.tcp || io_->transport.tcp->pair(slots[dense]).relay_failed;
+                    return dense >= slots->size() || !io_->transport.tcp || io_->transport.tcp->pair((*slots)[dense]).relay_failed;
                 };
                 mesh.relay_holds = [this, slots](net::PeerIndex dense) {
-                    return dense < slots.size() && io_->transport.tcp && io_->transport.tcp->seat_kept(slots[dense]);
+                    return dense < slots->size() && io_->transport.tcp && io_->transport.tcp->seat_kept((*slots)[dense]);
                 };
                 mesh.relay_released = [this, slots](net::PeerIndex dense) {
-                    return dense < slots.size() && io_->transport.tcp && io_->transport.tcp->seat_released(slots[dense]);
+                    return dense < slots->size() && io_->transport.tcp && io_->transport.tcp->seat_released((*slots)[dense]);
                 };
                 mesh.repair_open = [this] { return io_->transport.tcp && io_->transport.tcp->repair_open(); };
                 // #12145, #12368: a removal counts only with the pair-key seals of a majority, whoever delivers it.
                 mesh.seal = [this, slots](net::PeerIndex by, net::PeerIndex to, std::uint64_t incident,
                     std::span<const std::uint8_t> statement) -> std::optional<net::MeshSeal> {
-                    if (!mesh_repair_auth_ || by >= slots.size() || to >= slots.size()) return std::nullopt;
-                    const auto self = io_->transport.self(), other = slots[by] == self ? slots[to] : slots[by];
-                    if ((slots[by] != self && slots[to] != self) || other == self || other >= mesh_repair_auth_->seat_tokens.size()) return std::nullopt;
+                    if (!mesh_repair_auth_ || by >= slots->size() || to >= slots->size()) return std::nullopt;
+                    const auto self = io_->transport.self(), other = (*slots)[by] == self ? (*slots)[to] : (*slots)[by];
+                    if (((*slots)[by] != self && (*slots)[to] != self) || other == self || other >= mesh_repair_auth_->seat_tokens.size()) return std::nullopt;
                     return net::mesh_seal(mesh_repair_auth_->seat_tokens[other], mesh_repair_auth_->match_identity, by, to, incident, statement);
                 };
                 context.options.session.mesh = online_room_mesh(std::move(mesh), galactic_room);

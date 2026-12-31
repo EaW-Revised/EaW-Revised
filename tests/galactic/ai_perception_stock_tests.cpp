@@ -147,7 +147,7 @@ std::shared_ptr<const gc::GalacticSnapshot> fixture(std::uint64_t frame, std::in
     std::int64_t space_level = 2, bool enroute = false,
     std::optional<gc::ObserverSetup> observer = {}, std::optional<gc::EconomyCorruptionState> corruption = {},
     std::vector<gc::Fleet> more_fleets = {}, std::vector<gc::LiveCorruptionTransition> transitions = {},
-    std::optional<gc::PoliticalControlSetup> control = {}, gc::PlayerId gamma_owner = 3) {
+    std::optional<gc::PoliticalControlSetup> control = {}, gc::PlayerId gamma_owner = 3, std::optional<gc::SeatControlState> seats = {}) {
     gc::GalacticClock clock; clock.session_tick = clock.galactic_frame = frame;
     gc::PlayerEconomySetup accounts; accounts.players = {{1, whole(123), whole(9999), 3, 5}, {2, whole(456), whole(9999), 2, 5}, {3, {}, whole(9999), 1, 5}};
     gc::ProductionSetup production;
@@ -165,7 +165,7 @@ std::shared_ptr<const gc::GalacticSnapshot> fixture(std::uint64_t frame, std::in
     std::vector<gc::Planet> planets{{10, {}, 1}, {20, {whole(100), {}, {}}, 2}, {30, {whole(200), {}, {}}, gamma_owner}};
     return std::make_shared<gc::GalacticSnapshot>(frame, clock, std::vector<gc::GalacticPlayer>{{1, 1, 0}, {2, 2, 0}, {3, 3, 0}},
         planets, std::vector<gc::Route>{{40, 10, 20, whole(1)}, {41, 20, 30, whole(1)}}, fleets,
-        std::vector<gc::GalacticEvent>{}, std::nullopt, std::nullopt, movement, std::nullopt, std::vector<gc::Seat>{}, accounts, production,
+        std::vector<gc::GalacticEvent>{}, std::nullopt, std::nullopt, movement, std::move(seats), std::vector<gc::Seat>{}, accounts, production,
         control, std::vector<gc::PoliticalControlEffect>{}, std::vector<gc::PopulationTotal>{}, observer,
         std::nullopt, std::nullopt, std::vector<gc::ObservedProductionOffer>{},
         std::shared_ptr<const std::vector<gc::ObservedPlanet>>{}, std::nullopt,
@@ -472,6 +472,17 @@ std::string human_controlled_contracts(unsigned workers) {
     const auto unowned = host.query("Human", 30);
     expect(unowned == real(0), "IsHumanControlled is zero for an unowned planet");
     expect(host.query("Not_Human", 30) == real(1), "an equation comparing IsHumanControlled with zero sees an unowned planet");
+    // WGS-P10: with the seat-control policy the controller counts, not the setup's seat: here a person took player 1 and left player 2.
+    gc::SeatControlState seats;
+    seats.control.controllers = {{1, gc::FactionControl::human, gc::FactionControl::ai, {}, {}},
+        {2, gc::FactionControl::ai, gc::FactionControl::ai, {}, {}}, {3, gc::FactionControl::ai, gc::FactionControl::ai, {}, {}}};
+    QueryHost taken(setup, equations({{"human.xml", "<Equations><Human>Variable_Target.IsHumanControlled</Human></Equations>"}}));
+    expect(static_cast<bool>(taken.world->bind(fixture(1, 3, 2, false, {}, {}, {}, {}, {}, 3, seats), {}, executor, 1, 1000)), "taken faction fixture binds");
+    taken.initialize(executor);
+    expect(taken.query("Human", 10) == real(1) && taken.query("Human", 20) == real(0) && taken.query("Human", 30) == real(0),
+        "IsHumanControlled follows who controls the faction now");
+    expect(taken.world->human_controls(1) == true && taken.world->human_controls(2) == false && !host.world->human_controls(1),
+        "the AI scripts' Is_Human reads the same, and has nothing to read without the policy");
     return std::to_string(unowned ? unowned->repr : -1);
 }
 
@@ -948,6 +959,45 @@ std::string story_campaign_contracts(unsigned workers) {
             && restored.world->state_hash().value() == host.world->state_hash().value(),
             "story campaign numeric result and native hash survive fresh-owner restoration");
         trace += host.world->state_hash().value();
+    }
+    return trace;
+}
+// WGA-431 (#13521): players 2 and 3 are human, the hostile player 1 stands before them. The enemy chosen at the start answers for a
+// human with an assigned type and for a computer player, also after it has lost everything and after a load.
+std::string chosen_enemy_contracts(unsigned workers) {
+    const eawr::platform::ThreadWorkerAdapter executor(workers);
+    const auto data = equations({{"enemy.xml", "<Equations><EnemyCredits>Variable_Enemy.CreditsUnnormalized</EnemyCredits></Equations>"}});
+    const auto start = fixture(1, 1);
+    auto accounts = *start->player_economy();
+    accounts.players[1].credits = whole(789);
+    gc::GalacticClock clock; clock.session_tick = clock.galactic_frame = 2;
+    const auto defeated = std::make_shared<gc::GalacticSnapshot>(2, clock, std::vector<gc::GalacticPlayer>{{1, 1, 0}, {2, 2, 0}, {3, 3, 0}},
+        std::vector<gc::Planet>{{10, {}, 1}, {20, {whole(100), {}, {}}, 1}, {30, {whole(200), {}, {}}, 3}}, std::vector<gc::Route>{},
+        std::vector<gc::Fleet>{}, std::vector<gc::GalacticEvent>{}, std::nullopt, std::nullopt, std::shared_ptr<const gc::MovementSetup>{},
+        std::nullopt, std::vector<gc::Seat>{}, accounts, *start->production());
+    std::string trace;
+    for (const bool computer : {false, true}) {
+        auto setup = fixture_setup(); setup.uses_fog = false;
+        setup.players[2] = {3, 3, "Underworld", "Normal", false, computer, !computer, 0, true, true, 2};
+        QueryHost host(setup, data);
+        expect(static_cast<bool>(host.world->bind(start, {}, executor, 1, 100)), "chosen enemy fixture binds");
+        host.initialize(executor);
+        expect(host.query("EnemyCredits", 10, 3) == real(456), "WGA-431: the question reads the chosen human, not the earlier hostile player");
+        expect(static_cast<bool>(host.world->bind(defeated, {}, executor, 2, 100)), "the galaxy without anything of player 2 binds");
+        const auto later = host.query("EnemyCredits", 10, 3);
+        expect(later == real(789), "WGA-431: the choice stays when the chosen player has lost everything");
+        const auto saved = host.world->capture().value();
+        QueryHost loaded(setup, data);
+        expect(static_cast<bool>(loaded.world->bind(defeated, {}, executor, 2, 100)), "chosen enemy load binds the later galaxy");
+        loaded.initialize(executor);
+        expect(static_cast<bool>(loaded.world->restore(saved)) && loaded.query("EnemyCredits", 10, 3) == later
+            && loaded.world->state_hash().value() == host.world->state_hash().value(), "WGA-431: a load gives the same enemy as the session that ran on");
+        setup.players[2].enemy.reset();
+        QueryHost none(setup, data);
+        expect(static_cast<bool>(none.world->bind(start, {}, executor, 1, 100)), "fixture without an enemy binds");
+        none.initialize(executor);
+        expect(!none.query("EnemyCredits", 10, 3), "WGA-431: a player whose choice found nobody has no enemy to read");
+        trace += std::to_string(later ? later->repr : -1) + host.world->state_hash().value();
     }
     return trace;
 }
@@ -1984,7 +2034,7 @@ int case_galactic_ai_perception_stock_tests(int argc, char**) {
             std::string reference;
             for (const auto workers : {1U, 2U, 4U, 8U}) {
                 const auto trace = owner_scope_contracts(workers) + binding_lifetime_contracts(workers) + interned_contracts(workers) + unchanged_record_contracts(workers) + connectivity_record_contracts(workers) + restored_connectivity_contracts(workers) + contracts(workers) + force_contracts(workers) + zero_range_nearby_contracts(workers)
-                    + story_campaign_contracts(workers) + difficulty_seat_contracts(workers)
+                    + story_campaign_contracts(workers) + difficulty_seat_contracts(workers) + chosen_enemy_contracts(workers)
                     + producer_preparation_contracts(workers) + path_coefficient_contracts(workers) + path_coefficient_reader_contracts(workers) + supplemental_reader_contracts(workers) + offensive_reader_contracts(workers) + human_controlled_contracts(workers) + corrupted_reader_contracts(workers) + underworld_corruption_readers(workers);
                 const auto target_trace = target_contrast_contracts(workers);
                 if (workers == 1) reference = trace + target_trace; else expect(trace + target_trace == reference, "perception cache/context/route contracts equal on 1/2/4/8 workers");

@@ -64,6 +64,7 @@ namespace {
 core::Result<std::vector<std::uint8_t>> TacticalSession::save_checkpoint_state() const {
     try {
         checkpoint_detail::Writer out;
+        out.parking_sides = !impl_->circle_layout;
         auto live = impl_->sorted_live();
         out.fire_range_bonuses = std::any_of(live.begin(), live.end(), [](const auto& unit) {
             return unit.upgrade_bonuses[6].raw() != 0;
@@ -107,6 +108,8 @@ core::Result<std::vector<std::uint8_t>> TacticalSession::save_checkpoint_state()
         out.departures = !impl_->departures.empty();
         // FC-78: jamming stamps a later frame can still read.
         out.sensor_jams = !impl_->sensor_jams.empty();
+        // PU-06: accounts beaten on land.
+        out.beaten_players = !impl_->beaten_players.empty();
         // EX-63: a carried object taken in during the battle.
         out.held_positions = std::any_of(live.begin(), live.end(), [](const auto& unit) { return holds_battle_position(unit.state.contained); });
         // T-10: a ship that handed its weapons a target, or a script-created ship without a formation.
@@ -122,7 +125,7 @@ core::Result<std::vector<std::uint8_t>> TacticalSession::save_checkpoint_state()
         // FC-61: a turret without base power, or one whose power-up clip still runs.
         out.turret_power_ups = std::any_of(live.begin(), live.end(), [](const auto& unit) { return waits_for_power_up(unit); });
         // Domain 38 base: script-view units archive their direct-creation reference (domain 37 layouts are refused).
-        // +1 fire range; +2 script invulnerability; +4 final facing; +8 deploy clips; +16 hold fire; +32 random-hardpoint projectiles; +64 script view flags; +128 combat-modifier projectiles; +256 suspended locomotors; +512 squadron group orders; +1024 attack detours; +2048 pending script creations; +4096 script departures; +8192 held carried objects; +16384 weapon handoffs; +32768 accelerating projectiles; +65536 script reveal switches; +131072 sensor jamming stamps; +262144 arrival holds; +524288 attack-order hardpoint handoffs; +1048576 is reserved; +2097152 turret power-up waits. Older layouts are refused.
+        // +1 fire range; +2 script invulnerability; +4 final facing; +8 deploy clips; +16 hold fire; +32 random-hardpoint projectiles; +64 script view flags; +128 combat-modifier projectiles; +256 suspended locomotors; +512 squadron group orders; +1024 attack detours; +2048 pending script creations; +4096 script departures; +8192 held carried objects; +16384 weapon handoffs; +32768 accelerating projectiles; +65536 script reveal switches; +131072 sensor jamming stamps; +262144 arrival holds; +524288 attack-order hardpoint handoffs; +1048576 is reserved; +2097152 turret power-up waits; +33554432 accounts beaten on land. Older layouts are refused.
         const bool changed = impl_->movement_rules != impl_->initial_movement;
         // A reset may leave a previously issued fleet order in flight.
         const bool retained = !changed && !impl_->initial_movement.parking_room
@@ -131,6 +134,7 @@ core::Result<std::vector<std::uint8_t>> TacticalSession::save_checkpoint_state()
                     return entry.second.search.uses_fleet_rules();
                 }));
         out.space_fleet_grouping = changed || retained || impl_->initial_movement.parking_room;
+        const bool stances = !impl_->combat.script_stances.empty();
         out(std::uint32_t{38U + (out.fire_range_bonuses ? 1U : 0U) + (out.script_invulnerable ? 2U : 0U)
             + (out.final_facing ? 4U : 0U) + (out.deploy_poses ? 8U : 0U) + (out.hold_fire ? 16U : 0U)
             + (out.random_hardpoints ? 32U : 0U) + (out.script_view ? 64U : 0U) + (out.combat_mods ? 128U : 0U)
@@ -140,8 +144,11 @@ core::Result<std::vector<std::uint8_t>> TacticalSession::save_checkpoint_state()
             + (out.reveal_switches ? 65536U : 0U) + (out.sensor_jams ? 131072U : 0U) + (out.arrival_holds ? 262144U : 0U)
             + (out.ordered_handoffs ? 524288U : 0U) + (out.turret_power_ups ? 2097152U : 0U)
             + (impl_->initial_movement.parking_room ? 4194304U : 0U) + (changed ? 8388608U : 0U)
-            + (retained ? 16777216U : 0U)});
+            + (retained ? 16777216U : 0U) + (out.space_fleet_grouping && out.parking_sides ? 33554432U : 0U)
+            + (out.beaten_players ? 67108864U : 0U)
+            + (stances ? 134217728U : 0U)});
         if (changed) out(impl_->movement_rules);
+        if (stances) out(impl_->combat.script_stances);
         checkpoint_detail::Access::state(out, std::as_const(*impl_));
         out(live);
         out(checkpoint_detail::Access::visibility(*impl_));
@@ -189,11 +196,26 @@ core::Result<void> TacticalSession::load_checkpoint_state(const std::span<const 
         checkpoint_detail::Reader in(bytes);
         std::uint32_t version{};
         in(version);
+        const bool stances = version >= 134217728U;
+        if (stances) version -= 134217728U;
+        in.beaten_players = version >= 67108864U;
+        if (in.beaten_players) version -= 67108864U;
+        const bool sides = version >= 33554432U;
+        if (sides) version -= 33554432U;
         const bool retained = version >= 16777216U;
         if (retained) version -= 16777216U;
         const bool changed = version >= 8388608U;
         if (changed) version -= 8388608U;
         in.space_fleet_grouping = changed || retained || impl_->initial_movement.parking_room;
+        if (sides && !in.space_fleet_grouping) throw checkpoint_detail::Invalid("incompatible parking checkpoint");
+        in.parking_sides = sides;
+        // Early side-aware saves with a live enable wrote the new state bit but
+        // still used an untagged journal. The state bit identifies their rules.
+        if (sides && impl_->parking_transition == max_ticks) impl_->parking_transition.reset();
+        if (in.space_fleet_grouping || impl_->parking_transition) {
+            impl_->circle_layout = !sides && (in.space_fleet_grouping || impl_->parking_transition == max_ticks);
+            impl_->initial_movement.sides = impl_->circle_layout ? motion_detail::whole(1) : SpaceMovementRules{}.sides;
+        }
         if (impl_->initial_movement.parking_room) {
             if (version < 4194304U) throw checkpoint_detail::Invalid("fleet grouping rule mismatch");
             version -= 4194304U;
@@ -229,13 +251,36 @@ core::Result<void> TacticalSession::load_checkpoint_state(const std::span<const 
                 || movement.parking_hull_factor.raw() < 0 || movement.parking_turning_factor.raw() < 0
                 || movement.parking_hull_factor > motion_detail::whole(max_motion_rate)
                 || movement.parking_turning_factor > motion_detail::whole(max_motion_rate)
+                || movement.sides.raw() < math::Fixed::scale / 2 || movement.sides > motion_detail::whole(1)
                 || movement.scatter_factor < motion_detail::whole(1) || movement.scatter_factor > motion_detail::whole(100)
                 || movement.minimum_turning_speed.raw() < (math::Fixed::scale + 10) / 20
                 || movement.minimum_turning_speed > motion_detail::whole(1))
                 throw checkpoint_detail::Invalid("invalid space movement rules");
         }
+        auto& overrides = impl_->combat.script_stances;
+        overrides.clear();
+        if (stances) {
+            const auto& players = impl_->setup.players;
+            const auto count = in.count(players.size() * players.size());
+            if (!impl_->setup.story || !count) throw checkpoint_detail::Invalid("invalid script stance block");
+            const auto player = [&](PlayerId id) {
+                return std::find_if(players.begin(), players.end(), [&](const Player& p) { return p.player_id == id; });
+            };
+            for (std::uint64_t index = 0; index < count; ++index) {
+                std::pair<PlayerId, PlayerId> pair;
+                bool ally{};
+                in(pair, ally);
+                const auto from = player(pair.first), to = player(pair.second);
+                if (from == players.end() || to == players.end() || from == to || (from->commandable() && to->commandable())
+                    || (!overrides.empty() && pair <= overrides.rbegin()->first))
+                    throw checkpoint_detail::Invalid("invalid script stance pair");
+                overrides.emplace_hint(overrides.end(), pair, ally);
+            }
+        }
         impl_->apply_movement_rules(movement);
         checkpoint_detail::Access::state(in, *impl_);
+        if (impl_->setup.story)
+            if (auto bound = impl_->restore_difficulty(); !bound) return bound;
         impl_->launch_carriers.clear(); // #10110: not saved; the loaded state's units are other births
         // OA-01: "opening" is not saved; the setup's opening set says which unscripted arrivals are the battle's own.
         for (auto& [id, arrival] : impl_->arrivals) arrival.opening = !arrival.scripted && impl_->opening_arrival_member(id);
@@ -256,6 +301,12 @@ core::Result<void> TacticalSession::load_checkpoint_state(const std::span<const 
             if (id == invalid_entity_id || stamp >= impl_->completed_tick
                 || impl_->completed_tick - stamp >= impl_->abilities.sensor_jam_frames)
                 throw checkpoint_detail::Invalid("invalid sensor-jamming stamp");
+        if (in.beaten_players && impl_->beaten_players.empty())
+            throw checkpoint_detail::Invalid("noncanonical empty beaten-player domain");
+        for (const auto player : impl_->beaten_players)
+            if (impl_->setup.domain != BattleDomain::land || impl_->economy.ground_structures.empty()
+                || std::none_of(impl_->ledgers.begin(), impl_->ledgers.end(), [&](const auto& ledger) { return ledger.player == player; }))
+                throw checkpoint_detail::Invalid("invalid beaten player");
         if (in.pending_creations && impl_->pending_creations.empty())
             throw checkpoint_detail::Invalid("noncanonical empty pending-creation domain");
         {
@@ -381,7 +432,7 @@ core::Result<void> TacticalSession::load_checkpoint_state(const std::span<const 
             const auto* profile = impl_->economy.upgrade(held.type);
             if ((held.script_identity & script_creation_namespace) == 0
                 || held.script_identity == script_creation_namespace || held.station != 0 || held.object == 0
-                || (impl_->next_id != 0 && held.object >= impl_->next_id) || !profile || profile->level_up || !profile->bounties.empty()
+                || (impl_->next_id != 0 && held.object >= impl_->next_id) || !profile || !profile->script_creatable()
                 || live_ids.contains(held.object) || held_objects[held.object] != 1
                 || !script_identities.insert(held.script_identity).second)
                 throw checkpoint_detail::Invalid("invalid direct-created upgrade identity");
@@ -629,8 +680,11 @@ core::Result<void> TacticalSession::load_checkpoint_state(const std::span<const 
             impl_->object_turns_executed.push_back(impl_->object_turn_pending.begin()->second);
             impl_->object_turn_pending.erase(impl_->object_turn_pending.begin());
         }
+        impl_->upgrade_on_step = impl_->circle_layout;
+        if (impl_->setup.legacy_fleet_wheel && !impl_->turn_transition)
+            impl_->turn_transition = impl_->completed_tick;
         impl_->rebuild(live, false);
-        impl_->publish_staged(live, {}, {});
+        impl_->publish_staged(live, {}, {}, true);
         checkpoint_detail::Access::restore_visibility(*impl_, visibility);
         // V-04: the restored grids were marked with the restored story teams (TL-24).
         if (impl_->fog) {
@@ -735,7 +789,7 @@ void TacticalSession::Impl::sweep_launch_carriers() {
 }
 
 void TacticalSession::Impl::publish_staged(const std::vector<LiveUnit>& live, std::vector<Event> events,
-    std::vector<CombatEvent> combat_events) {
+    std::vector<CombatEvent> combat_events, const bool restoring) {
         std::vector<UnitState> states;
         states.reserve(live.size());
         std::vector<EntityId> switched_off; // TL-29
@@ -748,8 +802,10 @@ void TacticalSession::Impl::publish_staged(const std::vector<LiveUnit>& live, st
             weather_sight(live)).value();
         std::vector<TacticalInstance> instances;
         instances.reserve(live.size());
+        std::vector<JammingEffect> jammers;
         waypoint_queues_present = false;
         for (const auto& unit : live) {
+            if (restoring) append_jammers(unit, jammers);
             // WWP-73: staged publication preserves the drawn frame without mutating live caches.
             const auto rotation = banked_rotation(unit.state.rotation, unit.roll).value();
             auto instance = instance_for(unit, math::to_matrix(rotation, unit.state.position).value(), completed_tick);
@@ -792,13 +848,35 @@ void TacticalSession::Impl::publish_staged(const std::vector<LiveUnit>& live, st
                 paths.push_back({unit.state.entity_id, {path ? std::move(path) : remember_plan(unit)}});
             }
         }
+        if (!restoring && current_snapshot) {
+            for (const auto& row : current_snapshot->jammers()) {
+                const auto found = std::lower_bound(live.begin(), live.end(), row.owner,
+                    [](const auto& unit, const EntityId value) { return unit.state.entity_id < value; });
+                if (found != live.end() && found->state.entity_id == row.owner) jammers.push_back(row);
+            }
+        }
         publish_land_cues(field, instances);
         auto tsw_rows = tsw_views(instances);
         current_snapshot = std::make_shared<const TacticalSnapshot>(completed_tick, snapshot_players,
             std::move(instances), std::move(events), std::move(combat_events), projectiles, outcome,
             std::vector<SpinningCraft>{}, std::vector<SquadronTarget>{}, squadrons, economy_views(ledgers, shares), pad_views(), quits,
-            losses, productions, manual_clock_views(), economy_cues, ability_spawns, retreat_views(), garrison_timer_views(), beacons, setup.controllers, std::move(tsw_rows), std::move(paths), scan_debug_use(), land_passenger_views(), land_beam_views(), land_cues, land_ability_runs());
+            losses, productions, manual_clock_views(), economy_cues, ability_spawns, retreat_views(), garrison_timer_views(), beacons, setup.controllers, std::move(tsw_rows), std::move(paths), scan_debug_use(), land_passenger_views(), land_beam_views(), land_cues, land_ability_runs(),
+            SpaceMovementRules{}, SpaceMovementRules{}, land_base_shield_views(live), std::move(jammers),
+            TacticalSnapshot::publish_stances(combat, current_snapshot.get()), land_strike_views(live));
     }
+
+void TacticalSession::Impl::append_jammers(const LiveUnit& unit, std::vector<JammingEffect>& rows) const {
+    if (!unit.abilities) return;
+    const auto& slots = unit.abilities->special.slots;
+    for (std::size_t slot = 0; slot < slots.size(); ++slot) {
+        if (!slots[slot].jammer_registered) continue;
+        const auto* profile = abilities.find(unit.state.type_id);
+        if (!profile || slot >= profile->special.size()) continue;
+        const auto& handler = profile->special[slot];
+        if (handler.kind == SpecialAbilityKind::sensor_jamming)
+            rows.push_back({unit.state.entity_id, static_cast<std::uint32_t>(slot), handler.jamming_owner_particle});
+    }
+}
 
 std::vector<GarrisonTimerView> TacticalSession::Impl::garrison_timer_views() const {
     // WSL-29: bounded player publication copies already committed timers;
@@ -832,9 +910,9 @@ void TacticalSession::Impl::DisabledReveals::add(const LiveUnit& unit) {
         switched.emplace_back(unit.state.entity_id, unit.script_view->reveal_disable_count);
 }
 
-void TacticalSession::Impl::DisabledReveals::close(const std::map<EntityId, ArrivalState>& arrivals) {
+void TacticalSession::Impl::DisabledReveals::close(const std::map<EntityId, ArrivalState>& active_arrivals) {
     std::sort(switched.begin(), switched.end());
-    for (const auto& [id, arrival] : arrivals) {
+    for (const auto& [id, arrival] : active_arrivals) {
         if (arrival.frame >= arrival_reveal_frame) continue;
         // TL-29: a script's "on" took the arrival's own disable: the unit reveals from where it is.
         const auto script = std::lower_bound(switched.begin(), switched.end(), std::pair{id, std::numeric_limits<std::int32_t>::min()});
@@ -1102,18 +1180,32 @@ auto canonical_map_ranges(const Map& values) {
 } // namespace
 
 std::vector<std::uint8_t> TacticalSession::Impl::canonical_bytes(const PartitionExecutor& executor) const {
-    std::vector<std::pair<EntityId, entt::entity>> order;
-    std::vector<LiveUnit> units;
+    auto& scratch = canonical_scratch;
+    auto& order = scratch.order;
+    auto& units = scratch.units;
     {
         core::tick_profile::Scope record_profile_scope("serial.tactical.finish.records");
         order.assign(handles.begin(), handles.end());
         units.resize(order.size());
     }
-    std::array<std::vector<std::uint8_t>, tick_partition_count> local_units;
-    // Land sessions retain the per-partition unit buffers so a tick does not reallocate them.
-    auto& encoded_units = land ? land->unit_parts : local_units;
+    // Land sessions retain land->unit_parts; space sessions reuse canonical_scratch.unit_parts.
+    auto& encoded_units = land ? land->unit_parts : scratch.unit_parts;
     std::array<CanonicalCounts, tick_partition_count> sparse_counts;
     CanonicalEncoding encoding;
+    encoding.crafts = std::move(scratch.crafts);
+    encoding.minds = std::move(scratch.minds);
+    encoding.projectiles = std::move(scratch.projectiles);
+    encoding.abilities = std::move(scratch.abilities);
+    encoding.trees = std::move(scratch.trees);
+    encoding.projectile_trees = std::move(scratch.projectile_trees);
+    const auto restore_scratch = [&] {
+        scratch.crafts = std::move(encoding.crafts);
+        scratch.minds = std::move(encoding.minds);
+        scratch.projectiles = std::move(encoding.projectiles);
+        scratch.abilities = std::move(encoding.abilities);
+        scratch.trees = std::move(encoding.trees);
+        scratch.projectile_trees = std::move(encoding.projectile_trees);
+    };
     auto& craft_parts = encoding.crafts;
     auto& mind_parts = encoding.minds;
     auto& projectile_parts = encoding.projectiles;
@@ -1131,11 +1223,17 @@ std::vector<std::uint8_t> TacticalSession::Impl::canonical_bytes(const Partition
             const auto range = partition_range(partition, units.size());
             auto& bytes = encoded_units[partition];
             bytes.clear();
+            craft_parts[partition].clear();
+            mind_parts[partition].clear();
+            projectile_parts[partition].clear();
+            ability_parts[partition].clear();
+            tree_parts[partition].clear();
+            projectile_tree_parts[partition].clear();
             bytes.reserve((range.end - range.begin) * (detail::unit_record_size + detail::order_record_size));
             for (auto index = range.begin; index < range.end; ++index) {
                 // Includes component copying and encoding; never a simulation input.
                 core::tick_profile::JobScope canonical_job("job.canonical-unit", 0);
-                units[index] = live_at(order[index].first, order[index].second);
+                units[index] = live_at(order[index].first, order[index].second, &units[index]);
                 canonical_job.identify(units[index].state.entity_id, units[index].state.type_id);
                 append_canonical_unit(bytes, units[index]);
                 sparse_counts[partition].add(units[index]);
@@ -1166,9 +1264,14 @@ std::vector<std::uint8_t> TacticalSession::Impl::canonical_bytes(const Partition
     // This phase only accelerates publication of an already committed tick. A
     // failed read-only worker pass must not leave that tick without its hash and
     // snapshot; discard its partial buffers and use the existing serial encoder.
-    if (!prepared) return canonical_bytes();
+    if (!prepared) {
+        restore_scratch();
+        return canonical_bytes();
+    }
     for (const auto& part : sparse_counts) encoding.counts.add(part);
-    return canonical_bytes(units, encoded_units, &encoding);
+    auto out = canonical_bytes(units, encoded_units, &encoding);
+    restore_scratch();
+    return out;
 }
 
 std::vector<std::uint8_t> TacticalSession::Impl::canonical_bytes() const {
@@ -1251,6 +1354,7 @@ std::vector<std::uint8_t> TacticalSession::Impl::canonical_bytes(const std::span
         append_canonical_pending_creations_state(bytes);
         append_canonical_departures_state(bytes);
         append_canonical_sensor_jams_state(bytes);
+        append_canonical_beaten_state(bytes);
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.pads"); append_canonical_pads_state(bytes); }
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.population"); append_canonical_population_state(bytes); }
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.arrival_defence"); append_canonical_arrival_defence_state(bytes, units, counts); }
@@ -1296,11 +1400,15 @@ std::vector<std::uint8_t> TacticalSession::Impl::canonical_bytes(const std::span
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.tsw"); append_canonical_tsw_state(bytes); }
         if (movement_rules != initial_movement) {
             checkpoint_detail::Writer rules;
+            rules.parking_sides = !circle_layout;
             rules(movement_rules);
             sim::detail::append_u32(bytes, 0x4c55524dU); // MRUL
             bytes.insert(bytes.end(), rules.bytes.begin(), rules.bytes.end());
         }
-        if (initial_movement.parking_room) sim::detail::append_u32(bytes, 0x50524746U); // FGRP
+        if (initial_movement.parking_room) {
+            sim::detail::append_u32(bytes, 0x50524746U); // FGRP
+            if (!circle_layout) sim::detail::append_i64(bytes, initial_movement.sides.raw());
+        }
         append_canonical_story_state(bytes);
         { core::tick_profile::Scope section_scope("serial.tactical.finish.section.order_history"); append_canonical_order_history_state(bytes, units, counts); }
         if (land) {

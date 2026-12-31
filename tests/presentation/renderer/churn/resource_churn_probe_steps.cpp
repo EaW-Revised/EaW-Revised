@@ -1,4 +1,5 @@
 #include "renderer_internal.hpp"
+#include "renderer_upload_internal.hpp"
 #include "resource_churn_probe.hpp"
 #include "../shader_material_fixture.hpp"
 #include "eawr/presentation/shader_material_activation.hpp"
@@ -514,6 +515,63 @@ struct ModelRecipeProbe final {
         return failures;
     }
 
+    // SH-42 #13184: the stored engine_supplied flag replaced the kept token text. Hand-made text covers what the flag
+    // must say; uploads through a real cache cover that admission stores it and that the binding check obeys it.
+    [[nodiscard]] static std::vector<std::string> verify_engine_supplied(::godot::Node3D& host) {
+        std::vector<std::string> failures;
+        const auto check = [&](const bool valid, const char* message) { if (!valid) failures.emplace_back(message); };
+        const std::string text = "shader_type spatial;\n"
+            "// uniform sampler2D plain_map : hint_screen_texture;\n"
+            "uniform sampler2D screen_map : hint_screen_texture, filter_linear;\n"
+            "uniform sampler2D depth_map : hint_depth_texture;\n"
+            "uniform sampler2D plain_map : source_color;\n"
+            "uniform float strength;\n";
+        std::vector<ReflectedUniform> uniforms(4);
+        const std::array names{"screen_map", "depth_map", "plain_map", "strength"};
+        for (std::size_t index = 0; index < names.size(); ++index) {
+            uniforms[index].name = names[index];
+            uniforms[index].type = index == 3 ? Variant::FLOAT : Variant::OBJECT;
+            if (index == 3) continue;
+            uniforms[index].hint = PROPERTY_HINT_RESOURCE_TYPE; // as Godot reflects one sampler
+            uniforms[index].hint_string = "Texture2D";
+        }
+        const auto tokens = shader_tokens(text);
+        if (!tokens) return {"hand-made shader text did not tokenise"};
+        annotate_engine_supplied(uniforms, *tokens);
+        check(uniforms[0].engine_supplied && uniforms[1].engine_supplied, "screen and depth samplers are engine-supplied");
+        check(!uniforms[2].engine_supplied, "a hint inside a comment must not make a plain sampler engine-supplied");
+        check(!uniforms[3].engine_supplied, "a number is never engine-supplied");
+        check(engine_supplied_mismatches(text, uniforms) == 0, "stored flags must equal the token-derived answers");
+        uniforms[2].engine_supplied = true;
+        check(engine_supplied_mismatches(text, uniforms) == 1, "the comparison must notice one wrong flag");
+
+        const auto shaders = std::make_shared<GodotShaderCache>();
+        GodotRenderer renderer(host, shaders, false);
+        const auto model = eawr_resource_churn_probe::plate(60.0F);
+        const auto texture = eawr_resource_churn_probe::solid(255, 0, 0);
+        auto material = eawr_resource_churn_probe::unshaded("1.0, 0.0, 0.0");
+        const auto program = [](const std::string_view sampler) {
+            return "shader_type spatial;\nrender_mode unshaded, cull_disabled;\nuniform sampler2D probe_map"
+                + std::string(sampler) + ";\nuniform float strength = 1.0;\n"
+                "void fragment() { ALBEDO = texture(probe_map, SCREEN_UV).rgb * strength; }\n";
+        };
+        // Twice, so that the second upload is answered from the cached entry.
+        material.program = program(" : hint_screen_texture, filter_linear");
+        for (const sim::AssetId asset : {840U, 841U})
+            check(renderer.upload(asset, model, texture, material).has_value(),
+                "an unbound screen sampler must be accepted: the engine supplies it");
+        const auto flags = shaders->flag_check();
+        // `strength` and the uniform admission adds itself (with_compile_probe), and the screen sampler if Godot lists it.
+        check(flags.shaders == 1 && flags.supplied <= 1 && flags.uniforms == 2 + flags.supplied && flags.mismatches == 0,
+            "the cached shader must hold its reflected uniforms and no wrong flag");
+        material.program = program("");
+        check(!renderer.upload(842, model, texture, material).has_value(),
+            "an unbound sampler the engine does not supply must be refused");
+        for (const sim::AssetId asset : {840U, 841U})
+            check(renderer.release(asset).has_value(), "engine-supplied fixture release failed");
+        return failures;
+    }
+
     // Renderer-level release: an authoritative loader/cache model releases after
     // admission and reloads on restore; a changed-on-disk model is refused and
     // counted; a derived model that keeps a source path never releases.
@@ -694,6 +752,9 @@ void EawrResourceChurnProbe::build_steps() {
         const auto texture_failures = presentation::godot_backend::detail::ModelRecipeProbe::verify_textures(*renderer_, report_path_);
         for (const auto& failure : texture_failures) check(false, failure);
         evidence_.push_back(std::string("\"texture_recipe_lifecycle\":") + (texture_failures.empty() ? "true" : "false"));
+        const auto flag_failures = presentation::godot_backend::detail::ModelRecipeProbe::verify_engine_supplied(*host_);
+        for (const auto& failure : flag_failures) check(false, failure);
+        evidence_.push_back(std::string("\"engine_supplied_flags\":") + (flag_failures.empty() ? "true" : "false"));
         const auto model_failures = presentation::godot_backend::detail::ModelRecipeProbe::verify_models(*renderer_);
         for (const auto& failure : model_failures) check(false, failure);
         evidence_.push_back(std::string("\"model_reload_lifecycle\":") + (model_failures.empty() ? "true" : "false"));

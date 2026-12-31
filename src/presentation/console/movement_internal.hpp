@@ -14,13 +14,14 @@ namespace eawr::presentation::console::movement {
 using sim::tactical::SpaceMovementRules;
 using sim::math::Fixed;
 
-inline constexpr std::array<std::string_view, 12> parts{"reset", "routebox", "parking", "hullfactor", "turnfactor",
-    "formation", "groupdodge", "formationturn", "together", "slowturn", "minturnspeed", "scatter"};
+inline constexpr std::array<std::string_view, 13> parts{"reset", "routebox", "parking", "hullfactor", "turnfactor",
+    "formation", "groupdodge", "formationturn", "together", "slowturn", "minturnspeed", "scatter", "sides"};
 inline constexpr std::array<std::string_view, 4> boxes{"file", "off", "missing_only", "always"};
 
 inline std::string_view range(const std::string_view part) {
     if (part == "hullfactor" || part == "turnfactor") return "0 to 10";
     if (part == "minturnspeed") return "0.05 to 1";
+    if (part == "sides") return "0.5 to 1";
     if (part == "scatter") return "1 to 100";
     if (part == "routebox") return "file, off, missing_only or always";
     if (part == "reset") return "no value";
@@ -76,7 +77,7 @@ inline std::string listing(const SpaceMovementRules& current, const SpaceMovemen
         return std::array<std::string, parts.size() - 1>{std::string(boxes[static_cast<std::size_t>(r.route_box)]),
             flag(r.parking_room), decimal(r.parking_hull_factor), decimal(r.parking_turning_factor),
             flag(r.keep_formation), flag(!r.no_group_dodging), flag(r.formation_turns), flag(r.arrive_together),
-            flag(r.slow_only_while_turning), decimal(r.minimum_turning_speed), decimal(r.scatter_factor)};
+            flag(r.slow_only_while_turning), decimal(r.minimum_turning_speed), decimal(r.scatter_factor), decimal(r.sides)};
     };
     const auto now = values(current);
     const auto start = values(initial);

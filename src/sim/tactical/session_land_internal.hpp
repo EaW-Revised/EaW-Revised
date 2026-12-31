@@ -287,7 +287,8 @@ struct LandWander {
     [[nodiscard]] bool valid(std::uint64_t tick) const { return unit && next_visit <= tick + land_indigenous_interval; }
     friend bool operator==(const LandWander&, const LandWander&) = default;
 };
-// WLAB-42: Force lightning holds its caster until its clip ends. The victims die in the first frame; the bolts name them still.
+// WLAB-42: Force lightning holds its caster until its clip ends, or until the bodies of all its victims are gone. The victims
+// die in the first frame; the bolts name them still.
 struct LandLightning {
     EntityId caster{};
     std::uint64_t started{}, finish{};
@@ -318,6 +319,7 @@ struct LandPayloadDeath { EntityId target{}; PlayerId owner{}; };
 using LandObjectCommand = std::variant<PlayerCommand, LandPayloadDeath>;
 
 struct LandCombatState {
+    std::map<EntityId, LandWeaponClock> weapon_clocks;
     std::map<EntityId, std::pair<EntityId, std::uint64_t>> targets;
 };
 
@@ -333,8 +335,10 @@ struct LandGarrisonEntry {
     std::uint32_t bone{};
     std::uint32_t value{1};       // the entrant's slot cost (Garrison_Value), fixed at admission
     LandGarrisonPhase phase{LandGarrisonPhase::moving};
-    bool destroy_with_host{};     // a hovering host takes its occupants down with it (G-09)
+    bool hovering_host{};         // the host's type hovers. Whether it is off the ground is asked when it dies (G-09)
     std::uint32_t fade_frames{};  // fading: frames left
+    // moving (LC-38): the tick the walk to the entrance last found no reachable spot. The squad keeps its earlier walk.
+    std::optional<std::uint64_t> unplanned;
     math::Vec2 host_position{};   // last known host pose while inside: a dead host leaves no live row (G-09)
     math::Fixed host_facing{};    // turns
     LandPathRequest request;      // the entrant squad's path request, restored on exit
@@ -536,10 +540,11 @@ struct LandDominationHold {
 };
 
 [[nodiscard]] bool domination_control(const VictoryRules& rules, std::span<const SnapshotPlayer> players,
-    std::span<const StarbaseEntry> points, PlayerId player, EntityId switching = invalid_entity_id);
+    std::span<const StarbaseEntry> points, PlayerId player, EntityId switching = invalid_entity_id,
+    const CombatTable* content = nullptr);
 void domination_transfer(std::optional<LandDominationHold>& hold, const VictoryRules& rules,
     std::span<const SnapshotPlayer> players, std::span<const StarbaseEntry> points, StarbaseEntry transfer,
-    std::optional<std::int64_t> services);
+    std::optional<std::int64_t> services, const CombatTable* content = nullptr);
 [[nodiscard]] std::optional<PlayerId> service_domination(std::optional<LandDominationHold>& hold, bool can_test);
 
 // WLEN-04: the battle's weather and its random stream. The record it runs in is LandSession::light (WLEN-02).
@@ -581,6 +586,32 @@ struct LandBombardment {
     std::uint32_t shot{}, salvo{}, distribution_index{};
     math::Vec3 target{};
     friend bool operator==(const LandBombardment&, const LandBombardment&) = default;
+};
+
+// LC-60/61: one bomber of a bombing run and its marker: where it flies, its pitch (degrees, climbing positive) on the run's
+// fixed heading, the end of its path, its marker point, its state and its weapon's next frame. land_bombing_build and
+// land_bombing_remove are the only places a bomber enters or leaves a run.
+inline constexpr std::size_t land_bombers_per_run = 3; // LC-60: the debug build's code count
+enum class LandBomberState : std::uint8_t { approaching = 0, attacking = 1, leaving = 2 };
+struct LandBomber {
+    math::Vec3 position{}, end{}, marker{};
+    math::Fixed pitch{};
+    LandBomberState state{LandBomberState::approaching};
+    std::uint64_t next_fire{};
+    std::uint32_t pulse{}; // shots of the current burst already fired
+    EntityId object{invalid_entity_id}; // LC-61: the live bomber the record poses, from the service of the run's first frame
+    friend bool operator==(const LandBomber&, const LandBomber&) = default;
+};
+// LC-58..61: a player's bombing runs. `available` is the previous service's verdict, which a call reads; `available_frame` is
+// the first frame the recharge allows one; `last_run_frame` is the start of the latest run (none before the first).
+struct LandBombingRun {
+    PlayerId player{};
+    bool available{}, active{};
+    std::uint64_t available_frame{};
+    std::optional<std::uint64_t> last_run_frame;
+    math::Fixed heading{}; // the run's heading in turns, shared by its bombers
+    std::vector<LandBomber> bombers;
+    friend bool operator==(const LandBombingRun&, const LandBombingRun&) = default;
 };
 
 struct LandSession final {
@@ -654,6 +685,8 @@ struct LandSession final {
     std::vector<std::optional<math::Fixed>> formation_speeds;
     std::vector<std::int64_t> contact_sides; // per squad: the owner's team, or -1 when neutral or unowned (WLPA-57, #6062)
     std::vector<math::Fixed> contact_team_gaps; // per squad: 20 times a team container's formation spacing (WLPA-25)
+    std::vector<math::Fixed> contact_team_intervals;
+    std::vector<LandPushPrediction> push_predictions;
     std::vector<EntityId> formation_finished;
     // Q1/Q2: retained shared target and next opportunity scan frame for each living squad.
     LandCombatState combat_state;
@@ -849,8 +882,14 @@ struct LandSession final {
     // WLAB-16/17 (#3239): the non-default ability motion records, ascending unit id. Saved state (section 19). A record is
     // erased when it returns to the default (undeploy); a dead unit's record stays (nothing reads it).
     std::map<EntityId, LandAbilityMotion> ability_motion;
+    [[nodiscard]] bool alternate_projectile(EntityId id) const noexcept {
+        const auto mode = ability_motion.find(id);
+        return mode != ability_motion.end() && mode->second.projectile == 1;
+    }
     // LC-64..68: one record per player with a bombardment row, ascending player. Saved state.
     std::vector<LandBombardment> bombardments;
+    // LC-58..61: one record per player with a bombing run row, ascending player. Saved state.
+    std::vector<LandBombingRun> bombing_runs;
     // Whether `object` is a squad or member kept off the live roster inside a host.
     void cancel_boarding(EntityId id) {
         const auto entry = garrison_entries.find(id);
@@ -864,6 +903,18 @@ struct LandSession final {
             for (const auto& unit : entry.hidden) if (unit.state.entity_id == object) return &entry;
         }
         return nullptr;
+    }
+    // LC-100, LR8-22: a hovering transport takes its occupants down with it only while it is off the ground: rising, up or
+    // coming down. On the ground, or without a locomotor, it releases them like any other host. Ask while the host is still
+    // in movement.
+    [[nodiscard]] bool garrison_dies_with_host(const LandGarrisonEntry& entry) const {
+        if (!entry.hovering_host) return false;
+        const auto squads = movement.squads();
+        const auto members = movement.members();
+        return std::any_of(members.begin(), members.end(), [&](const LandMovingMember& member) {
+            return member.hover > math::Fixed{} && (member.object == entry.host
+                || (member.squad < squads.size() && squads[member.squad].object == entry.host));
+        });
     }
     std::map<EntityId, LandObjectBinding> bindings; // derived, never archived
     std::vector<LandDirectCount> direct_counts;

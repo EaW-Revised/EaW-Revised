@@ -1,4 +1,5 @@
 #include "galactic_support.hpp"
+#include "eawr/campaign/forecast_observation.hpp"
 #include "eawr/sim/galactic/fleet_intelligence.hpp"
 #include "eawr/platform/sim_workers.hpp"
 
@@ -63,6 +64,38 @@ void masking() {
     expect(project(snapshot(k, false), 1, traits(), 8).presence.size() == 3,
         "WGUI-06 visibility admission is independent of the permanent discovery flag");
     k.fleet_count = true;
+    // A reinforcement of type 100 shares the orbit and type with 21. It is
+    // absent from the ticket, as are the hero and superweapon in this fixture.
+    const auto frozen = std::make_shared<const gc::GalacticSnapshot>(snapshot(k));
+    const eawr::campaign::ForecastObservation before(frozen, 10, 1, 2, {21});
+    const auto anonymous = before.observe(traits());
+    expect(anonymous.size() == 1 && anonymous.front().groups.size() == 1 &&
+        anonymous.front().groups.front().count == 1 && !anonymous.front().groups.front().type,
+        "forecast filters to the solved combatants before anonymizing the group");
+    auto known = k;
+    known.fleet_contents = true;
+    const auto next = std::make_shared<const gc::GalacticSnapshot>(snapshot(known));
+    const eawr::campaign::ForecastObservation after(next, 10, 1, 2, {21, 23});
+    const auto disclosed = after.observe(traits());
+    expect(disclosed.size() == 1 && disclosed.front().groups.size() == 1 &&
+        disclosed.front().groups.front().count == 2 && disclosed.front().groups.front().type == 100 &&
+        before.observe(traits()) == anonymous,
+        "a new ticket admits the arrival without changing the prior count or revealing its type");
+    const auto clear = after.forecast_opposition(traits());
+    const eawr::campaign::ForecastObservation stealth(next, 10, 1, 2, {21, 23, 31});
+    const auto partial = stealth.forecast_opposition(traits());
+    expect(!clear.incomplete && partial.incomplete && partial.cards == clear.cards,
+        "an omitted all-stealth fleet changes disclosure without adding a cell or a count");
+    const eawr::campaign::ForecastObservation base(next, 10, 1, 2, {21, 23}, 900);
+    const auto unseen = base.forecast_opposition(traits());
+    expect(unseen.incomplete && !unseen.station && unseen.cards == clear.cards,
+        "a hidden station also prevents exact disclosure");
+    known.space_level = true;
+    const eawr::campaign::ForecastObservation visible_base(
+        std::make_shared<const gc::GalacticSnapshot>(snapshot(known)), 10, 1, 2, {21, 23}, 900);
+    const auto seen = visible_base.forecast_opposition(traits());
+    expect(!seen.incomplete && seen.station == 900 && seen.cards == clear.cards,
+        "a discovered station with known space level is separate from fleet groups");
     const auto counted = project(snapshot(k), 1, traits(), 8);
     expect(counted.cards.size() == 3 && counted.cards[1].count == 4, "enemy count available, all-stealth enemy omitted");
     expect(!counted.cards[1].fleet && !counted.cards[1].orbit_slot,
@@ -387,6 +420,62 @@ void strongest_ship_per_planet() {
     auto unranked = traits(); for (auto& type : unranked) type.damage = damage(0);
     expect(named({{2,2,10,{{21,100}}}, {3,3,10,{{31,300}}}}, unranked) == Named{{100}, {}}, "all-zero ranks still name one");
 }
+// Fleet 1 combines admitted nonlocal fleets before masking. Stack cards keep their own permissions.
+void foreign_fleet_panel() {
+    auto setup = observer();
+    setup.human_observers = {1, 3};
+    setup.solo_reference_human = 0;
+    setup.players.back().ai = false;
+    for (auto& type : setup.types) type = {type.type, false, false, false};
+    gc::PlanetKnowledge k;
+    k.fleet_presence = k.fleet_count = k.strongest_ship = true;
+    const auto view = [&](std::vector<gc::Fleet> fleets, std::size_t capacity) {
+        auto rows = std::make_shared<std::vector<gc::ObservedPlanet>>();
+        gc::ObservedPlanet row; row.player = 1; row.planet = 10; row.discovered = true; row.knowledge = k;
+        rows->push_back(row);
+        row.player = 3; row.knowledge.fleet_contents = true; rows->push_back(row);
+        const gc::GalacticSnapshot s(0, {}, {{1,1,0}, {2,2,0}, {3,3,0}}, {{10,{},2}}, {}, std::move(fleets),
+            {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, setup, {}, {}, {}, rows);
+        const auto bytes = s.canonical_bytes();
+        auto result = project(s, 1, traits(), capacity);
+        expect(s.canonical_bytes() == bytes, "panel projection leaves the snapshot unchanged");
+        return result;
+    };
+    const gc::Fleet local{1,1,10,{{11,200}}};
+    const gc::Fleet enemy{2,2,10,{{21,100},{22,400}}};
+    const gc::Fleet ally{3,3,10,{{31,200},{32,100}}};
+    const auto mixed = view({local, enemy, ally}, 3);
+    const auto& panel = mixed.foreign_panels.at(0);
+    expect(panel.count == 4 && panel.groups.size() == 3 && panel.groups[0].count == 2,
+        "Fleet 1 excludes local ships and counts a type shared by an ally and enemy once");
+    expect(panel.groups[0].type == 100 && panel.groups[1].type == 400 && panel.groups[2].type == 200
+        && panel.groups[2].strongest, "known ally reveals the box and competes for strongest without planet contents");
+    expect(!panel.fleet && !panel.orbit_slot && !panel.groups[1].representative && !panel.groups[1].fleet,
+        "panel disclosure grants no object or fleet identity");
+    expect(!mixed.cards.at(1).fleet && mixed.cards[1].groups[0].strongest && mixed.cards[1].groups[1].unknown,
+        "stack and map readers still see a count-only enemy with its original strongest ship");
+    k.strongest_ship = false;
+    const auto counts = view({enemy, ally}, 3);
+    expect(counts.foreign_panels.at(0).groups.at(1).type == 400 && !counts.cards[0].groups[1].type,
+        "one known fleet reveals the panel even without strongest permission");
+    k.fleet_contents = true;
+    expect(view({enemy, ally}, 3).foreign_panels.at(0).groups.at(2).type == 200,
+        "planet contents also show the allied fleet");
+    k.fleet_contents = false;
+    k.strongest_ship = true;
+    setup.players.front().allies.clear();
+    const auto limited = view({local, enemy, ally}, 2);
+    const auto& cells = limited.foreign_panels.at(0).groups;
+    expect(cells.size() == 2 && cells[0].type == 100 && cells[0].strongest && cells[0].count == 1
+        && cells[1].unknown && !cells[1].type, "overflow stops before the stronger third type and a later duplicate");
+    expect(!limited.cards[1].groups[0].type && limited.cards[2].groups[0].type == 200,
+        "the cell limit changes only the panel winner");
+    const auto tied = view({{2,3,10,{{21,300}}}, {3,2,10,{{31,100}}}}, 2);
+    const auto& tie = tied.foreign_panels.at(0).groups;
+    expect(tie.at(0).type == 300 && tie[0].strongest && tie.at(1).unknown,
+        "no shared alliance: another human's contents do not leak and the first listed equal rank wins");
+    expect(view({local}, 2).foreign_panels.empty(), "local fleets alone create no foreign panel");
+}
 // WGEP-40/WGEP-66, GQP-11: orbit units become fleets of their own at slot 0, so
 // one local slot holds several fleets; the panel shows them as one card.
 void slot_merge() {
@@ -553,9 +642,8 @@ void gui_index_projection() {
     const auto original = snapshot(k, true, 2, 2, {}, fleets);
     const auto canonical = original.canonical_bytes();
     const auto view = project(original, 1, traits(), 8, indices);
-    expect(view.cards[0].groups.size() == 2 && view.cards[0].groups[0].count == 1
-        && view.cards[0].groups[0].gui_index == 4 && view.cards[0].groups[1].count == 2
-        && !view.cards[0].groups[1].gui_index, "one positioned member splits from its unpositioned type stack");
+    expect(view.cards[0].groups.size() == 1 && view.cards[0].groups[0].count == 3
+        && view.cards[0].groups[0].gui_index == 4, "one positioned member places the whole stack");
     expect(view.cards[1].groups.size() == 1 && view.cards[1].groups[0].count == 2
         && !view.cards[1].groups[0].gui_index && !view.cards[1].groups[0].representative,
         "enemy count-only grouping does not reveal saved GUI indices");
@@ -564,6 +652,24 @@ void gui_index_projection() {
     expect(stack.cards[0].groups.size() == 1 && stack.cards[0].groups[0].count == 3
         && stack.cards[0].groups[0].gui_index == 4, "Ctrl-positioned type stack keeps one shared cell");
     expect(original.canonical_bytes() == canonical, "local per-object order changes no simulation bytes");
+
+    // GHUD-S105: a merge retains old per-member cell hints from both fleets.
+    // A later hint can place an unpositioned representative, including at cell zero.
+    indices = {{12, 4}, {13, 7}, {14, 0}, {15, 4}};
+    const auto merged = snapshot(k, true, 2, 2, {},
+        {{1, 1, 10, {{11, 100}, {14, 200}, {12, 100}, {13, 100}, {15, 200}}, 0},
+         {2, 1, 10, {{16, 100}}, 1}});
+    const auto bytes = merged.canonical_bytes();
+    const auto cards = project(merged, 1, traits(), 2, indices).cards;
+    expect(cards.size() == 2 && cards[0].count == 5 && cards[0].groups.size() == 2,
+        "stale grid positions do not use up the two available type slots");
+    const auto& groups = cards[0].groups;
+    expect(groups[0].type == 100 && groups[0].count == 3 && groups[0].gui_index == 4
+        && groups[0].representative == 11 && groups[1].type == 200 && groups[1].count == 2
+        && groups[1].gui_index == 0, "one plus two and one plus one form two ordinary stacks");
+    expect(cards[1].groups.size() == 1 && cards[1].groups[0].count == 1 && !cards[1].groups[0].gui_index,
+        "matching ships in another orbit slot stay independent");
+    expect(merged.canonical_bytes() == bytes, "stacking leaves the merged fleet unchanged");
 }
 // Duplicate lookup rows keep the first one, as the map-based tables did.
 void duplicate_rows_keep_first() {
@@ -661,8 +767,90 @@ void transit_card() {
     expect(!gc::observed_transit_fleet(s, 2, 1), "a foreign player cannot request the local card");
     expect(s.canonical_bytes() == bytes, "the card does not mutate the snapshot");
 }
+// #14131: the card of a ground battle knows what the planet view knows, and names nobody else.
+void ground_forecast() {
+    const auto publish = [](gc::PlanetKnowledge knowledge, bool discovered = true) {
+        auto rows = std::make_shared<std::vector<gc::ObservedPlanet>>();
+        gc::ObservedPlanet row;
+        row.player = 1;
+        row.planet = 10;
+        row.discovered = discovered;
+        row.knowledge = knowledge;
+        rows->push_back(row);
+        auto current = observer();
+        current.planets.front().allegiance = 2;
+        current.planets.front().landed_transports = {{51, 2, false, false}, {52, 2, false, false}, {53, 2, false, false}, {61, 1, false, false}};
+        gc::PoliticalControlSetup control;
+        gc::ControlPlanet ground;
+        ground.planet = 10;
+        ground.surface_accessible = true;
+        ground.landed = {{51, 100, 2}, {52, 200, 2}, {53, 100, 2}, {61, 100, 1}};
+        control.planets = {ground};
+        gc::ProductionSetup production;
+        gc::PlanetProduction built;
+        built.planet = 10;
+        for (const eawr::sim::EntityId id : {71U, 72U, 73U}) {
+            gc::ProductionObject object;
+            object.id = id;
+            object.type = 700;
+            object.owner = id == 73 ? 1 : 2;
+            object.domain = gc::ProductionDomain::ground;
+            object.kind = gc::ProductionKind::structure;
+            built.objects.push_back(object);
+        }
+        production.planets = {built};
+        return std::make_shared<const gc::GalacticSnapshot>(0, gc::GalacticClock{},
+            std::vector<gc::GalacticPlayer>{{1,1,0}, {2,2,0}, {3,3,0}}, std::vector<gc::Planet>{{10,{},2}},
+            std::vector<gc::Route>{}, std::vector<gc::Fleet>{}, std::vector<gc::GalacticEvent>{}, std::nullopt, std::nullopt,
+            nullptr, std::nullopt, std::vector<gc::Seat>{}, std::nullopt, std::move(production), std::move(control),
+            std::vector<gc::PoliticalControlEffect>{}, std::vector<gc::PopulationTotal>{}, std::move(current), std::nullopt, std::nullopt,
+            std::vector<gc::ObservedProductionOffer>{}, rows);
+    };
+    const eawr::campaign::ForecastGroundForces solved{{51, 52, 53}, {71, 72}, false};
+    const auto card = [&](const std::shared_ptr<const gc::GalacticSnapshot>& s, eawr::campaign::ForecastGroundForces forces) {
+        return eawr::campaign::ForecastObservation(s, 10, 1, 2, std::move(forces)).forecast_opposition(traits());
+    };
+    gc::PlanetKnowledge k;
+    k.ground_level = true;
+    const auto blind = card(publish(k), solved);
+    expect(blind.cards.empty() && blind.buildings.empty() && blind.incomplete, "a base level alone shows no company and no building");
+    k.ground_count = true;
+    const auto counted = card(publish(k), solved);
+    expect(counted.incomplete && counted.buildings.empty() && counted.cards.size() == 1 && counted.cards[0].count == 3
+        && counted.cards[0].groups.size() == 2 && counted.cards[0].groups[0].count == 2 && counted.cards[0].groups[1].count == 1
+        && std::none_of(counted.cards[0].groups.begin(), counted.cards[0].groups.end(), [](const auto& group) {
+            return group.type || group.representative || !group.unknown; }), "a known number gives unknown companies, one cell per type");
+    k.ground_contents = true;
+    const auto typed = card(publish(k), solved);
+    expect(typed.incomplete && typed.cards.size() == 1 && typed.cards[0].groups.size() == 2 && typed.cards[0].groups[0].type == 100
+        && typed.cards[0].groups[1].type == 200, "known contents name the garrison, and unseen buildings keep the card uncertain");
+    k.structures = true;
+    const auto full = card(publish(k), solved);
+    expect(!full.incomplete && full.buildings.size() == 1 && full.buildings[0] == std::pair<gc::TypeId, std::size_t>{700, 2}
+        && full.cards == typed.cards, "with the buildings nothing is left open");
+    auto hidden = solved;
+    hidden.unseen = true;
+    const auto natives = card(publish(k), hidden);
+    expect(natives.incomplete && natives.cards == full.cards && natives.buildings == full.buildings,
+        "a turret or a native unit nobody told about makes the card uncertain and shows in no cell");
+    // A barracks alone: whoever knows the buildings but not the troops cannot tell that nobody else is there.
+    auto buildings = k;
+    buildings.ground_contents = buildings.ground_count = false;
+    const eawr::campaign::ForecastGroundForces barracks{{}, {71, 72}, false};
+    const auto unsure = card(publish(buildings), barracks);
+    expect(unsure.incomplete && unsure.cards.empty() && unsure.buildings.size() == 1, "known buildings without word of the troops stay uncertain");
+    buildings.ground_count = true;
+    expect(card(publish(buildings), barracks).incomplete, "a number of troops alone does not complete the card");
+    expect(!card(publish(k), barracks).incomplete, "known troops do, also when there are none");
+    expect(card(publish(k), {{51}, {}, false}).cards[0].count == 1, "only who was solved is counted");
+    expect(card(publish(k, false), solved).cards.empty() && card(publish(k, false), solved).incomplete, "an undiscovered planet shows nothing");
+    // The player defends here: no map shows who has landed.
+    const auto defended = eawr::campaign::ForecastObservation(publish(k), 10, 1, 3, eawr::campaign::ForecastGroundForces{{61}, {}, false})
+        .forecast_opposition(traits());
+    expect(defended.cards.empty() && defended.incomplete, "a landed invader stays unknown");
+}
 int case_galactic_fleet_intelligence_tests() {
-    try { masking(); overview_image_masking(); overview_hero(); planet_heroes(); live_actor_masking(); strongest_and_capacity(); unknown_units(); strongest_ship_per_planet(); slot_merge(); company_true_type(); worker_parity(); delayed_sight(); presence_planets_without_fleets(); gui_index_projection(); duplicate_rows_keep_first(); scale_digest(); transit_card(); }
+    try { masking(); ground_forecast(); overview_image_masking(); overview_hero(); planet_heroes(); live_actor_masking(); strongest_and_capacity(); unknown_units(); strongest_ship_per_planet(); foreign_fleet_panel(); slot_merge(); company_true_type(); worker_parity(); delayed_sight(); presence_planets_without_fleets(); gui_index_projection(); duplicate_rows_keep_first(); scale_digest(); transit_card(); }
     catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

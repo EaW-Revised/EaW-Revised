@@ -735,8 +735,20 @@ void contracts() {
     const auto replay_context = decoded ? skirmish::replay_fog_context(decoded.value().setup)
         : core::Result<skirmish::SpaceFogContext>::failure(decoded.error());
     expect(decoded && decoded.value().setup.skirmish->campaign_origin && replay_context
-        && replay_context.value() == skirmish::SpaceFogContext::campaign,
+        && replay_context.value().origin == skirmish::SpaceFogContext::campaign && replay_context.value().fitted,
         "generic campaign records explicit origin for both replay fog binders");
+    {
+        auto uneven = inputs;
+        uneven.fog_cell_size = whole(64);
+        auto old_setup = setup;
+        old_setup.fitted_space_fog = false;
+        const auto old_child = campaign::conflict_entry_content(old_setup, uneven);
+        const auto new_child = campaign::conflict_entry_content(setup, uneven);
+        expect(old_child && old_child.value().fog && new_child && new_child.value().fog
+            && old_child.value().fog->cell_size == whole(64) && new_child.value().fog->cell_size < whole(64)
+            && old_child.value().fog->dense_circles == new_child.value().fog->dense_circles,
+            "V-18: a saved campaign child keeps authored spacing without tag 29 and retains its dense mask");
+    }
     auto ambiguous = setup;
     ambiguous.skirmish->campaign_origin = false;
     expect(!skirmish::replay_fog_context(ambiguous),
@@ -2364,6 +2376,47 @@ void pending_retreat_vote_contracts() {
     // Old save / old client: a room without the rule (bit absent) votes exactly as the rule-off cases above, which are the
     // pre-existing contract; the rule ON changes only the recorded setup bit, never the vote map or its checkpoint record.
 }
+// WAR-01 (#11872): a room with Auto-resolve on "Always" settles every battle at once, without a prompt, whoever fights; a battle a
+// campaign gate forces to be fought (WAR-03) keeps its prompt, and a room that asks keeps every prompt. Equal on 1/2/4/8 workers.
+void room_auto_resolve_contracts() {
+    namespace gc = sim::galactic;
+    struct Case { const char* name; bool always, two_humans, forced, settled; };
+    for (const auto& item : std::vector<Case>{
+            {"always, two human sides", true, true, false, true}, {"always, a human against the AI", true, false, false, true},
+            {"always, a forced battle", true, true, true, false}, {"ask, two human sides", false, true, false, false}}) {
+        std::string reference;
+        for (const std::size_t workers : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
+            const std::string label = std::string(item.name) + " (" + std::to_string(workers) + " workers)";
+            auto room = make_handoff(false);
+            room->galaxy.networked_transport = true;
+            room->galaxy.auto_resolve_always = item.always;
+            if (item.two_humans) { room->galaxy.seats[1].kind = gc::SeatKind::human; room->galaxy.seats[1].human_side_id = 2; }
+            const platform::ThreadWorkerAdapter executor(workers);
+            auto game = campaign::GameSession::create(room->galaxy).value();
+            game.set_conflict_service([&](const auto& snapshot, const auto& event, sim::EntityId next) {
+                auto selected = room->service(snapshot, event, next);
+                if (selected && selected.value()) selected.value()->arbitration.forced_tactical = item.forced;
+                return selected;
+            }, room->content, {}, campaign::ScriptRequirement::none);
+            expect(bool(game.configure_multiplayer_votes(30)), label + ": the room arms its votes");
+            unsigned resolved = 0;
+            game.set_auto_resolver([&](const auto&, const auto&, const auto&, const auto&) {
+                ++resolved; return core::Result<std::optional<campaign::AutoResolveOutcomeApplication>>::success({});
+            });
+            expect(bool(game.submit({{0, {1}, 1}, gc::MoveFleet{10, {1, 2}, {}}})), label + ": the fleet moves");
+            bool prompted = false;
+            for (int i = 0; i < 20; ++i) {
+                expect(bool(game.step(executor)), label + ": the tick steps");
+                const auto view = game.pending_conflict_view(gc::SeatId{1});
+                prompted = prompted || (view && view->choice_ready);
+            }
+            expect(prompted != item.settled, label + (item.settled ? ": no prompt is shown" : ": the prompt is shown"));
+            expect((resolved > 0) == item.settled, label + (item.settled ? ": the solver takes the battle" : ": the solver waits for the vote"));
+            expect(game.battle() == nullptr, label + ": no battle starts by itself");
+            if (workers == 1) reference = game.state_sha256(); else expect(game.state_sha256() == reference, label + ": equal on 1/2/4/8 workers");
+        }
+    }
+}
 // WR-43 / LC-73: the gate that is shared by space and land. The land default is pinned here: the faction, tutorial and prevention
 // gates and the roster decide, no INTERDICT source applies (WIN-03 is a space-battle rule), no unit is unsafe (LC-77) and the
 // stock land factor leaves the per-unit draws without a loss. Its specialized overrides stay unverified (U-LC-8).
@@ -2595,7 +2648,7 @@ int main(const int argc, char** argv) {
     if (argc == 4 && std::string(argv[1]) == "--fondor")
         return export_installed(argv[2], argv[3], "data/art/maps/_space_planet_fondor_01.ted", true);
     if (argc == 2 && std::string(argv[1]) == "--pending-retreat") {
-        pending_retreat_gate_contracts(); pending_retreat_contracts(); pending_retreat_vote_contracts();
+        pending_retreat_gate_contracts(); pending_retreat_contracts(); pending_retreat_vote_contracts(); room_auto_resolve_contracts();
         return galactic_test::failures == 0 ? 0 : 1;
     }
     if (argc == 2 && std::string(argv[1]) == "--handoff") {

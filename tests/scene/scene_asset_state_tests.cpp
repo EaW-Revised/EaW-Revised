@@ -996,6 +996,9 @@ void alpha_scroll_form_contracts() {
            "each MeshGlow version is drawn by the form that takes its own parameter and default");
     expect(form(0xcc8025d52eef873cU) == "MeshAlphaScrollLit.fx", "the version with a highlight is drawn with it");
     expect(form(0x44467f6d9e3caa35U).empty(), "the stock version is drawn without one");
+    // CEM-33: the same for MeshAlpha.
+    expect(form_of("meshalpha", 0xe224cf9a9448b287U) == "MeshAlphaLit.fx" && form_of("meshalpha", 0x453e82918a26ef18U).empty()
+               && form_of("meshalpha", 1U).empty(), "only the MeshAlpha version that was checked with its highlight is drawn with it");
     // CEV-11: the form follows the file the name means, also when only the terrain folder has it.
     eawr::scene::AssetAccess below;
     below.exists = [](const std::string_view path) { return path == "data/art/shaders/terrain/meshalphascroll.fxo"; };
@@ -1061,7 +1064,7 @@ void selector_contracts() {
     shield_source_name_surface_contracts();
     alpha_scroll_form_contracts();
     asset_name_contracts();
-    expect(eawr::scene::legacy_selectors().size() == 44, "the selector table matches the accepted legacy list");
+    expect(eawr::scene::legacy_selectors().size() == 45, "the selector table matches the accepted legacy list");
     const auto* alpha = eawr::scene::find_legacy_selector("MeshAlpha.fx");
     expect(alpha != nullptr && alpha->transparent && alpha->technique == "sph_t1",
            "MeshAlpha is the fixed transparent-phase pass");

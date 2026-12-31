@@ -43,8 +43,15 @@ void test_prepass_barrier_engine() {
 void test_window_resize_engine() {
     const auto signature = pres::check_engine_signature("eawr", "b6a8724697edec8a0a329e9d777962b1b16a02f4",
                                                         "4.7.2.stable.eawr.b6a872469");
-    expect(signature.checked && signature.patched, "the Windows player build (window resize fix, b6a872469...) is patched");
+    expect(signature.checked && signature.patched, "the previous Windows player build (window resize fix, b6a872469...) is patched");
     expect(signature.display == "eawr b6a872469", "display = 'eawr <9-char hash>'");
+}
+
+void test_cache_file_engine() {
+    const auto signature = pres::check_engine_signature("eawr", "b664db5616d87889cb3a5d57585b14f938779bc0",
+                                                        "4.7.2.stable.eawr.b664db561");
+    expect(signature.checked && signature.patched, "the Windows player build (pipeline cache file freed, b664db561...) is patched");
+    expect(signature.display == "eawr b664db561", "display = 'eawr <9-char hash>'");
 }
 
 void test_official_engine() {
@@ -146,6 +153,7 @@ int main() {
     test_b1_engine();
     test_prepass_barrier_engine();
     test_window_resize_engine();
+    test_cache_file_engine();
     test_official_engine();
     test_launcher_unverified_flag();
     test_hash_line_names_found_and_expected();

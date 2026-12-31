@@ -2,6 +2,7 @@
 #include "eawr/net/desync_monitor.hpp"
 #include "eawr/net/lockstep_session.hpp"
 #include "eawr/net/match_chat_hub.hpp"
+#include "eawr/net/galactic_join.hpp"
 #include "eawr/net/galactic_recovery.hpp"
 #include "eawr/net/galactic_clock_policy.hpp"
 #include "eawr/net/transport.hpp"
@@ -76,6 +77,36 @@ struct GalacticLanDisconnect {
     bool removing{};                           // the host is removing a player: the players are agreeing
 };
 
+// Hot join C3: a person outside the match whom the host accepted for a seat that a human left, or for a row of the table that nobody
+// has played in yet (open_seat).
+struct GalacticLanNewcomer {
+    sim::SeatId seat{};
+    std::string identity;          // the relay identity of the claim
+    std::string name;
+    std::uint32_t colour_index{};
+    std::string build;             // must be the match's own build
+    std::string content;           // net::galactic_content_id of the match, as the claim names it
+    sim::galactic::PlayerId player{}; // the faction, for a vacant row only; on a seat that was left it stays zero
+};
+// `none`: every player agreed and keeps the seat for this person, so the room may give `room_slot` to the new identity now. The
+// match hands the seat over when the room shows that identity there; until then nothing has changed for the seat's former player.
+struct GalacticLanSeatAnswer { net::GalacticSeatRefusal refusal{}; sim::SeatId seat{}; net::PeerIndex room_slot{}; };
+// asking: the players agree. confirming: they keep the seat, the room decides. connecting: the seat is handed over, the new person
+// has no keys yet. loading: it builds its game. waiting_battle: it may not come in while a battle runs. returning: the current state is
+// on its way. joined and failed stay.
+enum class GalacticLanEntryStage : std::uint8_t { none, asking, confirming, connecting, loading, waiting_battle, returning, joined, failed };
+struct GalacticLanEntryView {
+    GalacticLanEntryStage stage{};
+    sim::SeatId seat{};
+    std::string name, refusal; // refusal: galactic_seat_refusal_reason of a failed entry
+    std::uint64_t elapsed_ms{};
+};
+struct GalacticLanJoined {
+    sim::SeatId seat{}; std::string name; std::uint32_t colour_index{};
+    net::PeerIndex peer{};               // the row of the seat table
+    sim::galactic::PlayerId player{};    // the faction, when the person came to a row nobody had played in; zero on a seat that was left
+};
+
 enum class GalacticLanClockRequest : std::uint8_t { pause, speed };
 struct GalacticLanClockRefusal {
     sim::SeatId seat{};
@@ -100,6 +131,24 @@ struct GalacticLanView {
     GalacticLanDisconnect disconnect;
     // #11147: seats whose player the host removed, in the order this peer heard of them; they may not come back.
     std::vector<sim::SeatId> removed_by_host;
+    // Hot join C3. The host: the seats a new person can have now, and the entry that runs or was the last. Everybody: the last new
+    // person on each seat (newest at the back) and how many joined. The new person: still on the way in, or why that ended.
+    std::vector<sim::SeatId> free_seats;
+    std::vector<sim::galactic::PlayerId> free_seat_factions; // of each of them
+    std::vector<sim::SeatId> vacant_seats; // the host: rows of the table that nobody has played in; a new person takes one with a faction
+    // Hot join A3, the host: the factions a human plays now that take one more person beside them, without those a free seat already
+    // belongs to; how many such persons the room and the table have a place for; and, while no row is vacant, the slot for open_seat.
+    std::vector<sim::galactic::PlayerId> shared_factions;
+    // Hot join A4, the host: the factions the computer plays that a new person can take over, on the same places as the shared ones.
+    std::vector<sim::galactic::PlayerId> computer_factions;
+    std::uint32_t shared_places{};
+    std::optional<std::uint32_t> spare_slot;
+    GalacticLanEntryView entry;                 // the latest one
+    std::vector<GalacticLanEntryView> entries;  // the latest on each seat, in the order the host said yes; several can run
+    std::vector<GalacticLanJoined> newcomers;
+    std::uint64_t newcomers_joined{};
+    bool entering{};
+    std::string entry_failed;
     bool may_remove{};     // this peer is the host of an online room of three or more: remove_player works
     bool split{};          // this player continued alone: the campaign is separate from the other player's for good
     bool recovery_ended{}; // The match ended because recovery quarantined this peer (the refusal is why), not a plain quit.
@@ -160,6 +209,25 @@ inline constexpr std::chrono::seconds galactic_lan_drop_wait{60};
     return mesh;
 }
 
+// Hot join C3: what a new person needs of the online room. Empty on a LAN: nobody new can join there yet.
+struct GalacticLanRoom {
+    std::vector<net::PeerIndex> slots; // the room slot of each match peer
+    std::uint32_t size{};              // slots of the room
+    std::function<std::string(net::PeerIndex)> identity; // of a match peer; empty for a seat without a person
+    // Whom the relay itself shows on that seat now. Identities are fresh for every claim, so the new person's name there is the
+    // relay's yes to exactly that claim and slot, also when its answer to the host was lost.
+    std::function<std::string(net::PeerIndex)> occupant;
+    // The pair with row.peer (a match peer) belongs to row.identity from now on, with row.key and row.epoch.
+    std::function<core::Result<void>(const net::GalacticSeatHandover& row)> hand_over;
+};
+// This match is a new person's own: it starts stopped, on `initial_checkpoint`, and gets the current state from the host.
+struct GalacticLanEntry {
+    std::uint64_t epoch{};
+    net::RecoveryDigest lineage{};
+    std::vector<sim::SeatId> away; // seats without a player when the entry was written
+    sim::galactic::PlayerId player{}; // GalacticSeatRow::player of the own row
+};
+
 struct GalacticLanOptions {
     net::GalacticClockPolicy clock_policy{net::GalacticClockPolicy::limited};
     // One entry per transport peer, in peer-index order; may_submit false makes a peer an observer.
@@ -196,7 +264,7 @@ struct GalacticLanOptions {
     // Over the relay: the room reports this peer's player attached now.
     std::function<bool(net::PeerIndex)> recovery_peer_attached;
     // #11147: the host of an online room only: the room denies this peer's identity from now on (room_kick). Empty: this
-    // peer cannot remove players (a guest, a LAN match, a match of two).
+    // peer cannot remove players (a guest, a LAN match). A match of two players offers it to nobody.
     std::function<void(net::PeerIndex)> kick_seat;
     // How long one repair attempt lasts before the next starts, and how long after a loss attempts go on. After that a new
     // stretch starts when the room shows a missing player attached again (#11147: the room holds the seat with no time
@@ -207,6 +275,16 @@ struct GalacticLanOptions {
     // Quarantine only a failed cutover participant. The new core applies the
     // existing departure agreement to that closed authenticated stream.
     std::function<void(net::PeerIndex)> quarantine_recovery_peer;
+    // Hot join (#11147): the transport gets one more peer, `row`, for slot `slot` of the room; afterwards peer_count() is row + 1.
+    // Simulation thread, between two pumps. A refusal (that slot is taken, or the room has none) must leave everything as it was: the
+    // match then goes on without the row. Empty: the seat table of this match never grows.
+    std::function<core::Result<void>(net::PeerIndex row, std::uint32_t slot)> open_seat_row;
+    std::optional<GalacticLanRoom> room;
+    // Hot join A4, the host: the factions the campaign's own data lets a human play. Only these are offered of those the computer plays.
+    std::vector<sim::galactic::PlayerId> playable_factions;
+    std::optional<GalacticLanEntry> entry;
+    // Standalone driver only (a new person's own match is one): the last word on the session it opens.
+    std::function<void(net::SessionOptions&)> configure_session;
     // Tests: a refusal here makes this peer's publication of a return fail (#10108).
     std::function<net::GalacticRecoveryRefusal()> recovery_publication_probe;
     // A buffered transport must send its final hash exchange before the viewer may close it.
@@ -287,6 +365,20 @@ public:
     // the relay denies that identity and the seat stays free. Thread-safe; nothing on a peer that may not remove
     // (view().may_remove), for its own seat, or when the others would be no majority.
     void remove_player(sim::SeatId seat);
+    // Hot join (#11147), the host: one more row in the seat table, for a newcomer who takes no seat a human left. `slot` is the room's
+    // own index of that player. The result is the new peer index once everybody who plays holds the row. Nothing (nullopt) for any other
+    // peer, a full table, while an earlier row still has no player (the newcomer takes that one), for a slot the room cannot give, or
+    // when the match ends first.
+    [[nodiscard]] std::future<std::optional<net::PeerIndex>> open_seat(std::uint32_t slot);
+    // Hot join C3, the host of an online room: a new person takes the seat `person.seat` (view().free_seats, or vacant_seats). The answer comes
+    // once every active player has agreed; then the room may give the seat away, and when it did the entry runs by itself
+    // (view().entries). A room that says no: cancel_newcomer(seat), and the seat's own player can still return. Several people can be on the
+    // way in, each on its own seat; the next one's turn comes when the one before has its keys (at most 5 s, then `busy`). Thread-safe.
+    [[nodiscard]] std::future<GalacticLanSeatAnswer> accept_newcomer(GalacticLanNewcomer person);
+    // Ends the entries that run, unless the players have already committed to them, and a request that still waits; with a seat, only
+    // what is for that seat. A request made after this call is a new one. Thread-safe.
+    void cancel_newcomer();
+    void cancel_newcomer(sim::SeatId seat);
     // Qualification only: close this peer's links on the next owner pass; `hold_repair` also stops the automatic reconnection
     // until acceptance_release_repair(), so the Rejoin entry is what brings the player back.
     void acceptance_drop_links(bool hold_repair);

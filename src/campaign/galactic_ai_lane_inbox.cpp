@@ -1,4 +1,6 @@
 #include "galactic_ai_lane_inbox.hpp"
+#include "eawr/campaign/game_session.hpp"
+#include "../script/foc/ai_data.hpp"
 #include "eawr/sim/galactic/events.hpp"
 #include "../script/foc/galactic_ai_outbox_state.hpp"
 #include "eawr/script/foc/galactic_ai_state.hpp"
@@ -159,6 +161,28 @@ GalacticAiRecordedBill decode_bill(Reader& in) {
     return bill;
 }
 } // namespace
+
+std::map<gc::PlayerId, std::string> GalacticAiLaneInbox::battle_types() const {
+    // A reward is visible to the child even if the next galactic AI window has yet to apply it.
+    auto types = applied_types_;
+    for (const auto& entry : entries_)
+        if (const auto* change = std::get_if<GalacticAiTypeSwitch>(&entry))
+            types.insert_or_assign(change->player, script::foc::ai::upper_case(change->type));
+    return types;
+}
+
+core::Result<void> GameSession::prepare_saved_battle_ai_types(const GalacticAiSave& save) {
+    if (!save.state) return core::Result<void>::success();
+    const auto lane = save.state->components.find(std::string(async_lane_component));
+    if (lane == save.state->components.end()) return core::Result<void>::success();
+    auto outbox = ga::decode_outbox_state(lane->second, true);
+    if (!outbox) return core::Result<void>::failure(outbox.error());
+    GalacticAiLaneInbox inbox;
+    if (auto read = inbox.restore_prefix(outbox.value().tail); !read) return core::Result<void>::failure(read.error());
+    // The full native restore validates the remaining blocks and installs the live reader.
+    set_battle_ai_types([types = inbox.battle_types()] { return types; });
+    return core::Result<void>::success();
+}
 
 void GalacticAiLaneInbox::hold_restored_refusals() {
     script::foc::galactic_ai_sim_trip();

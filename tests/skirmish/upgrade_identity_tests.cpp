@@ -1,7 +1,10 @@
 #include "../support/temp_dir.hpp"
 #include "../support/env.hpp"
+#include "../galactic/workshop_mod_folder.hpp"
+#include "../../src/units/unit_tables_decode.hpp"
 #include "../support/check.hpp"
 #include "eawr/core/text.hpp"
+#include "eawr/core/sha256.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/units/unit_tables.hpp"
 #include "eawr/skirmish/start.hpp"
@@ -21,6 +24,7 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -503,6 +507,7 @@ static std::optional<eawr::units::UnitTables> research_tables(const std::vector<
             +abilities+"</Abilities></UpgradeObject>";
     }
     write(dir/"XML/probe.xml","<Objects><StarBase Name=\"Probe_Station\"><Affiliation>Underworld</Affiliation>"
+        "<Override_Bounty_SP>30</Override_Bounty_SP><Override_Bounty_MP>40</Override_Bounty_MP>"
         "<Tactical_Buildable_Objects_Multiplayer>"+menu+"</Tactical_Buildable_Objects_Multiplayer></StarBase>"+objects+"</Objects>");
     std::optional<eawr::units::UnitTables> result;
     const std::array mounts{eawr::vfs::MountSpec{"synthetic",dir,"data",{}}};
@@ -566,6 +571,70 @@ static int sensor_research() {
     return ok?0:1;
 }
 
+// WGCH-164, WGP-189 (#10850): a space upgrade whose whole effect is a bounty is buyable, and binds its rows with the
+// victims' multiplayer values; a card with any second effect stays greyed.
+static int bounty_research() {
+    namespace sk = eawr::skirmish;
+    const auto handler=[](const std::string& percentage) {
+        return "<Bounty_On_Faction_Ability Name=\"Mod_Salvage\"><Apply_To_All_Allies>Yes</Apply_To_All_Allies>"
+            "<Stacking_Category>2</Stacking_Category><Bounty_Percentage_Amount>"+percentage+"</Bounty_Percentage_Amount>"
+            "<Target_Faction_Names>Underworld</Target_Faction_Names></Bounty_On_Faction_Ability>";
+    };
+    const std::vector<ResearchCard> cards{
+        {"Bounty",handler("0.25"),""},
+        {"Bounty_Zero",handler("0"),""},
+        {"Bounty_Unknown",handler("0.25")+"<Unimplemented_Ability><Activation_Style>Space_Automatic</Activation_Style></Unimplemented_Ability>",""},
+        {"Bounty_Sensors",handler("0.25")+"<Battlefield_Modifier_Ability Name=\"Mod_Sensors\"><Activation_Style>Space_Automatic</Activation_Style>"
+            "<FOW_Reveal_Range_Multiplier>1.5</FOW_Reveal_Range_Multiplier></Battlefield_Modifier_Ability>",""},
+        {"Bounty_Scripted",handler("0.25"),"<Lua_Script>Probe_Script</Lua_Script>"},
+    };
+    const auto loaded=research_tables(cards); if(!loaded) return 2;
+    const auto& tables=*loaded;
+    const auto rules=sk::economy_rules({}, {}, tables); if(!rules) {std::cerr<<rules.error().message<<'\n'; return 2;}
+    const auto* menu=rules.value().menu(sk::type_id("Probe_Station"),sk::faction_id("Underworld"));
+    bool ok=menu!=nullptr;
+    for(const auto& card: cards) {
+        const bool sold=card[0]=="Bounty"; const auto id=sk::type_id(card[0]);
+        const auto* option=menu?menu->find(id):nullptr; const auto* profile=rules.value().upgrade(id);
+        bool good=option&&profile&&option->available==sold&&option->disabled_reason.empty()==sold&&profile->bounties.size()==(sold?1U:0U)
+            && (!sold || profile->script_creatable());
+        if(good&&sold) { const auto& row=profile->bounties.front(); good=row.percentage==Fixed::from_raw(Fixed::scale/4)&&row.category==2
+            &&row.all_allies&&row.factions==std::vector<eawr::sim::tactical::FactionId>{sk::faction_id("Underworld")}; }
+        if(!good) std::cerr<<"bounty card "<<card[0]<<" failed\n";
+        ok=ok&&good;
+    }
+    const std::pair station{sk::type_id("Probe_Station"),Fixed::from_raw(40*Fixed::scale)};
+    const auto& values=rules.value().bounty_values;
+    ok=ok&&std::find(values.begin(),values.end(),station)!=values.end();
+    // Older space saves and recordings already identify the authored ability nodes. No new identity marker.
+    auto legacy=tables;
+    for(auto& unit:legacy.units) {
+        unit.production.bounties.clear();
+        unit.bounty_mp.reset();
+    }
+    legacy.constants.bounty_mp.clear();
+    ok=ok&&eawr::units::content_identity(legacy)==eawr::units::content_identity(tables);
+    // Content that sells no such card keeps its rules and identity free of bounty data (a script-created card too: SSU-03).
+    auto unsold=tables;
+    for(auto& unit:unsold.units) for(auto& group:unit.production.buildable) std::erase(group.types,"Bounty");
+    const auto plain=sk::economy_rules({}, {}, unsold);
+    ok=ok&&plain&&plain.value().bounty_values.empty()&&plain.value().upgrade(sk::type_id("Bounty"))->bounties.empty();
+    auto looked_up=tables; looked_up.script_named={"Probe_Station"}; // SSU-09: a lookup-only producer binds nothing
+    const auto unbound=sk::economy_rules({}, {}, looked_up);
+    ok=ok&&unbound&&unbound.value().bounty_values.empty();
+    auto unlisted=tables;
+    for(auto& unit:unlisted.units) unit.production.buildable.clear();
+    const auto unlisted_identity=eawr::units::content_identity(unlisted);
+    for(auto& unit:unlisted.units) unit.production.bounties.clear();
+    ok=ok&&eawr::units::content_identity(unlisted)==unlisted_identity; // rows nothing sells add no marker
+    for(auto& unit:unsold.units) unit.production.bounties.clear();
+    auto priced=unsold;
+    for(auto& unit:priced.units) unit.bounty_mp=Fixed::from_raw(Fixed::scale);
+    ok=ok&&eawr::units::content_identity(priced)==eawr::units::content_identity(unsold);
+    std::cout<<"bounty research "<<(ok?"ok":"FAILED")<<'\n';
+    return ok?0:1;
+}
+
 namespace {
 eawr::testing::Checker local_checker;
 int& failures = local_checker.failures;
@@ -589,6 +658,106 @@ constexpr StockUpgrade stock[]{
 std::string game_root() {
     return eawr::testing::game_root().value_or("");
 }
+// Before LC-92, any of these reasons already made a space placement a ship.
+bool previously_live(eawr::units::detail::Object& object, const eawr::units::LoadInput& input,
+                     eawr::units::detail::Report& report) {
+    namespace decode = eawr::units::unit_tables_detail;
+    namespace detail = eawr::units::detail;
+    if (decode::has_behavior(object, "CAPTURE_POINT")
+        || eawr::units::authors_automatic_ability(*object.effective, input.domain)) return true;
+    const auto hull = object.fixed("Tactical_Health", report, false);
+    if (hull && hull->raw() > 0 && detail::boolean(object.text("Collidable_By_Projectile_Living")).value_or(false))
+        return true;
+    for (const auto& id : detail::tokens(object.text("HardPoints"))) {
+        auto mount = detail::resolve(*input.catalog, id, eawr::data::Category::hardpoint, id, "HardPoints", report);
+        if (!mount || mount->text("Fire_Projectile_Type").empty()) continue;
+        const auto authored = detail::trim(mount->text("Type"));
+        for (const auto& [name, type] : decode::hardpoint_types)
+            if (detail::iequals(name, authored) && decode::is_weapon(type)) return true;
+    }
+    return false;
+}
+
+bool installed_pad_identity(eawr::units::LoadInput input, const std::string& label) {
+    namespace assets = eawr::assets;
+    const auto types = assets::object_type_catalog(*input.catalog);
+    std::map<std::string, std::string> first_map;
+    std::size_t maps = 0;
+    for (const auto directory : {"data/art/maps/", "data/custommaps/"}) {
+        auto records = input.filesystem->enumerate(directory, ".ted");
+        if (!records) { std::cerr << records.error().message << '\n'; return false; }
+        for (const auto& record : records.value()) {
+            const auto& path = record.canonical_path;
+            const auto fail = [&](const auto& error) {
+                std::cerr << label << ' ' << path << ": " << error.message << '\n';
+                return false;
+            };
+            // As in setup_maps, avoid reading terrain for land maps. Include campaign and custom space maps.
+            constexpr std::uint64_t prefix_size = 64U * 1024U;
+            if (record.size > prefix_size) {
+                if (auto prefix = input.filesystem->open_prefix(path, prefix_size)) {
+                    auto source = assets::source_from(record);
+                    source.stored_size = 0;
+                    auto header = assets::load_map_header(prefix.value(), std::move(source));
+                    if (header && header.value().kind == assets::MapKind::land) continue;
+                }
+            }
+            auto bytes = input.filesystem->open(path);
+            if (!bytes) return fail(bytes.error());
+            auto header = assets::load_map_header(bytes.value(), assets::source_from(record));
+            if (!header) return fail(header.error());
+            if (header.value().kind != assets::MapKind::space) continue;
+            auto map = assets::load_map(bytes.value(), assets::source_from(record), types);
+            if (!map) return fail(map.error());
+            ++maps;
+            // Match placement_facts: an unknown CRC has no object, and the first candidate wins collisions.
+            for (const auto& placement : map.value().placements)
+                if (!placement.type_candidates.empty())
+                    first_map.try_emplace(placement.type_candidates.front().logical_name, path);
+        }
+    }
+    std::cout << label << " space maps " << maps << " placed types " << first_map.size() << '\n';
+    if (maps == 0 || first_map.empty()) return false;
+    input.types_may_be_empty = true;
+    eawr::units::detail::Report report;
+    for (const auto& [id, path] : first_map) {
+        input.obstacles.push_back(id);
+        auto object = eawr::units::detail::resolve(*input.catalog, id, eawr::data::Category::game_object, id, "map object", report);
+        if (!object || !eawr::units::unit_tables_detail::has_behavior(*object, "TACTICAL_BUILD_OBJECTS")) continue;
+        if (previously_live(*object, input, report)) continue;
+        std::cerr << label << ' ' << path << " scenery pad becomes a ship: " << id << '\n';
+        return false;
+    }
+    const auto tables = eawr::units::load_unit_tables(input);
+    if (!tables || tables.value().units.empty()) return false;
+    auto previous = tables.value();
+    for (auto& unit : previous.units) if (unit.build_pad && !unit.capture_point) {
+        unit.capture_radius.reset();
+        unit.capture_seconds.reset();
+    }
+    const auto digest = eawr::core::sha256_hex(eawr::units::canonical_encoding(tables.value()));
+    std::cout << label << " placed unit identity " << digest << '\n';
+    return digest == eawr::core::sha256_hex(eawr::units::canonical_encoding(previous));
+}
+
+bool remake_pad_identity(const std::filesystem::path& game, const std::filesystem::path& mod) {
+    auto roots = eawr::vfs::mod_chain_roots(mod);
+    roots.emplace_back("expansion", game / "corruption" / "Data");
+    roots.emplace_back("base", game / "GameData" / "Data");
+    auto chain = eawr::vfs::resolve_manifest_chain(roots);
+    if (!chain) return false;
+    std::vector<eawr::vfs::MountSpec> specs;
+    for (auto& layer : chain.value()) specs.push_back(std::move(layer.mount));
+    auto filesystem = eawr::vfs::Vfs::mount(specs);
+    if (!filesystem) return false;
+    auto loaded = eawr::data::load_catalog(filesystem.value(), eawr::data::Profile::remake);
+    if (!loaded) return false;
+    eawr::units::LoadInput input;
+    input.catalog = &loaded.value().catalog;
+    input.filesystem = &filesystem.value();
+    return installed_pad_identity(input, "Remake 4.0 (1770851727)");
+}
+
 int stock_contract() {
     const auto root=game_root();
     if(root.empty()) { std::cout<<"SKIPPED: stock game data requires EAWR_EAW_GAME_ROOT\n"; return 0; }
@@ -601,6 +770,11 @@ int stock_contract() {
     auto filesystem=eawr::vfs::Vfs::mount(mounts); if(!filesystem) return 2;
     auto loaded=eawr::data::load_catalog(filesystem.value(),eawr::data::Profile::foc); if(!loaded) return 2;
     eawr::units::LoadInput input; input.catalog=&loaded.value().catalog; input.filesystem=&filesystem.value();
+    expect(installed_pad_identity(input, "FoC"), "stock space pad identity");
+    const auto mod = galactic_test::workshop_mod_folder("1770851727", root);
+    if (!mod.empty()) expect(remake_pad_identity(root, mod), "Remake 4.0 space pad identity");
+    else if (eawr::testing::remake_mount()) expect(false, "Remake mount must supply workshop item 1770851727");
+    else std::cout << "Remake 4.0 pad identity requires workshop item 1770851727\n";
     {
         auto land = input;
         land.domain = eawr::sim::tactical::BattleDomain::land;
@@ -1102,6 +1276,6 @@ int main(int argc,char** argv) {
     if (economy_builder_rows_contract() != 0) return 1;
     if (economy_defaults_contract() != 0) { std::cerr << "economy defaults contract failed\n"; return 1; }
     const auto control=paired(false); const auto duplicate=paired(true); const auto cloak=cloaking();
-    const auto sensors=sensor_research();
-    return control==0&&duplicate==0&&cloak==0&&sensors==0?0:1;
+    const auto sensors=sensor_research(); const auto bounty=bounty_research();
+    return control==0&&duplicate==0&&cloak==0&&sensors==0&&bounty==0?0:1;
 }

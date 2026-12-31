@@ -126,10 +126,14 @@ std::optional<LiveSaveCampaign> save_campaign(const LiveSaveOptions& options,
     for (const auto& player : source.factions) result.player_names.emplace_back(player.player, player.display_name);
     return result;
 }
-std::optional<checkpoint::Section> seating_section(const LiveSaveOptions& options) {
-    if (options.seating.empty()) return std::nullopt;
+std::optional<checkpoint::Section> seating_section(const LiveSaveOptions& options, const std::vector<LiveSaveSeating>& changes) {
+    if (options.seating.empty() && changes.empty()) return std::nullopt;
     std::vector<checkpoint::SeatName> rows;
     for (const auto& row : options.seating) rows.push_back({row.seat, row.name});
+    for (const auto& change : changes) {
+        std::erase_if(rows, [&](const auto& row) { return row.seat == change.seat; });
+        rows.push_back({change.seat, change.name});
+    }
     std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.seat.value < b.seat.value; });
     return checkpoint::encode_seating_record(rows);
 }

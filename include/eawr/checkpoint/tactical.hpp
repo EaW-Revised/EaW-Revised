@@ -106,7 +106,16 @@ inline constexpr std::uint16_t child_state_section_version = 13; // Combined cam
 // Version 55 (WLPA-105): the restart tick of each land contact row, after its retry count.
 // Version 56 (WGT-104..107, WLEN-46): indigenous spawner, spawned-unit home and wandering unit records among the ongoing land effects.
 // Version 57 (LR6-18) saves each flying member's attack leg (u8) and the height and initial length of an active leg.
-inline constexpr std::uint16_t land_state_section_version = 57;
+// Version 60 (LC-58..61; 58 and 59 are reserved for other changes): the bombing run records (one per bombing run row, with the
+// bombers of a run under way) after the bombardment records.
+// Version 61 (LC-60, LC-61): each bomber record ends with the identity of its live bomber.
+// Version 62 (LC-38): each garrison record keeps, after its fade frames, the tick its
+// walk to the entrance last found no reachable spot (optional u64).
+// Version 63 (LBS-03): version 62's layout; the land content identity now carries
+// whether each base shield type needs base power.
+// Version 66 saves land weapon clip clocks, blend, bank, last launch and stance countdown after the target map.
+// Version 67 (LR13-18, coordinator-reserved) saves the active MOVE rate for walkers with stop clips.
+inline constexpr std::uint16_t land_state_section_version = 67;
 // Section 22 (DC-4 #8372): u32 tag 1, u64 command count, u64 first tick, u64 last tick, u32 last inner opcode. Written only by a
 // battle that used debug commands, so a clean save has no such section; a load checks it against the battle's own log.
 inline constexpr std::uint16_t battle_debug_section_version = 1;

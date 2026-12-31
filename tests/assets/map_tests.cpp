@@ -124,7 +124,7 @@ std::vector<std::byte> ted(const Fixture& fixture) {
         }
         add(main, chunk(257, terrain, true));
         add(main, chunk(266, plane));
-        if (fixture.patch_group) add(main, chunk(267, {}, true));
+        if (fixture.patch_group) add(main, chunk(267, fixture.ai_zones, true));
     }
     std::vector<std::byte> objects; std::uint32_t serial = 77;
     for (const auto& record : fixture.records) add(objects, object_record(placement_body(record, serial++)));
@@ -228,7 +228,8 @@ void ui_marker_contracts() {
         "<Marker Name=\"IN BASE SPECIAL STRUCTURE POSITION\"><Include_In_UI_Map_Header>Yes</Include_In_UI_Map_Header></Marker>"
         "<Marker Name=\"OUT BASE SPECIAL STRUCTURE POSITION\"><Include_In_UI_Map_Header>Yes</Include_In_UI_Map_Header></Marker>"
         "<Marker Name=\"DEFENDING FORCES POSITION\"><Include_In_UI_Map_Header>Yes</Include_In_UI_Map_Header></Marker>"
-        "<Marker Name=\"Specific\"><Include_In_UI_Map_Header>Yes</Include_In_UI_Map_Header><Marker_For_Specific_Object_Type>Fixture</Marker_For_Specific_Object_Type></Marker>"
+        "<Marker Name=\"Specific\"><Include_In_UI_Map_Header>Yes</Include_In_UI_Map_Header><Marker_For_Specific_Object_Type>Fixture</Marker_For_Specific_Object_Type>"
+        "<No_Reflection_Below_Detail_Level> 2 </No_Reflection_Below_Detail_Level></Marker>"
         "<Marker Name=\"REINFORCEMENT_POINT_A\"><Include_In_UI_Map_Header>Yes</Include_In_UI_Map_Header></Marker>"
         "<Marker Name=\"GARRISON_BUNKER_CAPTURABLE\"><Include_In_UI_Map_Header>Yes</Include_In_UI_Map_Header></Marker>"
         "<Marker Name=\"SKIRMISH_BUILD_PAD\"><Include_In_UI_Map_Header>Yes</Include_In_UI_Map_Header></Marker>"
@@ -242,6 +243,10 @@ void ui_marker_contracts() {
     if (!catalog) { testing::remove_temp_directory(root); return; }
     Fixture fixture; fixture.new_header = true; fixture.records.clear();
     const auto types = assets::object_type_catalog(catalog.value().catalog);
+    const auto* tagged = assets::find_object_type(types, "Specific");
+    const auto* untagged = assets::find_object_type(types, "Unlisted");
+    expect(tagged != nullptr && tagged->mirrored_from_detail == 2 && untagged != nullptr && !untagged->mirrored_from_detail,
+           "LWD-17: a type is mirrored in water from the detail level of its tag on, and never without the tag");
     const auto put = [&](Fixture& target, const std::string& name, float x, float y, std::uint32_t record) {
         while (target.raw_records.size() < record) target.raw_records.push_back(object_record({}));
         std::vector<std::byte> body;

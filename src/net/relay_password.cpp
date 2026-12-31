@@ -1,4 +1,5 @@
 #include "relay_directory.hpp"
+#include "relay_secret.hpp"
 #include <cstdint>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -8,11 +9,22 @@
 #include <bcrypt.h>
 #elif defined(EAWR_RELAY_TLS_MBEDTLS) && EAWR_RELAY_TLS_MBEDTLS
 #include <mbedtls/pkcs5.h>
+#include <mbedtls/platform_util.h>
 #else
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #endif
 
 namespace eawr::net::relay {
+void wipe(std::span<std::uint8_t> bytes) {
+#ifdef _WIN32
+    SecureZeroMemory(bytes.data(), bytes.size());
+#elif defined(EAWR_RELAY_TLS_MBEDTLS) && EAWR_RELAY_TLS_MBEDTLS
+    mbedtls_platform_zeroize(bytes.data(), bytes.size());
+#else
+    OPENSSL_cleanse(bytes.data(), bytes.size());
+#endif
+}
 core::Result<std::string> password_hash(std::string_view password, std::string_view salt) {
     if (password.empty() || password.size() > 128 || salt.size() != 32)
         return core::Result<std::string>::failure(error(1540, "Invalid password hash input"));

@@ -53,7 +53,10 @@ core::Result<void> GnsTransport::Mesh::hand_over(GnsSeatHandover handover) {
     auto& s = slot[seat];
     if (s.pair_epoch != 0 && handover.epoch == s.pair_epoch && handover.identity == s.identity
         && handover.pair_key == repair_auth->seat_tokens[seat]) return core::Result<void>::success();
-    if (handover.epoch <= proof_epoch(seat)) return refuse("The seat handover is not newer than the seat's last one");
+    // A newcomer's place that nobody was named for has proved nothing with the newcomer's own epoch yet: somebody who was still on the
+    // way in when it entered is paired with that number (galactic-mp-recovery.md, "Two people on the way in").
+    const bool unused = entered && s.identity.empty() && handover.epoch == s.pair_epoch;
+    if (handover.epoch <= proof_epoch(seat) && !unused) return refuse("The seat handover is not newer than the seat's last one");
     if (link(seat) == LinkState::open) return refuse("The seat is still in use");
     for (PeerIndex p = 0; p < peers; ++p)
         if (p != seat && slot[p].identity == handover.identity) return refuse("The new player is already in the room");

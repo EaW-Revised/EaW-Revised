@@ -1178,6 +1178,11 @@ core::Result<void> session_detail::Tick::hangars() {
                 if (pending != garrisons.end()) {
                     if (impl_->economy.earner_stream(born.type_id) != nullptr) earners.emplace_back(born.entity_id, born.owner);
                 }
+                // WBP-01: a hangar may launch a build pad (WSL-16); it is a pad like a placed one.
+                if (impl_->economy.pads.point(born.type_id) != nullptr) {
+                    impl_->pad_stage.touch(born.entity_id);
+                    pads.emplace(born.entity_id, PadState{born.owner});
+                }
             }
             std::vector<EntityId> created;
             for (auto added = first_added; added < survivors.size(); ++added) created.push_back(survivors[added].state.entity_id);

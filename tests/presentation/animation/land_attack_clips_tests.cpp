@@ -87,6 +87,29 @@ int main() {
     // WLAB-87: which look and clip a row of the snapshot has.
     using Kind = eawr::sim::tactical::AbilityKind;
     using Row = eawr::sim::tactical::LandBeamView;
+    static_assert(land_cast_clip(Kind::saber_throw) == animation::clip_types::sword_throw);
+    static_assert(land_cast_rate(Kind::saber_throw) == 3.0F && land_cast_rate(Kind::force_lightning) == 1.0F);
+    eawr::sim::tactical::LandAbilityRun saber{7, Kind::saber_throw, 11, 42};
+    saber.saber.emplace().bearing.y = eawr::sim::math::Fixed::from_raw(1);
+    const std::array casts{saber};
+    const auto pose = land_cast_pose(7, {}, casts);
+    expect(pose.kind == Kind::saber_throw && pose.started == 42 && pose.yaw == 90.0F
+        && !land_cast_pose(8, {}, casts).yaw, "the casting member alone turns to the saved throw direction");
+    namespace clips = animation::clip_types;
+    saber.saber->released = true;
+    const auto flying = land_cast_pose(7, {}, std::span(&saber, 1));
+    expect(!pose.released && flying.released
+        && land_cast_phase(flying, clips::sword_throw, 42, true, false) == clips::sword_throw
+        && land_cast_phase(flying, clips::sword_throw, 42, true, true) == clips::sword_control
+        && land_cast_phase(flying, clips::sword_control, 42, true, false) == clips::sword_control
+        && land_cast_phase(flying, clips::sword_control, 41, true, false) == clips::sword_throw,
+        "only a finished throw enters control, which lasts until the blade returns or a new cast starts");
+    expect(land_cast_phase({}, clips::sword_control, 42, true, false) == clips::sword_catch
+        && land_cast_phase({}, clips::sword_throw, 42, true, false) == clips::sword_catch
+        && land_cast_phase({}, clips::sword_catch, 42, false, false) == clips::sword_catch
+        && !land_cast_phase({}, clips::sword_catch, 42, false, true)
+        && !land_cast_phase({}, clips::sword_throw, 42, false, false),
+        "one catch follows a released flight, even a short one, and no catch follows a cancelled windup");
     static_assert(land_cast_clip(Kind::force_lightning) == animation::clip_types::force_lightning_attack);
     static_assert(land_cast_clip(Kind::targeted_hack) == animation::clip_types::hacking);
     static_assert(land_cast_clip(Kind::targeted_repair) == animation::clip_types::repairing && !land_cast_clip(Kind::drain_life));

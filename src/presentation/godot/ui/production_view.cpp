@@ -1,5 +1,6 @@
 #include "eawr/core/json_text.hpp"
 #include "production_view.hpp"
+#include "queue_art.hpp"
 #include "production_allocation.hpp"
 #include "eawr/platform/game_heap.hpp"
 
@@ -129,7 +130,12 @@ void EawrProductionPanel::setup(Setup setup) {
     }
     prepare_art();
     queue_texts_.clear();
-    for (std::size_t index = 0; index < setup_.queue.size(); ++index) queue_texts_.push_back(std::make_unique<KitText>());
+    queue_counts_.clear();
+    count_labels_.assign(setup_.queue.size(), CountLabel{});
+    for (std::size_t index = 0; index < setup_.queue.size(); ++index) {
+        queue_texts_.push_back(std::make_unique<KitText>());
+        queue_counts_.push_back(std::make_unique<KitText>());
+    }
     pool_texts_.clear();
     const std::size_t slots = setup_.pane ? setup_.pane->slots.size() : 0U;
     for (std::size_t index = 0; index < slots; ++index) pool_texts_.push_back(std::make_unique<KitText>());
@@ -151,6 +157,7 @@ void EawrProductionPanel::show(const View& view, const double seconds) {
     for (const auto& queued : view.queue) {
         const auto old = std::find_if(view_.queue.begin(), view_.queue.end(),
             [&](const auto& previous) { return previous.component == queued.component; });
+        if (old == view_.queue.end() || old->type != queued.type || old->hidden != queued.hidden) shadows_dirty_ = true;
         if (queued.component < queue_icons_.size() && (old == view_.queue.end() || old->type != queued.type))
             queue_icons_[queued.component] = icon_texture(queued.type);
     }
@@ -169,7 +176,11 @@ void EawrProductionPanel::show(const View& view, const double seconds) {
             [&](const PoolView& slot) { return slot.slot == hover_target_->index; });
         return old != view_.pool.end() && current != view.pool.end() && *old == *current;
     });
+    shadows_dirty_ |= view.queue.size() != view_.queue.size();
     view_ = view;
+    // Motion and exit events own the pointer. A queue update can replace the purchase
+    // under that component, but a progress tick must not re-hit-test a stationary hover.
+    if (hover_target_ && hover_target_->kind == Hit::queue) refresh_hover();
     presentation::ui::apply_reinforcement_availability(view_.reinforcement_allowed,
         [this] { set_pane_open(false); }, [this] { dragging_pool_ = false; });
     update_text();
@@ -319,10 +330,12 @@ void EawrProductionPanel::refresh_hover() {
         }
     } else if (hover_target_->kind == Hit::queue) {
         const auto found = std::find_if(view_.queue.begin(), view_.queue.end(), [&](const QueueView& slot) {
-            return slot.component == hover_target_->index && slot.entry_id == hover_target_->entry_id;
+            return slot.component == hover_target_->index;
         });
-        if (found != view_.queue.end()) {
-            hover_.publish((std::uint64_t{1} << 59U) | found->entry_id, found->type, true);
+        if (found == view_.queue.end()) hover_target_.reset();
+        else hover_target_->entry_id = found->entry_id;
+        if (found != view_.queue.end() && found->entry_id) {
+            hover_.publish((std::uint64_t{1} << 59U) | found->entry_id, found->type, true, found->refund);
             return;
         }
     }
@@ -398,7 +411,9 @@ void EawrProductionPanel::_gui_input(const Ref<InputEvent>& event) {
     switch (target->kind) {
     case Hit::queue:
         // PU-63: left click leaves the queue alone; right release cancels and refunds.
-        if (right) { ++cancels_; if (cancel_) cancel_(pressed->index, pressed->entry_id); }
+        hover_target_ = target;
+        refresh_hover();
+        if (right && pressed->entry_id) { ++cancels_; if (cancel_) cancel_(pressed->index, pressed->entry_id); }
         break;
     case Hit::reinforce:
         if (!right) press_reinforce();
@@ -439,6 +454,21 @@ void EawrProductionPanel::update_text() {
         const assets::Vec2f at{look.button.origin.x + look.text_offset.x, look.button.origin.y + look.text_offset.y};
         draw_text(*queue_texts_[component], setup_.queue_fonts[component], value, screen({at.x - 25.0F, at.y - 6.0F, 50.0F, 12.0F}),
                   HORIZONTAL_ALIGNMENT_CENTER, look.colour, look.point_size, look.outline);
+        const auto hidden = queued == view_.queue.end() ? 0U : queued->hidden;
+        const auto repeats = queued == view_.queue.end() || queued->count < 2 ? 0U : queued->count;
+        const bool more = hidden != 0;
+        auto box = screen(look.button.rect);
+        if (!more) box.size.y *= 0.45F;
+        auto& label = count_labels_[component];
+        if (label.valid && label.count == repeats && label.hidden == hidden && label.box == box) continue;
+        label = {repeats, hidden, box, true};
+        String count;
+        if (more) count = String("+") + String::num_int64(static_cast<int64_t>(queued->hidden));
+        else if (queued != view_.queue.end() && queued->count > 1)
+            count = String::utf8("\xc3\x97") + String::num_int64(static_cast<int64_t>(queued->count));
+        draw_text(*queue_counts_[component], setup_.queue_fonts[component], count, box,
+                  more ? HORIZONTAL_ALIGNMENT_CENTER : HORIZONTAL_ALIGNMENT_RIGHT,
+                  {255, 255, 255, 255}, std::max(look.point_size, more ? 14 : 11), true);
     }
     // PU-65: the whole credits, right-justified at the bone plus Text_Offset.
     if (setup_.credits) {
@@ -531,9 +561,51 @@ void EawrProductionPanel::_notification(const int what) {
     const Vector2 size = get_size();
     if (size != laid_out_) {
         laid_out_ = size;
+        shadows_dirty_ = true;
         update_text();
         queue_redraw();
     }
+    if (!view_.queue.empty() && view_.queue.front().stacked) {
+        shadow_delay_ -= get_process_delta_time();
+        if (shadows_dirty_ || shadow_delay_ <= 0.0) update_queue_shadows();
+    }
+}
+
+void EawrProductionPanel::update_queue_shadows() {
+    namespace tray = model::build_tray;
+    shadow_delay_ = 0.25;
+    auto& behind = shadow_probe_;
+    behind.clear();
+    const auto offset = get_global_position();
+    const float ui = static_cast<float>(setup_.placement().scale);
+    queue_art::collect_behind(*get_parent(), this, offset.y + get_size().y, Vector2(640, 356) * ui, behind);
+    if (!shadows_dirty_ && behind == queue_behind_) return;
+    shadows_dirty_ = false;
+    queue_behind_ = behind;
+    queue_shadows_.clear();
+    constexpr auto pad = static_cast<float>(tray::queue_shadow_pad);
+    for (const auto& queued : view_.queue) {
+        if (queued.hidden || queued.component >= queue_icons_.size()) continue;
+        const auto& icon = queue_icons_[queued.component];
+        if (icon.is_null()) continue;
+        const auto size = icon->get_size();
+        const auto box = screen(model::button_quad(setup_.queue[queued.component].button, size.x, size.y));
+        const int width = static_cast<int>(std::lround(box.size.x));
+        const int height = static_cast<int>(std::lround(box.size.y));
+        if (width <= 0 || height <= 0) continue;
+        const auto origin = (box.position - Vector2(pad, pad - 1.0F)).round();
+        const Rect2 reach(origin + offset, box.size + Vector2(2 * pad, 2 * pad));
+        std::vector<tray::Box> boxes;
+        for (const auto& rect : queue_behind_) {
+            if (!rect.intersects(reach)) continue;
+            const auto position = rect.position - reach.position;
+            boxes.push_back({position.x, position.y, rect.size.x, rect.size.y});
+        }
+        if (boxes.empty()) continue;
+        const auto alpha = queue_art::read_alpha(icon, width, height);
+        if (!alpha.empty()) queue_shadows_.push_back({queue_art::shadow(alpha, width, height, boxes), origin});
+    }
+    queue_redraw();
 }
 
 void EawrProductionPanel::prepare_art() {
@@ -544,6 +616,8 @@ void EawrProductionPanel::prepare_art() {
     }
     for (auto& art : dial_art_) if (art.item.is_valid()) rendering->free_rid(art.item);
     dial_art_.clear();
+    queue_shadows_.clear();
+    shadows_dirty_ = true;
     queue_icons_.clear();
     queue_icons_.resize(setup_.queue.size());
     art_placement_.reset();
@@ -672,9 +746,11 @@ void EawrProductionPanel::_draw() {
             flash_drawn_ = level > 0.0 && button_art_[5].texture.is_valid();
             if (flash_drawn_) ++flash_frames_;
         }
+        if (!shadows_dirty_ && !view_.queue.empty() && view_.queue.front().stacked)
+            for (const auto& shadow : queue_shadows_) draw_texture(shadow.texture, shadow.origin);
         // PU-63: the queued types' icons at texture size around the bone, tinted.
         for (const QueueView& queued : view_.queue) {
-            if (queued.component >= setup_.queue.size()) continue;
+            if (queued.hidden || queued.component >= setup_.queue.size()) continue;
             const model::HudQueueSlot& look = setup_.queue[queued.component];
             const Ref<Texture2D>& texture = queue_icons_[queued.component];
             if (texture.is_null()) continue;
@@ -809,6 +885,7 @@ std::string EawrProductionPanel::report_json() const {
         const Ref<Texture2D> texture = icon_texture(queued.type, &icon);
         output << (index ? ", " : "") << "{\"component\": " << queued.component << ", \"type\": " << json(queued.type)
                << ", \"icon\": " << json(icon) << ", \"icon_drawn\": " << (texture.is_valid() ? "true" : "false")
+               << ", \"count\": " << queued.count << ", \"hidden\": " << queued.hidden
                << ", \"progress\": " << queued.progress << ", \"percent\": "
                << (queued.percent ? json(*queued.percent) : std::string("null"));
         if (const auto rect = control_rect("tqueue" + numbered(queued.component))) output << ", \"rect\": " << rect_json(*rect);

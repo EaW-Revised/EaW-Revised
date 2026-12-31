@@ -47,6 +47,23 @@ enum class CommandMenuAction { none, story_summary, options, cinematic_camera };
     return authored_disabled || (action == CommandMenuAction::story_summary && !has_goals);
 }
 
+// HCB-67a: the control that requested the art or anchor supplies the diagnostic's source.
+[[nodiscard]] inline core::LoadNote command_control_note(const data::ui::CommandBarComponent& component,
+    std::string tag, std::string value, std::string message) {
+    core::LoadNote note;
+    note.code = command_menu_action(component.name) == CommandMenuAction::none
+        ? "EAWR-LOAD-UI-FILTER" : "EAWR-LOAD-UI-COMMAND";
+    note.file = component.logical_path;
+    if (!component.layer_id.empty()) note.layer.mod_id = component.layer_id;
+    note.line = component.line;
+    note.object = component.name;
+    note.tag = std::move(tag);
+    note.authored_value = std::move(value);
+    note.action = core::LoadAction::runtime_degraded;
+    note.message = std::move(message);
+    return note;
+}
+
 [[nodiscard]] inline std::vector<std::string> command_menu_names(const data::ui::CommandBarCatalog& catalog) {
     std::vector<std::string> names;
     for (const auto& component : catalog.components())
@@ -104,15 +121,31 @@ enum class CommandMenuAction { none, story_summary, options, cinematic_camera };
     for (const auto& row : catalog.components()) {
         if (!component.empty() && !core::iequals(row.name, component)) continue;
         for (const auto& entry : row.fields) {
-            if (!data::ui::to_string(entry.field).ends_with("_Texture_Name")) continue;
+            // Bar overlays are lists of textures too, despite the shorter tag spelling.
+            const auto tag = data::ui::to_string(entry.field);
+            if (entry.field != data::ui::Field::bar_overlay_name && !tag.ends_with("_Texture_Name")) continue;
             const auto names = row.list(entry.field);
             if (std::none_of(names.begin(), names.end(), [&](const auto& name) { return core::iequals(name, texture); })) continue;
-            note.tag = std::string(data::ui::to_string(entry.field));
+            note.tag = std::string(tag);
             note.file = row.logical_path; note.line = entry.line;
             if (!row.layer_id.empty()) note.layer.mod_id = row.layer_id;
             return note;
         }
     }
+    return note;
+}
+
+// HCB-66a: a decorative mesh names its own BaseTexture. The component XML may have
+// no such entry, or a different control may happen to use the same name.
+[[nodiscard]] inline core::LoadNote unresolved_shell_texture_note(const std::string_view texture,
+    const vfs::AssetRecord& model, const bool found) {
+    auto note = unresolved_ui_texture_note(texture);
+    note.file = model.canonical_path;
+    if (!model.layer_id.empty()) note.layer.mod_id = model.layer_id;
+    note.tag = "BaseTexture";
+    note.effective_value = "placeholder";
+    note.message = found ? "The selected shell texture could not be loaded"
+                         : "The shell texture is missing from the mounted atlas and standalone files";
     return note;
 }
 

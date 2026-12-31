@@ -75,6 +75,7 @@ protected:
         std::string lifetime_detonation; // Projectile_Lifetime_Detonation_Particle
         std::string ground_detonation;   // Projectile_Ground_Detonation_Particle (land shots meeting the terrain)
         std::string death_explosion;    // Death_Explosions for countdown death (BP-70)
+        std::string ability_blast;      // what it shows when it goes off as a spawned ability object (ability_blast_particle)
         std::string armor_reduced;     // Projectile_Object_Armor_Reduced_Detonation_Particle
         std::string shield_absorbed;   // Projectile_Absorbed_By_Shields_Particle
         double step_length{};          // the shot's Max_Speed: its frame step (0: unknown)
@@ -92,6 +93,7 @@ protected:
         std::vector<sim::tactical::SpecialAbilityProfile> healing;
         std::vector<std::uint32_t> healing_owner_bones;
         std::vector<std::optional<std::uint32_t>> land_muzzle_bones;
+        std::vector<std::array<std::optional<std::uint32_t>, 2>> land_fire_bones;
         std::map<std::string, std::uint32_t> named_bones;
         std::uint32_t root_bone{};
         std::array<space::Vec3d, 3> beam_origins{};
@@ -126,8 +128,8 @@ protected:
         std::map<std::uint32_t, ProjectileLook> charged_weapons;
         std::string death_explosion;                     // Death_Explosions
         std::string spin_explosion;                      // Spin_Away_On_Death_Explosion (#447)
-        std::string own_wreck;                           // land: the type's own key in wrecks_
-        std::vector<std::string> death_clones;           // land: its Death_Clone entries, in XML order
+        std::string own_wreck;                           // the type's own key in wrecks_
+        std::vector<std::string> death_clones;           // its Death_Clone entries, in XML order
         std::vector<std::string> hardpoint_explosions;   // Death_Explosion_Particles, HardPoints order
         std::vector<sim::math::Vec3> hardpoint_points;   // combat points, HardPoints order (none: origin)
         // BP-63: Damage_Hit_Particles and Shield_Hit_Particles, in XML order.
@@ -212,15 +214,6 @@ protected:
         std::uint64_t moving_samples{};
         float last_spark_fraction{};
     };
-    struct HealLightning {
-        Batch batch;
-        std::string texture;
-        float width_min{}, width_max{}, fade_min{}, fade_max{}, interval_min{}, interval_max{};
-        std::array<float, 3> displacement{};
-        particles::Color start{}, end{};
-        std::uint32_t detail{}, bolts{};
-    };
-
     [[nodiscard]] const ParticleType* particle_type(const std::string& name);
     [[nodiscard]] const assets::Texture* resolve_texture(std::string_view name);
 
@@ -242,12 +235,11 @@ protected:
     std::map<sim::tactical::TypeId, live::StatusParticleNames> status_particles_;
     // Projectile_Combat_Mod_Effect by the projectile type key (its name CRC): the status particle attached to a recipient.
     std::map<std::uint32_t, std::string> combat_mod_particles_;
-    std::map<std::string, HealLightning> healing_lightning_;
     std::map<std::string, std::optional<assets::Texture>, std::less<>> textures_;
     // Textures decoded ahead by decode_prewarm_textures and not yet asked for; resolve_texture moves them into textures_.
     std::map<std::string, std::optional<assets::Texture>, std::less<>> ahead_textures_;
     std::map<sim::tactical::TypeId, TypeLooks> types_;
-    // UA-17: what the object a destroyed land unit leaves behind explodes with, by lowercase type name.
+    // UA-17: what the object a destroyed unit leaves behind explodes with, by lowercase type name.
     struct WreckLook final {
         std::string start_explosion, end_explosion; // Death_Explosions, Death_Explosions_End
         double height{};                            // Ranged_Target_Z_Adjust

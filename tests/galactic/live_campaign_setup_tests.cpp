@@ -10,6 +10,7 @@
 #include "eawr/sim/galactic/debug_console.hpp"
 #include "eawr/campaign/starting_forces.hpp"
 #include "eawr/campaign/tactical_return_live.hpp"
+#include "eawr/campaign/auto_resolve_live.hpp"
 #include "eawr/checkpoint/game.hpp"
 #include "eawr/campaign/galactic_ai_services.hpp"
 #include "../../src/platform/galactic/save_repository.hpp"
@@ -422,6 +423,7 @@ void installed(bool domains_only = false, bool slots_only = false, std::string_v
             }
             expect(humans == 2, "stock MP campaign prepares two human seats");
             for (const bool heroes : {false, true}) {
+                options.auto_resolve_selection.solver = gc::AutoResolveSolverId::modern;
                 options.custom = cp::CampaignCustomOptions{12000, 1, 5, heroes};
                 auto plan = cp::plan_live_campaign_setup(filesystem, data, types, name, options, "Normal_Default");
                 if (!plan) throw std::runtime_error(name + ": " + eawr::core::format_diagnostic(plan.error()));
@@ -493,6 +495,20 @@ void installed(bool domains_only = false, bool slots_only = false, std::string_v
                     };
                     const auto overlapped = prepare_traced(false);
                     const auto serial = prepare_traced(true);
+                    expect(start_of(overlapped.second, "prep.resolver_inputs.profiles.build")
+                        && start_of(serial.second, "prep.resolver_inputs.profiles.build"),
+                        "selecting modern at setup prepares the profiles before the first battle");
+                    auto& original = eawr::platform::AgreedCampaignAccess::session(*serial.first);
+                    const auto ids = eawr::checkpoint::game_identities(original.galaxy().setup());
+                    const auto saved = eawr::checkpoint::save_game_checkpoint(original, ids).value();
+                    eawr::core::gc_load::trace.begin("modern_checkpoint", true);
+                    auto restored = eawr::platform::PreparedLiveCampaign::from_plan(filesystem_owner, catalog.catalog,
+                        data, types, plan.value(), "Normal_Default", true, {300, 1, 3, 3, 300, 1}, false, saved);
+                    const auto trace = eawr::core::gc_load::trace.finish("test").value_or(std::string{});
+                    if (!restored) throw std::runtime_error(name + ": " + eawr::core::format_diagnostic(restored.error()));
+                    expect(start_of(trace, "prep.resolver_inputs.profiles.build").has_value()
+                        && restored.value()->state_sha256() == serial.first->state_sha256(),
+                        "modern checkpoint prepares profiles during load and restores the saved state");
                     const auto early = start_of(overlapped.second, "prep.resolver_inputs");
                     const auto early_load = start_of(overlapped.second, "prep.resolver_inputs.load_unit_tables");
                     const auto setup_start = start_of(overlapped.second, "prep.ai_usability.conflict_setup");
@@ -548,6 +564,54 @@ void installed(bool domains_only = false, bool slots_only = false, std::string_v
             } else {
                 for (const auto& hero : plan.value().multiplayer_heroes()) if (hero.original_type == "Grand_Moff_Tarkin_Team") tarkin = hero;
                 expect(tarkin.has_value(), "stock multiplayer plan includes Tarkin with heroes enabled");
+            }
+            if (authored) {
+                // #14030: a solo start with the original rules shows no work for the modern ones; a save made after a switch
+                // prepares it while it loads, from the unit tables of that load.
+                const auto prepare = [&](std::span<const std::uint8_t> saved) {
+                    eawr::core::gc_load::trace.begin("original_rules", true);
+                    auto made = eawr::platform::PreparedLiveCampaign::from_plan(filesystem_owner, catalog.catalog,
+                        protection_data, types, plan.value(), "Normal_Default", true, {300, 1, 3, 3, 300, 1}, false, saved);
+                    auto line = eawr::core::gc_load::trace.finish("test").value_or(std::string{});
+                    if (!made) throw std::runtime_error(name + ": " + eawr::core::format_diagnostic(made.error()));
+                    return std::pair{std::move(made).value(), std::move(line)};
+                };
+                const auto fresh = prepare({});
+                expect(fresh.second.find("prep.resolver_inputs.type_loop@") != std::string::npos
+                    && fresh.second.find("prep.resolver_inputs.profiles") == std::string::npos
+                    && fresh.second.find("prep.resolver_inputs.land_profiles") == std::string::npos
+                    && fresh.second.find("prep.resolver_inputs.difficulty") == std::string::npos,
+                    "a campaign with the original rules loads without the modern preparation");
+                auto& game = eawr::platform::AgreedCampaignAccess::session(*fresh.first);
+                const auto seat = std::find_if(options.seats.begin(), options.seats.end(),
+                    [](const auto& row) { return row.kind == gc::SeatKind::human; });
+                expect(seat != options.seats.end(), "the solo campaign has a human seat");
+                if (seat != options.seats.end()) {
+                    const eawr::platform::ThreadWorkerAdapter workers(2);
+                    gc::SetAutoResolve change;
+                    change.selection.solver = gc::AutoResolveSolverId::modern;
+                    change.selection.version = gc::auto_resolve_modern_version;
+                    if (auto sent = game.submit({{game.completed_tick(), seat->seat_id, 1}, change}); !sent)
+                        throw std::runtime_error(eawr::core::format_diagnostic(sent.error()));
+                    if (auto stepped = game.step(workers); !stepped)
+                        throw std::runtime_error(eawr::core::format_diagnostic(stepped.error()));
+                    const auto* late = game.modern_auto_resolver_inputs();
+                    expect(late != nullptr, "the switch takes effect during play");
+                    if (late) static_cast<void>(cp::auto_resolver_land_profiles(*late)); // both sides; its thread writes no span into the next trace
+                    const auto saved = eawr::checkpoint::save_game_checkpoint(game,
+                        eawr::checkpoint::game_identities(game.galaxy().setup())).value();
+                    const auto restored = prepare(saved);
+                    expect(restored.second.find("prep.resolver_inputs.profiles.build@") != std::string::npos
+                        && restored.second.find("prep.resolver_inputs.profiles.sizes@") != std::string::npos
+                        && restored.second.find("prep.resolver_inputs.land_profiles.build@") != std::string::npos
+                        && restored.second.find("prep.resolver_inputs.profiles.unit_tables@") == std::string::npos,
+                        "a save with the modern rules prepares them at load, from the tables of that load");
+                    const auto* loaded = eawr::platform::AgreedCampaignAccess::session(*restored.first).modern_auto_resolver_inputs();
+                    expect(late && loaded && cp::auto_resolver_profiles(*late) == cp::auto_resolver_profiles(*loaded)
+                        && !cp::auto_resolver_land_profiles(*late).types.empty()
+                        && cp::auto_resolver_land_profiles(*late) == cp::auto_resolver_land_profiles(*loaded),
+                        "the profiles after a switch equal the profiles of a load");
+                }
             }
             auto created = cp::CampaignRoot::create(plan.value(), services.value());
             if (!created) throw std::runtime_error(name + ": " + eawr::core::format_diagnostic(created.error()));
@@ -1722,7 +1786,8 @@ void unoffered_build_tab_notes() {
 
 // #8174: Required_Planets closes a type's row on the planets it does not name, the campaign's first planet here. That is no reason
 // for a note: the type is offered on the planet it names. Runs the setup's own production pass over a two-planet campaign.
-void required_planets_build_tab_note() {
+// `tags` stands in the sabotage and in the siphon ability. Both must then hold the absence `low` to `high` (#12665, #13618).
+void required_planets_build_tab_note(const std::string& tags, const eawr::sim::math::Fixed low, const eawr::sim::math::Fixed high) {
     const auto root = std::filesystem::temp_directory_path()
         / ("eawr-required-planets-note-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     const auto write = [&](const char* path, const std::string& value) {
@@ -1731,12 +1796,15 @@ void required_planets_build_tab_note() {
         output << value;
         expect(output.good(), "required planets fixture is written");
     };
-    const auto row = [](const char* element, const char* name, const char* behavior) {
+    const auto row = [&tags](const char* element, const char* name, const char* behavior) {
         return std::string("<") + element + " Name=\"" + name + "\"><Behavior>" + behavior + "</Behavior><Affiliation>A</Affiliation>"
+            + (std::string_view(name) == "Local" ? "<Variant_Of_Existing_Type>Blocker_Base</Variant_Of_Existing_Type>"
+                : "<Prevents_Minor_Credit_Siphons>No</Prevents_Minor_Credit_Siphons>") +
             "<Build_Cost_Credits>100</Build_Cost_Credits><Build_Time_Seconds>10</Build_Time_Seconds>"
             "<Required_Ground_Base_Level>1</Required_Ground_Base_Level><Required_Planets>Second</Required_Planets>"
             "<Build_Tab_Land_Units>Yes</Build_Tab_Land_Units>"
-            "<Abilities><Galactic_Sabotage_Ability Name=\"Unlisted_Sab\"><Activation_Style>Ground_Activated</Activation_Style></Galactic_Sabotage_Ability>"
+            "<Abilities><Galactic_Sabotage_Ability Name=\"Unlisted_Sab\"><Activation_Style>Ground_Activated</Activation_Style>"
+            + tags + "</Galactic_Sabotage_Ability><Siphon_Credits_Ability Name=\"Listed_Siphon\">" + tags + "</Siphon_Credits_Ability>"
             "<Hack_Super_Weapon_Ability Name=\"Unlisted_Hack\"><Activation_Style>Ground_Activated</Activation_Style></Hack_Super_Weapon_Ability>"
             "</Abilities></" + element + ">";
     };
@@ -1746,7 +1814,8 @@ void required_planets_build_tab_note() {
     };
     write("Data/XML/GameObjectFiles.xml", "<Game_Object_Files><File>Objects.xml</File></Game_Object_Files>");
     write("Data/XML/Objects.xml", "<Objects>" + planet("First", "0, 0, 0") + planet("Second", "100, 0, 0") + row("GroundCompany", "Local", "DUMMY_GROUND_COMPANY")
-        + row("TransportUnit", "Carrier", "TRANSPORT") + "</Objects>");
+        + row("TransportUnit", "Carrier", "TRANSPORT")
+        + "<GroundCompany Name=\"Blocker_Base\"><Prevents_Minor_Credit_Siphons>Yes</Prevents_Minor_Credit_Siphons></GroundCompany></Objects>");
     write("Data/XML/FactionFiles.xml", "<Faction_Files><File>Factions.xml</File></Faction_Files>");
     write("Data/XML/Factions.xml", R"XML(<Factions>
       <Faction Name="A"><Is_Playable>Yes</Is_Playable><Benefits_From_Corruption>No</Benefits_From_Corruption></Faction>
@@ -1755,7 +1824,8 @@ void required_planets_build_tab_note() {
     write("Data/XML/Campaigns.xml", "<Campaigns><Campaign Name=\"Pair\"><Locations>First,Second</Locations></Campaign></Campaigns>");
     write("Data/XML/HardPointDataFiles.xml", "<Hard_Point_Files/>"); write("Data/XML/SFXEventFiles.xml", "<SFXEvent_Files/>");
     write("Data/XML/AbilityFiles.xml", "<AbilityFiles/>"); write("Data/XML/TradeRouteFiles.xml", "<Trade_Route_Files/>");
-    write("Data/XML/GameConstants.xml", "<GameConstants/>");
+    write("Data/XML/GameConstants.xml", "<GameConstants><Activated_Siphon_Credits_Ability_Names>Listed_Siphon"
+        "</Activated_Siphon_Credits_Ability_Names></GameConstants>");
     {
         eawr::vfs::MountSpec mount;
         mount.layer_id = "required-planets-note";
@@ -1800,7 +1870,8 @@ void required_planets_build_tab_note() {
             return note.object == "Carrier" && note.retail.find("a transport") != std::string::npos;
         }), "the transport's note gives its own reason");
 
-        // The same synthetic campaign has no activated names. Its ground abilities must still reach computer players.
+        // The same synthetic campaign activates only the siphon by name. Its ground abilities must still reach computer players.
+        prepared.constants = eawr::data::load_document(files, "data/xml/gameconstants.xml").value();
         cp::CampaignSetupServices services;
         cp::install_live_ability_services(services, owned);
         setup.census.emplace().types = {{2, {}, 0}};
@@ -1812,8 +1883,29 @@ void required_planets_build_tab_note() {
             && profiles.front().hack && profiles.front().hack->name == "UNLISTED_HACK"
             && profiles.front().ground_activated == std::vector{gc::AbilityKind::superweapon_hack, gc::AbilityKind::structure_sabotage},
             "live setup retains both unlisted ground abilities for computer landings");
+        // WGCH-77: a computer player's saboteur stays away for the ability's own time. Causes_Despawn changes nothing.
+        gc::SabotageAbilityProfile expected; expected.name = "UNLISTED_SAB"; expected.respawn_minimum = low; expected.respawn_maximum = high;
+        expect(profiles.size() == 1 && profiles.front().sabotage == expected, "live setup reads the sabotage ability's own absence: " + tags);
+        // WGCH-210: the siphon reads its pair as the sabotage does.
+        expect(host.value().siphon_preventing_types == std::vector<gc::TypeId>{2}, "live setup reads the siphon prevention through the type's base");
+        const auto* siphon = profiles.size() == 1 && profiles.front().siphon ? &*profiles.front().siphon : nullptr;
+        expect(siphon && siphon->name == "LISTED_SIPHON" && siphon->respawn_minimum == low && siphon->respawn_maximum == high,
+            "live setup reads the siphon ability's own absence: " + tags);
     }
     eawr::testing::remove_temp_directory(root);
+}
+
+void required_planets_with_sabotage_times() {
+    const auto f = [](const std::int64_t n) { return eawr::sim::math::Fixed::from_integer(n).value(); };
+    const std::string low = "<Min_Respawn_Time>", high = "<Max_Respawn_Time>", end = "</Min_Respawn_Time>", stop = "</Max_Respawn_Time>";
+    required_planets_build_tab_note("", {}, {});
+    required_planets_build_tab_note("<Causes_Despawn>No</Causes_Despawn>", {}, {});
+    required_planets_build_tab_note("<Causes_Despawn>Perhaps</Causes_Despawn>", {}, {});
+    required_planets_build_tab_note(low + "30.5" + end + high + "40" + stop, eawr::sim::math::Fixed::from_ratio(61, 2).value(), f(40));
+    required_planets_build_tab_note(low + "200" + end + high + "100" + stop, f(100), f(200)); // inverted: swapped
+    required_planets_build_tab_note(low + "100" + end, {}, f(100));
+    required_planets_build_tab_note(high + "300" + stop, {}, f(300));
+    required_planets_build_tab_note(low + "-5" + end + high + "-1" + stop, {}, {});
 }
 
 // #12847: planets whose offers take equal inputs share one table, and a planet that differs in a single input has its own. Ten planets
@@ -3725,6 +3817,7 @@ void installed_story_without_ai() {
         if (!file) throw std::runtime_error("cannot write story-only fixture");
     };
     struct Cleanup { std::filesystem::path path; ~Cleanup() { eawr::testing::remove_temp_directory(path); } } cleanup{dir};
+    write(dir / "xml/RevisedAutoResolve.xml", "<broken");
     write(dir / "xml/conquests/no_ai_plots.xml", R"(<Story_Mode_Plots>
         <Lua_Script>NoAIWriter</Lua_Script><Active_Plot>Conquests\no_ai_writer.xml</Active_Plot>
         <Lua_Script>NoAIReader</Lua_Script><Active_Plot>Conquests\no_ai_reader.xml</Active_Plot>
@@ -3779,6 +3872,22 @@ end
         if (!value) throw std::runtime_error(eawr::core::format_diagnostic(value.error()));
         return std::move(value).value();
     };
+    {
+        auto modern = options;
+        modern.auto_resolve_selection.solver = gc::AutoResolveSolverId::modern;
+        modern.auto_resolve_selection.fingerprint = 42;
+        const auto saved_plan = cp::plan_live_campaign_setup(*fs, data, types, name, modern, "Normal_Default").value();
+        auto original = eawr::platform::PreparedLiveCampaign::from_plan(fs, catalog.catalog, data, types,
+            saved_plan, "Normal_Default", false).value();
+        auto& game = eawr::platform::AgreedCampaignAccess::session(*original);
+        const auto saved = eawr::checkpoint::save_game_checkpoint(game, eawr::checkpoint::game_identities(game.galaxy().setup())).value();
+        auto restored = eawr::platform::PreparedLiveCampaign::from_plan(fs, catalog.catalog, data, types,
+            saved_plan, "Normal_Default", false, {300, 1, 3, 3, 300, 1}, false, saved).value();
+        const auto notes = eawr::platform::AgreedCampaignAccess::load_notes(*restored);
+        expect(std::count_if(notes.begin(), notes.end(), [](const auto& note) {
+            return note.message.find("RevisedAutoResolve.xml differs") != std::string::npos;
+        }) == 1, "solo restore accepts changed tuning and reports it once");
+    }
     const auto check_seen = [](cp::GameSession& game) {
         const auto* host = game.galactic_scripts();
         expect(host != nullptr, "no-AI campaign installs a script host");
@@ -3844,14 +3953,28 @@ end
     eawr::platform::LiveGameSession::Options live_options;
     live_options.pacing = eawr::platform::LiveGameSession::Pacing::driven;
     live_options.saves.directory = save_dir;
+    unsigned broken_notes{};
+    live_options.load_note_sink = [&](std::span<const eawr::core::LoadNote> notes) {
+        for (const auto& note : notes)
+            if (note.file == "data/xml/revisedautoresolve.xml" && note.tag == "XML") ++broken_notes;
+    };
     auto live = eawr::platform::LiveGameSession::start(prepare(true), live_options).value();
+    expect(broken_notes == 1, "original solo startup publishes a broken tuning file once");
     auto player_loaded = live->prepare_load("old");
     if (!player_loaded) throw std::runtime_error(eawr::core::format_diagnostic(player_loaded.error()));
     auto loaded = live->prepare_load("old", false);
     if (!loaded) throw std::runtime_error(eawr::core::format_diagnostic(loaded.error()));
     expect(loaded.value()->state_sha256() == old_game.state_sha256(),
         "live Load Game restores an older no-AI checkpoint with its original scheduler");
+    // A prepared load is consumed by its start, and `loaded` is started again below.
+    auto noted = live->prepare_load("old", false);
+    if (!noted) throw std::runtime_error(eawr::core::format_diagnostic(noted.error()));
     live->stop();
+    broken_notes = 0;
+    auto restored_owner = eawr::platform::LiveGameSession::start(std::move(noted).value(), live_options).value();
+    expect(broken_notes == 1, "original solo Load Game publishes a broken tuning file once");
+    restored_owner->stop();
+    live_options.load_note_sink = {};
     auto newer = prepare(true);
     auto& newer_game = eawr::platform::AgreedCampaignAccess::session(*newer);
     for (int i = 0; i < 4; ++i) if (!newer_game.step(inline_executor)) throw std::runtime_error("new story-only step failed");
@@ -3972,7 +4095,7 @@ int main(int argc, const char* const argv[]) {
         else if (argc == 2 && std::string_view(argv[1]) == "--start-owners") installed_start_owners();
         else if (argc == 2 && std::string_view(argv[1]) == "--start-owner-order") start_owner_order();
         else if (argc == 2 && std::string_view(argv[1]) == "--build-tab-notes") {
-            unoffered_build_tab_notes(); required_planets_build_tab_note(); equal_planets_share_their_offers();
+            unoffered_build_tab_notes(); required_planets_with_sabotage_times(); equal_planets_share_their_offers();
         }
         else if (argc == 2 && std::string_view(argv[1]) == "--native-ai-restore-matrix") {
             // Where does the restore start to refuse, and does the single-player shape refuse too?

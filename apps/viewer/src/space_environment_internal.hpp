@@ -212,6 +212,7 @@ constexpr std::size_t selftest_check_count = 18;
 // A failed load prevents ready() from admitting the environment view.
 struct TacticalLoad final {
     space::TacticalDefaults values;
+    viewer::SpaceCameraFade fade;
     std::optional<tactical::Constants> constants;
     std::string source{"project fallback (Space_Mode XML did not load)"};
     std::string failure;

@@ -70,4 +70,14 @@ struct SetupContentChecks final {
 [[nodiscard]] core::Result<std::vector<MapPlacement>> inspect_setup_placements(const assets::Map& map,
     const std::string& path, const data::Catalog& catalog, const SetupContentChecks& checks);
 
+// V-18: the fitted cell width and height of a space fog grid, from positive Q24 raw extents and cell size. Each axis
+// takes ceil(extent / cell) cells, at most 512, and the spacing that fills the extent with them.
+struct FogSpacing final {
+    std::uint32_t cells_wide{};
+    std::uint32_t cells_tall{};
+    std::int64_t width{};
+    std::int64_t height{};
+};
+[[nodiscard]] FogSpacing fitted_fog_spacing(std::int64_t extent_x, std::int64_t extent_y, std::int64_t cell) noexcept;
+
 } // namespace eawr::skirmish::detail

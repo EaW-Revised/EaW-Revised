@@ -1092,11 +1092,13 @@ void planting_landing_story(const eawr::sim::PartitionExecutor& pool, std::vecto
         else expect(ability_fixture::heard_landing(fired), name + ": every player's plots hear the planting hero land, then deploy");
     }
 }
-// A queued corruption mission reports no landing, neither when it is accepted nor when it is won.
+// A queued corruption mission reports no landing, neither when it is accepted nor when it is won. The won mission begins the corruption
+// on the planet, and that alone is told, once (WST-141).
 void mission_landing_story(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
     const auto config = setup(true); auto world = take(gc::GalacticSession::create(config));
-    unsigned told{};
-    world.set_ability_story_handler([&](const gc::GalacticSession::AbilityStoryNotice&) { ++told; return eawr::core::Result<void>::success(); });
+    using Notice = gc::GalacticSession::AbilityStoryNotice;
+    std::vector<Notice> told;
+    world.set_ability_story_handler([&](const Notice& notice) { told.push_back(notice); return eawr::core::Result<void>::success(); });
     world.set_ability_consumption_handler([&](const gc::HeroDefeat& defeat) {
         return world.apply_battle_losses(std::span<const eawr::sim::EntityId>(&defeat.id, 1));
     });
@@ -1105,9 +1107,15 @@ void mission_landing_story(const eawr::sim::PartitionExecutor& pool, std::vector
     hashes.push_back(take(world.step(pool)).state_hash.get());
     const auto prepared = gc::prepared_ability(world.ability_state()->preparations.at(0), 0);
     take(world.submit({{1, {2}, 2}, gc::ExecutePreparedAbility{prepared}})); hashes.push_back(take(world.step(pool)).state_hash.get());
+    expect(told.empty() && !world.ability_state()->transitions[0].transition.active(), "an accepted corruption mission tells the story nothing yet");
     take(world.finish_corruption_mission(world.ability_state()->missions.at(0).request, gc::CorruptionMissionState::succeeded));
     hashes.push_back(take(world.step(pool)).state_hash.get());
-    expect(world.ability_state()->transitions[0].transition.active() && told == 0, "a corruption mission reports no landing");
+    expect(world.ability_state()->transitions[0].transition.active()
+        && std::none_of(told.begin(), told.end(), [](const auto& row) { return row.kind == Notice::Kind::hero_landed; }),
+        "a corruption mission reports no landing");
+    expect(told.size() == 1 && told[0].kind == Notice::Kind::corruption_begun && told[0].planet == config.planets[0].id
+        && told[0].subject == static_cast<std::uint64_t>(world.ability_state()->transitions[0].transition.target),
+        "a won corruption mission tells once that its corruption begins");
 }
 // A tutorial's STORY_DEPLOY steps, one planet each: a human's hero of the named type plants corruption on that step's planet, and
 // that step fires and no other. The steps are read without their prerequisites and rewards, so each can be tried on its own.

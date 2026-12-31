@@ -287,6 +287,13 @@ struct CombatConstants final {
     // WHZ-40: Space_Capture_Allowed_Countdown_Seconds, read by campaign space loads only. A standalone or multiplayer
     // battle has no opening delay, so neither carries it in its content identity.
     std::optional<Fixed> space_capture_countdown{};
+    // PU-06: Multiplayer_Losing_Team_Bonus_Credit_Percentage, zero when omitted. It acts only between three teams, so it
+    // stays out of `scalars` and of the content identity; the match identity's ai-data domain covers the whole file.
+    Fixed losing_team_bonus{};
+    // WGT-30, SND-65: Tactical_Overrun_Multiple and Minimum_Tactical_Overrun_Time_In_Secs, space tables only. They act in
+    // a campaign's network battles alone, so they stay out of `scalars` and of the content identity; the campaign agreement
+    // covers the file they come from.
+    std::optional<Fixed> overrun_multiple{}, overrun_seconds{};
     bool operator==(const CombatConstants&) const = default;
 };
 

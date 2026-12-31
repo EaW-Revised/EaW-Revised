@@ -143,8 +143,8 @@ struct FreestorePool {
     std::set<gc::PlayerId> qualified_players;
     std::vector<FreestoreSurface> surfaces; // WGA-410: cached live transport counts
     std::vector<sim::EntityId> removed; // ascending: lost, dead or deleting actors (WGA-436 null wrapper)
-    // Live, qualified actors in no player's retained rows (assigned to a task force or build request), ascending. Only the
-    // GameObject callbacks read them (WGA-436..439); pool queries and counts never do.
+    // Live, qualified actors in no player's retained rows (assigned to a task force or build request), ascending.
+    // GameObject callbacks (WGA-436..439) and Find_First_Object read them. Free-store counts exclude them.
     std::vector<FreestoreObject> assigned;
     // Derived player publications. The flat rows above retain the ordered Lua/object facade.
     std::map<gc::PlayerId, std::shared_ptr<const FreestorePool>> players{};
@@ -173,7 +173,7 @@ struct FreestorePlanetRestriction {
 struct FreestoreInput {
     // Replace only at the ordered barrier before partitioned Lua service.
     std::shared_ptr<const FreestorePool> pool;
-    std::map<std::string, gc::TypeId, std::less<>> types_by_name; // upper-case original names
+    std::multimap<std::string, gc::TypeId, std::less<>> types_by_name; // original and hero member names, upper-case
     // Immutable authored content for Can_Land_On_Planet (WGA-439); never pool state.
     std::map<gc::PlanetId, FreestorePlanetRestriction> planet_restrictions;
     std::map<gc::TypeId, std::uint64_t> type_categories; // original type category masks
@@ -193,6 +193,8 @@ inline constexpr std::string_view freestore_move_reader_seam =
 [[nodiscard]] core::Result<void> register_planet_corruption_method(authoritative::ScriptScheduler&);
 // RGC-176..178: Spawn_Unit(type, planet, player) in the AI's scripts, through the native owner's immediate creation.
 [[nodiscard]] core::Result<void> register_spawn_unit_binding(authoritative::ScriptScheduler&);
+// WST-98: Assemble_Fleet(units) in the AI's scripts, through the native owner's immediate fleet orders.
+[[nodiscard]] core::Result<void> register_assemble_fleet_binding(authoritative::ScriptScheduler&);
 // Unqualified presence is an explicitly opted-in contract fixture only.
 [[nodiscard]] core::Result<void> register_freestore_bindings(authoritative::ScriptScheduler&,
     std::shared_ptr<const FreestoreInput>, bool unqualified_fixture = false);

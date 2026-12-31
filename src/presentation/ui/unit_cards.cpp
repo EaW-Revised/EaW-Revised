@@ -29,7 +29,7 @@ constexpr std::array<std::string_view, ability_count> ability_names{
     return core::iequals(a, b);
 }
 
-// Add_Ship_To_Stack: one stack per type and ability state, in first-seen order; a stack keeps the
+// Card stacking: one stack per type and ability state, in first-seen order; a stack keeps the
 // ability of its first unit.
 struct Stack {
     std::string_view type;
@@ -105,7 +105,7 @@ std::vector<CardUnit> card_units(const std::span<const SelectedUnit> selection) 
 
 std::int32_t health_level(const double health, const std::int32_t max_bar_level) noexcept {
     // ceil(percent * Max_Bar_Level) in single precision, as the engine computes it, then
-    // Set_Current_Level clamps to [0, Max_Bar_Level].
+    // the bar level is clamped to [0, Max_Bar_Level].
     const float clamped = std::isfinite(health) ? static_cast<float>(std::clamp(health, 0.0, 1.0)) : 0.0F;
     const auto level = static_cast<std::int32_t>(std::ceil(clamped * static_cast<float>(max_bar_level)));
     return std::clamp(level, 0, std::max(0, max_bar_level));
@@ -251,7 +251,7 @@ std::optional<std::vector<sim::EntityId>> card_click(const CardLayout& layout, c
         }
     }
     if (!shift) return members;
-    // Tactical_Deselect_Object: everything else stays, in selection order.
+    // Shift deselects: everything else stays, in selection order.
     std::vector<sim::EntityId> kept;
     for (const sim::EntityId entity : selection) {
         if (std::find(members.begin(), members.end(), entity) == members.end()) kept.push_back(entity);

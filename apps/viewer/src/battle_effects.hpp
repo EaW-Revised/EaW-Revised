@@ -16,6 +16,7 @@
 #include "eawr/presentation/particles/render.hpp"
 #include "eawr/presentation/renderer.hpp"
 #include "eawr/presentation/audio/land_ability_cues.hpp"
+#include "eawr/presentation/live/jamming_effects.hpp"
 #include "eawr/presentation/live/projectiles.hpp"
 #include "eawr/presentation/live/unit_fade.hpp"
 #include "eawr/presentation/ui/selection.hpp"
@@ -67,7 +68,7 @@ class ParticleWorkers;
 //   flight (BP-18, BP-19, DEV-58).
 // - A hit also spawns one entry of the target type's Damage_Hit_Particles (a shield hit: of its
 //   Shield_Hit_Particles), drawn by the presentation from the projectile's ID (BP-63, BP-64).
-// - A destroyed unit spawns its Death_Explosions particle, a destroyed hardpoint its
+// - A destroyed unit spawns its wreck's Death_Explosions particle, a destroyed hardpoint its
 //   Death_Explosion_Particles.
 // Particle effects run on the presentation clock (30 Hz samples) and detach after their
 // Particle_Lifetime_Frames, draining their particles. An event of tick t is born at presented
@@ -106,7 +107,7 @@ public:
     }
     [[nodiscard]] std::uint64_t wreck_ends_noted() const noexcept { return wreck_ends_noted_; }
     using MuzzleLookup = std::function<std::optional<particles::Vec3>(sim::EntityId, std::uint32_t,
-        const sim::tactical::TacticalSnapshot* birth_pose)>;
+        const sim::tactical::TacticalSnapshot& prefire)>;
     // BP-01: set before prepare; a land battle's projectiles and effects name Land_Model_Name.
     void set_land_battle() { land_ = true; }
     void set_land_muzzle_lookup(MuzzleLookup lookup) {
@@ -145,7 +146,8 @@ public:
     using BattleEffectsData::prepare_data;
     void adopt(BattleEffectsData&& prepared);
     void finish_prepare();
-    void move_feedback(const sim::math::Vec3& point, ui::OrderMode mode, bool double_click, std::uint64_t tick);
+    // True when the local scene effect was created (OF-07 radar admission).
+    bool move_feedback(const sim::math::Vec3& point, ui::OrderMode mode, bool double_click, std::uint64_t tick);
 
     // BP-62: prepare one immutable recipe host per discovered model projectile type.
     // Visible demand grows reusable slots through the scene's shared-asset proxy seam.
@@ -157,6 +159,9 @@ public:
                                 const sim::tactical::TacticalSnapshot& latest, double alpha, const UnitLookup& units,
                                 std::vector<SpacePopulation::LivePose>& live,
                                 BattleScene* population = nullptr, GodotRenderer* renderer = nullptr);
+    // Match the first model segment to the fully posed land shooter.
+    void place_land_launches(SpacePopulation& population, const sim::tactical::TacticalSnapshot& previous,
+        const sim::tactical::TacticalSnapshot& latest, double alpha, std::span<sim::RenderInstance> instances);
     // A shot whose model's surfaces need a place and nothing else (SpacePopulation::plain_surfaces) can wait for the
     // frame's final camera: with this on, pose_projectile_models binds and records it like any other shot but leaves it
     // out of `live`, or only its surfaces when effects follow it, and place_late_shots adds the instances of those in the
@@ -241,13 +246,13 @@ private:
     bool update_lure_effects(const sim::tactical::TacticalSnapshot& latest, const UnitLookup& units, const double presented_tick, SampleOf& sample_of);
     template <typename SampleOf>
     bool update_charged_effects(const sim::tactical::TacticalSnapshot& latest, const UnitLookup& units, const double presented_tick, SampleOf& sample_of);
+    template <typename SampleOf>
+    bool update_jamming_effects(const sim::tactical::TacticalSnapshot& latest, const UnitLookup& units, const double presented_tick, SampleOf& sample_of);
     void remember_effect_units(const sim::tactical::TacticalSnapshot& latest, const UnitLookup& units);
     template <typename SnapshotFor>
     bool present_combat_effects(const platform::LiveTickEvents& record, const BoneLookup& bones, const FixedCamera& camera, SnapshotFor& snapshot_for);
     template <typename SampleOf, typename SnapshotFor>
     bool present_reached_effects(const std::span<const platform::LiveTickEvents> reached, const UnitLookup& units, const BoneLookup& bones, const FixedCamera& camera, const std::uint64_t due, SampleOf& sample_of, SnapshotFor& snapshot_for);
-    template <typename ViewFrame, typename Random>
-    bool draw_healing_lightning(const UnitLookup& units, const ViewFrame& view, Random& random);
     template <typename ViewFrame>
     bool draw_flying_projectiles(const sim::tactical::TacticalSnapshot& previous, const sim::tactical::TacticalSnapshot& latest, const double alpha, const ViewFrame& view);
     // The status particles of weaken, invulnerability and heal deliveries.
@@ -278,10 +283,13 @@ private:
         bool model_denied{};
         std::optional<particles::Vec3> land_launch;
         std::uint64_t launch_tick{};
+        [[nodiscard]] std::optional<particles::Vec3> launch_offset(const sim::tactical::Projectile& launch,
+            std::uint64_t tick, double weight) const;
         // Per projectile, never per reusable ship. The report map above is
         // insert-only and its nodes outlive all visibility rows.
         std::uint64_t* last_model_tick{};
     };
+    live::PresentedFlights presented_flights_;
     live::FlightTable<ProjectileVisibility> projectile_visibility_;
     ProjectileObserver projectile_observer_;
     // A pair of snapshots by identity only: every frame between two ticks brings the same pair, with the same rows.
@@ -297,10 +305,12 @@ private:
     };
     std::optional<SnapshotPair> observed_pair_;  // the last observe_projectiles
     std::optional<SnapshotPair> noted_pair_;     // the last note_types, until something else touches what it notes
+    std::optional<std::pair<const void*, std::uint64_t>> noted_latest_; // last snapshot whose instances were inserted into entity_types_
     MuzzleLookup land_muzzle_lookup_;
     DeathCloneDraw death_clone_draw_;
     [[nodiscard]] std::optional<particles::Vec3> posed_land_launch(const sim::tactical::Projectile& projectile,
-        sim::tactical::TypeId shooter_type, const sim::tactical::TacticalSnapshot& birth, bool skipped_birth) const;
+        sim::tactical::TypeId shooter_type, const sim::tactical::TacticalSnapshot& birth,
+        const sim::tactical::TacticalSnapshot& prefire) const;
     struct LiveEffect final {
         particles::EffectHandle handle{};
         std::string particle;
@@ -330,6 +340,7 @@ private:
         std::shared_ptr<const std::vector<live::EffectStep>> steps{};
         particles::EmitterFrame in_model{};
         std::optional<particles::EmitterFrame> surface_offset{}; // set: its particles are born on a mesh of the model
+        std::optional<sim::tactical::JammingEffect> jamming{}; // WJM-02: the activated jammer handler it belongs to
     };
     // One spawned effect: the tick of its event, reason:particle, its age when a frame first
     // drew it (none: gone before one did).
@@ -399,15 +410,7 @@ private:
     std::vector<DefenceZap> defence_zaps_;
     std::map<std::string, Batch> defence_batches_;
     std::uint64_t defence_beams_drawn_{};
-    struct HealBolt {
-        sim::EntityId source{}, target{};
-        std::string effect;
-        double birth{};
-        std::uint32_t source_bone{}, target_bone{};
-    };
-    std::vector<HealBolt> healing_bolts_;
-    std::size_t healing_bolts_peak_{}; // the most live bolts at once, for the report
-    std::uint64_t healing_pulses_{}, healing_particles_{}, healing_bolt_samples_{};
+    std::uint64_t healing_pulses_{}, healing_particles_{};
     double healing_presented_tick_{};
 
     enum class SpawnState : std::uint8_t { spawned, skipped, refused, fatal };
@@ -436,7 +439,7 @@ private:
     std::vector<TerminalSound> terminal_sounds_;
     std::vector<WreckEnd> wreck_ends_;
     std::uint64_t wreck_ends_noted_{};
-    // UA-17: the wreck a land unit leaves, picked as the session view picks it; null when the type is unknown.
+    // UA-17: the wreck a unit leaves, picked as the session view picks it; null when the type is unknown.
     [[nodiscard]] const WreckLook* wreck_of(const TypeLooks& looks, const sim::tactical::Event& event,
                                             std::uint64_t death_tick) const;
     [[nodiscard]] bool follow_contacts(const sim::tactical::TacticalSnapshot& latest);
@@ -468,6 +471,7 @@ private:
     std::vector<particles::EffectHandle> batch_handles_;
     std::vector<particles::EffectFrameStats> batch_stats_;
     std::vector<LiveEffect> effects_;
+    bool had_jammers_{};
     BoneLookup contact_bones_;
     CloneLookup clone_bones_;
     std::uint64_t contact_attached_{}, contact_missing_{}, contact_hidden_{}, contact_removed_{};
@@ -507,7 +511,7 @@ private:
     std::map<std::string, std::uint64_t> ability_shots_fired_;
     std::map<std::string, std::uint64_t> ability_shots_drawn_;
     std::map<std::string, std::uint64_t> reflected_shots_drawn_;
-    // One model projectile in flight this frame. The rows point into the two snapshots and projectile_visibility_ and
+    // One model projectile in flight this frame. The rows point into the frame's flights and projectile_visibility_ and
     // are read within pose_projectile_models only.
     struct ModelFlight final {
         const sim::tactical::Projectile* current;
@@ -548,8 +552,8 @@ private:
         std::size_t index;
     };
     std::map<std::size_t, ModelSlot> model_ship_slot_;
-    // The late shots of this frame: rows of the two snapshots the frame holds, never of the owners' state (the particle
-    // lane may run while they are placed).
+    // The frame holds the snapshots and selected flights immutable through late placement
+    // (the particle lane may run while they are placed).
     struct LateShot final {
         const sim::tactical::Projectile* current;
         const sim::tactical::Projectile* before;
@@ -569,6 +573,7 @@ private:
         std::optional<double> birth;
     };
     core::FlatIdMap<EmitterSample> model_emitter_samples_;
+    std::vector<std::uint64_t> model_flight_ids_;
     std::vector<std::uint64_t> modelled_now_;  // ascending
     live::SettledFlights settled_flights_;     // the last pass that found nothing but models
     std::vector<PosedModel> posed_ships_;

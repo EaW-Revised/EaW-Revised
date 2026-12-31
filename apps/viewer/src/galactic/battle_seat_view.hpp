@@ -69,7 +69,7 @@ struct BattleSeatView {
 // #10375: where a watcher's view opens, in source units: the ship of the followed side that stands closest to an enemy (the
 // front of the fight; the side's first ship when it has no enemy), else any ship. Presentation only.
 [[nodiscard]] inline std::optional<std::array<float, 2>> battle_watch_focus(const std::span<const sim::tactical::TacticalInstance> units,
-    const std::span<const sim::tactical::SnapshotPlayer> players, const sim::tactical::PlayerId view_player) {
+    const sim::tactical::SnapshotRelations relations, const sim::tactical::PlayerId view_player) {
     const auto point = [](const sim::tactical::TacticalInstance& unit) {
         const auto axis = [&](const std::size_t row) {
             return static_cast<float>(static_cast<double>(unit.fixed_transform.rows[row][3].raw()) / static_cast<double>(sim::math::Fixed::scale));
@@ -83,7 +83,7 @@ struct BattleSeatView {
         if (!chosen) chosen = &unit;
         const auto from = point(unit);
         for (const auto& other : units) {
-            if (!other.durability || !sim::tactical::players_hostile(players, unit.owner, other.owner)) continue;
+            if (!other.durability || !relations.hostile(unit.owner, other.owner)) continue;
             const auto to = point(other);
             const double x = static_cast<double>(from[0]) - to[0], y = static_cast<double>(from[1]) - to[1];
             if (const double distance = x * x + y * y; distance < closest) { closest = distance; chosen = &unit; }

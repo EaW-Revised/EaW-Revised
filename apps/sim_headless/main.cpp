@@ -11,6 +11,7 @@
 #include "cli_console.hpp"
 #include "cli_retired_ai.hpp"
 #include "cli_internal.hpp"
+#include "scenario.hpp"
 #include "eawr/platform/model_facts.hpp"
 
 #include <cstdlib>
@@ -171,6 +172,8 @@ int run(const int argc, const char* const argv[]) {
     }
     if (argc == 1 || (argc == 2 && std::string_view(argv[1]) == "--help")) {
         print_help(std::cout);
+        std::cout << "  --calibration catalog|fight|stock --game-root <install> [--mod-root <chain>] "
+                     "[--workers 1|2|4|8] [--ticks <fight limit>] (see tools/calibration.py)\n";
         print_galactic_help(std::cout);
         return 0;
     }
@@ -181,6 +184,7 @@ int run(const int argc, const char* const argv[]) {
     // data). Without it every load decodes as before.
     if (const std::string facts_dir = environment_text("EAWR_FACTS_CACHE_DIR"); !facts_dir.empty())
         eawr::platform::configure_model_facts_cache(facts_dir);
+    if (std::string_view(argv[1]) == "--calibration") return sim_headless::run_calibration(argc, argv);
     const auto options = parse_options(argc, argv);
     if (!options) {
         return report_argument_error(

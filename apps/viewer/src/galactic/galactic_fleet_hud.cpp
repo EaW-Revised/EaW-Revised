@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <span>
 #include "transit_reveal.hpp"
+#include "eawr/campaign/forecast_observation.hpp"
 #include "transit_marker_pick.hpp"
 #include "eawr/data/tag_trace.hpp"
 #include <pugixml.hpp>
@@ -302,7 +303,7 @@ bool GalacticMode::State::build_fleet_hud() {
     // The shell's alternate index is the focused planet's terrain index, not the faction (GHUD-S rows).
     const auto look = presentation::ui::hud_shell(fleet_anchors, command_catalog, command_faction, true);
     for (const auto& mesh : look.meshes) {
-        setup.meshes.push_back({mesh.blend, shell_texture(mesh.texture), mesh.triangles, mesh.alternate, mesh.uv_scroll_rate});
+        setup.meshes.push_back({mesh.blend, shell_texture(mesh.texture, true, look.model), mesh.triangles, mesh.alternate, mesh.uv_scroll_rate});
     }
     fleet_organize->setup(std::move(setup), nullptr);
     mask->set_hit_test([this](double x, double y) {
@@ -489,10 +490,9 @@ std::map<galactic_view::ObjectId, std::int64_t> GalacticMode::State::fleet_order
                 [](const auto& row, auto key) { return row.id < key; });
             const auto type = actor != actors.end() && actor->id == member.id && actor->original_type
                 ? actor->original_type : member.type;
-            const auto remembered = fleet_gui_indices.find(member.id);
-            const std::optional<std::int64_t> index = remembered == fleet_gui_indices.end() ? std::nullopt : std::optional{remembered->second};
+            // GHUD-S105: save the resolved stack cell even for members with stale or absent hints.
             for (std::size_t group = 0; group < card->groups.size() && group < layout.groups.size(); ++group)
-                if (card->groups[group].type == type && card->groups[group].gui_index == index && layout.groups[group]) {
+                if (card->groups[group].type == type && layout.groups[group]) {
                     result[member.id] = static_cast<std::int64_t>(layout.groups[group]->cell); break;
                 }
         }
@@ -585,6 +585,62 @@ presentation::ui::UnitCardLooks GalacticMode::State::fleet_stack_looks(const Fle
     return looks;
 }
 
+sim::galactic::FleetIntelligence GalacticMode::State::popup_fleets(
+    const sim::galactic::GalacticSnapshot& snapshot, sim::galactic::PlanetId planet) {
+    std::vector<sim::galactic::FleetDisplayVisibility> visibility;
+    const auto collect = [&](const auto& rows) {
+        for (const auto& row : rows) if (row.planet == planet) visibility.push_back(row);
+    };
+    if (fleet_visibility_for.get() == &snapshot) collect(fleet_visibility);
+    else collect(galactic_view::live_fleet_visibility(snapshot));
+    auto display_traits = fleet_display_traits;
+    if (snapshot.fleet_control())
+        galactic_view::apply_fleet_transport_traits(display_traits, snapshot.fleet_control()->types);
+    auto complete = sim::galactic::observed_fleets(snapshot, galaxy->local.player,
+        display_traits, std::numeric_limits<std::size_t>::max(), visibility, {}, {}, {}, departing_transports, unknown_unit_lookup());
+    if (snapshot.fleet_control())
+        galactic_view::apply_local_transport_traits(complete.cards, snapshot.fleets(), snapshot.fleet_control()->types);
+    return complete;
+}
+
+// Only the display metadata is current. The ticket owns both membership and intel.
+void GalacticMode::State::forecast_opposition(galactic_view::BattleDialogView& view, const platform::LiveGameFrame& frame) {
+    if (!view.forecast || !view.forecast->observation || !frame.latest || !galaxy ||
+        view.forecast->player.owner != galaxy->local.player) return;
+    auto display_traits = fleet_display_traits;
+    if (frame.latest->fleet_control())
+        galactic_view::apply_fleet_transport_traits(display_traits, frame.latest->fleet_control()->types);
+    const auto opposition = view.forecast->observation->forecast_opposition(display_traits, unknown_unit_lookup());
+    FleetStackBadge badge;
+    badge.owner = view.forecast->enemy.owner;
+    view.incomplete_intel = opposition.incomplete;
+    const auto station_icon = [&](sim::galactic::TypeId type) {
+        if (const auto name = production_names.find(type); name != production_names.end()) {
+            const auto art = production_art.find(name->second);
+            if (art != production_art.end() && !art->second.icon.empty() && art->second.icon != "i_button_temporary.tga"
+                && command_texture(art->second.icon).is_valid()) return art->second.icon;
+        }
+        const auto* pips = command_catalog.find("g_space_level_pips");
+        return pips ? std::string(first(*pips, data::ui::Field::icon_alternate_texture_name)) : std::string{};
+    };
+    for (std::size_t i = 0; i < view.forecast->player.units.size() && i < view.forecast_icons.size(); ++i)
+        if (const auto& unit = view.forecast->player.units[i]; unit.station)
+            view.forecast_icons[i] = station_icon(unit.type);
+    if (opposition.station) view.opposition.push_back({station_icon(opposition.station), 1, false, false, true});
+    for (const auto& [type, count] : opposition.buildings) view.opposition.push_back({station_icon(type), count, false, false, true});
+    for (const auto& card : opposition.cards) galactic_view::add_stack_contents(badge.contents, card);
+    if (badge.contents.empty()) return;
+    const auto looks = fleet_stack_looks(badge);
+    for (std::size_t i = 0; i < badge.contents.size(); ++i) {
+        const auto& item = badge.contents[i];
+        const auto name = item.type ? production_names.find(*item.type) : production_names.end();
+        const auto art = name == production_names.end() ? battle_result_types.end() : battle_result_types.find(name->second);
+        view.opposition.push_back({looks.cells[i].icon, item.count, art != battle_result_types.end() && art->second.hero,
+            !item.type});
+    }
+    if (view.incomplete_intel) view.opposing_population = std::max(0, -looks.population);
+}
+
 void GalacticMode::State::service_fleet_stack_popup() {
     if (!fleet_popup) return;
     std::uint64_t hovered{};
@@ -668,15 +724,7 @@ void GalacticMode::State::service_fleet_stack_popup() {
         // the grid, so reuse the observer filter without those display limits.
         // This work runs only when the hovered icon or publication changes.
         const auto planet = (hovered - 1U) >> 2U;
-        std::vector<sim::galactic::FleetDisplayVisibility> visibility;
-        for (const auto& row : fleet_visibility) if (row.planet == planet) visibility.push_back(row);
-        auto display_traits = fleet_display_traits;
-        if (fleet_publication->fleet_control())
-            galactic_view::apply_fleet_transport_traits(display_traits, fleet_publication->fleet_control()->types);
-        auto complete = sim::galactic::observed_fleets(*fleet_publication, galaxy->local.player,
-            display_traits, std::numeric_limits<std::size_t>::max(), visibility, {}, {}, {}, departing_transports, unknown_unit_lookup());
-        if (fleet_publication->fleet_control())
-            galactic_view::apply_local_transport_traits(complete.cards, fleet_publication->fleets(), fleet_publication->fleet_control()->types);
+        auto complete = popup_fleets(*fleet_publication, planet);
         std::vector<const sim::galactic::ObservedFleet*> cards;
         for (const auto& card : complete.cards) if (card.planet == planet) cards.push_back(&card);
         std::optional<sim::galactic::PlayerId> other;
@@ -1071,16 +1119,15 @@ void GalacticMode::State::update_fleet_panel_cards() {
     }
     // WGUI-175: the three orbit panels show the local fleets by slot until another owner is aware here.
     fleet_panels = galactic_view::plan_fleet_panels(at_planet, mixed_fleet_planets.contains(selected_planet),
-        fleet_group_buttons[0].size());
+        fleet_group_buttons[0].size(), fleet_intelligence.foreign_panels);
     for (std::size_t panel = 0; panel < 3; ++panel)
         if (fleet_panels.panel[panel]) shown_panel_cards[panel] = &*fleet_panels.panel[panel];
-    const std::vector<std::pair<sim::EntityId, std::int64_t>> indices(fleet_gui_indices.begin(), fleet_gui_indices.end());
     for (std::size_t panel = 0; panel < 3; ++panel) if (fleet_panels.panel[panel]) {
         const auto picked = pathfinder_source(panel);
         std::vector<std::uint8_t> slots;
         for (std::uint8_t slot = 0; slot < 3; ++slot)
             if (galactic_view::fleet_panel_for_slot(fleet_panels.mode, slot) == panel) slots.push_back(slot);
-        presentation::ui::separate_pathfinder(*fleet_panels.panel[panel], *displayed_snapshot, picked.member, indices, slots);
+        presentation::ui::separate_pathfinder(*fleet_panels.panel[panel], *displayed_snapshot, picked.member, slots);
     }
 }
 
@@ -1111,7 +1158,7 @@ void GalacticMode::State::rebuild_fleet_cell_layouts(const presentation::ui::She
                 if (group.look.wide) look.footprint.width = presentation::ui::double_cell_pixels;
                 if (group.look.high) look.footprint.height = presentation::ui::double_cell_pixels;
             }
-            // GHUD-S87: a split stack's remainder keeps its group identity
+            // GHUD-S105: the rest of a stack keeps its group identity
             // even when its representative changes. Scope the cached cell
             // to this orbit card, including its local placement index.
             if (look.type) for (std::size_t old = 0; old < fleet_cell_looks[slot].size(); ++old)
@@ -1122,7 +1169,7 @@ void GalacticMode::State::rebuild_fleet_cell_layouts(const presentation::ui::She
                     && old < fleet_cell_layouts[slot].groups.size() && fleet_cell_layouts[slot].groups[old]) {
                     look.footprint.previous = fleet_cell_layouts[slot].groups[old]->cell; break;
                 }
-            // GHUD-S87: local object placement, including split type stacks.
+            // GHUD-S105: one placement hint per true type.
             if (group.gui_index && *group.gui_index >= 0
                 && static_cast<std::uint64_t>(*group.gui_index) < coordinates.size()) {
                 look.footprint.previous = static_cast<std::size_t>(*group.gui_index);
@@ -1508,7 +1555,7 @@ void GalacticMode::State::update_fleet_badges(const galactic_view::ObjectId plan
             button->set_size(size); static_cast<EawrHudButton*>(button)->set_hit_rect({{}, size});
             if (badge.ship->get_texture().is_valid()) {
                 // The original sets the landed-transport picture through the same routine as the fleet picture
-                // (Set_Fleet_Icon: Size X is the icon scale), so the stack Scale is not applied a second time.
+                // (Size X is the icon scale), so the stack Scale is not applied a second time.
                 const auto texture_size = badge.ship->get_texture()->get_size();
                 const auto picture = galactic_view::stack_picture(*ground_style, scale, size.x, size.y, texture_size.x, texture_size.y,
                     offset.x, badge.texture);

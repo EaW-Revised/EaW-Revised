@@ -32,6 +32,7 @@ namespace fs = std::filesystem;
 using Bytes = std::vector<std::uint8_t>;
 constexpr std::size_t header_size = 8 + 4 + 8 + 64 + 32;
 constexpr std::string_view magic = "EAWRSTC1";
+constexpr const char* pending_name = ".pending"; // the entry being written; only the holder of the lease uses it
 std::mutex writer_mutex;
 
 bool digest(const std::string_view value) {
@@ -203,7 +204,9 @@ Scan scan(const fs::path& root, const std::size_t most, const std::function<bool
     found.complete = !error;
     return found;
 }
-Status reserve(const fs::path& root, const Limits& limits, const std::uint64_t incoming) {
+// Makes room for `incoming` bytes that will take the place of `replaced`. That entry is neither counted nor taken out, so
+// that it is still whole when the new one cannot take its place.
+Status reserve(const fs::path& root, const Limits& limits, const std::uint64_t incoming, const fs::path& replaced) {
     std::error_code error;
     fs::directory_iterator at(root, error), end;
     if (error) return Status::io_error;
@@ -212,9 +215,10 @@ Status reserve(const fs::path& root, const Limits& limits, const std::uint64_t i
     std::vector<Entry> entries;
     for (; at != end; at.increment(error)) {
         if (error) return Status::io_error;
+        if (at->path().filename() == pending_name) continue; // the new entry itself
         if (++scanned > limits.scan_entries) return Status::budget;
         std::string name;
-        if (!entry_name(at->path(), name)) continue;
+        if (!entry_name(at->path(), name) || at->path().filename() == replaced.filename()) continue;
         const auto status = at->symlink_status(error);
         if (error || !fs::is_regular_file(status) || fs::is_symlink(status)) return Status::io_error;
         const auto bytes = at->file_size(error);
@@ -321,18 +325,14 @@ Status Cache::store(const Key& key, const bool translation_allowed, const std::s
     const auto existing = fs::symlink_status(destination, error);
     if (existing.type() != fs::file_type::not_found) {
         if (error || !fs::is_regular_file(existing) || fs::is_symlink(existing)) return Status::io_error;
-        fs::remove(destination, error);
-        if (error) return Status::io_error;
     }
-    const auto admitted = reserve(directory_, limits_, header_size + payload.size());
-    if (admitted != Status::stored) return admitted;
     Bytes bytes(magic.begin(), magic.end());
     word(bytes, 1, 4); word(bytes, payload.size());
     bytes.insert(bytes.end(), key.sha256.begin(), key.sha256.end());
     const auto hash = core::sha256(payload);
     bytes.insert(bytes.end(), hash.begin(), hash.end());
     bytes.insert(bytes.end(), payload.begin(), payload.end());
-    const auto temporary = directory_ / ".pending";
+    const auto temporary = directory_ / pending_name;
     // Never follow a planted temporary symlink. Only this lease owns the name.
     const auto pending_status = fs::symlink_status(temporary, error);
     if (pending_status.type() != fs::file_type::not_found) {
@@ -348,6 +348,10 @@ Status Cache::store(const Key& key, const bool translation_allowed, const std::s
         output.close();
         if (!output) { fs::remove(temporary, error); return Status::io_error; }
     }
+    // STC-11: nothing is taken out before the new entry is on the disk, and the rename replaces the old one in one step. A
+    // stop, a full disk or a refused rename leaves the old entry readable.
+    const auto admitted = reserve(directory_, limits_, bytes.size(), destination);
+    if (admitted != Status::stored) { fs::remove(temporary, error); return admitted; }
     fs::rename(temporary, destination, error);
     if (error) { fs::remove(temporary, error); return Status::io_error; }
     return Status::stored;
@@ -423,7 +427,7 @@ std::size_t Cache::adopt(const fs::path& old_directory, const std::chrono::milli
         ++count;
         total += entry.bytes;
     }
-    const auto pending = old_directory / ".pending";
+    const auto pending = old_directory / pending_name;
     const auto status = fs::symlink_status(pending, error);
     if (fs::is_regular_file(status) && !fs::is_symlink(status)) fs::remove(pending, error);
     from.remove();

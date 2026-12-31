@@ -172,6 +172,10 @@ std::string TacticalHud::report_json() const {
     }
     output << "}, ";
     // HCB-46/63: report the independently bound holder and target switch.
+    output << "\"pb_switch\": {\"present\": " << (state.pb_button ? "true" : "false")
+           << ", \"enabled\": " << (state.pb_view.enabled() ? "true" : "false")
+           << ", \"targeting\": " << (state.pb_view.targeting ? "true" : "false")
+           << ", \"charged\": " << (state.pb_view.readiness.raw() > 0 ? "true" : "false") << "}, ";
     output << "\"sl_switch\": {\"present\": " << (state.sl_button ? "true" : "false")
            << ", \"shown\": " << (state.sl_view.visible ? "true" : "false")
            << ", \"enabled\": " << (state.sl_view.enabled ? "true" : "false")

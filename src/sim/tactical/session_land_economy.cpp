@@ -100,6 +100,8 @@ core::Result<void> Tick::land_upgrade_bonuses() {
 //   LE-ORDER     the economy commands run after the frame's combat.
 core::Result<void> Tick::land_economy(std::vector<LiveUnit>& live, const std::vector<PlayerCommand>& economy_commands,
     std::vector<EntityId>& unloaded, std::vector<Event>& events, std::vector<core::Diagnostic>& diagnostics) {
+    // PU-06: the frame's combat losses are judged before anything is built, sold or captured, and before the income.
+    judge_lost_structures(live);
     // Nothing to service: no command, no pad or construction, no income source and every account idle. This is the
     // frame of a land battle that never touches the economy, and it costs a few comparisons.
     // LC-52: a capture point needs the service only on the four-frame capture cadence; a build pad is visited every frame.
@@ -354,6 +356,7 @@ core::Result<void> Tick::land_economy(std::vector<LiveUnit>& live, const std::ve
     if (!impl_->pads.empty() || !impl_->construction.empty()) {
         core::tick_profile::Scope phase("land-pad-lifecycle");
         if (auto done = pad_lifecycle(); !done) { restore_live(); return done; }
+        judge_lost_structures(survivors); // PU-06: a killed pad killed its child too
     }
     if (!ledgers.empty() || !earners.empty()) {
         core::tick_profile::Scope phase("land-economy-service");
@@ -421,7 +424,7 @@ core::Result<void> Tick::land_economy(std::vector<LiveUnit>& live, const std::ve
             }
         }
         if (!removed.empty() && !land.garrison_entries.empty()) {
-            if (auto done = land_garrison_deaths(survivors, unloaded, &removals); !done) { restore_live(); return done; }
+            if (auto done = land_garrison_deaths(survivors, unloaded, {}, &removals); !done) { restore_live(); return done; }
         }
         // A creation joins the roster as a static root: the built child neither moves nor squads (LE-OCCUPY).
         const auto created = std::lower_bound(survivors.begin(), survivors.end(), first_new,

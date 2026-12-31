@@ -159,8 +159,15 @@ void BattleEffects::note_types(const tactical::TacticalSnapshot& previous, const
     spawned_projectile_types_.clear();
     for (const auto& spawn : previous.ability_spawns()) spawned_projectile_types_[spawn.id] = spawn.type;
     for (const auto& spawn : latest.ability_spawns()) spawned_projectile_types_[spawn.id] = spawn.type;
-    for (const tactical::TacticalInstance& instance : previous.instances()) entity_types_[instance.entity_id] = instance.type_id;
-    for (const tactical::TacticalInstance& instance : latest.instances()) entity_types_[instance.entity_id] = instance.type_id;
+    const auto prev_key = std::pair<const void*, std::uint64_t>{&previous, previous.completed_tick()};
+    const auto latest_key = std::pair<const void*, std::uint64_t>{&latest, latest.completed_tick()};
+    if (!noted_latest_ || *noted_latest_ != prev_key) {
+        for (const tactical::TacticalInstance& instance : previous.instances()) entity_types_[instance.entity_id] = instance.type_id;
+    }
+    if (!noted_latest_ || *noted_latest_ != latest_key) {
+        for (const tactical::TacticalInstance& instance : latest.instances()) entity_types_[instance.entity_id] = instance.type_id;
+        noted_latest_ = latest_key;
+    }
 }
 
 const BattleEffects::ProjectileLook* BattleEffects::look_of(const tactical::Projectile& projectile) const {
@@ -229,20 +236,29 @@ void BattleEffects::observe_projectiles(const tactical::TacticalSnapshot& previo
     const bool repeated = observed_pair_ == pair;
     observed_pair_ = pair;
     if (!repeated) noted_pair_.reset();
+    // WLAB-56, WLAN-27: the ability rows follow the same whole tick as land playback.
+    // At the end of the interval (including a paused final frame) that is latest.
+    const auto& presented = presented_flights_.select(previous, latest, presented_tick);
     const auto observe = [&](const tactical::Projectile& projectile, ProjectileVisibility& state, const bool historical) {
-        const auto& snapshot = historical ? previous : latest;
+        const auto& snapshot = historical ? previous : presented_flights_.ability(projectile.id) ? presented : latest;
         const double tick = historical ? static_cast<double>(previous.completed_tick()) : presented_tick;
-        if (!repeated || historical || !projectile.profile_key || state.look == nullptr
-            || state.look_profile != projectile.profile_key) {
+        // A keyed projectile whose launch profile already resolved its look depends only on profile_key
+        // and keeps its fixed owner; avoid re-querying snapshot instances and spawns every tick.
+        const bool keyed_resolved = projectile.profile_key && state.look != nullptr
+            && state.look_profile == projectile.profile_key;
+        if (!keyed_resolved && (!repeated || historical || !projectile.profile_key || state.look == nullptr
+            || state.look_profile != projectile.profile_key)) {
             // Historical observations need only this shot's metadata. Reuse the
             // snapshot's ordered indices, without traversing every unit per tick.
             if (const auto* shooter = space::find_instance(snapshot, projectile.shooter))
                 entity_types_[projectile.shooter] = shooter->type_id;
             const auto spawns = snapshot.ability_spawns();
-            const auto spawn = std::lower_bound(spawns.begin(), spawns.end(), projectile.id,
-                [](const auto& item, const std::uint64_t id) { return item.id < id; });
-            if (spawn != spawns.end() && spawn->id == projectile.id)
-                spawned_projectile_types_[projectile.id] = spawn->type;
+            if (!spawns.empty()) {
+                const auto spawn = std::lower_bound(spawns.begin(), spawns.end(), projectile.id,
+                    [](const auto& item, const std::uint64_t id) { return item.id < id; });
+                if (spawn != spawns.end() && spawn->id == projectile.id)
+                    spawned_projectile_types_[projectile.id] = spawn->type;
+            }
             state.owner = projectile.owner;
             if (const auto* look = flight_look(projectile, state)) {
                 state.look = look;
@@ -258,7 +274,7 @@ void BattleEffects::observe_projectiles(const tactical::TacticalSnapshot& previo
                 || (projectile_observer_ && projectile_observer_(projectile.owner, projectile.position, fog_tick, true));
         });
     };
-    live::observe_flying_projectiles(projectile_visibility_, previous.projectiles(), latest.projectiles(), observe);
+    live::observe_flying_projectiles(projectile_visibility_, previous.render_projectiles(), presented_flights_.rows(), observe);
 }
 
 bool BattleEffects::projectile_terminal_admitted(const tactical::CombatEvent& event) const {
@@ -294,20 +310,23 @@ std::optional<std::pair<double, std::uint64_t>> BattleEffects::projectile_model_
     if (const auto cached = model_births_.find(*id); cached != model_births_.end())
         return std::pair{cached->second, *id};
     const auto visible_in = [id](const tactical::TacticalSnapshot& snapshot) {
-        const auto rows = snapshot.projectiles();
+        const auto rows = snapshot.render_projectiles();
         const auto found = std::lower_bound(rows.begin(), rows.end(), *id,
             [](const auto& row, const auto wanted) { return row.id < wanted; });
         return found != rows.end() && found->id == *id
             && (found->muzzle_delay_until == 0 || snapshot.completed_tick() > found->muzzle_delay_until);
     };
-    if (!visible_in(latest)) return std::nullopt;
-    auto first = latest.completed_tick();
+    // Combat models preview their birth in the preceding interval. A weapon leaving
+    // the hand first exists at the release tick and may still be bound before catch.
+    const bool ability = presented_flights_.ability(*id);
+    if (!ability && !visible_in(latest)) return std::nullopt;
+    auto first = ability ? presented_flights_.tick() : latest.completed_tick();
     while (first > 0 && snapshot_at) {
         const auto earlier = snapshot_at(first - 1U);
         if (!earlier || !visible_in(*earlier)) break;
         --first;
     }
-    const double birth = static_cast<double>(first > 0 ? first - 1U : 0U);
+    const double birth = static_cast<double>(!ability && first > 0 ? first - 1U : first);
     model_births_.emplace(*id, birth);
     return std::pair{birth, *id};
 }
@@ -325,17 +344,17 @@ void BattleEffects::pose_projectile_models(const tactical::TacticalSnapshot& pre
     if (released_ || model_pools_.empty()) return;
     // Birth metadata follows the projectile identity, not its reusable renderer slot.
     // Retire it with the snapshot so the cache stays bounded by live demand.
-    live::retain_flying_projectiles(model_births_, latest.projectiles());
+    live::retain_flying_projectiles(model_births_, presented_flights_.rows());
     note_types(previous, latest);
     // WPJ-38/39: join the sorted snapshot and visibility rows before grouping by model.
     // The snapshots and visibility map stay intact through binding and posing.
     // Pool growth only appends proxies. Visibility retirement happens later.
     for (auto& [name, pool] : model_pools_) pool.flights.clear();
     auto birth = model_births_.cbegin();
-    const auto earlier = previous.projectiles();
+    const auto earlier = previous.render_projectiles();
     auto prior = earlier.begin();
     auto visible = projectile_visibility_.begin();
-    for (const tactical::Projectile& projectile : latest.projectiles()) {
+    for (const tactical::Projectile& projectile : presented_flights_.rows()) {
         if (projectile.muzzle_delay_until != 0 && latest.completed_tick() <= projectile.muzzle_delay_until) continue;
         while (visible != projectile_visibility_.end() && visible->first < projectile.id) ++visible;
         if (visible == projectile_visibility_.end() || visible->first != projectile.id || !visible->second.hide.drawn()) continue;
@@ -349,7 +368,7 @@ void BattleEffects::pose_projectile_models(const tactical::TacticalSnapshot& pre
         static_cast<ModelPool*>(look->pool)->flights.push_back({&projectile,
             prior != earlier.end() && prior->id == projectile.id ? &*prior : nullptr, &visible->second, known});
     }
-    std::vector<std::uint64_t> ids;
+    auto& ids = model_flight_ids_;
     for (auto& [name, pool] : model_pools_) {
         ids.clear();
         ids.reserve(pool.flights.size());
@@ -450,7 +469,8 @@ void BattleEffects::pose_projectile_models(const tactical::TacticalSnapshot& pre
             // samples and subsequent poses update this same stable node.
             auto*& last = visibility.last_model_tick;
             if (!last) last = &model_last_posed_tick_[projectile.id];
-            *last = std::max(*last, latest.completed_tick());
+            const auto tick = presented_flights_.ability(projectile.id) ? presented_flights_.tick() : latest.completed_tick();
+            *last = std::max(*last, tick);
         };
         for (std::size_t index = 0; index < ids.size(); ++index) {
             if (!slots[index]) continue;
@@ -531,6 +551,12 @@ void BattleEffects::place_late_shots(const GodotRenderer& renderer, std::vector<
     }
 }
 
+std::optional<V> BattleEffects::ProjectileVisibility::launch_offset(const tactical::Projectile& launch,
+    const std::uint64_t tick, const double weight) const {
+    if (!land_launch || launch_tick != tick) return std::nullopt;
+    return scale(sub(*land_launch, vec(launch.position)), static_cast<float>(weight));
+}
+
 std::optional<ProjectileSample> BattleEffects::projectile_model_pose_at(
     const SpacePopulation& population, const std::size_t ship, const SnapshotAt& snapshot_at, const double tick) const {
     const auto found = model_ship_slot_.find(ship);
@@ -547,15 +573,24 @@ std::optional<ProjectileSample> BattleEffects::projectile_model_pose_at(
     const auto after = snapshot_at(base + 1U);
     if (!after) return std::nullopt;
     const auto find = [id = *projectile](const tactical::TacticalSnapshot& snapshot) -> const tactical::Projectile* {
-        const auto list = snapshot.projectiles();
+        const auto list = snapshot.render_projectiles();
         const auto item = std::lower_bound(list.begin(), list.end(), id,
             [](const tactical::Projectile& entry, const std::uint64_t key) { return entry.id < key; });
         return item != list.end() && item->id == id ? &*item : nullptr;
     };
-    const tactical::Projectile* latest = find(*after);
+    const auto* prior = before ? find(*before) : nullptr;
+    const auto* latest = find(*after);
+    // Catch-up samples use the same membership as the model pass. The appended
+    // ability rows have no terminal combat event to sample after the catch.
+    const auto appended = [](const tactical::TacticalSnapshot& snapshot, const tactical::Projectile* shot) {
+        return shot && shot >= snapshot.render_projectiles().data() + snapshot.projectiles().size();
+    };
+    const bool ability = (before && appended(*before, prior)) || appended(*after, latest);
+    if (ability && !prior) return std::nullopt;
+    if (ability && !latest) latest = prior;
     if (latest == nullptr || (latest->muzzle_delay_until != 0 && after->completed_tick() <= latest->muzzle_delay_until)) return std::nullopt;
-    auto pose = live::interpolate_projectile(before ? find(*before) : nullptr, *latest,
-                                                    std::max(0.0, tick - static_cast<double>(base)));
+    const double alpha = std::clamp(tick - static_cast<double>(base), 0.0, 1.0);
+    auto pose = live::interpolate_projectile(prior, *latest, alpha);
     const auto spawns = after->ability_spawns();
     const auto entry = std::lower_bound(spawns.begin(), spawns.end(), latest->id,
         [](const auto& spawn, const std::uint64_t id) { return spawn.id < id; });
@@ -568,9 +603,18 @@ std::optional<ProjectileSample> BattleEffects::projectile_model_pose_at(
         }
     }
     if (!pose) return std::nullopt;
+    // Catch-up trail samples use the same first segment as the presented model.
+    if (!ability) {
+        if (const auto offset = visibility->second.launch_offset(prior ? *prior : *latest,
+                (prior ? before : after)->completed_tick(), prior ? 1 - alpha : 1)) {
+            pose->position[0] += offset->x;
+            pose->position[1] += offset->y;
+            pose->position[2] += offset->z;
+        }
+    }
     const auto placed = live_pose(ship, *pose);
     if (!placed) return std::nullopt;
-    return ProjectileSample{{*projectile, after->completed_tick()}, population.live_transform(*placed)};
+    return ProjectileSample{{*projectile, ability ? base : after->completed_tick()}, population.live_transform(*placed)};
 }
 
 void BattleEffects::record_projectile_pose(const ProjectileSample::Stamp posed) {
@@ -603,101 +647,89 @@ BattleEffects::Batch* BattleEffects::batch(const Render render) {
     return &target;
 }
 
-template <typename ViewFrame, typename Random>
-bool BattleEffects::draw_healing_lightning(const UnitLookup& units, const ViewFrame& view, Random& random) {
-    std::erase_if(healing_bolts_, [&](const auto& bolt) {
-        const auto look = healing_lightning_.find(bolt.effect);
-        return look == healing_lightning_.end() || !units(bolt.source) || !units(bolt.target)
-            || healing_presented_tick_ - bolt.birth > (look->second.bolts * look->second.interval_max + look->second.fade_max) * 30.0;
-    });
-    for (const auto& bolt : healing_bolts_) {
-        auto& look = healing_lightning_.at(bolt.effect);
-        const auto source = units(bolt.source), target = units(bolt.target);
-        if (!source || !target) continue;
-        V a = vec(source->position), b = vec(target->position);
-        if (contact_bones_) {
-            if (const auto bone = contact_bones_(bolt.source, bolt.source_bone)) a = bone->frame.origin;
-            if (const auto bone = contact_bones_(bolt.target, bolt.target_bone)) b = bone->frame.origin;
-        }
-        const auto direction = normalized(sub(b, a)); if (!direction) continue;
-        const auto axes = screen_axes(view, scale(add(a, b), 0.5F), *direction);
-        double born = bolt.birth;
-        for (std::uint32_t n = 0; n < look.bolts; ++n) {
-            const auto key = bolt.source ^ (bolt.target << 16) ^ static_cast<std::uint64_t>(bolt.birth) ^ (n * 65537ULL);
-            if (n > 0) born += (look.interval_min + random(key) * (look.interval_max - look.interval_min)) * 30.0;
-            const double duration = (look.fade_min + random(key + 1) * (look.fade_max - look.fade_min)) * 30.0;
-            const double age = healing_presented_tick_ - born;
-            if (duration <= 0 || age < 0 || age >= duration) continue;
-            if (look.batch.resource == 0) {
-                particles::EmitterRenderPlan plan;
-                plan.family = particles::RenderFamily::billboard; plan.blend_selector = 1;
-                plan.program = "Engine/PrimAdditive.fx"; plan.technique = "t1"; plan.blend = particles::Blend::additive;
-                plan.phase = particles::DrawPhase::transparent; plan.depth_test = true; plan.depth_write = false;
-                plan.drawable = true; plan.texture = look.texture;
-                look.batch.resource = backend_->create_emitter(plan);
-                if (look.batch.resource == 0) { failure_ = "repair lightning: " + backend_->failure_cause(); return false; }
-            }
-            const float fade = static_cast<float>(age / duration);
-            const particles::Color colour{look.start.x + (look.end.x - look.start.x) * fade,
-                look.start.y + (look.end.y - look.start.y) * fade, look.start.z + (look.end.z - look.start.z) * fade,
-                look.start.w + (look.end.w - look.start.w) * fade};
-            const float width = look.width_min + random(key + 2) * (look.width_max - look.width_min);
-            const auto point = [&](const std::uint32_t part) {
-                V result = add(a, scale(sub(b, a), static_cast<float>(part) / static_cast<float>(look.detail)));
-                if (part != 0 && part != look.detail) {
-                    result.x += (random(key + part * 3) * 2.0F - 1.0F) * look.displacement[0];
-                    result.y += (random(key + part * 3 + 1) * 2.0F - 1.0F) * look.displacement[1];
-                    result.z += (random(key + part * 3 + 2) * 2.0F - 1.0F) * look.displacement[2];
-                }
-                return result;
-            };
-            auto& stream = look.batch.stream;
-            const V side = scale(axes.side, width * 0.5F);
-            for (std::uint32_t part = 0; part < look.detail; ++part) {
-                const auto p = point(part), q = point(part + 1);
-                const auto base = static_cast<std::uint32_t>(stream.vertices.size());
-                push(stream, add(p, side), colour, 0, 1); push(stream, sub(p, side), colour, 1, 1);
-                push(stream, add(q, side), colour, 0, 0); push(stream, sub(q, side), colour, 1, 0);
-                for (const auto index : {0U, 1U, 2U, 1U, 3U, 2U}) stream.indices.push_back(base + index);
-                ++stream.quads;
-            }
-            ++healing_bolt_samples_;
-        }
-    }
-    for (auto& [name, look] : healing_lightning_) {
-        static_cast<void>(name);
-        if (look.batch.resource != 0) backend_->update_emitter(look.batch.resource, look.batch.stream);
-    }
-    return true;
-}
-
 std::optional<V> BattleEffects::posed_land_launch(const tactical::Projectile& projectile, const tactical::TypeId shooter_type,
-    const tactical::TacticalSnapshot& birth, const bool skipped_birth) const {
+    const tactical::TacticalSnapshot& birth, const tactical::TacticalSnapshot& prefire) const {
     const auto type = types_.find(shooter_type);
-    if (type == types_.end() || type->second.land_muzzle_bones.empty()) return std::nullopt;
+    if (type == types_.end()) return std::nullopt;
     for (const auto& shot : birth.combat_events()) {
         if (shot.kind != tactical::CombatEventKind::weapon_fired || shot.shooter != projectile.shooter
-            || shot.weapon != projectile.weapon || shot.origin != projectile.position || !shot.presentation_muzzle) continue;
+            || shot.weapon != projectile.weapon || shot.origin != projectile.position) continue;
+        if (shot.weapon != tactical::object_weapon) {
+            if (shot.weapon >= type->second.land_fire_bones.size()) return std::nullopt;
+            const auto& pair = type->second.land_fire_bones[shot.weapon];
+            const auto place = [&](std::size_t index) -> std::optional<V> {
+                if (!pair[index]) return std::nullopt;
+                return land_muzzle_lookup_(shot.shooter, *pair[index], prefire);
+            };
+            const auto a = place(shot.presentation_b ? 1 : 0);
+            if (!a || !shot.presentation_box || pair[0] == pair[1]) return a;
+            const auto b = place(1);
+            if (!b) return std::nullopt;
+            const auto sample = [&](float x, float y, std::size_t coord) {
+                return std::min(x, y) + std::abs(y - x) * ((*shot.presentation_box)[coord] / 32767.0F);
+            };
+            return V{sample(a->x, b->x, 0), sample(a->y, b->y, 1), sample(a->z, b->z, 2)};
+        }
+        if (!shot.presentation_muzzle) continue;
         const auto& bones = type->second.land_muzzle_bones;
         const auto index = *shot.presentation_muzzle;
-        if (index < bones.size() && bones[index]) return land_muzzle_lookup_(shot.shooter, *bones[index], skipped_birth ? &birth : nullptr);
+        if (index < bones.size() && bones[index]) return land_muzzle_lookup_(shot.shooter, *bones[index], prefire);
     }
     return std::nullopt;
+}
+
+// Model slots are assigned before the chassis, attack layer and turrets have been
+// posed. Resolve births after that pass, while the slot still belongs to this flight.
+// As with a kite, hold that origin for the first segment only.
+void BattleEffects::place_land_launches(SpacePopulation& population, const tactical::TacticalSnapshot& previous,
+    const tactical::TacticalSnapshot& latest, const double alpha, std::span<sim::RenderInstance> instances) {
+    if (!land_muzzle_lookup_ || model_emitter_samples_.empty()) return;
+    std::vector<SpacePopulation::ProjectileShift> shifts;
+    const auto find = [](const tactical::TacticalSnapshot& frame, std::uint64_t id) -> const tactical::Projectile* {
+        const auto flights = frame.projectiles();
+        const auto at = std::lower_bound(flights.begin(), flights.end(), id,
+            [](const auto& entry, auto key) { return entry.id < key; });
+        return at != flights.end() && at->id == id ? &*at : nullptr;
+    };
+    for (const auto& [ship, slot] : model_ship_slot_) {
+        const auto* sample = model_emitter_samples_.find(ship);
+        if (!sample) continue;
+        const auto id = sample->second.projectile;
+        const auto* now = find(latest, id);
+        const auto* before = find(previous, id);
+        if (!now) continue;
+        const auto& launch = before ? *before : *now;
+        if (launch.travelled.raw() || launch.muzzle_delay_until) continue;
+        const auto type = entity_types_.find(launch.shooter);
+        const auto visible = projectile_visibility_.find(id);
+        if (type == entity_types_.end() || visible == projectile_visibility_.end()) continue;
+        auto& visual = visible->second;
+        const auto& birth = before ? previous : latest;
+        // WDP-09: the floor tick still holds the pre-recoil pose only until birth.
+        // If that sample was skipped, the simulation already placed the projectile.
+        if (!before && !visual.land_launch && alpha < 1.0 && previous.completed_tick() + 1 == latest.completed_tick()) {
+            visual.land_launch = posed_land_launch(launch, type->second, birth, previous);
+            visual.launch_tick = birth.completed_tick();
+        }
+        if (const auto offset = visual.launch_offset(launch, birth.completed_tick(), before ? 1 - alpha : 1))
+            shifts.push_back({ship, {offset->x, offset->y, offset->z}});
+    }
+    if (!shifts.empty()) population.shift_live_projectiles(shifts, instances);
 }
 
 template <typename ViewFrame>
 bool BattleEffects::draw_flying_projectiles(const sim::tactical::TacticalSnapshot& previous, const sim::tactical::TacticalSnapshot& latest, const double alpha, const ViewFrame& view) {
     kites_.stream.clear();
     beams_.stream.clear();
-    const live::SettledFlights::Pass pass{previous.completed_tick(), latest.completed_tick(), latest.projectiles().data(),
-        latest.projectiles().size(), ability_noted_through_};
+    const live::SettledFlights::Pass pass{previous.completed_tick(), latest.completed_tick(), presented_flights_.rows().data(),
+        presented_flights_.rows().size(), ability_noted_through_};
     if (settled_flights_.holds(pass, modelled_now_)) {
         models_drawn_ += modelled_now_.size();
         projectiles_hidden_ += pass.count - modelled_now_.size();
         return true;
     }
     settled_flights_.clear();
-    const auto earlier = previous.projectiles();
+    const auto earlier = previous.render_projectiles();
     std::size_t cursor = 0;
     bool only_models = true;  // every flight is posed as a model, or hidden and would be one
     // Flights and lookup ranges ascend by ID. Keep the existing shooter type even
@@ -706,7 +738,7 @@ bool BattleEffects::draw_flying_projectiles(const sim::tactical::TacticalSnapsho
     auto visibility = projectile_visibility_.begin();
     auto modelled = modelled_now_.cbegin();
     std::map<std::uint64_t, tactical::TypeId> new_shooters;
-    for (const tactical::Projectile& projectile : latest.projectiles()) {
+    for (const tactical::Projectile& projectile : presented_flights_.rows()) {
         while (known != projectile_shooters_.cend() && known->first < projectile.id) ++known;
         std::optional<tactical::TypeId> shooter_type;
         if (known != projectile_shooters_.cend() && known->first == projectile.id) {
@@ -745,11 +777,11 @@ bool BattleEffects::draw_flying_projectiles(const sim::tactical::TacticalSnapsho
             cursor < earlier.size() && earlier[cursor].id == projectile.id ? &earlier[cursor] : nullptr;
         const V now = vec(projectile.position);
         auto& visual = visibility->second;
-        const auto& launch = before ? *before : projectile;
-        if (land_muzzle_lookup_ && !visual.land_launch && launch.travelled.raw() == 0 && shooter_type) {
-            const auto& birth = before ? previous : latest;
-            visual.land_launch = posed_land_launch(launch, *shooter_type, birth, before != nullptr);
-            visual.launch_tick = birth.completed_tick();
+        // WDP-09: hold the selected marker from before the shot restarted recoil.
+        if (land_muzzle_lookup_ && !before && !visual.land_launch && projectile.travelled.raw() == 0 && shooter_type
+            && alpha < 1.0 && previous.completed_tick() + 1 == latest.completed_tick()) {
+            visual.land_launch = posed_land_launch(projectile, *shooter_type, latest, previous);
+            visual.launch_tick = latest.completed_tick();
         }
         // Q5: keep the posed origin for the birth frame, then interpolate onto the first simulated step.
         V centre = now;
@@ -759,10 +791,6 @@ bool BattleEffects::draw_flying_projectiles(const sim::tactical::TacticalSnapsho
             centre = add(start, scale(sub(now, start), static_cast<float>(alpha)));
         } else if (visual.land_launch && latest.completed_tick() == visual.launch_tick) {
             centre = *visual.land_launch;
-            // The newer snapshot can show a bolt while the floor tick still
-            // poses the previous clip and facing. Don't freeze that preview
-            // as the origin of the upcoming firing tick's first segment.
-            if (alpha < 1.0 && previous.completed_tick() < visual.launch_tick) visual.land_launch.reset();
         }
         const auto direction = normalized(vec(projectile.step));
         if (!direction) continue;
@@ -840,7 +868,7 @@ bool BattleEffects::draw_flying_projectiles(const sim::tactical::TacticalSnapsho
         if (ability_projectiles_.contains(projectile.id) || barrage_projectiles_.contains(projectile.id)) ++ability_shots_drawn_[look->projectile];
     }
     if (only_models) settled_flights_.settle(pass, modelled_now_);
-    live::retain_flying_projectiles(projectile_shooters_, latest.projectiles());
+    live::retain_flying_projectiles(projectile_shooters_, presented_flights_.rows());
     projectile_shooters_.merge(new_shooters);
     return true;
 }
@@ -904,7 +932,7 @@ bool BattleEffects::draw_defence_beams(const sim::tactical::TacticalSnapshot& la
         const auto& look = type->second.defence;
         if (look.texture.empty() || look.width <= 0.0F || look.bones.empty()) continue;
         const V b{static_cast<float>(zap.aim[0]), static_cast<float>(zap.aim[1]), static_cast<float>(zap.aim[2])};
-        // WLD-12: Get_Best_Laser_Bone, the authored bone nearest the shot.
+        // WLD-12: the beam starts at the authored bone nearest the shot.
         std::optional<V> origin;
         float nearest = 0.0F;
         for (const auto& bone : look.bones) {
@@ -963,7 +991,8 @@ bool BattleEffects::draw_lightning(HeroBeamLook::Lightning& lightning, const sim
         }
         auto& live = lightning.sources[source];
         if (live.target != target) { live = {}; live.target = target; }
-        const double now = healing_presented_tick_ / 30.0;
+        // FD-74: bolt ages and creation intervals use the scene step, without the shader time wrap.
+        const double now = healing_presented_tick_ * space::effect_clock_seconds_per_tick;
         std::erase_if(live.bolts, [&](const auto& bolt) { return now - bolt.born > bolt.lifetime; });
         if (now > live.sampled && now >= live.next && live.bolts.size() < lightning.count
             && (lightning.replace_faded || live.created < lightning.count)) {
@@ -1505,16 +1534,10 @@ bool BattleEffects::draw_projectiles(const tactical::TacticalSnapshot& previous,
                                      const double alpha, const UnitLookup& units, const FixedCamera& camera) {
     FrameTimer timer(measure_preparation_ ? &projectile_prepare_ms_ : nullptr, true);
     const View view = view_of(camera);
-    // WSH-08 lightning-look seam: authored repair bolts, bounded additive ribbons.
-    // Geometry is an inferred presentation adapter until the lightning effect walk settles it.
-    for (auto& [name, look] : healing_lightning_) {
-        static_cast<void>(name); look.batch.stream.clear();
-    }
     const auto random = [](std::uint64_t key) {
         key ^= key >> 30; key *= 0xbf58476d1ce4e5b9ULL; key ^= key >> 27; key *= 0x94d049bb133111ebULL;
         return static_cast<float>((key ^ (key >> 31)) & 65535U) / 65535.0F;
     };
-    if (!draw_healing_lightning(units, view, random)) return false;
     if (!draw_flying_projectiles(previous, latest, alpha, view)) return false;
     if (!update_weaken_effects(latest, units)) return false;
     if (!draw_ability_beams(latest, units, view, random)) return false;

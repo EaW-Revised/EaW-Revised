@@ -41,6 +41,14 @@ inline constexpr std::string_view no_room_code = "EAWR-NET-1787"; // the service
 std::shared_ptr<LanMatch> make_online_match(OnlineMatchOptions options,
     std::filesystem::path diagnostic_root = {}, std::uint64_t input_delay = 3);
 
+// Hot join C4: asks for a seat of a running campaign: join() takes the room's ID or code, once per object. `options.identity` must be a
+// fresh one: the relay refuses an identity that is or was in the room. Nothing but the name and the build leaves this PC before the host's yes.
+std::shared_ptr<LanMatch> make_newcomer_match(OnlineMatchOptions options, std::string name, std::string password,
+    std::shared_ptr<GalacticLobbyBackend> backend);
+
+// The same on a LAN (C7): join() takes the host's address. The claim goes to the host's own listener.
+std::shared_ptr<LanMatch> make_lan_newcomer_match(std::string name, std::shared_ptr<GalacticLobbyBackend> backend);
+
 // Private bridge state: cancellation detaches one generation from the UI; the
 // registered drain worker owns it until the bounded service call returns.
 struct OnlineAdmission {

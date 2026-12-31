@@ -182,6 +182,20 @@ void refusal_reuse(const std::filesystem::path& directory, const std::filesystem
             && left.first.diagnostics.front().reason == presentation::shader_report::Reason::translator_stopped,
             "an effect that stops the other process is left after that stage, and the failure is not stored as a refusal");
     }
+    // STC-11: a store that takes nothing (a file stands where its folder should be) changes no result, and each lost one counts.
+    check(cold.first.unsaved == 0U && stored.second.unsaved == 0U, "a store that takes everything loses nothing");
+    {
+        std::ofstream(root / "no-folder") << "invented";
+        runtime::Runtime library;
+        check(library.open(directory) == runtime::Status::ready, "the blocked store opens the verified package");
+        material::Compiler compiler(runtime::CompilerSession(std::move(library)),
+            std::make_shared<presentation::shader_cache::Cache>(root / "no-folder",
+                presentation::shader_cache::Limits{16U * 1024U * 1024U, 4U * 1024U * 1024U, 64U, 128U}), {}, desktop_settings);
+        activation::Cancellation token;
+        static_cast<void>(compiler.prepare(input, token));
+        check(compiler.work().translations > 0U && compiler.work().unsaved == compiler.work().translations,
+            "every translation that could not be stored is counted");
+    }
     const auto newer = run("other-checks", {}, 5U, Library::real, runtime::stage_check_version + 1U);
     check(newer.first.translations == 1U && newer.first.cache_hits == 1U,
         "another version of our checks asks the library again for the refused stage and keeps the stored result");

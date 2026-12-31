@@ -86,6 +86,7 @@ void BattleInput::refresh_cards(const LiveSessionView& live) {
     if (card_tables_ != tables) {
         card_tables_ = tables;
         card_types_.clear();
+        station_affiliations_.rebuild(*tables, hero_catalog_, live.economy().menus);
         for (const units::UnitType& type : tables->units) card_types_.emplace(battle::type_id(type.id), &type);
     }
     const auto& instances = live.snapshot_index();
@@ -120,7 +121,10 @@ void BattleInput::refresh_cards(const LiveSessionView& live) {
             const auto* point = live.economy().pads.point(instance->type_id);
             if (point != nullptr && point->build_pad) continue; // WBP-08: explicit opening action above
             if (!live.is_ally_of_local(instance->owner)) continue;
-            const sim::tactical::StationMenu* menu = live.producer_menu(*instance);
+            // PU-10/11: in skirmish the local player chooses the displayed list. The queue
+            // still checks the owner's list when an ally submits a purchase.
+            const auto* seller = live.producer_menu(*instance);
+            const auto* menu = station_affiliations_.menu(live.economy(), instance->type_id, *faction, seller);
             if (menu == nullptr || menu->options.empty()) continue;
             const sim::tactical::EconomyView* economy = live.local_economy();
             std::array<std::size_t, sim::tactical::build_queue_count> sizes{};
@@ -133,7 +137,9 @@ void BattleInput::refresh_cards(const LiveSessionView& live) {
             ui::update_build_buttons(build_buttons_, *menu, economy != nullptr ? economy->credits : sim::math::Fixed{},
                 sizes, live.economy().max_queue, card_slots_,
                 [&](const auto& option) {
-                    const auto state = live.build_menu_state(option, entity);
+                    const auto* offer = seller == menu ? &option : seller ? seller->find(option.type) : nullptr;
+                    const auto state = station_affiliations_.state(option.type, *faction, offer,
+                        live.build_menu_state(option, entity));
                     const auto limit = [](const std::optional<std::uint32_t>& value) {
                         return value ? static_cast<std::int64_t>(*value) : std::int64_t{-1};
                     };
@@ -163,7 +169,7 @@ void BattleInput::refresh_cards(const LiveSessionView& live) {
     const auto second_ability_of = [](const units::UnitType* type) {
         return type == nullptr || type->abilities.size() < 2 ? ui::ability_none : ui::ability_index(type->abilities[1].type);
     };
-    // Get_Health_Percent: the display health (WSU-52, L-9), shared with the world bars.
+    // The display health, hull over maximum (WSU-52, L-9), shared with the world bars.
     const sim::tactical::DurabilityTable* durability_table = live.world_durability();
     const auto health_of = [durability_table](const sim::tactical::TacticalInstance& instance) {
         if (!instance.durability || instance.durability->max_hull.raw() <= 0) return 1.0;
@@ -353,7 +359,7 @@ void BattleInput::refresh_heroes(const LiveSessionView& live) {
     hero_next_.friendly.clear();
     hero_next_.hostile.clear();
     if (latest && tables != nullptr) {
-        ui::collect_heroes({latest->instances(), latest->players(), live.local_player(), live.snapshot_index().visible(),
+        ui::collect_heroes({latest->instances(), latest->relations(), live.local_player(), live.snapshot_index().visible(),
                             &hero_types_, live.durability(), &live.squadron_of()}, hero_policy_, hero_next_);
     }
     if (hero_next_ == hero_roster_) return;
@@ -370,7 +376,7 @@ void BattleInput::hero_click(const sim::EntityId hero, const bool hostile, const
     right_start_.reset();
     // WHE-45/47/48: the shared, tested dispatcher owns input-time roster, hull,
     // ownership and visibility validation; these callbacks only apply admitted effects.
-    ui::dispatch_hero_click({latest->instances(), latest->players(), live.local_player(), live.snapshot_index().visible(),
+    ui::dispatch_hero_click({latest->instances(), latest->relations(), live.local_player(), live.snapshot_index().visible(),
                              &hero_types_, live.durability(), &live.squadron_of()}, hero_policy_, hero_next_, hero, hostile, right, double_click,
         [&live](const sim::EntityId represented) {
             const auto squadron = live.squadron_of().find(represented);
@@ -550,7 +556,10 @@ bool BattleInput::release_occupant(const sim::EntityId host, const sim::EntityId
     intent.verb = ui::TacticalVerb::land_unload;
     intent.units = {host};
     intent.target = occupant;
-    const bool issued = !live.view_only() && live.command_sink() && live.command_sink()->issue(intent);
+    auto* sink = live.view_only() ? nullptr : live.command_sink();
+    const bool blocked = sink && !live.land_passenger_exit_open(host, occupant);
+    if (blocked) negative_feedback();
+    const bool issued = sink && !blocked && sink->issue(intent);
     note("card unload " + std::to_string(host) + " occupant " + std::to_string(occupant) + (issued ? "" : " refused"));
     return issued;
 }

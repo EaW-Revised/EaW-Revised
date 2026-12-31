@@ -95,6 +95,7 @@ private:
 class FixedOnlineLobbySource final : public OnlineRoomSource {
 public:
     void set_rooms(std::vector<OnlineRoomRow>);
+    void set_running(const std::vector<RunningGameRow>&);
     void set_members(std::string game, std::vector<OnlineRoomMember>);
     void queue_chat(presentation::ui::LobbyChatMessage);
     void set_room_password(const std::string& room, std::string password);
@@ -120,13 +121,13 @@ public:
     void announce(const presentation::ui::LobbyPresence& p) override;
     void send_chat(presentation::ui::LobbyChatScope, const std::string&, const std::string&, const std::string&) override;
     bool pump() override { const bool result = changed_; changed_ = false; return result; }
-    std::vector<presentation::ui::LobbyGame> games() const override { return listing_failed_ ? std::vector<presentation::ui::LobbyGame>{} : games_; }
+    std::vector<presentation::ui::LobbyGame> games() const override;
     std::vector<presentation::ui::LobbyPlayer> players() const override { return players_.empty() && menu_ == OnlineMenuState::active ? menu_players_ : players_; }
     std::vector<presentation::ui::LobbyPlayer> joining(const std::string&) const override;
     std::vector<presentation::ui::LobbyChatMessage> take_chat() override;
 private:
     presentation::ui::LobbyPresence presence_;
-    std::vector<presentation::ui::LobbyGame> games_;
+    std::vector<presentation::ui::LobbyGame> games_, running_;
     std::vector<presentation::ui::LobbyPlayer> players_;
     std::vector<presentation::ui::LobbyChatMessage> incoming_, sent_;
     std::vector<OnlineRoomRow> rows_;

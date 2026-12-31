@@ -4,8 +4,11 @@
 namespace eawr::script::foc::ai {
 Context GalacticWorld::goal_context(const PlayerAi& who, const Target* target) const {
     Context out; out.player = who.player; out.target = target;
+    const auto* self = player(who.player);
+    const bool chosen = self && self->enemy_chosen;
+    if (chosen) out.enemy = self->enemy; // WGA-431: never chosen again
     for (const auto& other : setup_.players) {
-        if (!out.enemy && !other.neutral && !allied(who.player, other.player)) out.enemy = other.player;
+        if (!chosen && !out.enemy && !other.neutral && !allied(who.player, other.player)) out.enemy = other.player;
         if (!out.human && other.human && !other.neutral) out.human = other.player;
     }
     return out;

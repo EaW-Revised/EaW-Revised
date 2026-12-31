@@ -3,6 +3,7 @@
 #include "eawr/sim/galactic/types.hpp"
 #include "eawr/core/load_note.hpp"
 
+#include <optional>
 #include <span>
 #include <map>
 
@@ -38,12 +39,20 @@ bool erase_control_actor(PoliticalControlSetup&, EntityId);
 [[nodiscard]] core::Result<PlayerId> orbital_occupation(const PoliticalControlSetup*,
     PlanetId, std::span<const Fleet>, const MovementSetup*, std::span<const CensusObject> = {});
 // WGM-61..63 / WGM-99: where a player's orbital (surface false) or surface (surface true) retreat from `source`
-// goes: the nearest planet by its tier order (orbital occupation, base ownership, neutral planet, any planet; the
-// first two swap for a surface retreat), strict squared distance, later-created planet wins a tie, and `source`
-// itself when no other planet exists. `planets` are ascending by identity.
+// goes: the nearest planet by its tier order (orbital occupation, base ownership, neutral planet, any planet),
+// strict squared distance, later-created planet wins a tie, and `source` itself when no other planet exists. An orbital
+// retreat never picks `source` before that; a surface retreat leaves it out of the last tier only (#7983), so its new fleet can
+// stay in this orbit. `base_first` swaps the first two tiers of a surface retreat: only the return of a played land battle that a
+// story linked asks so. `source_orbit` names who holds the orbit of `source` for a surface retreat, where the live galaxy no longer
+// shows it; without it surface_retreat_orbit_holder answers. `planets` are ascending by identity.
 [[nodiscard]] core::Result<PlanetId> select_retreat_destination(std::span<const Planet> planets,
     const PoliticalControlSetup* control, std::span<const Fleet> fleets, const MovementSetup* movement,
-    std::span<const CensusObject> actors, PlanetId source, PlayerId owner, bool surface);
+    std::span<const CensusObject> actors, PlanetId source, PlayerId owner, bool surface,
+    std::optional<PlayerId> source_orbit = {}, bool base_first = false);
+// WGM-140 (#7983): who holds the orbit of `source` when `owner` chooses where its landed transports go. They already are in that orbit,
+// in a new fleet that entered it last.
+[[nodiscard]] core::Result<PlayerId> surface_retreat_orbit_holder(const PoliticalControlSetup* control, PlanetId source,
+    PlayerId owner, std::span<const Fleet> fleets, const MovementSetup* movement, std::span<const CensusObject> actors);
 // WGM-66: each planet's production controller, derived from its live queues: the owner of the front entry of the ground queue, then of
 // the space queue (the one in progress), none while a queue is idle. Planets are paired by identity. Returns whether any row changed.
 [[nodiscard]] bool derive_production_controllers(PoliticalControlSetup&, const ProductionSetup&);

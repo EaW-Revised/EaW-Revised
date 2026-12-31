@@ -270,15 +270,18 @@ class MapFogGraphical(unittest.TestCase):
             self.assertEqual(lit["fog"]["renderer"]["uploads"], 1)
 
             # Land fog derives a stage for every accepted legacy family (#28):
-            # the MeshGloss tower and MeshAlpha beacon are fogged, and the
-            # undrawn shadow-volume surface is listed rather than failing.
+            # the MeshGloss tower and MeshAlpha beacon are fogged. The beacon's
+            # shadow mesh is placed for the shadow alone (DEV-63) and needs no
+            # fog, and the marker's unsupported surface is listed, not a failure.
             derived = scene_fixture.write_fixture_root(path / "derived")
             done, report = run(derived, path / "derived.json", path / "derived.png",
                                common + ("--eawr-fog-team", "2"))
             self.assertEqual(done.returncode, 0, report.get("failure") or done.stdout)
             self.assertEqual(report["fog"]["unsupported"], [])
-            self.assertTrue(any("MeshShadowVolume.fx" in item and "not drawn" in item
-                                for item in report["fog"]["uncomposed_placements"]))
+            self.assertEqual(report["lighting"]["shadows"]["models_casting_from_shadow_mesh"], ["data/art/models/eawr_scene_beacon.alo"])
+            listed = report["fog"]["uncomposed_placements"]
+            self.assertFalse(any("MeshShadowVolume.fx" in item for item in listed), listed)
+            self.assertTrue(any("shader_unsupported MeshSolidColor.fx" in item for item in listed), listed)
             retain(path, "fixed")
 
     def test_default_report_and_paint_capture_conflict(self):

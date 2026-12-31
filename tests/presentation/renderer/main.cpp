@@ -361,6 +361,7 @@ int main() {
     derived_fog_variant_contracts();
     upload_identity_contracts();
     upload_identity_streaming_contracts();
+    mesh_upload_checks_contracts();
     upload_identity_job_failure_contracts();
     lighting_propagation_contracts();
     missing_asset_wait_contracts();

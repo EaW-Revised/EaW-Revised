@@ -39,7 +39,13 @@ void encode_income(std::vector<std::uint8_t>&, const IncomeSetup&, OfferPool* po
 void encode_income_state(std::vector<std::uint8_t>&, const IncomeState&, OfferPool* pool = nullptr);
 void encode_economy_corruption(std::vector<std::uint8_t>&, const EconomyCorruptionState&);
 // 15: the list of types with the generic-hero mark (WGCH-52).
-inline constexpr std::uint32_t ability_setup_version = 15;
+// 16: the absence that a sabotage ability authors itself (WGCH-70/77). A set-up that authors none is still written as 15, and 15
+// reads as "not authored".
+// 17: 16 with the list of types that keep generic heroes from siphoning (WGCH-39/103) at its end. A set-up without one is written as
+// 15 or 16, and those read as "none". In 17 every sabotage ability has its absence, authored or not.
+inline constexpr std::uint32_t ability_setup_version = 17;
+inline constexpr std::uint32_t sabotage_absence_setup = 16;
+inline constexpr std::uint32_t oldest_ability_setup = 15;
 void encode_ability_setup(std::vector<std::uint8_t>&, const GalacticAbilitySetup&);
 [[nodiscard]] std::optional<GalacticAbilitySetup> decode_ability_setup(std::span<const std::uint8_t>);
 void encode_ability_state(std::vector<std::uint8_t>&, const GalacticAbilityState&);

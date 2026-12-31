@@ -93,6 +93,7 @@ inline constexpr Family families[]{
     mesh_bump_lobes_colorize::family,
     mesh_alpha_scroll::lit_family,
     mesh_glow::brightness_family,
+    dx8_mesh::mesh_alpha_lit_family,
 };
 
 [[nodiscard]] inline std::span<const Family> registry() noexcept {

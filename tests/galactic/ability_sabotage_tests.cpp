@@ -14,6 +14,8 @@
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/sim/galactic/ability_host.hpp"
 #include "eawr/sim/galactic/hero_actions.hpp"
+#include "eawr/sim/galactic/replay.hpp"
+#include "../../src/sim/galactic/encoding.hpp"
 
 #include <exception>
 #include <utility>
@@ -535,6 +537,151 @@ void computer_route(const eawr::sim::PartitionExecutor& pool, std::vector<std::s
         hashes.push_back(next);
     }
 }
+// #12665 (WGCH-70/77): a computer player's saboteur stays away for the ability's own time after its direct sabotage: drawn between two
+// different endpoints when the larger is above zero, and the default time for a result of zero or less. A human's prepared choice does
+// not read the pair (WGCH-30).
+void own_absence(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    const auto draws = [](const eawr::campaign::GameSession& game) { return game.galaxy().snapshot()->economy_corruption()->random_draws; };
+    const auto frames = [](std::int64_t seconds) { return static_cast<std::uint64_t>(seconds) * 30U; };
+    for (const bool human : {true, false}) {
+        const auto play = [&](const std::int64_t low, const std::int64_t high) {
+            auto config = human ? setup() : computer_setup();
+            auto& ability = *config.ability_host->profiles[0].sabotage;
+            ability.respawn_minimum = f(low); ability.respawn_maximum = f(high);
+            if (!human) return land_saboteur(config, pool, hashes);
+            auto game = take(eawr::campaign::GameSession::create(config));
+            order(game, 2, gc::ExecutePreparedAbility{prepare(game, saboteur(config), config, pool, hashes)});
+            hashes.push_back(take(game.step(pool)).state_hash.get());
+            return game;
+        };
+        const auto plain = play(0, 0);
+        struct Case { std::int64_t low, high; bool drawn, authored; };
+        // The last pair draws a time that is zero or less but for one draw in a hundred thousand.
+        for (const auto& c : {Case{0, 0, false, false}, Case{-5, -1, false, false}, Case{100, 100, false, true}, Case{100, 200, true, true},
+                 Case{0, 100, true, true}, Case{0, 300, true, true}, Case{-100000, 1, true, false}}) {
+            const auto game = play(c.low, c.high);
+            const auto& results = game.galaxy().ability_state()->results;
+            expect(structures(game) == structures(plain) && credits(game) == credits(plain) && results.size() == 1
+                && results[0].outcome == gc::AbilityOutcome::purchased, "the sabotage itself is the same with a time of its own");
+            expect(draws(game) == draws(plain) + (!human && c.drawn ? 1U : 0U), "only a computer player's wider pair takes a draw");
+            const auto& heroes = game.return_state().heroes;
+            expect(heroes.size() == 1, "the saboteur always leaves");
+            if (heroes.size() != 1) continue;
+            const auto delay = heroes[0].deadline - heroes[0].start_frame;
+            if (!human && c.authored) expect(delay >= frames(c.low) && delay <= frames(c.high), "the ability's own absence schedules the return");
+            else expect(delay == frames(360), "a time of zero or less, or a human's route, has the default absence");
+        }
+    }
+}
+// WGCH-31 (#13588): a hero with both marks, generic and named, is captured and returns, for a human and a computer player alike: after
+// the ability's own time, and after the default time when that is zero or less.
+void captured_return(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    const auto frames = [](std::int64_t seconds) { return static_cast<std::uint64_t>(seconds) * 30U; };
+    struct Case { std::int64_t low, high; bool drawn, authored; };
+    // The last pair draws a time that is zero or less but for one draw in a hundred thousand.
+    for (const bool human : {true, false}) for (const bool named : {true, false})
+        for (const auto& c : {Case{0, 0, false, false}, Case{-5, -1, false, false}, Case{100, 100, false, true}, Case{100, 200, true, true},
+                 Case{0, 300, true, true}, Case{-100000, 1, true, false}}) {
+            auto config = human ? setup() : computer_setup();
+            auto& profile = config.ability_host->profiles[0]; profile.named = named;
+            profile.sabotage->respawn_minimum = f(c.low); profile.sabotage->respawn_maximum = f(c.high);
+            config.ability_host->generic_hero_types = {1000};
+            for (const auto& planet : config.planets) config.ability_host->theft_planets.push_back({planet.id, {}, {}, {}, true});
+            auto game = take(eawr::campaign::GameSession::create(config));
+            if (human) order(game, 1, gc::PrepareGalacticAbility{saboteur(config), config.planets[0].id, gc::AbilityKind::structure_sabotage});
+            else order(game, 1, gc::DeployGroundAbility{saboteur(config), config.planets[0].id});
+            hashes.push_back(take(game.step(pool)).state_hash.get());
+            const auto snapshot = game.galaxy().snapshot(); const auto actors = snapshot->actor_records();
+            expect(structures(game).size() == 4 && std::none_of(actors.begin(), actors.end(),
+                [&](const auto& row) { return row.id == saboteur(config) && !row.dead; }), "the generic saboteur is captured and sabotages nothing");
+            expect(snapshot->economy_corruption()->random_draws == (c.drawn ? 1U : 0U), "a capture draws only a wider pair's time");
+            const auto& heroes = game.return_state().heroes;
+            expect(heroes.size() == (named ? 1U : 0U), "a named hero returns from every capture, an unnamed one from none");
+            if (heroes.size() != 1) continue;
+            const auto delay = heroes[0].deadline - heroes[0].start_frame;
+            if (c.authored) expect(delay >= frames(c.low) && delay <= frames(c.high), "a captured hero stays away for the ability's own time");
+            else expect(delay == frames(360), "a time of zero or less selects the default absence after a capture too");
+        }
+    // WGM-79: the return does not ask for living companions. A second hero in the same transport neither blocks it nor leaves.
+    for (const bool human : {true, false}) {
+        auto config = human ? setup() : computer_setup(); const auto parent = saboteur(config), target = config.planets[0].id;
+        constexpr eawr::sim::EntityId hero = 50000, companion = 50001;
+        config.ability_host->profiles[0].named = true; config.ability_host->generic_hero_types = {1000};
+        for (const auto& planet : config.planets) config.ability_host->theft_planets.push_back({planet.id, {}, {}, {}, true});
+        config.fleets[1].members[0].type = 3000;
+        auto& root = *std::find_if(config.census->objects.begin(), config.census->objects.end(), [&](const auto& row) { return row.id == parent; });
+        root.original_type = root.current_type = 3000; root.combat_role = gc::ActorCombatRole::transport;
+        for (const auto id : {hero, companion}) config.census->objects.push_back(ability_fixture::census_actor(id, 1000, 2, target, parent));
+        config.census->types.push_back({3000, {}, 0}); config.fleet_control->types.push_back({3000, true, true, false});
+        config.control->types.push_back({3000, 0, false, false});
+        auto& movement = ability_fixture::add_movement(config); movement.types[1].transport = true;
+        movement.contents = {{parent, {{hero, 1000}, {companion, 1000}}}};
+        auto game = take(eawr::campaign::GameSession::create(config));
+        if (human) order(game, 1, gc::PrepareGalacticAbility{hero, target, gc::AbilityKind::structure_sabotage});
+        else order(game, 1, gc::DeployGroundAbility{hero, target});
+        hashes.push_back(take(game.step(pool)).state_hash.get());
+        const auto snapshot = game.galaxy().snapshot(); const auto actors = snapshot->actor_records();
+        const auto alive = [&](eawr::sim::EntityId id) {
+            return std::any_of(actors.begin(), actors.end(), [&](const auto& row) { return row.id == id && !row.dead; }); };
+        expect(!alive(hero) && alive(companion) && alive(parent), "the capture takes the hero alone out of its transport");
+        const auto& heroes = game.return_state().heroes;
+        expect(heroes.size() == 1 && heroes[0].defeated == hero && heroes[0].deadline - heroes[0].start_frame == frames(360),
+            "a living companion in the same transport does not block the captured hero's return");
+    }
+}
+// #12665: ability set-up record 16 is written only when a sabotage ability authors a time. Without one the record stays 15,
+// and a record 15 reads as "not authored".
+void setup_record() {
+    namespace detail = gc::detail;
+    const auto bytes_of = [](const gc::GalacticAbilitySetup& host) {
+        std::vector<std::uint8_t> bytes; detail::encode_ability_setup(bytes, host); return bytes; };
+    const auto config = setup(); const auto plain = bytes_of(*config.ability_host);
+    expect(plain.at(0) == 15 && !plain.at(1) && !plain.at(2) && !plain.at(3), "a set-up without a time is written as record 15");
+    const auto older = detail::decode_ability_setup(plain);
+    expect(older && *older == *config.ability_host
+        && !older->profiles[0].sabotage->respawn_minimum.raw() && !older->profiles[0].sabotage->respawn_maximum.raw(),
+        "record 15 reads as not authored");
+    for (const bool pair : {false, true}) {
+        auto authored = config; auto& ability = *authored.ability_host->profiles[0].sabotage;
+        if (pair) { ability.respawn_minimum = f(100); ability.respawn_maximum = f(200); }
+        else ability.respawn_maximum = f(300);
+        auto bytes = bytes_of(*authored.ability_host);
+        expect(bytes.at(0) == 16 && bytes.size() == plain.size() + 16, "record 16 adds two times to the sabotage ability");
+        const auto decoded = detail::decode_ability_setup(bytes);
+        expect(decoded && *decoded == *authored.ability_host, "record 16 keeps what the ability authors");
+        const auto replay = gc::GalacticReplay{authored, 5, {}};
+        expect(take(gc::parse_replay(take(gc::write_replay(replay)))) == replay, "a recording keeps it too");
+        for (const std::uint8_t version : {std::uint8_t{14}, std::uint8_t{18}}) {
+            bytes[0] = version;
+            expect(!detail::decode_ability_setup(bytes), "a record this build does not know is refused");
+        }
+    }
+    // #13587: record 17 adds the list of types that prevent siphons after the fields of 16, with or without a sabotage time.
+    for (const bool timed : {false, true}) {
+        auto listed = config; auto& ability = *listed.ability_host->profiles[0].sabotage;
+        if (timed) { ability.respawn_minimum = f(100); ability.respawn_maximum = f(200); }
+        const auto without = bytes_of(*listed.ability_host);
+        expect(without.at(0) == (timed ? 16 : 15), "a set-up without a preventing type keeps its record");
+        listed.ability_host->siphon_preventing_types = {2000, 2001};
+        const auto bytes = bytes_of(*listed.ability_host);
+        expect(bytes.at(0) == 17 && bytes.size() == plain.size() + 16 + 4 + 16, "record 17 ends with the list");
+        const auto decoded = detail::decode_ability_setup(bytes);
+        expect(decoded && *decoded == *listed.ability_host, "record 17 keeps the list and the times");
+        const auto replay = gc::GalacticReplay{listed, 5, {}};
+        expect(take(gc::parse_replay(take(gc::write_replay(replay)))) == replay, "a recording keeps the list too");
+        const auto older_list = detail::decode_ability_setup(without);
+        expect(older_list && older_list->siphon_preventing_types.empty(), "records 15 and 16 read as no preventing type");
+        for (const auto& list : {std::vector<gc::TypeId>{0}, std::vector<gc::TypeId>{2000, 2000}, std::vector<gc::TypeId>{2001, 2000}}) {
+            auto wrong = listed; wrong.ability_host->siphon_preventing_types = list;
+            expect(!detail::decode_ability_setup(bytes_of(*wrong.ability_host)), "a list that is not ascending is refused by the reader");
+            expect(!eawr::campaign::GameSession::create(wrong), "a list that is not ascending is refused at setup");
+        }
+        auto empty = bytes; empty.resize(empty.size() - 16); empty[empty.size() - 4] = 0;
+        expect(!detail::decode_ability_setup(empty), "record 17 with an empty list is refused");
+    }
+    auto inverted = config; inverted.ability_host->profiles[0].sabotage->respawn_minimum = f(1);
+    expect(!eawr::campaign::GameSession::create(inverted), "an inverted absence is refused at setup");
+}
 // WGUI-187-S8, WGCH-135: a computer player's sabotage tells the planet's owner alone which hero destroyed which structure where.
 // A human saboteur's paid sabotage and a planet without a human owner tell nobody, and listening leaves the state as it is.
 void victim_line(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
@@ -596,9 +743,9 @@ void landing_story(const eawr::sim::PartitionExecutor& pool, std::vector<std::st
 int case_galactic_ability_sabotage_tests() {
     ability_fixture::arm_watchdog();
     try {
-        std::vector<std::string> baseline; eawr::platform::ThreadWorkerAdapter one(1); cases(one, baseline); capture(one, baseline); lifecycle(one, baseline); computer_route(one, baseline); landing_story(one, baseline); victim_line(one, baseline); story_moments(one); map_effect(one);
+        std::vector<std::string> baseline; eawr::platform::ThreadWorkerAdapter one(1); cases(one, baseline); capture(one, baseline); lifecycle(one, baseline); computer_route(one, baseline); own_absence(one, baseline); captured_return(one, baseline); setup_record(); landing_story(one, baseline); victim_line(one, baseline); story_moments(one); map_effect(one);
         for (std::size_t workers : {2U, 4U, 8U}) {
-            eawr::platform::ThreadWorkerAdapter pool(workers); std::vector<std::string> hashes; cases(pool, hashes); capture(pool, hashes); voiced(pool, hashes); lifecycle(pool, hashes); computer_route(pool, hashes); landing_story(pool, hashes); victim_line(pool, hashes);
+            eawr::platform::ThreadWorkerAdapter pool(workers); std::vector<std::string> hashes; cases(pool, hashes); capture(pool, hashes); voiced(pool, hashes); lifecycle(pool, hashes); computer_route(pool, hashes); own_absence(pool, hashes); captured_return(pool, hashes); landing_story(pool, hashes); victim_line(pool, hashes);
             expect(hashes == baseline, "sabotage effects and restore hashes equal on 1/2/4/8");
         }
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

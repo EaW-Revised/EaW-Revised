@@ -1,4 +1,5 @@
 #include "../math/bounds.hpp"
+#include "../math/wide.hpp"
 #include "eawr/sim/math/trig.hpp"
 #include "eawr/sim/tactical/space.hpp"
 #include "session_combat_phases.hpp"
@@ -14,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <limits>
 
 namespace eawr::sim::tactical::session_detail {
@@ -285,8 +287,8 @@ void arm_occupants(detail::CombatWorld& world, const LandOccupantFire& fire, con
     }
 }
 
-// LC-29/LC-30: Scan_For_New_Target_In_Attack_Range over this step's candidate gatherer. Players are visited
-// from one keyed random start; each hostile player's best candidate is chosen by Is_Better_Target (Judge::better)
+// LC-29/LC-30: the new-target scan over this step's candidate gatherer. Players are visited
+// from one keyed random start; each hostile player's best candidate is chosen by the target comparison (Judge::better)
 // against the best so far, stopping early on the held target at priority exactly 1.0. A later player's best
 // overwrites an earlier one's, as in the shared space scan (combat_targeting.cpp).
 LandScan land_scan(const detail::CombatWorld& world, const detail::CombatUnit& source, Judge& judge,
@@ -630,6 +632,181 @@ void Tick::land_converted_attrition() {
     }
 }
 
+// Advance once per logical service, independent of how many weapons or targets are tried.
+LandWeaponClock advance_weapon_clock(const CombatProfile& profile, const LandMovingMember* member,
+    const LandWeaponClock* previous, std::uint64_t tick, std::uint64_t seed, EntityId id, bool tracking) {
+    using Rig = LandWeaponAnimation;
+    const auto& rig = *profile.land_rig.data;
+    const auto one = Fixed::from_raw(Fixed::scale);
+    auto clock = previous ? *previous : LandWeaponClock{};
+    const bool fresh = clock.last_shot && tick == clock.last_shot;
+    const auto old_variant = clock.variant;
+    if (fresh && !rig.further_attacks.empty())
+        clock.variant = static_cast<std::uint8_t>(CombatRandom(seed, tick - 1, id, land_attack_variant_slot)
+            .uniform(0, static_cast<std::uint32_t>(rig.further_attacks.size())));
+    const auto product = [](Fixed a, Fixed b) {
+        Fixed result;
+        return math::try_multiply(a, b, result) ? result : Fixed{};
+    };
+    Fixed turn_fraction{};
+    const auto rate = [&](std::uint8_t kind, std::uint8_t variant) {
+        auto step = Fixed::from_raw(rig.sequence(kind, variant).fps.raw() / logical_frames_per_second);
+        if (member && (kind == Rig::move || kind == Rig::walk || kind == Rig::start)) {
+            const auto speed = kind == Rig::start ? member->profile.maximum_speed
+                : std::max(member->speed, product(turn_fraction, member->profile.maximum_speed));
+            const auto authored = kind == Rig::walk ? rig.walk_speed : rig.movement_speed;
+            const auto limit = authored > Fixed{} ? product(authored, profile.land_speed_factor)
+                : Fixed::from_raw(member->profile.maximum_speed.raw() / logical_frames_per_second);
+            if (limit > Fixed{}) {
+                if (const auto ratio = math::divide(Fixed::from_raw(speed.raw() / logical_frames_per_second), limit))
+                    step = product(step, ratio.value());
+            }
+        }
+        // The clip player advances in 1/1024-frame steps.
+        constexpr auto quantum = Fixed::scale / 1024;
+        const auto units = step.raw() / quantum;
+        const auto up = units < std::numeric_limits<std::int64_t>::max() / quantum && step.raw() % quantum >= quantum / 2;
+        return Fixed::from_raw((units + up) * quantum);
+    };
+    const auto advance = [&](std::uint8_t kind, std::uint8_t variant, Fixed at, Fixed step) {
+        const auto period = static_cast<std::int64_t>(rig.sequence(kind, variant).frames) * Fixed::scale;
+        if (!period) return Fixed{};
+        const auto next_frame = at.raw() + step.raw() % period;
+        if (kind == Rig::attack || kind == Rig::start || (kind >= Rig::stop1 && kind <= Rig::stop4))
+            return Fixed::from_raw(std::min(next_frame, period - Fixed::scale));
+        return Fixed::from_raw(next_frame % period);
+    };
+    bool stance_ended = false;
+    if (previous) {
+        clock.cursor = advance(clock.clip, old_variant, clock.cursor, clock.step);
+        if (clock.clip == Rig::attack_idle && rig.clips[Rig::attack_idle].frames) {
+            const auto period = static_cast<std::int64_t>(rig.clips[Rig::attack_idle].frames) * Fixed::scale;
+            stance_ended = clock.step.raw() >= period || clock.cursor < previous->cursor
+                || clock.cursor.raw() >= period - Fixed::scale;
+        }
+        if (clock.blend > Fixed{} && clock.blend_ticks > Fixed{}) {
+            clock.prior = advance(clock.outgoing, clock.prior_variant, clock.prior, clock.prior_step);
+            const auto decrement = math::divide(one, std::max(one, clock.blend_ticks)).value();
+            clock.blend = Fixed::from_raw(std::max<std::int64_t>(0, clock.blend.raw() - decrement.raw()));
+        }
+    }
+    std::uint8_t next = Rig::idle;
+    if (member) {
+        auto delta = member->facing.raw() - (previous ? previous->facing.raw() : member->facing.raw());
+        if (delta > Fixed::scale / 2) delta -= Fixed::scale;
+        if (delta < -Fixed::scale / 2) delta += Fixed::scale;
+        clock.facing = member->facing;
+        const auto turn = member->profile.turn_rate.raw() / logical_frames_per_second;
+        if (turn > 0) turn_fraction = Fixed::from_ratio(std::min(std::abs(delta), turn), turn).value();
+        if (member->flying()) {
+            // LR6-22. Use the same signed turn fraction and return to level even without a clip.
+            const auto limit = std::max(Fixed{}, rig.bank_limit);
+            const auto amount = std::max(Fixed{}, product(rig.roll_rate, profile.land_speed_factor));
+            const auto fraction = turn > 0 && std::abs(delta) * 36000 > Fixed::scale
+                ? Fixed::from_ratio(std::clamp(delta, -turn, turn), turn).value() : Fixed{};
+            const auto change = fraction == Fixed{} ? std::clamp(clock.roll.raw(), -amount.raw(), amount.raw())
+                : math::multiply(fraction, amount).value().raw();
+            Fixed rolled;
+            if (math::try_subtract(clock.roll, Fixed::from_raw(change), rolled))
+                clock.roll = Fixed::from_raw(std::clamp(rolled.raw(), -limit.raw(), limit.raw()));
+        }
+        switch (member->state) {
+        case LandWalkState::starting: next = Rig::start; break;
+        case LandWalkState::moving: next = Rig::move; break;
+        case LandWalkState::stopping:
+            if (member->walker.variant && member->walker.variant <= 4)
+                next = static_cast<std::uint8_t>(Rig::stop1 + member->walker.variant - 1);
+            else if (member->speed > Fixed{}) next = Rig::move;
+            break;
+        case LandWalkState::turning:
+            if (member->walker.pivot.clip && member->walker.pivot.clip <= 10)
+                next = static_cast<std::uint8_t>(Rig::left_begin + member->walker.pivot.clip - 1);
+            else next = delta > 0 ? Rig::left : Rig::right;
+            break;
+        default: break;
+        }
+    }
+    if (member && member->speed > Fixed{} && next >= Rig::left_begin && next <= Rig::right_end) next = Rig::move;
+    const auto stride = [](std::uint8_t kind) { return kind == Rig::move || kind == Rig::walk; };
+    if (member && next == Rig::move && !member->profile.walk_transition && rig.clips[Rig::walk].frames) {
+        // WLAN-03: a blend in progress keeps its destination gait.
+        if (stride(clock.clip) && clock.blend > Fixed{}) next = clock.clip;
+        else if (member->speed < product(member->profile.maximum_speed, profile.land_walk_cutoff)) next = Rig::walk;
+    }
+    // UA-04, WLAN-16/18. The first draw in the animation stream belongs
+    // to the shot variant. Stance draws never perturb weapon or scan draws.
+    CombatRandom animation(seed, tick, id, land_attack_variant_slot);
+    const bool stance = !rig.overlay && next == Rig::idle && rig.clips[Rig::attack_idle].frames;
+    if (stance) {
+        static_cast<void>(animation.uniform(0, 1));
+        if (tracking) clock.relax_frames = 90U + animation.uniform(0, logical_frames_per_second);
+        else if (clock.relax_frames) --clock.relax_frames;
+    }
+    if (!rig.overlay && next == Rig::idle) {
+        const auto& attack = rig.sequence(Rig::attack, clock.variant);
+        if (attack.frames && (fresh || (clock.clip == Rig::attack &&
+                clock.cursor.raw() < static_cast<std::int64_t>(attack.frames - 1U) * Fixed::scale)))
+            next = Rig::attack;
+        else if (stance) {
+            const bool holding = clock.clip == Rig::attack_idle;
+            if ((tracking && (holding || clock.clip == Rig::attack || clock.blend == Fixed{}))
+                || (holding && (!stance_ended || clock.relax_frames))
+                || (clock.clip == Rig::attack && clock.relax_frames)) next = Rig::attack_idle;
+        }
+    }
+    if (!rig.clips[next].frames) next = Rig::idle;
+    if (clock.clip != next || (next == Rig::attack && fresh)) {
+        clock.prior_variant = old_variant;
+        clock.outgoing = clock.clip;
+        clock.prior = clock.cursor;
+        clock.prior_step = clock.step;
+        clock.cursor = {};
+        if (stride(next) && stride(clock.outgoing) && rig.clips[clock.outgoing].frames) {
+            // Transfer the active fraction to a whole frame of the incoming clip.
+            std::uint64_t high{}, low{}, remainder{};
+            math::detail::multiply_64(static_cast<std::uint64_t>(clock.prior.raw()), rig.clips[next].frames, high, low);
+            const auto period = static_cast<std::uint64_t>(rig.clips[clock.outgoing].frames) * Fixed::scale;
+            const auto frame = math::detail::divide_128(high, low, period, remainder);
+            clock.cursor = Fixed::from_integer(static_cast<std::int64_t>(frame)).value();
+        } else if (stride(next) && member && !member->profile.walk_transition && rig.clips[next].frames) {
+            const auto span = static_cast<std::uint64_t>(rig.clips[next].frames) * 1024;
+            const auto start = (id * 2654435761ULL) % span;
+            clock.cursor = Fixed::from_raw(static_cast<std::int64_t>(start) * (Fixed::scale / 1024));
+        }
+        clock.clip = next;
+        // UA-04: a settled attack stance blends into a new shot in 0.1 s, otherwise 0.4 s.
+        clock.blend_ticks = next == Rig::attack
+            ? Fixed::from_integer(clock.outgoing == Rig::attack_idle && clock.blend == Fixed{} ? 3 : 12).value()
+            : profile.land_blend_ticks;
+        if (next == Rig::start || (next >= Rig::stop1 && next <= Rig::stop4))
+            clock.blend_ticks = Fixed::from_integer(6).value();
+        else if (member && member->profile.walk_transition && next == Rig::move) clock.blend_ticks = {};
+        else if (stride(next) && stride(clock.outgoing)) clock.blend_ticks = profile.land_move_blend_ticks;
+        else if (next == Rig::attack_idle) {
+            // While still tracking, a completed attack returns directly to stance.
+            clock.blend_ticks = tracking && clock.outgoing == Rig::attack ? Fixed{}
+                : Fixed::from_raw(animation.uniform(6 * Fixed::scale, 45 * Fixed::scale / 2));
+        } else if (next == Rig::idle && (clock.outgoing == Rig::attack_idle || clock.outgoing == Rig::attack))
+            clock.blend_ticks = Fixed::from_integer(12).value();
+        // WLAN-06: the player clears the outgoing blend for any nonpositive duration.
+        clock.blend_ticks = std::max(Fixed{}, clock.blend_ticks);
+        clock.blend = previous && clock.blend_ticks > Fixed{} && rig.clips[clock.outgoing].frames ? one : Fixed{};
+    }
+    clock.step = rate(next, clock.variant);
+    if (member && next == Rig::start) {
+        const auto elapsed = std::max<std::int64_t>(0, member->transition_frame.raw()
+            - (member->walker.steps[0] > Fixed{} ? Fixed::scale : 0));
+        clock.cursor = product(Fixed::from_raw(elapsed), clock.step);
+    }
+    if (member && next >= Rig::left_begin && next <= Rig::right_end && member->walker.pivot.clip) {
+        const auto& pivot = member->walker.pivot;
+        const auto speed = rig.pivot_speed > Fixed{} ? rig.pivot_speed : one;
+        clock.cursor = product(product(Fixed::from_integer(pivot.elapsed).value(), clock.step), speed);
+    }
+    if (member && ((next == Rig::move && member->walker.steps[0] > Fixed{}) ||
+            (next >= Rig::stop1 && next <= Rig::stop4))) clock.cursor = member->walker.cursor;
+    return clock;
+}
 // LC-26/27/30, LC-33/34: authored Tactical_Health, Armor_Type, Shield_Armor_Type,
 // Shield_Points, Damage_Type, Projectile_Types, Projectile_Damage,
 // Projectile_Fire_Recharge_Seconds, Projectile_Fire_Pulse_Count,
@@ -747,6 +924,21 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
     world.projectile_collection = &projectile_collection;
     const auto squads = land.movement.squads();
     const auto members = land.movement.members();
+    // WDP-09: the scan and the shot see one immutable pose, even for multiple mounts.
+    auto pose_member = members.begin();
+    for (auto& unit : world.units) {
+        if (!unit.combat || !unit.profile || !unit.profile->land_rig.data || unit.profile->weapons.empty()
+            || unit.fires_from_garrison) continue;
+        while (pose_member != members.end() && pose_member->object < unit.id) ++pose_member;
+        const auto* member = pose_member != members.end() && pose_member->object == unit.id ? &*pose_member : nullptr;
+        const auto [it, inserted] = land.combat_state.weapon_clocks.try_emplace(unit.id);
+        const auto* held = unit.combat->attack_target != invalid_entity_id
+                && unit.profile->land_rig.data->clips[LandWeaponAnimation::attack_idle].frames
+            ? world.resolve_target(world.find(unit.combat->attack_target), unit.position) : nullptr;
+        const bool tracking = target_alive(world, unit, held) && !land_fogged(unit, *held);
+        it->second = advance_weapon_clock(*unit.profile, member, inserted ? nullptr : &it->second, tick, world.seed, unit.id, tracking);
+        unit.weapon_clock = &it->second;
+    }
     // Q1: one shared target from the first living member; a target squad resolves through its live roster.
     // LC-101: the contained squads scan after the squads in movement, with the same rules; they are not teams anybody can target.
     const auto groups = squads.size() + occupants.squads.size();
@@ -809,7 +1001,7 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
                     stateless->combat = &*no_state;
                     scanner = &*stateless;
                 }
-                // LC-29: the shared Is_Better_Target chain, built once per leader and only when it is read.
+                // LC-29: the shared target comparison chain, built once per leader and only when it is read.
                 std::optional<Judge> judge;
                 const auto judged = [&]() -> Judge& {
                     if (!judge) { judge.emplace(world, *scanner); judge->land_release_direct(); }
@@ -818,8 +1010,7 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
                 const auto body = std::lower_bound(members.begin(), members.end(), scanner->id,
                     [](const auto& row, EntityId id) { return row.object < id; });
                 const bool body_turns = !contained && body != members.end() && body->object == scanner->id
-                    && ((turret_only(*scanner->profile) && land_body_turns(land, i, *body, scanner->type_id,
-                            root->state.order, impl_->abilities, moving))
+                    && ((turret_only(*scanner->profile) && land_body_turns(land, i, *body, scanner->type_id, root->state.order))
                         || land_body_aims(land, i, *body, scanner->type_id, scanner->profile));
                 const auto* current = world.find(held.first);
                 std::optional<Fixed> current_priority;
@@ -841,7 +1032,18 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
                     CombatRandom random(world.seed, tick,
                         contained ? occupants.squads[i - squads.size()].entrant : squads[i].object, ship_slot);
                     held.second = tick + land_opportunity_scan_frames + random.uniform(0, land_opportunity_scan_jitter);
-                    const auto scan = land_scan(world, *scanner, judged(), held.first, land.target_query_margin, random, body_turns);
+                    // LC-31/WLAB-35: after an early Stop the scan can pick a tank behind
+                    // the walker. It cannot turn the hull or retain that tank outside the arc.
+                    bool scan_behind = body_turns;
+                    if (root && root->state.order.kind == OrderKind::stop && body != members.end()
+                        && body->object == scanner->id && turret_only(*scanner->profile)) {
+                        const auto* gun = land_live_unit(moving, scanner->id);
+                        const auto* profile = gun && gun->abilities ? impl_->abilities.find(scanner->type_id) : nullptr;
+                        const auto area = profile ? ability_slot(*profile, AbilityKind::barrage) : std::nullopt;
+                        if (area && land_barrage_released(land, *body, root->state.order, gun->abilities->slots[*area]))
+                            scan_behind = true;
+                    }
+                    const auto scan = land_scan(world, *scanner, judged(), held.first, land.target_query_margin, random, scan_behind);
                     if (current == nullptr) held.first = scan.found ? scan.found->id : invalid_entity_id;
                     else if (scan.found != nullptr && scan.found->id != current->id
                         && judged().better(*scan.found, scan.priority, current, current_priority))
@@ -875,8 +1077,6 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
                 if (land.crossing_shield(source.state.entity_id)) continue;
                 auto unit = world.units[i];
                 if (unit.in_duel) continue;
-                if (const auto mode = land.ability_motion.find(unit.id); mode != land.ability_motion.end())
-                    unit.alternate_projectile = mode->second.projectile == 1;
                 auto input = *source.combat;
                 const auto member = std::lower_bound(members.begin(), members.end(), unit.id,
                     [](const auto& row, EntityId id) { return row.object < id; });
@@ -921,7 +1121,8 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
                 if (source.abilities) {
                     const auto* profile = impl_->abilities.find(source.state.type_id);
                     const auto area = profile ? ability_slot(*profile, AbilityKind::barrage) : std::nullopt;
-                    if (area && source.abilities->slots[*area].position) {
+                    if (area && source.abilities->slots[*area].position
+                        && !(shares && land_barrage_released(land, *member, source.state.order, source.abilities->slots[*area]))) {
                         // A planted walker can sweep its turret across the point
                         // before the legs finish. A moving stride still blocks fire.
                         unit.barrage_turning = shares && (squads[member->squad].turning || member->walker.pivot.clip
@@ -986,6 +1187,9 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
     for (std::size_t i = 0; i < moving.size(); ++i) {
         if (errors[i]) return core::Result<void>::failure(*errors[i]);
         if (!shots[i]) continue;
+        if (world.units[i].weapon_clock && std::any_of(shots[i]->events.begin(), shots[i]->events.end(),
+                [](const auto& event) { return event.kind == CombatEventKind::weapon_fired; }))
+            land.combat_state.weapon_clocks.at(world.units[i].id).last_shot = tick + 1;
         moving[i].combat = std::move(shots[i]->state);
         // The first successful launch at the point, including a delayed
         // turret shot, owns frame zero of the ability countdown.
@@ -1147,6 +1351,11 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
     land_converted_attrition();
     // WLAB-70: a mine that was shot or stepped on leaves its blast, which flies from the next tick on.
     if (auto launched = launch_death_projectiles(*impacts_->killed); !launched) return launched;
+    // G-09: a dead host leaves movement below, and its height with it. Keep what the destruction journal read.
+    std::vector<EntityId> aloft;
+    if (!impacts_->killed->empty())
+        for (const auto& [entrant, entry] : land.garrison_entries)
+            if (land.garrison_dies_with_host(entry)) aloft.push_back(entrant);
     // The shared journal already removed killed children. Land additionally owns their physical roster.
     bool removed = false;
     for (const auto& killed : *impacts_->killed) {
@@ -1215,7 +1424,7 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
     live = std::move(*surviving_->survivors);
     land_garrison_restore_occupants(land, live, occupants);
     // G-09: a destroyed host releases or loses its occupants in the same death phase.
-    if (auto released = land_garrison_deaths(live, unloaded); !released) return released;
+    if (auto released = land_garrison_deaths(live, unloaded, aloft); !released) return released;
     // WLEN-48: a death explosion scares the surviving indigenous units around it.
     impl_->land_explosion_flight(live, *impacts_->killed);
     impl_->projectiles = std::move(*impacts_->projectiles);

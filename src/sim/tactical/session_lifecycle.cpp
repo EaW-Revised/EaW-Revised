@@ -91,6 +91,7 @@ void session_detail::SessionStoreRules::apply_movement_rules(const SpaceMovement
             box.y_extent = resolved.y;
         }
         box.parking_room = {};
+        box.parking_side = {};
         if (!rules.parking_room || box.obstacle || !dynamic_layer_index(box.layer)) continue;
         motion_detail::Calc calc;
         auto room = calc.mul(calc.length(box.x_extent, box.y_extent), rules.parking_hull_factor);
@@ -101,6 +102,16 @@ void session_detail::SessionStoreRules::apply_movement_rules(const SpaceMovement
             room = calc.add(room, calc.mul(turn, rules.parking_turning_factor));
         }
         box.parking_room = std::min(motion_detail::whole(max_motion_coordinate), std::max(room, box.hull_sweep));
+        box.parking_side = std::min(box.parking_room, std::max(box.hull_side, calc.mul(box.parking_room, rules.sides)));
+    }
+}
+
+void session_detail::SessionStoreRules::bind_parking(const std::optional<std::uint64_t> transition) {
+    parking_transition = transition;
+    circle_layout = setup.circle_parking || transition.has_value();
+    if (circle_layout) {
+        initial_movement.sides = math::Fixed::from_raw(math::Fixed::scale);
+        apply_movement_rules(initial_movement);
     }
 }
 
@@ -119,24 +130,18 @@ TacticalSession::Impl::Impl(const TacticalSetup& source, const std::span<const S
             if (!enabled) initial_movement.parking_turning_factor = motion.avoidance->wait_speed;
         }
         apply_movement_rules(initial_movement);
+        if (source.circle_parking) bind_parking(std::nullopt);
+        combat.script_stances.clear();
         if (source.campaign) {
+            // The recording owns these rows, including the legacy empty (team-only) case.
+            combat.campaign_relations = source.campaign->relations;
             TacticalReplay recording; recording.setup = source;
             const auto encoded = write_replay(recording);
             if (!encoded) initialization_error = encoded.error();
             else campaign_binding = core::sha256(encoded.value());
         }
         for (const auto& entry : durability.difficulty) {
-            const auto one = math::Fixed::from_raw(math::Fixed::scale);
-            if (entry.health == one && entry.shield == one) continue;
-            OwnerProfiles scaled{entry.player, {}};
-            scaled.profiles.reserve(durability.profiles.size());
-            for (const auto& profile : durability.profiles) {
-                auto changed = scale_profile(profile, entry);
-                if (!changed) { initialization_error = changed.error(); break; }
-                scaled.profiles.push_back(std::move(changed).value());
-            }
-            if (initialization_error) break;
-            owner_profiles.push_back(std::move(scaled));
+            if (auto bound = bind_profiles(entry); !bound) { initialization_error = bound.error(); break; }
         }
         for (const auto& profile : combat.profiles) for (const auto& weapon : profile.weapons) {
             if (!weapon.requires_manual_target && !weapon.manual_turret_required) continue;
@@ -558,6 +563,64 @@ const DurabilityProfile* TacticalSession::Impl::health_profile(const LiveUnit& u
         return unit.upgraded_durability ? &*unit.upgraded_durability : base_profile(unit.state.owner, unit.state.type_id);
     }
 
+core::Result<void> TacticalSession::Impl::bind_profiles(const DifficultyScale& scale) {
+    auto at = std::lower_bound(owner_profiles.begin(), owner_profiles.end(), scale.player,
+        [](const OwnerProfiles& row, PlayerId id) { return row.owner < id; });
+    if (at != owner_profiles.end() && at->owner == scale.player) at = owner_profiles.erase(at);
+    if (scale.health == StoryDifficulty::one && scale.shield == StoryDifficulty::one) return core::Result<void>::success();
+    OwnerProfiles scaled{scale.player, {}};
+    scaled.profiles.reserve(durability.profiles.size());
+    for (const auto& profile : durability.profiles) {
+        auto changed = scale_profile(profile, scale);
+        if (!changed) return core::Result<void>::failure(changed.error());
+        scaled.profiles.push_back(std::move(changed).value());
+    }
+    owner_profiles.insert(at, std::move(scaled));
+    return core::Result<void>::success();
+}
+
+core::Result<void> TacticalSession::Impl::switch_difficulty(const ScriptStoryPayload& command, UnitStage* staged) {
+    const auto player = command.player;
+    const auto& d = command.difficulty;
+    // The entry tables describe the initial controller. Thereafter the log supplies the AI flag,
+    // including for an AI whose factors are all unity and therefore have no durability row.
+    const auto prior = active_switches.find(player);
+    const bool was_ai = prior != active_switches.end() ? prior->second.flag
+        : durability.difficulty_of(player) || std::any_of(economy.players.begin(), economy.players.end(),
+            [player](const auto& account) { return account.player == player && account.ai; });
+    active_switches.insert_or_assign(player, command);
+    for (auto& account : economy.players) if (account.player == player) {
+        account.ai = command.flag;
+        account.credit_multiplier = d.credits;
+        account.ai_build_time_multiplier = d.build_time;
+    }
+    auto& scales = durability.difficulty;
+    auto at = std::lower_bound(scales.begin(), scales.end(), player,
+        [](const DifficultyScale& row, PlayerId id) { return row.player < id; });
+    const DifficultyScale neutral{player}, next{player, d.hull, d.shields, d.damage};
+    const bool present = at != scales.end() && at->player == player;
+    const auto previous = present ? *at : neutral;
+    if (present) at = scales.erase(at);
+    if (next != neutral) scales.insert(at, next);
+    const bool maxima_changed = previous.health != next.health || previous.shield != next.shield;
+    if (!maxima_changed && (!was_ai || (next.health == StoryDifficulty::one && next.shield == StoryDifficulty::one)))
+        return core::Result<void>::success();
+
+    // A restore already has the changed hit points. Only a live switch changes them.
+    std::vector<std::pair<LiveUnit*, DurabilityProfile>> affected;
+    if (staged) for (auto [id, unit] : *staged) {
+        if (unit.state.owner != player || !unit.durability) continue;
+        if (const auto* old = health_profile(unit)) affected.emplace_back(&unit, *old);
+    }
+    if (maxima_changed) {
+        if (auto bound = bind_profiles(next); !bound) return bound;
+    }
+    for (const auto& [unit, old] : affected)
+        if (auto applied = apply_bonuses(*unit, unit->upgrade_bonuses, BonusAdjustment::ownership, &old, was_ai ? &next : nullptr); !applied)
+            return applied;
+    return core::Result<void>::success();
+}
+
 const DurabilityProfile* TacticalSession::Impl::base_profile(const PlayerId owner, const TypeId type) const noexcept {
         if (!owner_profiles.empty()) {
             const auto scaled = std::lower_bound(owner_profiles.begin(), owner_profiles.end(), owner,
@@ -696,6 +759,8 @@ core::Result<TacticalSession> TacticalSession::from_replay(const TacticalReplay&
         }
     }
     for (const auto& key : replay.paused_frame) session.mark_paused_frame(key);
+    session.impl_->bind_parking(replay.parking_transition);
+    session.impl_->turn_transition = replay.turn_transition;
     session.impl_->searched_ticks = replay.searched_ticks;
     for (const auto& record : replay.object_turns) {
         if (const auto submitted = session.submit_object_turn(record); !submitted)
@@ -777,13 +842,17 @@ core::Result<TacticalSession> TacticalSession::from_replay(const TacticalReplay&
         if ((content.land_content_identity || replay.setup.match_identity)
             && content.land_content_identity != replay.setup.content_identity)
             return core::Result<TacticalSession>::failure(detail::diagnostic(
-                sim::match_identity_mismatch_code, "match identity mismatch: land-content"));
+                sim::match_identity_mismatch_code,
+                "This land battle recording cannot be played because the current land battle data differs from the recorded data. "
+                "(land-content)"));
     }
     auto result = create(replay.setup, content, load_notes);
     if (!result) return result;
     for (const auto& command : replay.commands)
         if (auto submitted = result.value().submit(command); !submitted) return core::Result<TacticalSession>::failure(submitted.error());
     for (const auto& key : replay.paused_frame) result.value().mark_paused_frame(key);
+    result.value().impl_->bind_parking(replay.parking_transition);
+    result.value().impl_->turn_transition = replay.turn_transition;
     result.value().impl_->searched_ticks = replay.searched_ticks;
     for (const auto& record : replay.object_turns) {
         if (record.tick >= replay.final_tick_count) {

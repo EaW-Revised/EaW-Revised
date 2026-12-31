@@ -26,6 +26,7 @@
     {"meshadditivevcolor", 0x0b93aa1ce2fad4e8U, {see_through, false, add, 0, back}, shader, 0.0F, ""},
     {"meshadditivevcolor", 0x78f78bec8660ea5cU, {see_through, false, add, 0, back}, shader, 0.0F, ""},
     {"meshalpha", 0x453e82918a26ef18U, {see_through, false, mix, 0, back}, origin, 0.0F, ""},
+    {"meshalpha", 0xe224cf9a9448b287U, {see_through, false, mix, 0, back}, shader, 0.0F, "", "MeshAlphaLit.fx"},
     {"meshalphagloss", 0x0d378832e6f5a280U, {see_through, false, mix, 0, back}, shader, 0.0F, ""},
     {"meshalphagloss", 0x4ea0538cfe27df00U, {see_through, false, mix, 0, back}, shader, 0.0F, ""},
     {"meshalphagloss", 0xdccfb4eb86f3e864U, {see_through, false, mix, 0, back}, shader, 0.0F, ""},

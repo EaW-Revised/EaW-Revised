@@ -56,7 +56,8 @@ OrderReceipt order_receipt(const gc::NativeEffect& effect) {
 constexpr std::uint8_t site_operation = 9, departure_operation = 10; // the two entries of a script's Change_Owner (story_reward)
 
 // #12995: what the calls of one replayed script service can have written, of the entries at the completed tick that no call of an
-// earlier service has repeated yet. The kind of an entry does not say who wrote it: the AI writes creations, payments and fleet orders
+// earlier service has repeated yet. Where the recording names the writers (#13296, RepeatedAuthors), those are the service's own entries and
+// no others. Else the kind of an entry does not say who wrote it: the AI writes creations, payments and fleet orders
 // before the scripts, and what the story does after them can write any kind. Two facts bound the service: its own technology writes and
 // landings follow its calls, and those of earlier services are passed by now, so nothing after the next open one is the service's. And
 // the story runs after the step's script service and before the resident scripts, so the first ends at the story's first entry and
@@ -67,6 +68,8 @@ struct Recorded {
     std::uint64_t told{};     // of a resident script: the sequence of the last entry that surely stood there before it, as the story's last
     std::uint64_t repeated{}; // the last entry that an earlier service repeated
     std::uint64_t scripted{std::numeric_limits<std::uint64_t>::max()}; // from this sequence on no entry is the AI's
+    // #13296: how many entries of the tick the service found, and how many follow those, when the recording says it.
+    std::optional<std::size_t> found, later;
 };
 bool owner_change(const gc::NativeEffect& effect) {
     const auto operation = effect.kind == gc::NativeEffectKind::story_reward ? journal_field(effect, 0, 1) : 0U;
@@ -78,6 +81,13 @@ std::span<const gc::NativeEffect> entries_now(const gc::GalacticSession& world) 
     auto first = effects.size();
     while (first != 0 && effects[first - 1].frontier == world.completed_tick()) --first;
     return effects.subspan(first);
+}
+// A script's capture credits follow its departures. They do not end the script
+// portion of the frontier, and no Give_Money call should consume them.
+bool script_award(const gc::GalacticSession& world, const gc::NativeEffect& effect) {
+    if (effect.kind != gc::NativeEffectKind::story_reward || journal_field(effect, 0, 1) != 2) return false;
+    const auto writer = world.native_author(effect.sequence).writer;
+    return writer == gc::NativeWriter::script || writer == gc::NativeWriter::resident;
 }
 constexpr std::uint64_t landing_operation = 8; // a script's Invade
 bool story_entry(const gc::NativeEffect& effect) {
@@ -91,11 +101,15 @@ Recorded service_bounds(const gc::GalacticSession& world, const std::set<gc::Pla
     const auto effects = entries_now(world);
     const bool resident = world.completed_tick() == world.repeated_frontier();
     Recorded out;
+    out.found = RepeatedAuthors(world, world.next_script_service()).found();
+    if (out.found) out.later = effects.size() - *out.found;
     for (const auto& effect : effects) {
-        if (effect.phase != gc::NativeEffectPhase::barrier) continue;
-        if (resident && story_entry(effect)) out.told = effect.sequence;
+        const auto writer = world.native_author(effect.sequence).writer;
+        if (effect.phase != gc::NativeEffectPhase::barrier || writer == gc::NativeWriter::ai) continue;
+        if (resident && story_entry(effect) && !script_award(world, effect)) out.told = effect.sequence;
         bool scripted = world.repeated_entry_passed(effect.sequence);
         if (scripted) out.repeated = effect.sequence;
+        scripted = scripted || writer != gc::NativeWriter::unknown;
         switch (effect.kind) {
         case Kind::object_despawn: case Kind::story_ai_usage: case Kind::player_stance: case Kind::script_deploy: scripted = true; break;
         case Kind::story_reward: scripted = scripted || owner_change(effect); break;
@@ -114,6 +128,7 @@ Recorded service_bounds(const gc::GalacticSession& world, const std::set<gc::Pla
     }
     // #13070: so is everything up to a technology or type-lock entry that no script call writes, in the journal's room and in the reads.
     out.told = std::max(out.told, entries_before_resident(world));
+    if (out.found && *out.found) out.told = std::max(out.told, effects[*out.found - 1].sequence);
     if (out.told) out.scripted = std::min(out.scripted, out.told + 1); // the AI writes before the story
     return out;
 }
@@ -135,11 +150,13 @@ std::uint64_t reached_entry(const gc::GalacticSession& world, const std::set<gc:
     using Kind = gc::NativeEffectKind;
     const auto effects = entries_now(world);
     const auto bounds = service_bounds(world, ai);
+    if (bounds.found) return *bounds.found ? effects[*bounds.found - 1].sequence : 0;
     auto passed = std::max(bounds.told, bounds.repeated);
     if (!effects.empty() && world.repeated_order() >= effects.front().sequence) passed = std::max(passed, world.repeated_order());
     if (passed) return passed;
     std::uint64_t last{};
     for (const auto& effect : effects) {
+        if (world.native_author(effect.sequence).writer == gc::NativeWriter::ai) { last = effect.sequence; continue; }
         const bool order = effect.kind == Kind::technology || effect.kind == Kind::production_lock || effect.kind == Kind::story_reward;
         if (effect.phase == gc::NativeEffectPhase::barrier && (effect.sequence >= bounds.scripted || order || story_entry(effect))) break;
         if (!certain || !repeated_by_calls(effect.kind)) last = effect.sequence;
@@ -152,9 +169,12 @@ std::shared_ptr<const Recorded> recorded_service(const gc::GalacticSession& worl
     const auto effects = entries_now(world);
     const bool resident = world.completed_tick() == world.repeated_frontier();
     auto out = std::make_shared<Recorded>(service_bounds(world, ai));
+    const RepeatedAuthors authors(world, world.next_script_service());
     for (const auto& effect : effects) {
         if (effect.phase != gc::NativeEffectPhase::barrier || effect.sequence <= out->told || world.repeated_entry_passed(effect.sequence)) continue;
+        if (script_award(world, effect)) continue;
         if (story_entry(effect)) break; // of the step's script service: the story comes after it
+        if (authors.elsewhere(effect)) continue;
         const bool open = effect.sequence > world.repeated_order(); // of a landing or a technology write: no order of a script has passed it
         switch (effect.kind) {
         case Kind::technology: case Kind::production_lock: {
@@ -197,6 +217,7 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
     // #12995: set in a step that repeats a recording. The shadow then holds only what the scripts read back: publication commits
     // nothing of it, and the entries that the calls repeated are passed.
     std::shared_ptr<const Recorded> recorded;
+    bool departure_first{};
     std::set<std::uint64_t> passed;                      // the sequences of the entries that this service has repeated so far
     std::vector<std::uint64_t> taken;                    // those of the running call
     mutable std::map<gc::FleetId, gc::Fleet> fleets_now; // what fleet() answered in a replay
@@ -246,6 +267,7 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
             if (!shadow) return nullptr;
             auto opened = std::make_shared<WorldBatch>(shared, std::move(shadow).value());
             opened->recorded.reset(); opened->found = std::move(view);
+            opened->reached = last;
             lived = {std::move(opened), 0, last};
         }
         if (lived.calls < admitted.size()) { // one copy for all calls since the last time
@@ -293,7 +315,15 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
     // whether the running call has asked for an order, which looks at the room itself.
     std::set<std::uint64_t> order_entries;
     bool silent{}, order_asked{};
+    // #13530: the tech levels that this batch's calls have set, by player. The ordered commit writes them later; the scripts read them at once.
+    std::map<gc::PlayerId, std::int64_t> levels;
     core::Result<void> keep_order_entry(const GalacticScriptOrder& order) override {
+        auto kept = count_order_entry(order);
+        if (kept)
+            if (const auto set = script_technology_level(*shared->world, *found_world(), order)) levels.insert_or_assign(set->player, set->level);
+        return kept;
+    }
+    core::Result<void> count_order_entry(const GalacticScriptOrder& order) {
         if (!recorded) {
             on_publish([](gc::GalacticSession& world) { world.reserve_journal_entry(); return core::Result<void>::success(); }, 1, {});
             return core::Result<void>::success();
@@ -301,6 +331,13 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
         order_asked = true;
         const auto& world = *shared->world;
         const auto last = last_repeated();
+        if (recorded->later) {
+            if (full_as_recorded(repeated_orders)) return refused<void>("the galactic command journal is full");
+            const auto entry = writes_no_entry(world, order) ? std::nullopt : repeated_order_entry(world, order, last, order_entries);
+            if (entry) order_entries.insert(*entry);
+            ++repeated_orders;
+            return core::Result<void>::success();
+        }
         if (writes_no_entry(world, order)) {
             if (repeated_orders >= room_after(surely_found())) return refused<void>("the galactic command journal is full");
             silent = true; ++repeated_orders;
@@ -335,7 +372,7 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
     // The rows a clone shares and then copies on its first write are those this batch already changed, beside the
     // staged effects, notifications and publication writes it carries.
     std::uint64_t clone_units() const noexcept override {
-        return 1 + 4 * (effects.size() + credits.size() + publish_writes.size() + stances.size() + batch.actor_changes().size());
+        return 1 + 4 * (effects.size() + credits.size() + publish_writes.size() + stances.size() + levels.size() + batch.actor_changes().size());
     }
 
     // The actor as this batch sees it: an existing actor of the world, or one the batch created.
@@ -351,6 +388,7 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
     bool come_to(const gc::GalacticSession::RepeatedRow& row, const Assembled into) const {
         if (shared->world->repeated_entry_passed(row.sequence) || row.sequence <= recorded->told) return true;
         if (passed.contains(row.sequence)) return !row.late;
+        if (shared->world->native_author(row.sequence).writer == gc::NativeWriter::ai) return true;
         if (row.sequence >= scripted()) return false;
         for (const auto& effect : entries_now(*shared->world)) if (effect.sequence == row.sequence) return !into || !joins(effect, *into);
         return true;
@@ -430,9 +468,9 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
                 return same && same->source == merge->source && same->target == merge->target && order_receipt(effect).admitted; })
             : move ? next_entry([&](const auto& effect) { return script_move(effect, move->fleet).has_value(); }) : nullptr;
         if (entry && move) {
-            // Later entries can have changed how far a run through held planets goes, not where its first hop leads.
-            const auto written = script_move(*entry, move->fleet);
-            if (move->path.size() < 2 || written->path[0] != move->path[0] || written->path[1] != move->path[1]) entry = nullptr;
+            // #13600: the whole path, as the call worked it out on the world that its service found. A hop that is shorter or longer is
+            // another call's, and the live game refused this one.
+            if (script_move(*entry, move->fleet)->path != move->path) entry = nullptr;
         }
         if (!entry || journal_field(*entry, 0, 4) != player || (move && hop_refused(player, move->fleet, *entry)))
             return core::Result<FleetReceipt>::success({false, 0, gc::GalacticRejectReason::none});
@@ -450,13 +488,21 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
         const auto receipt = then.stage_script_fleet(player, *script_move(entry, fleet));
         return receipt && !receipt.value().admitted && receipt.value().reason != gc::GalacticRejectReason::paused;
     }
+    bool movement_held{};
+    void hold_movement() override { movement_held = true; }
+    bool movement_conflict_pending() const override {
+        if (movement_held) return true;
+        if (recorded && !reached) reached = reached_entry(world(), players_of_ai());
+        return world().has_carried_conflict(reached);
+    }
     std::optional<gc::PlanetId> repeated_hop(const gc::FleetId fleet) const override {
-        if (const auto made = hops.find(fleet); made != hops.end()) return made->second.path[1];
+        const auto planet = [](const gc::MoveFleet& move) { return move.path.size() == 2 ? move.path[1] : gc::PlanetId{}; };
+        if (const auto made = hops.find(fleet); made != hops.end()) return planet(made->second);
         const auto* entry = next_entry([&](const auto& effect) { return script_move(effect, fleet).has_value()
             || (effect.kind == gc::NativeEffectKind::orbit_recheck && journal_field(effect, 4, 8) == fleet); });
         if (!entry) return std::nullopt;
         const auto move = script_move(*entry, fleet);
-        return move ? move->path[1] : gc::PlanetId{};
+        return move ? planet(*move) : gc::PlanetId{};
     }
     // A script's movement block orders one hop straight from planet to planet, or a run through held planets; the AI's own
     // one-hop orders are not straight.
@@ -478,6 +524,11 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
         if (entry) pass(*entry);
         return entry != nullptr;
     }
+    // #13296: whether the live game's journal was full before the running call, when the recording says what the service found in it: the
+    // room it had then, against the entries that its earlier calls have repeated and those that they counted without one.
+    bool full_as_recorded(const std::size_t orders) const {
+        return passed.size() - taken.size() + orders >= shared->world->native_journal_room() + *recorded->later;
+    }
     // Whether the live game's journal was full at a call that has no entry. A journal only grows, so an entry of a later call says
     // that it was not. Until a call has repeated its entry, a creation, a payment or a fleet order can be the AI's.
     // #13477: after a call of this service that wrote none, what that call kept is free again when the service ends. A later entry
@@ -495,7 +546,7 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
         return shared->world->native_journal_room() + static_cast<std::size_t>(effects.end() - after);
     }
     // The last entry that surely stands before the running call: one that a call has repeated or that no script can have written. An
-    // entry that the AI or a later call can have written is not counted: only its writer would say which (#13296).
+    // entry that the AI or a later call can have written is not counted: without its writer nothing says which.
     std::uint64_t surely_found() const { return std::max(reached_entry(*shared->world, players_of_ai(), true), last_repeated()); }
     // The last entry that a call of this service or of an earlier one has repeated.
     std::uint64_t last_repeated() const { return std::max(recorded->repeated, passed.empty() ? std::uint64_t{} : *passed.rbegin()); }
@@ -546,13 +597,14 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
         const auto planet = args.size() == 3 ? handle_id(args[1], script::foc::handle_game_object) : std::nullopt;
         const auto type = args.size() == 3 ? handle_id(args[2], script::foc::handle_type) : std::nullopt;
         const auto* entry = player && planet && type ? next_entry([&](const auto& effect) { return effect.kind == gc::NativeEffectKind::magic
+            && !(word(effect, 4) & ga::economic_replay::magic_cancels_returns)
             && word(effect, 1) == *player && word(effect, 2) == *planet && word(effect, 3) == *type; }) : nullptr;
         if (!entry || !batch.script_creations_open(*planet) || waits_for_change(*entry, *planet)) return decline("Spawn_Unit");
         if (auto tried = ask_first(action, args, *entry); !tried) return tried;
         pass(*entry);
         batch.repeat_script_request();
         constexpr std::size_t count_at = 4, first_at = 5;
-        if ((word(*entry, count_at) << 1) == 0) return Values::success({}); // the top bit is no part of the count
+        if ((word(*entry, count_at) & ga::economic_replay::magic_count_mask) == 0) return Values::success({});
         return Values::success({auth::Value{std::vector<auth::Value>{object_value(word(*entry, first_at))}}});
     }
     Values repeat_removal(const auth::ValueList& args) {
@@ -605,13 +657,20 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
         auto tried = attempt(action, args);
         if (!tried) return tried;
         const auto owner = static_cast<gc::PlayerId>(*player);
-        if (batch.script_planet_owner(*planet).value_or(planet_owner(*planet)) == owner) return tried; // the same owner changes nothing
+        const auto previous = batch.script_planet_owner(*planet).value_or(planet_owner(*planet));
+        if (previous == owner) return tried;
         const auto next = [&](const std::uint64_t operation) { return next_entry([&](const auto& effect) {
             return effect.kind == gc::NativeEffectKind::story_reward && journal_field(effect, 0, 1) == operation && journal_field(effect, 5, 8) == *planet; }); };
         const auto* site = next(site_operation);
         const auto* departure = next(departure_operation);
-        if (!site || !departure || journal_field(*site, 1, 4) != owner)
+        // Older recordings can contain a transfer between players of the same faction.
+        // Honour that entry, but a silent call must leave a later transfer alone.
+        if (!site || journal_field(*site, 1, 4) != owner) {
+            if (gc::same_planet_faction(found_world()->players(), previous, owner)) return tried;
             return decline("Change_Owner");
+        }
+        if (!departure) return decline("Change_Owner");
+        departure_first = departure->sequence < site->sequence;
         pass(*site); pass(*departure);
         batch.repeat_script_planet_owner(*planet, owner, shared->world->repeated_losses(departure->sequence));
         return tried;
@@ -679,19 +738,38 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
         if (!made.value().front()) return refused<auth::ValueList>("magic identity exceeds the Lua handle range");
         return Values::success({auth::Value{std::vector<auth::Value>{object_value(made.value().front())}}});
     }
-    // The account as this batch's calls have left it. In a replay the world has every payment of the step already.
+    // The account as this batch's calls have left it. In a replay the world has every payment of the step already: this is the account
+    // that the service found, with what its own entries since then have paid in and, for a bribed hop, taken out (#13601).
     std::optional<sim::math::Fixed> credits_now(const gc::PlayerId player) const {
         if (!recorded) return batch.credits(player);
+        // A cash grant may have been clamped differently when published after
+        // a capture. Script reads still see the private, pre-publication batch.
+        if (departure_first) {
+            if (const auto* staged = live(nullptr)) return staged->batch.credits(player);
+        }
         const auto& economy = found_world()->player_economy();
         if (!economy) return std::nullopt;
         const auto account = std::ranges::find(economy->players, player, &gc::GalacticPlayerEconomy::player);
         if (account == economy->players.end()) return std::nullopt;
         auto raw = account->credits.raw();
         constexpr std::size_t paid_at = 4;
-        for (const auto& effect : recorded->entries)
-            if (effect.kind == gc::NativeEffectKind::cash && passed.contains(effect.sequence) && word(effect, 1) == player)
-                raw += static_cast<std::int64_t>(word(effect, paid_at));
+        if (!reached) reached = reached_entry(*shared->world, players_of_ai());
+        for (const auto& effect : recorded->entries) {
+            // An entry that an older recording leaves to the AI is in the found account already.
+            if (effect.sequence <= *reached || !passed.contains(effect.sequence)) continue;
+            if (effect.kind == gc::NativeEffectKind::cash && word(effect, 1) == player) raw += static_cast<std::int64_t>(word(effect, paid_at));
+            if (effect.kind == gc::NativeEffectKind::fleet) raw += shared->world->repeated_credit_change(effect.sequence, player).raw();
+        }
         return sim::math::Fixed::from_raw(raw);
+    }
+    // The same for the tech level (#13530).
+    std::optional<std::int64_t> level_now(const gc::PlayerId player) const {
+        if (const auto set = levels.find(player); set != levels.end()) return set->second;
+        const auto world = found_world();
+        const auto& economy = world->player_economy();
+        if (!economy) return std::nullopt;
+        const auto account = std::ranges::find(economy->players, player, &gc::GalacticPlayerEconomy::player);
+        return account == economy->players.end() ? std::nullopt : std::optional(account->current_tech);
     }
     Values prevent(const auth::ValueList& args) {
         // RGC-178 / L-57: only an actor whose owner has an AI pool; any other owner (a human seat) is a warning without effect,
@@ -736,7 +814,10 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
         if (!balance) return refused<auth::ValueList>("cash names a player without an account");
         credits.push_back({gc::GalacticSession::CreditNotification::Kind::windfall, player, *balance, actual.value(), {}});
         auto payload = ga::economic_replay::cash(player, amount.value(), factor, actual.value());
-        batch.stage_script_journal(gc::NativeEffectKind::cash, payload);
+        batch.stage_script_journal(gc::NativeEffectKind::cash, payload,
+            [player, delta = amount.value(), factor](sim::math::Fixed paid) {
+                return ga::economic_replay::cash(player, delta, factor, paid);
+            });
         effects.emplace_back(gc::NativeEffectKind::cash, std::move(payload));
         return Values::success({});
     }
@@ -794,10 +875,11 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
             const auto orders = repeated_orders;
             const auto stances_before = stances;
             const bool silent_before = silent;
+            const bool held_before = movement_held;
             auto answer = repeat(action, args);
             // #13477: with an entry, the call found all entries before that one or wrote them itself, now or later, and what its
             // service had kept beside them. Where that leaves no room, the live game refused this call, and the entry is a later one's.
-            const bool full = !order_asked && (taken.empty() ? repeated_journal_full(orders, silent_before)
+            const bool full = !order_asked && (recorded->later ? full_as_recorded(orders) : taken.empty() ? repeated_journal_full(orders, silent_before)
                 : orders >= room_after(*std::ranges::min_element(taken) - 1));
             if (answer && !full) {
                 admitted.emplace_back(action, args);
@@ -805,6 +887,7 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
             }
             for (const auto sequence : taken) passed.erase(sequence); // a call that fails wrote nothing
             repeated_orders = orders; stances = stances_before; silent = silent_before;
+            movement_held = held_before;
             if (full) return refused<auth::ValueList>("the galactic command journal is full");
             // #13298: the reason of the live game. An order that found no room has given its own.
             if (!explained && !order_asked)
@@ -819,6 +902,7 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
     }
     core::Result<void> restore_admitted() {
         batch = captured;
+        movement_held = false;
         effects.clear(); credits.clear(); publish_writes.clear(); publish_journal = 0; stances.clear(); index.reset();
         for (const auto& [action, args] : admitted)
             if (auto again = act(action, args); !again) return core::Result<void>::failure(again.error());
@@ -845,9 +929,20 @@ struct WorldBatch final : auth::ImmediateEffectState, GalacticWorldBatch {
             return read ? Values::success({auth::Value{read->allied}, auth::Value{read->enemy}})
                 : refused<auth::ValueList>("a stance requires two players of the galaxy");
         }
-        if (name == "galactic.credits") {
+        if (name == "galactic.human_controls") { // no value: the campaign has no seat-control policy
+            const auto player = args.size() == 1 ? handle_id(args[0], script::foc::handle_player) : std::nullopt;
+            if (!player || *player > std::numeric_limits<gc::PlayerId>::max()) return refused<auth::ValueList>("invalid human control query player");
+            const auto human = gc::human_controls(*shared->world->snapshot(), static_cast<gc::PlayerId>(*player));
+            return human ? Values::success({auth::Value{*human}}) : Values::success({});
+        }
+        if (name == "galactic.credits" || name == "galactic.tech_level") {
             const auto player = args.size() == 1 ? handle_id(args[0], script::foc::handle_player) : std::nullopt;
             if (!player || *player > std::numeric_limits<gc::PlayerId>::max()) return refused<auth::ValueList>("invalid credit query player");
+            if (name == "galactic.tech_level") {
+                const auto level = level_now(static_cast<gc::PlayerId>(*player));
+                return level ? Values::success({auth::Value::number(script::numeric::LuaNumber(static_cast<int>(*level)))})
+                    : refused<auth::ValueList>("tech level query has no account");
+            }
             const auto amount = credits_now(static_cast<gc::PlayerId>(*player));
             return amount ? Values::success({auth::Value::number(script::numeric::from_fixed(*amount))})
                 : refused<auth::ValueList>("credit query has no account");
@@ -882,6 +977,8 @@ struct WorldHost final : auth::ImmediateEffectHost {
         const auto* batch = dynamic_cast<const WorldBatch*>(state.get());
         if (!batch || batch->shared != shared) return refused<void>("world immediate publication requires its own batch");
         auto& world = *shared->world;
+        // #13296: what the publication writes is this script service's. A replay counts the services as the live game did.
+        const gc::GalacticSession::NativeAuthorScope author(world, world.count_script_service());
         // Publication below changes the world step by step: everything a script's data can make fail is settled before
         // the first step. The journal is that: its bound, sequence and phase order for every entry the batch will write.
         // A replay has the batch's entries in the journal already.
@@ -916,6 +1013,7 @@ struct WorldHost final : auth::ImmediateEffectHost {
             // again and an entry before them that nobody has repeated yet stays open.
             if (auto committed = world.commit_native_actions(batch->captured, false, true); !committed) return committed;
             for (const auto sequence : batch->passed) world.pass_repeated_entry(sequence);
+            if (auto told = world.deliver_script_conquests(world.running_author()); !told) return told;
             for (const auto& write : batch->publish_writes)
                 if (auto written = write(world); !written) return written;
             return core::Result<void>::success();
@@ -929,7 +1027,8 @@ struct WorldHost final : auth::ImmediateEffectHost {
             if ((change.prevent_ai_usage || change.prefer_ground) && !batch->batch.script_removed(change.actor))
                 if (auto saved = world.set_story_ai_usage(change.actor, change.prevent_ai_usage, change.prefer_ground); !saved) return saved;
         }
-        for (const auto& notice : batch->credits)
+        // A transfer batch already notified at each cash step with the then-current cap.
+        if (!batch->batch.has_script_conquests()) for (const auto& notice : batch->credits)
             if (auto notified = world.notify_credit(notice); !notified) return notified;
         for (const auto& write : batch->publish_writes)
             if (auto written = write(world); !written) return written;
@@ -980,6 +1079,7 @@ void pass_repeated_fleet_reward(sim::galactic::GalacticSession& world, const sim
     // The story runs after the step's scripts, so its entries follow every one that is passed. The step's own next entries can only be
     // those of the resident scripts, which have not run yet.
     const auto effects = entries_now(world);
+    const RepeatedAuthors authors(world, world.running_author());
     std::uint64_t after = world.repeated_order();
     for (const auto& effect : effects) if (world.repeated_entry_passed(effect.sequence)) after = std::max(after, effect.sequence);
     const auto orbit = [&](const gc::GalacticSnapshot& at, const gc::FleetId id) -> const gc::Fleet* {
@@ -991,7 +1091,8 @@ void pass_repeated_fleet_reward(sim::galactic::GalacticSession& world, const sim
     gc::FleetId target{};
     std::size_t expected{};
     for (const auto& effect : effects) {
-        if (effect.sequence <= after || effect.phase != gc::NativeEffectPhase::barrier || effect.kind != gc::NativeEffectKind::fleet) continue;
+        if (effect.sequence <= after || effect.phase != gc::NativeEffectPhase::barrier || effect.kind != gc::NativeEffectKind::fleet
+            || authors.elsewhere(effect)) continue;
         const auto order = fleet_order(effect);
         if (const auto* merge = order ? std::get_if<gc::MergeFleets>(&*order) : nullptr) {
             if (merges.empty() || merge->target != target) {

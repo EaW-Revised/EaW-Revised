@@ -2,6 +2,8 @@
 #include "galactic_support.hpp"
 #include "eawr/campaign/auto_resolve_live.hpp"
 #include "eawr/campaign/auto_resolve_round.hpp"
+#include "eawr/campaign/auto_resolve_solver.hpp"
+#include "eawr/campaign/auto_resolve_exchange.hpp"
 #include "eawr/assets/map.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/script/authoritative/clock_rng.hpp"
@@ -46,7 +48,7 @@ GalacticTypeTable types() {
 }
 AutoResolveCombatant object(const EntityId id, std::string name, const bool hero = false, const bool planet = false, const bool transport = false) {
     AutoResolveCombatant value; value.id = id; value.type = std::move(name);
-    value.named_hero = hero; value.planet = planet; value.transport = transport; return value;
+    value.named_hero = hero; value.planet = planet; value.transport = transport; value.transport_object = transport; return value;
 }
 AutoResolveStrength strength(std::vector<AutoResolveCombatant> a = {object(1, "Ten")},
     std::vector<AutoResolveCombatant> b = {object(2, "Ten")}, const BattleLayer layer = BattleLayer::space) {
@@ -170,7 +172,112 @@ void winner_cases() {
     result = auto_resolve_combat_round(value, table, bits, rules(), humans(), {}, {});
     expect(result && result.value().winner == 20 && result.value().retreating_player == 10, "space shortcut larger count");
 }
+void transport_cases() {
+    const auto table = types();
+    auto hero = object(2, "Hundred", true);
+    hero.transport_object = true; // a transport that fights as the hero company
+    const auto ordinary = object(3, "Zero", false, false, true);
+    auto value = strength({object(1, "Zero")}, {hero});
+    auto& roster = value.gathered.sides[1].combatants;
+    for (const std::size_t expected : {0U, 1U, 2U, 3U, 3U, 4U}) {
+        const auto result = auto_resolve_combat_round(value, table, bits, rules(), humans(), services(), first(), 20);
+        std::size_t survivors = 0;
+        if (result) for (const auto& unit : roster)
+            if (!allocation(result.value(), unit.id).killed) ++survivors;
+        expect(result && survivors == expected, "WAR-38 survivor count for " + std::to_string(roster.size()) + " transports");
+        roster.push_back(ordinary);
+        roster.back().id = roster.size() + 1;
+    }
+    roster = {ordinary, hero};
+    for (int order = 0; order < 2; ++order) {
+        const auto result = auto_resolve_combat_round(value, table, bits, rules(), humans(), services(), first(), 20);
+        expect(result && allocation(result.value(), hero.id).escaped_transport && allocation(result.value(), ordinary.id).killed,
+            "WAR-38 the hero takes the only escape slot in either order");
+        std::reverse(roster.begin(), roster.end());
+    }
+    auto context = humans();
+    context.players[1].playable = false;
+    const auto wiped = auto_resolve_combat_round(value, table, bits, rules(), context, services(), first(), 20);
+    expect(wiped && allocation(wiped.value(), hero.id).killed && allocation(wiped.value(), ordinary.id).killed,
+        "WAR-38 non-playable loser loses both transports including the hero");
+
+    auto winning = strength({hero}, {object(1, "Hundred")});
+    winning.sides[0].force[1] = winning.sides[0].force[2] = f(110);
+    auto ai = humans();
+    ai.players[0].human = false;
+    auto adapters = services();
+    adapters.learning_type = {};
+    const auto won = auto_resolve_combat_round(winning, table, bits, rules(), ai, adapters, first());
+    expect(won && won.value().winner == 10 && !allocation(won.value(), hero.id).killed && won.value().learning.empty(),
+        "WAR-45/48 winning AI transport survives low budget without a learning lookup or row");
+
+    hero.named_hero = false;
+    const auto fired = auto_resolve_attacks(strength({hero}, {object(1, "Zero")}), table, bits, humans(), services());
+    expect(fired && fired.value()[1][1] == f(0), "a transport object with an ordinary ship combat type fires");
+}
+void hero_pick_cases() {
+    auto table = types();
+    auto hero = unit("Leader", 10);
+    hero.named_hero = true;
+    table.types.push_back(hero);
+    AutoResolveRoster roster;
+    const auto add = [&](EntityId id, std::string original, std::string current) {
+        AutoResolveObject row;
+        row.id = id; row.original_type = std::move(original); row.current_type = std::move(current);
+        roster.objects.push_back(std::move(row));
+    };
+    add(1, "Hundred", "Hundred");
+    add(2, "Leader", "Leader");
+    add(3, "Ten", "Ten");
+    add(4, "Leader", "Ten"); // Former hero, still fighting as the named type.
+    add(5, "Ten", "Leader"); // Current hero, fighting as an ordinary ship.
+    add(6, "Ten", "Ten");
+    auto live = services(f(0));
+    live.contains_named_hero = [](const AutoResolveCombatant&) { return ok(false); };
+    live.named_hero_objects = auto_resolve_named_hero_objects(roster, table);
+    const auto sides = strength({object(1, "Hundred"), object(2, "Leader", true), object(3, "Ten")},
+        {object(4, "Leader", true), object(5, "Ten"), object(6, "Ten")}).gathered;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        const auto value = auto_resolve_strength(sides, table, categories, bits, executor).value();
+        // Exhaust the two ordinary orders on each side. Neither priority pick may ask the stream.
+        for (const auto a : {0U, 1U}) for (const auto b : {0U, 1U}) {
+            std::vector<std::size_t> counts;
+            const auto result = auto_resolve_combat_round(value, table, bits, rules(), humans(), live, [&](std::size_t count) {
+                counts.push_back(count);
+                const std::size_t choice = counts.size() == 1 ? a : b;
+                return ok(count == 1 ? std::size_t{0} : choice);
+            });
+            expect(result && result.value().winner == 10 && result.value().allocations.size() == 6
+                && result.value().allocations[0].id == 2 && result.value().allocations[3].id == 5
+                && counts == std::vector<std::size_t>{2, 1, 2, 1},
+                "WAR-41 current heroes lead both queues independently of original and combat types");
+        }
+
+        auto cargo = live;
+        cargo.contains_named_hero = [](const AutoResolveCombatant& row) { return ok(row.id == 6); };
+        const auto self = object(5, "Zero", false, false, true);
+        const auto carrier = object(6, "Zero", false, false, true);
+        const auto convoy = strength({object(1, "Hundred")}, {self, carrier, object(3, "Ten")});
+        const auto fleet = auto_resolve_strength(convoy.gathered, table, categories, bits, executor).value();
+        std::vector<std::size_t> counts;
+        const auto result = auto_resolve_combat_round(fleet, table, bits, rules(), humans(), cargo, first(&counts), 20);
+        expect(result && allocation(result.value(), 6).escaped_transport && allocation(result.value(), 5).killed
+            && counts == std::vector<std::size_t>{1, 1},
+            "WAR-38 cargo gets the escape slot, WAR-41 still picks the dead hero transport without a draw");
+
+        const auto escort = strength({object(1, "Hundred"), carrier, object(2, "Leader", true)}, {object(3, "Ten")});
+        const auto winning = auto_resolve_strength(escort.gathered, table, categories, bits, executor).value();
+        counts.clear();
+        const auto picked = auto_resolve_combat_round(winning, table, bits, rules(), humans(), cargo, first(&counts));
+        expect(picked && picked.value().allocations.size() == 4 && picked.value().allocations[0].id == 6
+            && picked.value().allocations[1].id == 2 && counts == std::vector<std::size_t>{1, 1},
+            "WAR-41 a hero passenger and a hero ship share priority in queue order");
+    }
+}
 void allocation_cases() {
+    transport_cases();
+    hero_pick_cases();
     const auto table = types();
     auto value = strength({object(1, "Hundred"), object(3, "Ten")}, {object(2, "Hundred")});
     value.sides[0].force = {f(0), f(110), f(110), f(0), f(0), f(0)};
@@ -419,8 +526,170 @@ void transaction_and_initiate() {
     expect(overrun && overrun.value().state.outcome && overrun.value().state.outcome->winner == 10,
         "WAR-50 overrun loser requests retreat at every round invocation");
 }
+// #3148: the solver seam. The original entry is the existing round functions, step for step and draw for draw; the modern path retains its own record.
+void solver_seam() {
+    namespace gc = eawr::sim::galactic;
+    const auto* solver = find_auto_resolve_solver(gc::AutoResolveSolverId::original);
+    expect(solver && solver->id() == gc::AutoResolveSolverId::original && solver->version() == gc::auto_resolve_original_version,
+        "the original solver is found with its id and version");
+    expect(find_auto_resolve_solver(gc::AutoResolveSolverId::modern) != nullptr, "modern solver registered");
+    if (!solver) return;
+    auto value = strength();
+    // Pre-seam WAR-41/111 fixture, with real random choices on both sides.
+    value.gathered.sides[0].combatants.push_back(object(3, "Ten"));
+    value.gathered.sides[1].combatants.push_back(object(4, "Ten"));
+    const eawr::platform::ThreadWorkerAdapter executor(1);
+    value = auto_resolve_strength(value.gathered, types(), categories, bits, executor).value();
+    const gc::AutoResolveSelection selection{};
+    const auto round_types = types();
+    const auto config = rules();
+    const auto context = humans();
+    const auto adapters = services(f(0));
+    {
+        const auto* modern = find_auto_resolve_solver(gc::AutoResolveSolverId::modern);
+        if (!modern) return;
+        AutoResolveBattleContext battle;
+        AutoResolveProfiles profiles;
+        profiles.types.resize(4);
+        for (auto& profile : profiles.types) {
+            profile.hull = profile.build_cost = f(100);
+            profile.weapons.emplace_back().dps = f(1);
+        }
+        profiles.types[0].hero = true;
+        profiles.types[1].transport = true;
+        profiles.types[2].station = true;
+        profiles.types[3].weapons.front().dps = f(20);
+        AutoResolveTuning tuning;
+        tuning.seconds = 1;
+        tuning.luck = {};
+        battle.tables.profiles = &profiles;
+        battle.tables.tuning = &tuning;
+        battle.defender = 1;
+        for (std::size_t i = 0; i < 2; ++i) {
+            auto& side = battle.sides[i];
+            side.owner = value.gathered.sides[i].owner;
+            side.can_retreat = true;
+            side.capacity.reset();
+            for (const auto& unit : value.gathered.sides[i].combatants) {
+                auto& row = side.roster.emplace_back();
+                row.unit = unit;
+                row.profile = static_cast<std::uint32_t>(2 * i + side.roster.size() - 1);
+            }
+            side.first_combatant = side.roster.front().unit.id;
+        }
+        battle.sides[0].roster.back().unit.transport = true;
+        battle.sides[0].roster.front().unit.named_hero = true;
+        battle.sides[1].roster.front().unit.planet = true;
+        battle.sides[1].roster.front().station_levels = {"Outpost", "Base", "Fortress"};
+        const gc::AutoResolveSelection selected{gc::AutoResolveSolverId::modern};
+        eawr::script::authoritative::RandomStream random(123, 7, 99);
+        auto run = [&] { return modern->solve({true, {}, {}, value, round_types, bits, config, context,
+            adapters, random, 0, selected, &battle}); };
+        const auto result = run();
+        expect(result && result.value().record && result.value().record->units.size() == 4
+            && result.value().step.state.outcome && !random.draws(), "modern exchange retains every participant without campaign draws");
+        if (result && result.value().step.state.outcome) {
+            const auto& round = *result.value().step.state.outcome;
+            expect(round.winner == battle.sides[1].owner && round.retreating_player == battle.sides[0].owner,
+                "surviving losing units retreat");
+            expect(std::any_of(round.allocations.begin(), round.allocations.end(), [&](const auto& a) {
+                return a.id == battle.sides[0].first_combatant && !a.killed;
+            }), "the surviving hero leaves with the withdrawing force");
+            expect(std::any_of(round.allocations.begin(), round.allocations.end(), [](const auto& a) {
+                return a.escaped_transport;
+            }), "the transport escapes with the losing side");
+            expect(std::any_of(round.allocations.begin(), round.allocations.end(), [](const auto& a) {
+                return a.retained_base_type == "Fortress";
+            }), "the winning station keeps its authored level");
+        }
+        {
+            auto blocked = battle;
+            auto& loser = blocked.sides[0];
+            loser.computer = true;
+            loser.can_retreat = false;
+            auto& carrier = loser.roster.back();
+            carrier.unit.transport_object = true;
+            carrier.unit.transport = false; // a company supplied the strength type
+            carrier.learning_type = "Company";
+            auto passengers = adapters;
+            passengers.contains_named_hero = [&](const auto& unit) { return ok(unit.id == carrier.unit.id); };
+            const auto loss = modern->solve({true, {}, {}, value, round_types, bits, config, context,
+                passengers, random, 0, selected, &blocked});
+            expect(loss && loss.value().record && loss.value().step.state.outcome
+                && loss.value().step.state.outcome->learning.empty()
+                && std::any_of(loss.value().step.state.outcome->allocations.begin(),
+                    loss.value().step.state.outcome->allocations.end(), [&](const auto& allocation) {
+                        return allocation.id == carrier.unit.id && allocation.killed && !allocation.escaped_transport;
+                    }), "an interdicted lone hero transport dies and contributes no space learning");
+        }
+        const auto overrun = modern->solve({true, {}, {}, value, round_types, bits, config, context,
+            adapters, random, battle.sides[1].owner, selected, &battle});
+        expect(overrun && !overrun.value().record && overrun.value().fallback_reason.find("overrun") != std::string::npos
+            && overrun.value().step.state.outcome && overrun.value().step.state.outcome->winner == battle.sides[0].owner,
+            "WAR-50 forces the stronger side to retreat through the original transaction");
+        profiles.types.emplace_back();
+        profiles.types.back().hull = profiles.types.back().speed = f(10);
+        profiles.types.back().weapons.emplace_back().dps = f(50);
+        profiles.types.front().tier_craft[1].push_back({4, 2, 0, f(1)});
+        battle.sides[0].tech = 1;
+        const auto carrier = run();
+        expect(result && result.value().record && carrier && carrier.value().record
+            && carrier.value().record->starting_strength[0] > result.value().record->starting_strength[0],
+            "the owner's higher tech adds its carrier complement to the exchange");
+        battle.sides[0].tech = 0;
+        profiles.types[0].superweapon = true;
+        profiles.types[3].counters_superweapon = true;
+        const auto counter = run();
+        expect(counter && counter.value().record && counter.value().step.state.outcome
+            && counter.value().step.state.outcome->superweapon_victory, "the modern return records a superweapon counter");
+        tuning.step_seconds = 0;
+        const auto failed = run();
+        expect(failed && !failed.value().record && failed.value().fallback_reason == "invalid exchange step", "exchange error uses the original transaction");
+        tuning.step_seconds = 1;
+        battle.land = true;
+        const auto land = run();
+        expect(land && !land.value().record, "land uses the original transaction");
+        battle.land = false;
+        battle.unavailable = true;
+        const auto missing = run();
+        expect(missing && !missing.value().record, "missing space rules use the original transaction");
+    }
+    {
+        eawr::script::authoritative::RandomStream direct(123, 7, 99), seam(123, 7, 99);
+        AutoResolveRoundState retained;
+        for (const auto now : {f(0), f(100), f(101)}) {
+            const auto before = seam.draws();
+            const auto expected = step_auto_resolve_round_transaction(retained, now, false, value, round_types, bits,
+                config, context, adapters, direct);
+            const auto actual = solver->solve({false, retained, now, value, round_types, bits, config, context, adapters, seam, 0, selection});
+            expect(expected && actual && expected.value().state == actual.value().step.state && direct.draws() == seam.draws(),
+                "multi-unit service matches the original transaction");
+            if (!expected || !actual) return;
+            if (retained.outcome) expect(before == seam.draws() && retained.outcome == actual.value().step.state.outcome,
+                "a retained outcome is never rolled again");
+            retained = expected.value().state;
+        }
+        expect(retained.outcome && seam.draws() > 0 && direct.next_word() == seam.next_word(), "real draws preserve the next word");
+        eawr::script::authoritative::RandomStream fixture(123, 7, 99);
+        (void)fixture.next_in_range(0, 1);
+        (void)fixture.next_in_range(0, 1);
+        expect(retained.outcome && retained.outcome->random_picks == 4 && seam.draws() == fixture.draws() + 1,
+            "two two-way picks and two singletons, followed by the next-word comparison");
+    }
+    for (const bool fresh : {true, false}) {
+        eawr::script::authoritative::RandomStream direct(123, 7, 99), seam(123, 7, 99);
+        const AutoResolveRoundState previous{};
+        const auto expected = fresh ? initiate_auto_resolve_round(f(0), value, round_types, bits, config, context, adapters, direct, 20)
+            : step_auto_resolve_round_transaction(previous, f(0), false, value, round_types, bits, config, context, adapters, direct, 20);
+        const auto actual = solver->solve({fresh, previous, f(0), value, round_types, bits, config, context, adapters, seam, 20, selection});
+        expect(expected && actual && actual.value().step.state == expected.value().state
+            && actual.value().step.progress == expected.value().progress && !actual.value().record,
+            "the seam returns the original round and records nothing");
+        expect(direct.draws() == seam.draws() && direct.next_word() == seam.next_word(), "the seam draws the same random stream");
+    }
+}
 int main(int argc, char**) {
-    try { if (argc > 1) stock(); else { defaults(); attack_cases(); winner_cases(); allocation_cases(); timing(); fh30(); transaction_and_initiate(); } }
+    try { if (argc > 1) stock(); else { defaults(); attack_cases(); winner_cases(); allocation_cases(); timing(); fh30(); transaction_and_initiate(); solver_seam(); } }
     catch (const std::exception& error) { expect(false, error.what()); }
     return galactic_test::failures ? 1 : 0;
 }

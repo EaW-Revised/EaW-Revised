@@ -494,6 +494,202 @@ void nonparticipant_team_contracts() {
         expect(!commandable(61) && std::none_of(seats.begin(), seats.end(), [](const auto& s) { return s.player == 61; }),
             "WST-120: an AI on neither side stays a background owner");
     }
+    {
+        // TL-24: 1 is a seat. The two background owners start together and all stances match teams.
+        auto scene = input;
+        scene.upgrade_players.clear();
+        for (auto& side : scene.sides) if (side.player == 47) side.human = false;
+        for (auto& faction : scene.map.factions) faction.space_unit_cap = 2;
+        auto mission = record;
+        mission.story_plot = "mission.xml";
+        mission.tactical.story.emplace();
+        auto entry = take(campaign::build_space_entry(mission, scene, 100, 17));
+        campaign::SpaceRuleInputs rules;
+        rules.players = {{1,whole(100),0,5,1,{},false,{}},{2,whole(100),0,5,1,{},false,{}}};
+        auto ordinary = entry;
+        ordinary.conflict.tactical.story.reset();
+        check(campaign::apply_space_rules(ordinary, scene.map, rules));
+        expect(ordinary.conflict.tactical.campaign->relations.empty(),
+            "TL-24: without a story these relations use the short form");
+        check(campaign::apply_space_rules(entry, scene.map, rules));
+        const auto& setup = entry.conflict.tactical;
+        expect(setup.story && setup.campaign->relations.size() == setup.players.size(),
+            "TL-24: a story retains the starting rows even when every pair matches teams");
+        auto redundant = setup;
+        redundant.story.reset();
+        expect(!tt::validate_setup(redundant), "TL-24: the same table is redundant outside a story");
+        auto rebound = entry.content;
+        rebound.combat.campaign_relations.clear();
+        const auto verify = [](const tt::TacticalSession& battle, bool moved) {
+            const auto players = battle.snapshot()->players();
+            const auto* combat = &battle.combat();
+            expect(tt::players_allied(players, 1, 47) == moved && tt::players_allied(players, 47, 61) != moved,
+                "TL-24: Make_Ally moves 47 from 61's team to 1's team");
+            expect(tt::players_allied(players, 1, 47, combat) == moved && tt::players_hostile(players, 47, 1, combat)
+                && tt::players_allied(players, 47, 61, combat) && tt::players_allied(players, 61, 47, combat),
+                "TL-24: the reverse stance and both directions of the original alliance stay unchanged");
+        };
+        std::string first;
+        for (const unsigned workers : {1U, 2U, 4U, 8U}) {
+            const platform::ThreadWorkerAdapter executor(workers);
+            auto live = take(tt::TacticalSession::create(setup, entry.content));
+            verify(live, false);
+            check(live.submit({{0, 1, 0}, {}, tt::ScriptStancePayload{1, 47, true}}));
+            static_cast<void>(take(live.step(executor)));
+            verify(live, true);
+            const auto saved = take(live.save_checkpoint_state());
+            const auto recording = take(tt::parse_replay(take(tt::write_replay(live.record()))));
+            expect(recording.setup.campaign->relations == setup.campaign->relations,
+                "TL-24: extension 10 records the starting rows independently of the stance command");
+            auto loaded = take(tt::TacticalSession::from_replay(recording, rebound));
+            check(loaded.load_checkpoint_state(saved));
+            verify(loaded, true);
+            auto playback = take(tt::TacticalSession::from_replay(recording, rebound));
+            static_cast<void>(take(playback.step(executor)));
+            verify(playback, true);
+            if (first.empty()) first = live.state_sha256();
+            expect(live.state_sha256() == first && loaded.state_sha256() == first && playback.state_sha256() == first,
+                "TL-24: live, restored and replayed story stances agree on 1/2/4/8 workers");
+
+            auto old = recording;
+            old.setup.campaign->relations.clear();
+            const auto bytes = take(tt::write_replay(old));
+            const auto parsed = take(tt::parse_replay(bytes));
+            expect(take(tt::write_replay(parsed)) == bytes, "TL-24: an older story keeps its short encoding");
+            auto legacy = take(tt::TacticalSession::from_replay(parsed, entry.content));
+            static_cast<void>(take(legacy.step(executor)));
+            const auto players = legacy.snapshot()->players();
+            expect(tt::players_allied(players, 47, 1, &legacy.combat())
+                && tt::players_hostile(players, 47, 61, &legacy.combat())
+                && tt::players_hostile(players, 61, 47, &legacy.combat()),
+                "TL-24: without recorded rows the reverse and unrelated stances follow the changed teams");
+        }
+    }
+    {
+        auto raid = input;
+        raid.upgrade_players.clear();
+        raid.map.factions.push_back({"Hostile", false, false, false, {}});
+        raid.map.factions.back().relations.emplace().enemies = {"Rebel", "Empire"};
+        raid.map.factions.front().relations.emplace().allies = {"Hostile"};
+        const auto built = take(campaign::build_space_entry(record, raid, 100, 17));
+        tt::TacticalReplay replay;
+        replay.setup = built.conflict.tactical;
+        const auto saved = take(tt::parse_replay(take(tt::write_replay(replay))));
+        expect(saved.setup.players == replay.setup.players && saved.setup.players.size() == raid.map.factions.size()
+            && saved.setup.skirmish->slots.size() == 2, "SSU-11: every campaign faction has a recorded player, only two have seats");
+        expect(saved.setup.players.back().faction_id == battle::faction_id("Hostile")
+            && !saved.setup.players.back().commandable(), "SSU-11: an unbound faction needs no map object or multiplayer flag");
+        const auto hostile = saved.setup.players.back().player_id;
+        auto session = take(tt::TacticalSession::from_replay(saved, built.content));
+        const auto players = session.snapshot()->players();
+        expect(tt::players_hostile(players, hostile, 1, &session.combat()) && tt::players_hostile(players, hostile, 2, &session.combat())
+            && tt::players_allied(players, 1, hostile, &session.combat()) && !tt::players_hostile(players, 1, hostile, &session.combat()),
+            "SSU-11: the background player and the combatants read their own lists independently");
+    }
+    {
+        auto orbital = input;
+        orbital.upgrade_players.clear();
+        orbital.structures = {{41, 7, 47, {}}};
+        orbital.types.back().every_marker_type = "Station";
+        orbital.map.placements.push_back(marker(8, "Station orbit", 2000));
+        orbital.map.placements.back().marker_for.push_back({"Station", {}});
+        for (auto& faction : orbital.map.factions) faction.space_unit_cap = 2;
+        orbital.map.factions[3].relations.emplace().enemies = {"Empire", "Rebel"};
+        orbital.map.factions[1].relations.emplace().enemies = {"RenamedThird"};
+        for (auto& relation : orbital.relations) {
+            if ((relation.player == 47 && relation.other == 2) || (relation.player == 2 && relation.other == 47)) {
+                relation.allied = true;
+                relation.enemy = false;
+            }
+            if (relation.player == 47 && relation.other == 1) relation.enemy = false;
+        }
+        auto entry = take(campaign::build_space_entry(record, orbital, 100, 17));
+        campaign::SpaceRuleInputs rules;
+        rules.players = {{1,whole(100),0,5,1,{},false,{}},{2,whole(100),0,5,1,{},false,{}}};
+        check(campaign::apply_space_rules(entry, orbital.map, rules));
+        const auto& setup = entry.conflict.tactical;
+        expect(std::any_of(setup.units.begin(), setup.units.end(), [](const auto& unit) {
+            return unit.owner == 47 && unit.type_id == battle::type_id("Station");
+        }), "SSU-11: the live ally owns its orbital station");
+        tt::TacticalReplay recording;
+        recording.setup = setup;
+        const auto saved = take(tt::parse_replay(take(tt::write_replay(recording))));
+        expect(!setup.campaign->relations.empty() && saved.setup.campaign->relations == setup.campaign->relations,
+            "SSU-11: campaign extension 10 retains live directed relations");
+        const auto verify = [](const tt::TacticalSession& battle) {
+            const auto players = battle.snapshot()->players();
+            const auto* combat = &battle.combat();
+            expect(tt::players_allied(players, 47, 2, combat) && tt::players_allied(players, 2, 47, combat)
+                && !tt::players_hostile(players, 47, 2, combat) && !tt::players_hostile(players, 2, 47, combat),
+                "SSU-11: the station and defender are allies despite their faction enemies lists");
+            expect(!tt::players_allied(players, 47, 1, combat) && !tt::players_hostile(players, 47, 1, combat)
+                && tt::players_hostile(players, 1, 47, combat), "SSU-11: live neutrality in one direction overrides the list");
+        };
+        auto rebound = entry.content;
+        rebound.combat.campaign_relations.clear();
+        std::string first;
+        for (const unsigned workers : {1U, 2U, 4U, 8U}) {
+            const platform::ThreadWorkerAdapter executor(workers);
+            auto live = take(tt::TacticalSession::create(setup, entry.content));
+            auto playback = take(tt::TacticalSession::from_replay(saved, rebound));
+            verify(live);
+            verify(playback);
+            static_cast<void>(take(live.step(executor)));
+            static_cast<void>(take(playback.step(executor)));
+            verify(playback);
+            if (first.empty()) first = live.state_sha256();
+            expect(live.state_sha256() == first && playback.state_sha256() == first,
+                "SSU-11: live and recorded station relations agree on 1/2/4/8 workers");
+        }
+        // Construct the pre-512 bytes independently of the writer's empty-table path.
+        // This synthetic battle uses the short header and extension 10 ends with the table.
+        recording.final_tick_count = 3;
+        auto bytes = take(tt::write_replay(recording));
+        const auto u16 = [&](std::size_t offset) {
+            return std::size_t{bytes.at(offset)} | (std::size_t{bytes.at(offset + 1)} << 8U);
+        };
+        const auto put16 = [&](std::size_t offset, std::size_t value) {
+            bytes.at(offset) = static_cast<std::uint8_t>(value);
+            bytes.at(offset + 1) = static_cast<std::uint8_t>(value >> 8U);
+        };
+        const auto header = u16(10); // after magic and format
+        const auto tail = 4U + setup.players.size() * 3U * sizeof(std::uint64_t);
+        for (std::size_t tag = tt::replay_header_size + 4; tag + 4 <= header;) {
+            const auto length = u16(tag + 2), body = tag + 4, end = body + length;
+            if (end > header || end > bytes.size()) break;
+            if (u16(tag) == tt::replay_extension_campaign) {
+                if (length < tail + 4 || u16(body) < 7U + 512U) break;
+                put16(body, u16(body) - 512U);
+                put16(tag + 2, length - tail);
+                put16(10, header - tail);
+                bytes.erase(bytes.begin() + (end - tail), bytes.begin() + end);
+                break;
+            }
+            tag = end;
+        }
+        expect(u16(10) + tail == header, "SSU-11: the legacy input omits exactly the extension 10 relation tail");
+        recording.setup.campaign->relations.clear();
+        const auto old = take(tt::parse_replay(bytes));
+        expect(old == recording && take(tt::write_replay(old)) == bytes,
+            "SSU-11: the old campaign recording loads and rewrites byte for byte without the relation table");
+
+        std::vector<std::string> team_hashes;
+        for (const unsigned workers : {1U, 2U, 4U, 8U}) {
+            const platform::ThreadWorkerAdapter executor(workers);
+            auto legacy = take(tt::TacticalSession::from_replay(old, entry.content));
+            auto teams = take(tt::TacticalSession::create(recording.setup, rebound));
+            expect(legacy.combat().campaign_relations.empty()
+                && tt::players_hostile(legacy.snapshot()->players(), 47, 1, &legacy.combat()),
+                "SSU-11: a recording without the optional table uses teams even with newer content");
+            for (std::uint64_t tick = 0; tick < recording.final_tick_count; ++tick) {
+                const auto expected = take(teams.step(executor)).state_sha256;
+                const auto actual = take(legacy.step(executor)).state_sha256;
+                if (workers == 1) team_hashes.push_back(expected);
+                expect(!expected.empty() && expected == team_hashes.at(tick) && actual == expected,
+                    "SSU-11: every legacy tick matches team-only hashes on 1/2/4/8 workers");
+            }
+        }
+    }
     auto mapped = input; mapped.upgrade_players.clear();
     skirmish::MapPlacement structure; structure.record = 8; structure.type = "Pad"; structure.element = "SpaceStructure";
     structure.owner_index = 3; structure.position = sim::math::Vec3{}; structure.orientation_degrees = sim::math::Vec3{};
@@ -541,6 +737,27 @@ void nonparticipant_team_contracts() {
     expect(std::any_of(phantom_entry.start.units.begin(), phantom_entry.start.units.end(), [](const auto& u) {
         return u.record == 9;
     }), "an unbound nonplayable map owner stays on the shared phantom-owner path without refusing entry");
+    {
+        auto crowded = phantom;
+        auto& factions = crowded.map.factions;
+        const auto scenery = factions.back();
+        factions.pop_back();
+        for (std::size_t i = 0; i < tt::max_players; ++i)
+            factions.push_back({"Extra_" + std::to_string(i), false, true, false, {}});
+        crowded.map.placements.back().owner_index = static_cast<std::int32_t>(factions.size());
+        factions.push_back(scenery);
+        const auto entry = take(campaign::build_space_entry(record, crowded, 100, 17));
+        const auto& roster = entry.conflict.tactical.players;
+        const auto represented = [&](const auto& faction) {
+            return std::any_of(roster.begin(), roster.end(), [&](const auto& p) {
+                return p.faction_id == battle::faction_id(faction.name);
+            });
+        };
+        expect(roster.size() == tt::max_players && represented(scenery)
+            && std::all_of(factions.begin(), factions.begin() + tt::max_players - 1, represented)
+            && !represented(factions[tt::max_players - 1]),
+            "SSU-11: seats and the last faction's map object have priority, then data order up to the player limit");
+    }
     phantom.map.factions.back().playable = true;
     const auto unbound_playable = take(campaign::build_space_entry(record, phantom, 100, 17));
     expect(std::none_of(unbound_playable.start.units.begin(), unbound_playable.start.units.end(), [](const auto& u) {
@@ -561,23 +778,22 @@ void nonparticipant_team_contracts() {
     const_cast<units::UnitType*>(tables.find(modifier.id))->affiliation += "; RenamedScenery";
     bound_scenery.upgrade_players.push_back({77,"RenamedScenery",false,{77},{},{modifier.id},{}});
     const auto required_scenery = campaign::prepare_space_entry(record, bound_scenery, 100, 17);
-    expect(!required_scenery && required_scenery.error().message.find("WGT-123 relationship seam") != std::string::npos,
-        "a required planet modifier owner cannot hide an unsupported relationship behind the map-only fallback");
+    expect(static_cast<bool>(required_scenery),
+        "WGT-123: a required modifier owner can keep a one-way neutral relation outside the team labels");
     auto shuffled = input; std::reverse(shuffled.sides.begin(), shuffled.sides.end());
     std::reverse(shuffled.relations.begin(), shuffled.relations.end());
     const auto shuffled_plan = take(campaign::prepare_space_entry(record, shuffled, 100, 17));
     expect(std::equal(plan.fixture.slots.begin(), plan.fixture.slots.end(), shuffled_plan.fixture.slots.begin(), shuffled_plan.fixture.slots.end(),
         [](const auto& a, const auto& b) { return a.slot == b.slot && a.team == b.team; }),
         "relation labels are stable under provider traversal permutations");
-    for (const auto invalid : {0U, 1U, 2U, 3U}) {
+    for (const auto invalid : {0U, 1U, 2U}) {
         auto unsupported = input;
         if (invalid == 0) unsupported.relations.clear();
         if (invalid == 1) unsupported.relations.pop_back();
         if (invalid == 2) unsupported.relations.push_back(unsupported.relations.front());
-        if (invalid == 3) unsupported.relations[2].enemy = false; // directed neutral-to-enemy mismatch
         const auto refused = campaign::prepare_space_entry(record, unsupported, 100, 17);
         expect(!refused && refused.error().message.find("WGT-123 relationship seam") != std::string::npos,
-            "incomplete, duplicate or nonrepresentable relationships refuse at the named seam");
+            "incomplete or duplicate relationships refuse at the named seam");
     }
     std::vector<std::string> reference;
     for (const unsigned workers : {1U, 2U, 4U, 8U}) {
@@ -1373,7 +1589,7 @@ void preparation_contracts() {
         expect(plan.conflict == prepared.conflict && std::any_of(plan.conflict.forces.begin(), plan.conflict.forces.end(), [](const auto& f) {
             return f.role == campaign::ForceRole::deployed; }), "all-tilted attacker and defender markers still deploy both sides");
     }
-    // Death Star marker: tilt is kept, a missing or incomplete marker leaves the superweapon out without aborting.
+    // Death Star marker: tilt is kept, a missing or incomplete marker leaves the superweapon at its side's own marker (WGT-20).
     {
         auto tilted_ds = superweapon;
         for (auto& p : tilted_ds.map.placements) if (p.type == "Death_Star_Position") p.orientation_degrees = Vec3{whole(2), whole(5), {}};
@@ -1382,12 +1598,18 @@ void preparation_contracts() {
             "tilted Death Star marker still deploys the superweapon");
         auto no_ds = flagged; no_ds.types[1].superweapon = true;
         const auto none_plan = take(campaign::prepare_space_entry(record, no_ds, 100, 17));
-        expect(role(none_plan, 21) == campaign::ForceRole::retained && none_plan.conflict.superweapon == 0,
-            "missing Death Star marker keeps the superweapon out without aborting");
+        const auto placed_at = [](const auto& plan, const sim::EntityId id) {
+            return std::find_if(plan.placements.begin(), plan.placements.end(), [id](const auto& p) { return p.force == id; })->marker;
+        };
+        expect(role(none_plan, 21) == campaign::ForceRole::deployed && none_plan.conflict.superweapon == 21
+                && placed_at(none_plan, 21) == placed_at(none_plan, 20),
+            "WGT-20: without a Death Star marker the superweapon starts at its side's marker");
+        expect(placed_at(tilted_plan, 21) == 99, "WGT-20: a Death Star marker takes the superweapon");
         auto partial_ds = superweapon;
         for (auto& p : partial_ds.map.placements) if (p.type == "Death_Star_Position") p.orientation_degrees.reset();
-        expect(role(take(campaign::prepare_space_entry(record, partial_ds, 100, 17)), 21) == campaign::ForceRole::retained,
-            "incomplete Death Star marker keeps the superweapon out without aborting");
+        const auto partial_plan = take(campaign::prepare_space_entry(record, partial_ds, 100, 17));
+        expect(role(partial_plan, 21) == campaign::ForceRole::deployed && placed_at(partial_plan, 21) == placed_at(partial_plan, 20),
+            "an incomplete Death Star marker leaves the superweapon at its side's marker");
     }
     for (const auto* name : {"Attacker Entry Position", "Defending Forces Position", "Weapon source"}) {
         auto invalid = input;
@@ -1596,9 +1818,9 @@ struct PadScene {
         input.map.placements.push_back(row);
     }
     [[nodiscard]] campaign::ConflictEntry enter(const std::vector<gc::TacticalBuiltStructure>& rows, const campaign::ConflictRecord& conflict,
-        const sim::EntityId first_free = 100) const {
+        const sim::EntityId first_free = 100, const std::uint64_t session_seed = 17) const {
         auto scene = input; scene.built_structures = rows;
-        auto entry = take(campaign::build_space_entry(conflict, scene, first_free, 17));
+        auto entry = take(campaign::build_space_entry(conflict, scene, first_free, session_seed));
         check(campaign::apply_space_rules(entry, input.map, rules));
         return entry;
     }
@@ -1809,7 +2031,10 @@ std::pair<script::foc::AiSetup, std::map<std::string, std::string>> pad_scripts(
 void pad_child_campaign_contracts() {
     namespace foc = script::foc;
     PadScene scene;
-    const auto setup = pad_galaxy();
+    auto setup = pad_galaxy();
+    // Every campaign has accounts; the battle's credits go back to them.
+    setup.player_economy.emplace();
+    for (const auto& player : setup.players) setup.player_economy->players.push_back({player.player_id, whole(100), whole(10000), 0, 5});
     for (const auto& fleet : setup.fleets) for (const auto& member : fleet.members)
         if (std::none_of(scene.input.types.begin(), scene.input.types.end(), [&](const auto& row) { return row.galactic == member.type; })) {
             auto bound = scene.input.types.front(); bound.galactic = member.type;
@@ -1835,10 +2060,12 @@ void pad_child_campaign_contracts() {
         const auto bind = std::make_shared<campaign::GameSession::ChildConfigurator>();
         services.admission = [](const auto&, const auto&, auto) { return core::Result<std::optional<campaign::RecordedAdmission>>::success({}); };
         services.content = [&scene](const auto& conflict) { return scene.content(conflict.tactical); };
-        services.entry = [&scene](const auto& conflict, const auto& snapshot, auto next) {
+        // The entry draws from the campaign's own seed, as the live campaign's does: the battle's scripts are built with it, and
+        // a load builds them again from the seed the campaign gave the battle.
+        services.entry = [&scene, seed = setup.seed](const auto& conflict, const auto& snapshot, auto next) {
             const auto planet = std::find_if(snapshot.control()->planets.begin(), snapshot.control()->planets.end(),
                 [&](const auto& row) { return row.planet == conflict.planet; });
-            auto built = scene.enter(planet->built_structures, conflict, next);
+            auto built = scene.enter(planet->built_structures, conflict, next, seed);
             return core::Result<campaign::ResolvedConflictEntry>::success({built.conflict, built.content});
         };
         services.built = [&scene](const auto&, const auto& battle, const auto before, const auto gone) {
@@ -2577,6 +2804,68 @@ void formation_stage_contracts() {
                 std::string("Ship_Class ")+word+" forms up like "+expected);
         }
     }
+}
+
+// WGT-20: any type of the Super category takes the superweapon path, a mod's hero capital ship as well as a Death Star. On a map
+// without a Death Star marker it fights from its side's own marker; before, it was left out and the battle was empty.
+void super_category_without_marker_contracts() {
+    auto tables=tables_for_entry(); tables.campaign_scene=true;
+    const_cast<units::UnitType*>(tables.find("Ship"))->campaign_ship_class="capital";
+    auto city=*tables.find("Ship"); city.id="City"; tables.units.push_back(city);
+    struct Battle { campaign::SpaceEntryPlan plan; campaign::ConflictEntry entry; campaign::SpaceFormationResult formed; };
+    enum class Hero { none, own_ship, transport }; // a passenger whose own ship, or whose transport, has the Super category
+    const auto make=[&](std::vector<campaign::ConflictForce> forces,const bool marked=false,const Hero hero=Hero::none,const bool super=true) {
+        auto input=entry_inputs(tables); input.structures.clear(); input.station_type.clear(); input.types[0].escorts.clear();
+        if (hero==Hero::none) input.riders.clear();
+        if (hero==Hero::own_ship) { input.types[3].attach_to_flagship=false; input.types[3].unique_space_unit="City"; }
+        if (hero==Hero::transport) { input.types[2].superweapon=super; input.types[3].attach_to_flagship=false; }
+        for (auto& side : input.sides) side.cap=whole(30);
+        std::erase_if(input.map.placements,[](const auto& marker){return marker.record==4;});
+        if (marked) input.map.placements.push_back(marker(99,"Death_Star_Position",300));
+        campaign::SpaceEntryType type; type.galactic=8; type.tactical="City"; type.population=whole(25); type.superweapon=super;
+        input.types.push_back(type);
+        campaign::ConflictRecord record; record.id=90; record.invader=1; record.defender=2; record.map_identity=input.map.map;
+        record.forces=std::move(forces);
+        Battle battle{take(campaign::prepare_space_entry(record,input,100,17)),take(campaign::build_space_entry(record,input,100,17)),{}};
+        auto scene=battle.entry.start;
+        battle.formed=take(campaign::form_space_entry(scene,input,battle.plan,sim::math::Vec3{}));
+        return battle;
+    };
+    const auto unit=[](const Battle& battle,const sim::EntityId id) -> const tt::UnitState* {
+        const auto& units=battle.entry.conflict.tactical.units;
+        const auto at=std::find_if(units.begin(),units.end(),[id](const auto& row){return row.entity_id==id;});
+        return at==units.end()?nullptr:&*at;
+    };
+    const auto near_marker=[](const tt::UnitState* state,const std::int64_t x) {
+        return state && state->position.x>whole(x-100) && state->position.x<whole(x+100);
+    };
+    const auto alone=make({{20,8,1,10},{60,8,2,12}});
+    expect(near_marker(unit(alone,20),-1000), "WGT-20: an attacker of one Super-category ship is in the battle at the attacker's marker");
+    expect(near_marker(unit(alone,60),1000), "WGT-20: a defender of one Super-category ship is in the battle at the defender's marker");
+    expect(alone.formed.arriving.empty() && !alone.formed.attacker_cinematic_admitted,
+        "WGT-20: a superweapon is no form-up member, so it neither arrives by hyperspace nor opens the attack cinematic");
+    const auto fleet=make({{20,8,1,10},{21,8,1,10},{22,1,1,10},{60,1,2,12}});
+    const auto plain=make({{22,1,1,10},{60,1,2,12}});
+    expect(near_marker(unit(fleet,20),-1000) && near_marker(unit(fleet,21),-1000), "WGT-20: every superweapon of a side is in the battle");
+    expect(unit(fleet,22)->position==unit(plain,22)->position, "WGT-20: superweapons take no place in the fleet's formation");
+    expect(fleet.formed.arriving==std::vector<sim::EntityId>{22}, "WGT-20: only the formed ships arrive");
+    const auto marked=make({{20,8,1,10},{60,1,2,12}},true);
+    expect(near_marker(unit(marked,20),300) && marked.plan.conflict.superweapon==20, "WGT-20: with a Death Star marker the superweapon stands on it");
+    // WGT-21: the hero's own ship and a hero's transport go through the transport branch, whatever their category, also on a map
+    // with a Death Star marker.
+    for (const auto hero : {Hero::own_ship,Hero::transport}) for (const bool with_marker : {false,true}) {
+        const auto super=make({{23,3,1,10},{60,1,2,12}},with_marker,hero), ordinary=make({{23,3,1,10},{60,1,2,12}},with_marker,hero,false);
+        expect(super.plan.conflict.superweapon==0, "WGT-21: a hero's ship or transport is not the conflict's superweapon");
+        expect(super.entry.conflict.tactical.units.size()==ordinary.entry.conflict.tactical.units.size(),
+            "WGT-21: a hero's ship or transport of the Super category is in the battle like any other");
+        if (hero==Hero::own_ship) expect(!super.formed.arriving.empty() && super.formed.arriving==ordinary.formed.arriving
+                && super.entry.conflict.tactical.units==ordinary.entry.conflict.tactical.units,
+            "WGT-21: a hero's own ship forms up and arrives whatever its category");
+        else expect(near_marker(unit(super,23),-1000), "WGT-21: a hero's transport stays at its side's marker");
+    }
+    // An empty transport is taken out of the battle (WGT-21); its category must not refuse the entry.
+    const auto empty=make({{20,8,1,10},{23,3,1,10},{25,3,1,10},{60,1,2,12}},false,Hero::transport);
+    expect(near_marker(unit(empty,20),-1000) && !unit(empty,25), "WGT-21: an empty transport of the Super category leaves the battle startable");
 }
 
 void mixed_class_contracts() {

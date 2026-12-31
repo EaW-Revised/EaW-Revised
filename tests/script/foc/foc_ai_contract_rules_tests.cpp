@@ -130,7 +130,7 @@ void service_cadence() {
 
 // EX-10: Produce_Force stages one build task per unit its TaskForce selected and returns their block. EX-11: each task
 // takes a free store object of its type, the one its goal reserved first, else any free one; without one it fails, and
-// a TaskForce that got nothing signals No_Units_Remaining. The block ends with every task, true when units joined.
+// a TaskForce that got nothing signals No_Units_Remaining. The block ends with every task, true even if none joined.
 void produce_force_tasks() {
     struct Case {
         const char* name;
@@ -183,8 +183,8 @@ void produce_force_tasks() {
         ai::EngineContractAccess::service(engine, player, 3);
         expect(force.units == test.joined, "EX-11: the goal's own reservation goes first, held objects stay out" + label);
         block = engine.block(id);
-        expect(player.tasks.empty() && block != nullptr && block->finished && block->result == test.result,
-            "EX-11: the block ends with its tasks and tells whether units joined" + label);
+        expect(player.tasks.empty() && block != nullptr && block->finished && block->result,
+            "EX-11: the block returns true when all tasks end" + label);
         const auto& events = ai::EngineContractAccess::attachment_events(engine);
         expect(events.size() == (test.result ? 0U : 1U)
             && (events.empty() || events.front().name == "Default_No_Units_Remaining"),
@@ -192,9 +192,118 @@ void produce_force_tasks() {
     }
 }
 
+void loss_signals() {
+    World world;
+    foc::AiType special;
+    special.type_id = 2;
+    world.host->types[2] = &special;
+    ai::Engine engine(world.host, {}, {ai::PlanDef{}});
+    auth::ModuleManifest manifest;
+    expect(manifest.add("LOSS.LUA", "function MainForce_Unit_Destroyed(tf) end\n"
+        "function MainForce_No_Units_Remaining(tf) end\n").has_value(), "loss handlers load");
+    auto scripts = auth::ScriptScheduler::create({}, std::move(manifest));
+    if (!scripts || !scripts.value().create_instance(1, "LOSS.LUA")) { expect(false, "loss instance starts"); return; }
+    ai::EngineContractAccess::event_force(engine, scripts.value(), {});
+    auto& force = ai::EngineContractAccess::checked_player(engine, 1).taskforces.at(1);
+    const auto heard = [&] {
+        std::string result;
+        for (const auto& event : ai::EngineContractAccess::run_events(engine))
+            result += event.name == "MainForce_Unit_Destroyed" ? "D" : event.name == "MainForce_No_Units_Remaining" ? "N" : "?";
+        return result;
+    };
+    ai::ViewUnit survivor; survivor.id = 11; survivor.owner = 1; survivor.type = 1;
+    world.view->units = {survivor};
+    for (const auto flag : {&foc::AiType::named_hero, &foc::AiType::generic_hero,
+            &foc::AiType::special_weapon_in_space, &foc::AiType::lobbing_superweapon}) {
+        special.*flag = true;
+        force.units = {10, 11}; force.types = {1, 2};
+        expect(heard() == "DN", "the requested type, even with an ordinary member, cannot sustain the force");
+        special.*flag = false;
+    }
+    special.hero = special.space_special_weapon = true;
+    force.units = {10, 11}; force.types = {1, 2};
+    expect(heard() == "D", "a member hero or planetary weapon attachment does not exclude the requested type");
+    special.named_hero = true;
+    world.host->setup.domain = tactical::BattleDomain::land;
+    world.view->units.front().purchase_type = 1;
+    world.view->units.front().type = 2;
+    force.units = {10, 11}; force.types = {1, 1};
+    expect(heard() == "DN", "the lone land vehicle is a hero even if its saved company is ordinary");
+    world.view->units.front().purchase_type = 2;
+    world.view->units.front().type = 1;
+    force.units = {10, 11}; force.types = {1, 2};
+    expect(heard() == "D", "an ordinary land vehicle counts even if its saved company is a hero");
+    world.view->units.front().purchase_type = 0;
+    world.host->setup.domain = tactical::BattleDomain::space;
+    force.units = {10, 11, 12}; force.types = {1, 1, 2};
+    expect(heard() == "DD", "another ordinary ship keeps the plan going");
+    world.view->units.front().owner = 2;
+    expect(heard() == "DN" && force.units.empty(), "the last ship changed owner");
+    world.view->units.clear();
+    force.units = {10, 11}; force.types = {1, 2};
+    expect(heard() == "DNDN", "the ship and hero disappear together and the plan hears both losses");
+    force.units = {10, 11}; force.types = {2, 2};
+    expect(heard() == "DNDN", "two heroes trigger the message from the first loss");
+    force.units = {10}; force.types = {2};
+    expect(heard() == "DN", "a lone hero is lost");
+    force.units = {10}; force.types = {1, 2}; force.sources = {0};
+    expect(heard() == "D", "an ordinary order still to place counts");
+
+    auto& player = ai::EngineContractAccess::checked_player(engine, 1);
+    force.units = {10}; force.types = {1, 1}; force.sources = {1};
+    expect(heard() == "DN", "a selected reinforcement has no entry before production");
+    force.sources.clear();
+    force.units = {10}; force.types = {1};
+    ai::BuildTask pending; pending.taskforce = force.id; pending.source = 1; pending.type = 1;
+    player.tasks.push_back(pending);
+    expect(heard() == "DN", "a pending pool reservation does not count");
+    player.tasks.clear();
+    force.pooled = {{1, 71}, {1, 72}};
+    force.units = {10}; force.types = {1};
+    expect(heard() == "DN", "the last ordinary ship is lost with two ships in the pool");
+
+    auto battle = std::make_shared<ModeWorld>();
+    battle->mode = "LAND";
+    battle->provide_account = true;
+    battle->reservation_players.resize(1);
+    battle->reservation_players.front().player_id = 1;
+    world.host->ai_world = battle;
+    world.host->setup.domain = tactical::BattleDomain::land;
+    auto& order = player.blocks[1];
+    order.id = 1; order.taskforce = force.id; order.kind = ai::Block::Kind::reinforce;
+    ai::EngineContractAccess::reindex(engine);
+    force.units = {10}; force.types = {1};
+    expect(heard() == "DN", "waiting for a landing order does not count");
+    ai::EngineContractAccess::reinforce_service(engine, player, 1);
+    expect(order.reinforcing == 1 && order.pool_token == 71, "the first landing is ordered");
+    force.units = {10}; force.types = {1};
+    expect(heard() == "D", "the ordered land reinforcement counts while still in the pool");
+
+    battle->mode = "SPACE";
+    world.host->setup.domain = tactical::BattleDomain::space;
+    force.units = {10}; force.types = {1};
+    expect(heard() == "DN", "an incoming space reinforcement does not count");
+    force.pooled.resize(1);
+    survivor.id = order.entity_floor + 1;
+    survivor.owner = 1; survivor.purchase_token = order.pool_token;
+    world.view->units = {survivor};
+    force.units = {10}; force.types = {1};
+    ai::EngineContractAccess::reinforce_service(engine, player, 2);
+    expect(order.finished && force.pooled.empty() && force.units.size() == 2, "the ship joined after arrival");
+    expect(heard() == "DN" && force.units == std::vector<sim::EntityId>{survivor.id},
+        "the arrived space reinforcement remains on the roster but cannot keep the plan alive");
+
+    force.units = {survivor.id}; force.types.clear(); // an older save has no slot for this ordinary member
+    survivor.purchase_token = 0;
+    world.view->units = {survivor};
+    force.join_tactical(10, 1);
+    expect(heard() == "D", "a later join preserves the fallback for an older ordinary member");
+}
+
 // EX-44: a hit queues Unit_Damaged(tf, unit, attacker, deliberate) on the TaskForce's thread, one at most until the
 // plan's next pump, however many members and hits there are.
 void unit_damaged_signal() {
+    loss_signals();
     World world;
     auto& view = *world.view;
     view.units.clear();

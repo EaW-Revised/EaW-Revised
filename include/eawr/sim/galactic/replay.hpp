@@ -54,11 +54,28 @@ struct NativeEffect {
     std::vector<std::uint8_t> payload;
     bool operator==(const NativeEffect&) const = default;
 };
+// #13296: who wrote a journal entry, as the live game knew it when the entry was made. `script`: a script service of the step, after the AI;
+// `resident`: one before the galactic mode of the next step, at the same frontier, after the story. `service` tells the services of one
+// frontier apart, from 1 in the order in which they published; 0 for a script without an ordered world host, and for the others.
+enum class NativeWriter : std::uint8_t { unknown = 0, ai = 1, story = 2, script = 3, resident = 4 };
+struct NativeAuthor {
+    NativeWriter writer{};
+    std::uint32_t service{};
+    bool operator==(const NativeAuthor&) const = default;
+};
+// The entries from sequence `first` on that one author wrote. A journal keeps such runs in ascending order, without empty ones and
+// without two that could be one; an entry in none of them has an unknown writer.
+struct NativeAuthorRun {
+    std::uint64_t first{}, count{};
+    NativeAuthor by;
+    bool operator==(const NativeAuthorRun&) const = default;
+};
 struct GalacticReplay {
     GalacticSetup setup;
     std::uint64_t final_tick_count{};
     std::vector<GameCommand> commands;
     std::vector<NativeEffect> native_effects{};
+    std::vector<NativeAuthorRun> native_authors{}; // of native_effects, by their sequence
     friend bool operator==(const GalacticReplay&, const GalacticReplay&) = default;
 };
 

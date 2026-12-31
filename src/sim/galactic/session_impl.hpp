@@ -181,13 +181,16 @@ public:
     core::Result<void> corruption_revolt(PlanetId, std::uint64_t tick, std::vector<GalacticEvent>& events);
     // Structures, starbase and ground base level cleared (revolt and story planet reward).
     void clear_planet_site(std::size_t planet_index);
-    // The retreat half of the revolt: every distinct owner's surface then orbital forces at the planet leave by the
-    // shared departure (WGM-61..63). `only_owner` limits it to one owner's forces (the story planet reward uses it).
-    core::Result<void> retreat_planet_forces(PlanetId, std::size_t planet_index, std::optional<PlayerId> only_owner,
-        std::vector<GalacticEvent>& events);
+    // One owner's landed, or orbiting, forces at the planet leave by the shared departure (WGM-61..63).
+    core::Result<void> retreat_landed_forces(PlanetId, std::size_t planet_index, PlayerId owner, std::vector<GalacticEvent>& events);
+    core::Result<void> retreat_orbiting_forces(PlanetId, PlayerId owner, std::vector<GalacticEvent>& events);
+    // WGCH-17, the retreat half of the revolt: for every distinct owner the surface, then the orbit.
+    core::Result<void> revolt_planet_forces(PlanetId, std::size_t planet_index, std::vector<GalacticEvent>& events);
+    // WST-42, a change of faction by a story: the previous owner's orbit, then its surface.
+    core::Result<void> faction_change_forces(PlanetId, std::size_t planet_index, PlayerId previous, std::vector<GalacticEvent>& events);
     // WST-42 in a script step: the previous owner's departure at its own place in the step. A previous owner with landed forces
     // uses up one identity whether or not a transport fleet forms, so the step's later creations keep the identities they were given.
-    core::Result<void> depart_planet_forces(PlanetId, std::size_t planet_index, PlayerId previous, std::vector<GalacticEvent>& events);
+    core::Result<void> depart_planet_forces(PlanetId, std::size_t planet_index, PlayerId previous, std::vector<GalacticEvent>& events, PlayerId incoming = {});
     // WST-42: what a forced faction change does with the forces at the planet. A human previous owner's forces are sent away;
     // otherwise every orbiting fleet and landed transport not of `new_owner` is destroyed, third parties included, and their
     // named heroes are scheduled to return.
@@ -265,6 +268,9 @@ public:
     // WGCH-27..30/96..99: live structure sabotage and WGCH-20..26/91..95 hero neutralization on the shared host.
     void release_structure_object(PlanetProduction&, const ProductionObject&);
     [[nodiscard]] bool sabotage_admitted(const CensusObject& actor, PlanetId) const;
+    // WGCH-70/77/210: the absence an ability answers from its authored pair (minimum not above maximum). A wider pair with a maximum
+    // above zero takes one economy draw. Zero or less names no time.
+    [[nodiscard]] core::Result<math::Fixed> draw_ability_absence(math::Fixed minimum, math::Fixed maximum);
     void capture_saboteur(const CensusObject&, PlanetId, std::uint64_t preparation, GalacticEvent, std::vector<GalacticEvent>&);
     void prepare_sabotage(const GameCommand&, const CensusObject&, std::uint64_t, std::vector<GalacticEvent>&);
     // WGCH-29/30: removal, story notice and history of a sabotaged structure; false when the notice failed. Without `told` the
@@ -420,7 +426,11 @@ public:
     PlanetEventFrames& planet_event_frames(PlanetId);
     // Every committed change of a planet's owner ends here, after its event is in the list.
     void announce_owner_change(const GalacticEvent&);
-    core::Result<void> recheck_live_orbit(GalacticSession& world, PlayerId player, FleetId id, bool carry);
+    // What becomes of the conflict that a recheck outside the conflict tail raises: `unheard` leaves it in the published events, which
+    // the next step does not read (recordings made before #11580 have such entries); the other two carry it to the next conflict tail.
+    // `carried_rows_kept` has decided from the access rows as they stood, `carried` brought them up to date first.
+    enum class OrbitRecheck { unheard, carried, carried_rows_kept };
+    core::Result<void> recheck_live_orbit(GalacticSession& world, PlayerId player, FleetId id, OrbitRecheck mode);
     // Their movement_conflict events: each names its invader's first fleet in the planet's orbit list, since the event's fleet
     // decides the invader. A conflict whose invader has no fleet there has no event: a battle needs forces of both sides (WGM-41).
     [[nodiscard]] std::vector<GalacticEvent> carried_conflict_events(std::span<const CarriedConflict>, std::uint64_t tick) const;
@@ -526,7 +536,8 @@ public:
     std::uint64_t control_stealth_generation{}; // derived, never archived or hashed
     std::map<FleetId, core::Result<bool>> control_stealth_inputs;
     std::vector<PoliticalControlEffect> control_effects;
-    ControlEffectsHandler control_handler;
+    ControlCallbacks control_handler;
+    void record_capture(const ControlPlanet&, PoliticalControlEffect&);
     CreditNotificationHandler credit_notification_handler;
     NeutralizationHandler neutralization_handler;
     ScoringNoticeHandler scoring_notice_handler;
@@ -599,6 +610,13 @@ public:
     std::vector<NativeEffect> native_effects;
     std::vector<NativeEffect> native_replay;
     std::size_t native_replay_cursor{};
+    // #13296: the runs of one author among native_effects, and among the staged replay, by the entries' sequences; see NativeAuthorRun.
+    std::vector<NativeAuthorRun> native_authors, native_replay_authors;
+    NativeAuthor native_author;                 // of what is appended now
+    NativeAuthor script_service;                // the last one that published at the frontier below
+    std::uint64_t script_service_frontier{};
+    void note_native_author(std::uint64_t sequence, NativeAuthor by); // of the entry just appended
+    void drop_native_authors(std::uint64_t from) noexcept;            // of the entries from this sequence on, which are taken back
     std::uint64_t native_sequence{1}, native_replay_end{};
     bool native_replaying{}, native_applying{};
     bool repeated_step{}; // the running step repeats a recording, its scripts and story included; false between steps
@@ -618,6 +636,7 @@ public:
     template<class Row> struct RowsBefore { std::vector<std::pair<std::size_t, Row>> rows; std::optional<std::vector<Row>> whole; };
     struct RepeatedChange {
         std::uint64_t sequence{};
+        bool carried_before{};
         EntityId next_id{};         // the world's counters before the entry (#13298)
         std::size_t live_objects{};
         std::vector<std::pair<EntityId, std::optional<CensusObject>>> actors; // none: the entry created it
@@ -631,6 +650,10 @@ public:
         RowsBefore<ControlPlanet> control_planets;
         RowsBefore<PlanetControl> control_state;
         RowsBefore<ControlRelation> control_relations;
+        RowsBefore<ObserverRecord> observer_records;
+        // #13531: where fleets and the AI may go.
+        std::shared_ptr<const PlanetAccessState> planet_access; // the whole table, which each write replaces; none: the entry left it
+        RowsBefore<MovementAccess> movement_access;
     };
     std::vector<RepeatedChange> repeated_changes; // ascending sequence
     void keep_repeated_change(RepeatedChange change, const GalacticSnapshot& before, const GalacticSnapshot& after);
@@ -784,7 +807,8 @@ public:
 
     void insert(const Planet& planet);
     void insert(const Route& route);
-    void insert(const Fleet& fleet);
+    enum class FleetSource { created, stored };
+    void insert(const Fleet& fleet, FleetSource source = FleetSource::created);
     // Rebuilds the registry from the current state, in reverse ID order when `reverse`.
     void rebuild(bool reverse);
 

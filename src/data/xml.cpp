@@ -1,6 +1,7 @@
 #include "eawr/core/load_profile.hpp"
 #include "eawr/data/tag_trace.hpp"
 #include "eawr/vfs/vfs.hpp"
+#include "eawr/vfs/patches.hpp"
 #include "game_data_rules.hpp"
 #include "xml_internal.hpp"
 #include "xml_read_ahead.hpp"
@@ -284,6 +285,25 @@ core::Result<LoadResult> load_catalog(
     impl->generation = next_generation.fetch_add(1, std::memory_order_relaxed);
     std::vector<core::Diagnostic> diagnostics;
     core::LoadNoteCollector notes;
+    for (const auto& feature : vfs.patch_features()) {
+        if (!feature.identical_append) continue;
+        core::LoadNote note;
+        note.code = vfs::diagnostic_codes::patch_present;
+        note.classification = core::LoadCategory::retail_accepts;
+        note.layer.mod_id = feature.layer_id;
+        note.file = vfs::patch_folder + feature.name + ".eawpatch";
+        note.object = feature.id();
+        note.tag = "append";
+        note.authored_value = "adds";
+        note.effective_value = "kept the mod's identical functions";
+        note.retail = "the original game ignores Revised patch files";
+        note.message = feature.id() + " has an append already in the mod";
+        auto diagnostic = core::load_note_diagnostic(note);
+        diagnostic.severity = core::Severity::info;
+        diagnostic.message = note.message;
+        diagnostics.push_back(std::move(diagnostic));
+        notes.append(std::move(note));
+    }
     const auto note_declaration = [&notes](const ParsedDocument& parsed, const vfs::AssetRecord& record) {
         if (parsed.compatible_header.empty()) return;
         core::LoadNote note;

@@ -202,6 +202,12 @@ public:
     [[nodiscard]] bool seat_kept(PeerIndex peer) const;     // not released: held for its return, or attached again
     [[nodiscard]] bool seat_released(PeerIndex peer) const; // the room reports it left: nothing is held any more
     [[nodiscard]] bool seat_attached(PeerIndex peer) const; // the room reports its player attached now
+    // The identity a seat of the room belongs to: the room's own word before Lock, the host's afterwards (hand_over_seat,
+    // enter_match). Empty for a seat without a person and without a room.
+    [[nodiscard]] std::string seat_identity(PeerIndex peer) const;
+    // The identity the relay's latest roster shows on a seat, also when the host has not announced it. Its word on who holds the
+    // seat, never by itself a reason to move one.
+    [[nodiscard]] std::string roster_identity(PeerIndex peer) const;
     // The relay room's ID where this member knows it (GnsRoom::room_id); empty otherwise. Confidential. A code joiner is
     // given it here (GnsRoom::learn_room_id), and erase_reconnect_credentials forgets it.
     [[nodiscard]] std::string room_id() const;

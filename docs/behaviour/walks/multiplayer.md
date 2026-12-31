@@ -150,8 +150,8 @@ to those branches, not a claim that no network/UI consumer reads XML.
 |---|---|
 | `MP_Default_Credits`, `Allow_Heroes`, player color palette and the other WSS option inputs | Reuse the WSS-22–34 inventory and current tag registry. Local copied defaults/options are already applied; the gap here is agreeing and applying one setup on all peers, G3. This walk adds no loader/consumer. |
 | `MP_Default_Game_Timer` | Registry **partial**: copied option record is retained, mode-qualified runtime consumers remain later victory work (legacy EAWR-654). Neither this walk nor the network serializer proves a stock space timer control. |
-| `Tactical_Overrun_Multiple`, `Minimum_Tactical_Overrun_Time_In_Secs` | Registry **todo**: the overwhelming-odds map reveal and announcement of a network battle (WGT-30, SND-65) are not built (legacy EAWR-11880). |
-| `Multiplayer_Losing_Team_Bonus_Credit_Percentage` | Registry **todo**: no team balancing step after the income streams (PU-06, WBF-23) (legacy EAWR-11881). |
+| `Tactical_Overrun_Multiple`, `Minimum_Tactical_Overrun_Time_In_Secs` | Registry **applied**: the overwhelming-odds map reveal and announcement of a campaign's network battle, invader against defender (WGT-30, SND-65) (legacy EAWR-11880). A skirmish never has it. |
+| `Multiplayer_Losing_Team_Bonus_Credit_Percentage` | Registry **applied**: the team balancing step after the income streams (PU-06, WBF-23), between exactly three groups of allies (legacy EAWR-11881). |
 | `Distribute_Credit_Quantum` | Registry **todo**: no command gives credits to an ally (legacy EAWR-11882). |
 | Script question `Is_Multiplayer_Mode` | Not XML, but data scripts decide on it: true in a LAN or online battle and in a network campaign, false in a local game (legacy EAWR-11879); see the [tactical AI notes](../foc-tactical-ai.md). |
 | `ShouldDisplaySyncedPaths` | Registry **todo**, synchronized path presentation work (legacy EAWR-653). MP-11 selection execution has a local path-visualization interface, but no verified tag consumer or display cadence was followed here; MP-U8/G5. |

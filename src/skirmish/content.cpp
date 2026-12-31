@@ -564,16 +564,32 @@ sim::tactical::MapBox map_box(const StartInputs& inputs) {
     return box;
 }
 
+detail::FogSpacing detail::fitted_fog_spacing(const std::int64_t extent_x, const std::int64_t extent_y,
+    const std::int64_t cell) noexcept {
+    // ceil without adding to a potentially large extent. Fit after capping, so large maps grow their cells.
+    const auto count = [cell](const std::int64_t extent) {
+        return std::min<std::int64_t>(extent / cell + (extent % cell != 0 ? 1 : 0), 512);
+    };
+    // As in LC-85, round to the nearest Q24 unit, ties up.
+    const auto spacing = [](const std::int64_t extent, const std::int64_t cells) {
+        return extent / cells + (2 * (extent % cells) >= cells ? 1 : 0);
+    };
+    const auto wide = count(extent_x);
+    const auto tall = count(extent_y);
+    return {static_cast<std::uint32_t>(wide), static_cast<std::uint32_t>(tall), spacing(extent_x, wide),
+        spacing(extent_y, tall)};
+}
+
 core::Result<SpaceFogContext> replay_fog_context(const sim::tactical::TacticalSetup& setup) {
     using ContextResult = core::Result<SpaceFogContext>;
     if (setup.campaign || (setup.skirmish && setup.skirmish->campaign_origin))
-        return ContextResult::success(SpaceFogContext::campaign);
+        return ContextResult::success({SpaceFogContext::campaign, setup.fitted_space_fog});
     // Current skirmish recorders always bind match identity, including skips.
     // Old selected-force headers carried only the allocator; do not guess their origin.
     if (setup.skirmish && setup.first_free_entity_id && !setup.match_identity)
         return ContextResult::failure(detail::error(diagnostic_codes::input,
             "replay shared allocator has no explicit campaign origin or skirmish match identity; re-export with the current build"));
-    return ContextResult::success(SpaceFogContext::skirmish);
+    return ContextResult::success({SpaceFogContext::skirmish, setup.fitted_space_fog});
 }
 
 core::Result<std::optional<sim::tactical::FogRules>> fog_rules(const StartInputs& inputs,
@@ -591,22 +607,30 @@ core::Result<std::optional<sim::tactical::FogRules>> fog_rules(const StartInputs
             + ") are not positive";
         return FogResult::failure(std::move(diagnostic));
     }
-    // V-18: cells rounded up and at most 512 a side, as FoC sizes its fog grid.
-    const auto cells = [&](const std::int64_t extent) {
-        return static_cast<std::uint32_t>(std::min<std::int64_t>((extent + cell - 1) / cell, 512));
-    };
     auto step = sim::tactical::fog_ramp_down_step(inputs.fog_regrow_seconds);
     if (!step) return FogResult::failure(step.error());
     sim::tactical::FogRules rules;
     rules.map_left = sim::math::Fixed::from_raw(-(*width / 2));
     rules.map_top = sim::math::Fixed::from_raw(*height / 2);
     rules.cell_size = inputs.fog_cell_size;
-    rules.cells_wide = cells(*width);
-    rules.cells_tall = cells(*height);
+    const auto fitted = detail::fitted_fog_spacing(*width, *height, cell);
+    rules.cells_wide = fitted.cells_wide;
+    rules.cells_tall = fitted.cells_tall;
+    // V-18: one reveal radius in cells needs square cells. A map whose axes fit to different sizes keeps the authored
+    // one, as an untagged battle does; read_start_inputs leaves the load note.
+    if (context.fitted && fitted.width == fitted.height) rules.cell_size = Fixed::from_raw(fitted.width);
     rules.ramp_down_step = step.value();
+    if (context.origin == SpaceFogContext::campaign && inputs.tables != nullptr) {
+        // WGT-30: a skirmish has no such rule. A table without the multiple has none either.
+        rules.overrun_multiple = inputs.tables->constants.overrun_multiple.value_or(sim::math::Fixed{});
+        // xml-fallback: Minimum_Tactical_Overrun_Time_In_Secs; load: src/units/unit_support.cpp#load_constants
+        const auto seconds = inputs.tables->constants.overrun_seconds.value_or(
+            sim::math::Fixed::from_raw(10 * sim::math::Fixed::scale));
+        rules.overrun_first_frame = sim::tactical::overrun_first_frame(seconds);
+    }
     // V-22: normal skirmish setup retains full sight through asteroid fields and ion nebulas; a battle
     // launched from the campaign keeps the WHZ-09 mask.
-    if (context == SpaceFogContext::campaign && inputs.tables != nullptr) {
+    if (context.origin == SpaceFogContext::campaign && inputs.tables != nullptr) {
         const units::FootprintTypeSelection selection(*inputs.tables);
         for (const auto& placement : inputs.placements) {
             if (!placement.position) continue;

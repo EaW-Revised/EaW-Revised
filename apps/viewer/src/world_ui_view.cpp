@@ -5,6 +5,7 @@
 
 #include "eawr/assets/assets.hpp"
 #include "eawr/core/diagnostic.hpp"
+#include "eawr/scene/scene.hpp"
 #include "eawr/skirmish/start.hpp"
 #include "eawr/data/ui/command_bar.hpp"
 #include "eawr/presentation/ui/height_stalks.hpp"
@@ -70,6 +71,8 @@ WorldUiView::~WorldUiView() {
     for (GroundRing& ring : ground_circles_) ring.release(*rendering);
     for (GroundRing& ring : healing_blob_grounds_) ring.release(*rendering);
     area_ground_.release(*rendering);
+    if (strike_instance_.is_valid()) rendering->free_rid(strike_instance_);
+    strike_ground_.release(*rendering);
 }
 
 void WorldUiView::draw(const Frame& frame, const RID canvas_item) {
@@ -77,6 +80,7 @@ void WorldUiView::draw(const Frame& frame, const RID canvas_item) {
     bar_geometry_.clear();
     identity_quads_.clear();
     area_preview_side_drawn_.reset();
+    strike_preview_valid_.reset();
     draw_owner_name(frame);
     // OPC-18: script highlight markers are objects of the battle, not world UI: a cinematic shows them too.
     if (frame.live) highlights_->draw(*frame.live, frame.camera);
@@ -88,6 +92,7 @@ void WorldUiView::draw(const Frame& frame, const RID canvas_item) {
         if (auto* rendering = RenderingServer::get_singleton()) {
             for (const RID& circle : circles_) rendering->instance_set_visible(circle, false);
             if (area_preview_instance_.is_valid()) rendering->instance_set_visible(area_preview_instance_, false);
+            if (strike_instance_.is_valid()) rendering->instance_set_visible(strike_instance_, false);
             for (const RID& blob : healing_blob_instances_) rendering->instance_set_visible(blob, false);
         }
         healing_blobs_drawn_ = 0;
@@ -107,6 +112,25 @@ void WorldUiView::draw(const Frame& frame, const RID canvas_item) {
     }
     if (frame.units == nullptr || frame.selection == nullptr || frame.live == nullptr || !frame.project) return;
     if (auto* rendering = RenderingServer::get_singleton(); rendering && scenario_.is_valid()) {
+        bool strike_shown = false;
+        if (frame.strike_preview) {
+            const auto& aim = *frame.strike_preview;
+            const auto& art = aim.kind == sim::tactical::LandStrikeKind::bombardment ? bombardment_art_ : bombing_art_;
+            const auto& tint = aim.valid ? art.valid : art.blocked;
+            if (const auto terrain = frame.live->land_terrain(); terrain && tint.is_valid()) {
+                if (!strike_instance_.is_valid()) {
+                    strike_instance_ = rendering->instance_create();
+                    rendering->instance_set_scenario(strike_instance_, scenario_);
+                }
+                strike_shown = strike_ground_.place(*rendering, strike_instance_, tint->get_rid(), *terrain, aim.centre, art.side);
+                if (strike_shown) {
+                    strike_preview_valid_ = aim.valid;
+                    strike_preview_side_ = art.side;
+                    rendering->instance_geometry_set_cast_shadows_setting(strike_instance_, RenderingServer::SHADOW_CASTING_SETTING_OFF);
+                }
+            }
+        }
+        if (strike_instance_.is_valid()) rendering->instance_set_visible(strike_instance_, strike_shown);
         if (!area_preview_instance_.is_valid() && area_preview_mesh_.is_valid()) {
             area_preview_instance_ = rendering->instance_create2(area_preview_mesh_->get_rid(), scenario_);
             rendering->instance_geometry_set_cast_shadows_setting(area_preview_instance_, RenderingServer::SHADOW_CASTING_SETTING_OFF);
@@ -311,6 +335,16 @@ void WorldUiView::draw_waypoints(const Frame& frame, const RID canvas_item) {
         const auto source = [](const sim::math::Vec3& point) {
             return ui::Vec3f{to_float(point.x), to_float(point.y), to_float(point.z)};
         };
+        // OF-08: lift the flag and line endpoints, including the formation end.
+        // The line between two endpoints stays straight across intervening slopes.
+        const auto terrain = frame.live->land_terrain();
+        const auto waypoint = [&](sim::math::Vec3 point) {
+            if (terrain) {
+                if (const auto height = terrain->height_at(point.x, point.y))
+                    point.z = sim::math::Fixed::from_raw(height->raw() + sim::math::Fixed::scale);
+            }
+            return point;
+        };
         for (const auto& instance : snapshot->instances()) {
             if (instance.owner != frame.live->local_player() || !selected.contains(instance.entity_id)
                 || instance.waypoint_points.empty()) continue;
@@ -319,12 +353,19 @@ void WorldUiView::draw_waypoints(const Frame& frame, const RID canvas_item) {
             std::vector<ui::Vec3f> points;
             points.push_back({static_cast<float>(unit->position[0]), static_cast<float>(unit->position[1]),
                 static_cast<float>(unit->position[2])});
+            if (terrain) {
+                const auto x = scene::fixed_from_binary32(points.front()[0]);
+                const auto y = scene::fixed_from_binary32(points.front()[1]);
+                if (!x || !y) continue;
+                points.front() = source(waypoint({x.value(), y.value(), {}}));
+            }
             std::optional<std::size_t> repeat;
             for (const auto& point : instance.waypoint_points) {
                 if (point.repeat && !repeat) repeat = points.size();
-                points.push_back(source(point.position));
+                const auto destination = waypoint(point.position);
+                points.push_back(source(destination));
                 // OF-05: flag authored destinations once, independently of line-only vertices.
-                const auto transform = ui::waypoint_flag_transform(point.position);
+                const auto transform = ui::waypoint_flag_transform(destination);
                 for (const auto asset : waypoint_assets_)
                     flags.push_back({static_cast<sim::EntityId>(flags.size() + 1), asset, transform});
                 ++waypoint_flags_;

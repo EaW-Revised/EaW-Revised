@@ -18,6 +18,7 @@ struct Resident final : shader_activation::Artifact {
 };
 struct Work final {
     std::size_t source_compilations{}, translations{}, cache_hits{}, admissions{}, prewarms{};
+    std::size_t unsaved{}; // STC-11: results the store did not take; they may need translating again at the next start
 };
 // The renderer implementation returns a retained real prewarm receipt. A null
 // receipt fails admission; a CPU-only descriptor can never count as resident.

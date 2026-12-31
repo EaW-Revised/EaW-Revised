@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <iostream>
+#include <map>
+#include <set>
 #include <stdexcept>
 
 namespace eawr::campaign {
@@ -32,6 +34,36 @@ std::array<std::vector<StartingSpawnEntry>, 6> resolve_starting_spawns(const uni
             rows[tech].push_back({resolved, spawn.count});
         }
     return rows;
+}
+core::Result<std::map<sim::galactic::PlayerId, sim::galactic::PlayerId>> starting_enemies(
+    const data::galactic::GalacticData& data, const CampaignSetupPlan& plan) {
+    using Player = sim::galactic::PlayerId;
+    using Result = core::Result<std::map<Player, Player>>;
+    const auto relations = prepare_initial_campaign_relations(data, plan.player_bindings());
+    if (!relations) return Result::failure(relations.error());
+    std::set<Player> owners, humans, active, rogues;
+    for (const auto& force : plan.forces()) owners.insert(force.owner);
+    for (const auto& planet : plan.galaxy().planets) owners.insert(planet.owner);
+    for (const auto& hero : plan.multiplayer_heroes()) owners.insert(hero.player);
+    for (const auto& seat : plan.galaxy().seats)
+        if (seat.active && seat.kind == sim::galactic::SeatKind::human) humans.insert(seat.player);
+    for (const auto& binding : plan.player_bindings()) {
+        if (binding.active) active.insert(binding.player.player_id);
+        // A faction that leaves out Is_Playable counts as not playable, as everywhere else the campaign reads it.
+        if (const auto* faction = data.faction(binding.faction); faction && !faction->is_playable.value_or(false)
+            && !faction->is_neutral.value_or(false)) rogues.insert(binding.player.player_id);
+    }
+    std::map<Player, Player> chosen;
+    // The candidate's own lists decide whether it is hostile to the asking player (WGS-89), so a row's player is the candidate
+    // here. Rows come in player order of the candidates; a neutral player is nobody's enemy.
+    for (const auto& row : relations.value().placement) {
+        const auto candidate = row.player, asking = row.other;
+        if (!row.enemy || !active.contains(candidate) || !owners.contains(candidate)) continue;
+        if (rogues.contains(candidate) && !humans.contains(candidate)) continue;
+        const auto [at, first] = chosen.try_emplace(asking, candidate);
+        if (!first && !humans.contains(at->second)) at->second = candidate;
+    }
+    return Result::success(std::move(chosen));
 }
 core::Result<std::shared_ptr<const script::foc::ai::GalacticPerceptionSetup>> prepare_ai_perception_content(
     const vfs::Vfs& filesystem, const data::galactic::GalacticData& data, const CampaignSetupPlan& plan,
@@ -86,6 +118,7 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticPerceptionSetup>> pr
             if (!(ai::Real{} < largest_income)) return ai::to_single(ai::Real{});
             return ai::to_single(std::max(ai::Real{}, script::numeric::from_fixed(value) / largest_income));
         };
+        const auto enemies = required(starting_enemies(data, plan));
         for (const auto& binding : plan.player_bindings()) {
             const auto* faction = data.faction(binding.faction);
             if (!faction) throw std::runtime_error("stock perception faction unavailable");
@@ -95,6 +128,8 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticPerceptionSetup>> pr
             const bool ai_player = seat != plan.galaxy().seats.end() && seat->kind == sim::galactic::SeatKind::ai;
             ai::GalacticPlayerFacts row{binding.player.player_id, binding.player.player_id, binding.faction,
                 ai::upper_case(difficulty), faction->is_neutral.value_or(false), ai_player, human, 0};
+            row.enemy_chosen = true; // WGA-431
+            if (const auto enemy = enemies.find(row.player); enemy != enemies.end()) row.enemy = enemy->second;
             for (const auto& home : plan.homes()) if (home.player == row.player && home.planet) row.home = *home.planet;
             if (!faction->maintenance_cost && !row.neutral) throw std::runtime_error("stock faction maintenance unavailable");
             out->faction_maintenance.emplace(row.player, row.neutral ? ai::Real{}

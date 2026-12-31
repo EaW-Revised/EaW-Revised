@@ -774,6 +774,8 @@ TacticalReplay TacticalSession::record() const {
     // ends one tick later, as record_through_next_tick() does, so its commands stay below the final tick.
     const bool open = !impl_->paused_frame_ran.empty() && impl_->paused_frame_ran.rbegin()->tick >= impl_->completed_tick;
     TacticalReplay replay{initial_setup(), impl_->completed_tick + (open ? 1U : 0U), impl_->executed, impl_->object_turns_executed};
+    replay.parking_transition = impl_->parking_transition;
+    replay.turn_transition = impl_->turn_transition;
     replay.paused_frame = paused_frame_keys(impl_->paused_frame_ran, impl_->paused_frame_due);
     replay.searched_ticks = searched_before(impl_->searched_ticks, impl_->completed_tick);
     return replay;
@@ -784,6 +786,8 @@ std::span<const PlayerCommand> TacticalSession::executed_commands() const noexce
 // One tick's input for other peers. They run the AI and its reinforcement searches themselves, so it leaves searched_ticks out.
 TacticalReplay TacticalSession::record_last_tick() const {
     TacticalReplay replay{initial_setup(), impl_->completed_tick, {}, {}};
+    replay.parking_transition = impl_->parking_transition;
+    replay.turn_transition = impl_->turn_transition;
     if (impl_->completed_tick == 0) return replay;
     const auto tick = impl_->completed_tick - 1;
     const auto commands = std::lower_bound(impl_->executed.begin(), impl_->executed.end(), tick,
@@ -801,6 +805,8 @@ TacticalReplay TacticalSession::record_last_tick() const {
 
 TacticalReplay TacticalSession::record_through_next_tick() const {
     TacticalReplay replay{initial_setup(), impl_->completed_tick + 1, impl_->executed, impl_->object_turns_executed};
+    replay.parking_transition = impl_->parking_transition;
+    replay.turn_transition = impl_->turn_transition;
     // The next step executes the commands keyed to the completed tick, in the queue's canonical order.
     for (const auto& [key, command] : impl_->pending) {
         if (key.tick > impl_->completed_tick) break;

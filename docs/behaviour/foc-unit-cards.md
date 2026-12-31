@@ -113,7 +113,7 @@ Output: the card in each slot, the column borders, and on a click the new select
 
 ## Clicks
 
-- C-1 (CARD-5). A card's only action is its left release (`Component_Logic_Tactical_Select`); it
+- C-1 (CARD-5). A card's only action is its left release; it
   has no right-button or hover action of its own. A left double click on a card runs the same
   action at once, and the release that follows does nothing.
 - C-2 (CARD-6). Without Shift, a card that stands for one unit selects that unit when the selection
@@ -204,6 +204,10 @@ the effective object catalog; the viewer draws it with the encyclopedia componen
   `Create_Team_Type` is therefore admitted when the team container it creates (`Create_Team_Type`, else the generic
   team) authors `SELECTABLE` or `DUMMY_TOOLTIP`. The type's own behaviour still admits it first.
   Both sources use the authored encyclopedia content, delay and placement.
+
+| Rule | Observable contract | Evidence |
+|---|---|---|
+| CARD-22 | After a visible world pick, a selectable building or one with `DUMMY_TOOLTIP` opens the delayed encyclopedia even without selection. Read `Behavior` together with `LandBehavior` on land or `SpaceBehavior` in space, including on an inherited type or the CARD-21 team. A pad with only a build action does not qualify. Skirmish uses the localized title, class and description from P-1 to P-3. Health bars and owner labels are separate from that text. | Debug build and effective object and text data. The stock light factory has `SELECTABLE` only in `LandBehavior` and lists units and upgrades. The command center, communications array and power generator also carry it in `Behavior`. |
 
 ### CARD-19 evidence details
 

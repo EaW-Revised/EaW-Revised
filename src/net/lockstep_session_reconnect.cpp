@@ -255,6 +255,9 @@ core::Result<void> LockstepSession::install_reconnect_package() {
             if (bound == seats_.end() || !bound->may_submit)
                 return refused<void>(reconnect_errors::log, "replay input has no authorized seat");
             auto valid = adapter_->validate(input); if (!valid) return valid;
+            // Rebuild each allowance from the accepted prefix, including on resync.
+            if (!admit_history_order(static_cast<PeerIndex>(bound - seats_.begin()), input))
+                return refused<void>(reconnect_errors::log, "replay exceeds seat history share");
             inputs.push_back(std::move(input));
         }
         if (!row.empty()) return refused<void>(reconnect_errors::log, "trailing replay row bytes");
@@ -302,6 +305,8 @@ core::Result<void> LockstepSession::install_reconnect_package() {
             if (input.key.seat != seats_[batch.sender].seat || !seats_[batch.sender].may_submit)
                 return refused<void>(reconnect_errors::log, "future batch seat mismatch");
             auto valid = adapter_->validate(input); if (!valid) return valid;
+            if (!admit_history_order(batch.sender, input))
+                return refused<void>(reconnect_errors::log, "future input exceeds seat history share");
         }
         accepted_[batch.sender].set(batch.tick, core::sha256(frame));
         recovery_[batch.sender].emplace(batch.tick, batch);

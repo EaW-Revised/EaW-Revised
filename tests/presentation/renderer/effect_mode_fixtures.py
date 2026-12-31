@@ -72,7 +72,7 @@ def _track(first: float, last: float, colour: bool, keys=()) -> bytes:
 def _emitter(name: str, *, blend: int, texture: str, position, velocity, rgb,
              size=(2.0, 5.0), heat=False, world=False, tail=False, tail_size=0.0,
              rate=24, lifetime=1.2, birth_child=None, death_child=None,
-             start_delay=None, burst_interval=None) -> bytes:
+             start_delay=None, burst_interval=None, mesh_mode=None) -> bytes:
     properties = b"".join([
         _mini(0x04, struct.pack("<I", blend)),
         _mini(0x0F, struct.pack("<f", lifetime)),
@@ -91,6 +91,9 @@ def _emitter(name: str, *, blend: int, texture: str, position, velocity, rgb,
         properties += (_mini(0x07, b"\x01")
                        + _mini(0x25, struct.pack("<f", burst_interval))
                        + _mini(0x26, struct.pack("<I", rate)))
+    if mesh_mode is not None:
+        # Where on the mesh of its parent bone it emits: 1 a random vertex, 2 a random point, 3 every vertex.
+        properties += _mini(0x34, struct.pack("<I", mesh_mode))
     groups = velocity + _group(0, point=(lifetime, 0.0, 0.0)) + position
     tracks = b"".join([
         _track(rgb[0], rgb[0], True), _track(rgb[1], rgb[1], True),

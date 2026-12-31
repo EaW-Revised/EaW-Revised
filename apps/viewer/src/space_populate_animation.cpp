@@ -190,6 +190,27 @@ void SpacePopulation::pose_stale_idle(GodotRenderer& renderer, const particles::
     for (auto& ship : idle_stale_ships_) if (ship == 2) ship = 0;
 }
 
+void SpacePopulation::ensure_idle_instance_index() {
+    const std::size_t placements = idle_placements_.size();
+    if (!idle_instance_index_dirty_ && idle_instance_indexed_count_ == animated_instances_.size()
+        && idle_instance_offsets_.size() == placements + 1U) {
+        return;
+    }
+    idle_instance_offsets_.assign(placements + 1U, 0U);
+    for (const AnimatedInstance& instance : animated_instances_) {
+        if (instance.idle < placements) ++idle_instance_offsets_[instance.idle + 1U];
+    }
+    for (std::size_t i = 0; i < placements; ++i) idle_instance_offsets_[i + 1U] += idle_instance_offsets_[i];
+    idle_instance_indices_.resize(idle_instance_offsets_[placements]);
+    std::vector<std::uint32_t> cursor(idle_instance_offsets_.begin(), idle_instance_offsets_.begin() + static_cast<std::ptrdiff_t>(placements));
+    for (std::uint32_t idx = 0; idx < static_cast<std::uint32_t>(animated_instances_.size()); ++idx) {
+        const auto idle = animated_instances_[idx].idle;
+        if (idle < placements) idle_instance_indices_[cursor[idle]++] = idx;
+    }
+    idle_instance_indexed_count_ = animated_instances_.size();
+    idle_instance_index_dirty_ = false;
+}
+
 void SpacePopulation::pose_idle_rows(GodotRenderer& renderer, const std::uint32_t held_sample,
     const particles::StepExecutor* workers) {
     const bool skin_uploads_off = diagnostic_switches::active.skeletons;
@@ -206,7 +227,12 @@ void SpacePopulation::pose_idle_rows(GodotRenderer& renderer, const std::uint32_
     }
     idle_consumed_.assign(prepared.size(), 0);
     auto& consumed = idle_consumed_;
-    if (!skin_uploads_off) for (const auto& instance : animated_instances_) consumed[instance.idle] = 1;
+    if (!skin_uploads_off) {
+        ensure_idle_instance_index();
+        for (std::size_t i = 0; i < prepared.size(); ++i) {
+            if (idle_instance_offsets_[i + 1U] > idle_instance_offsets_[i]) consumed[i] = 1;
+        }
+    }
     const bool profile = trace_frames_ && PerfTrace::fine_particle_timings();
     FrameTimer sample_timer(trace_frames_ ? &idle_sample_ms_ : nullptr, true);
     const auto prepare = [&](const std::size_t index) {
@@ -267,24 +293,37 @@ void SpacePopulation::pose_idle_rows(GodotRenderer& renderer, const std::uint32_
     // A clean placement whose palette is byte-equal to its last upload has nothing to write: every instance
     // still holds it (the renderer reports otherwise), so its whole instance range is skipped.
     idle_bind_failed_.assign(prepared.size(), 0);
-    const auto uploads = [&](const AnimatedInstance& instance) {
-        const auto& row = prepared[instance.idle];
-        return idle_wanted_[instance.idle] && row.pose && !row.unchanged;
-    };
-    for (const AnimatedInstance& instance : animated_instances_) {
-        if (uploads(instance))
-            renderer.prepare_shared_idle_surface(static_cast<std::uint64_t>(instance.idle) + 1,
-                instance.entity, instance.asset);
+    idle_uploaded_indices_.clear();
+    for (std::uint32_t idle = 0; idle < static_cast<std::uint32_t>(prepared.size()); ++idle) {
+        const auto& row = prepared[idle];
+        if (idle_wanted_[idle] && row.pose && !row.unchanged
+            && idle_instance_offsets_[idle + 1U] > idle_instance_offsets_[idle]) {
+            idle_uploaded_indices_.push_back(idle);
+        }
     }
-    for (const AnimatedInstance& instance : animated_instances_) {
-        if (!uploads(instance)) continue;
-        ++idle_visited_;
-        const auto posed = renderer.set_prepared_skin_pose(instance.entity, instance.asset,
-            prepared[instance.idle].palette, static_cast<std::uint64_t>(instance.idle) + 1);
-        if (!posed) {
-            idle_bind_failed_[instance.idle] = 1;
-            upload_failures_.push_back("entity " + std::to_string(instance.entity) + " idle pose: "
-                                       + core::format_diagnostic(posed.error()));
+    for (const std::uint32_t idle : idle_uploaded_indices_) {
+        const std::uint64_t group = static_cast<std::uint64_t>(idle) + 1U;
+        const auto begin = idle_instance_offsets_[idle];
+        const auto end = idle_instance_offsets_[idle + 1U];
+        for (auto pos = begin; pos < end; ++pos) {
+            const AnimatedInstance& instance = animated_instances_[idle_instance_indices_[pos]];
+            renderer.prepare_shared_idle_surface(group, instance.entity, instance.asset);
+        }
+    }
+    for (const std::uint32_t idle : idle_uploaded_indices_) {
+        const std::uint64_t group = static_cast<std::uint64_t>(idle) + 1U;
+        const auto& palette = prepared[idle].palette;
+        const auto begin = idle_instance_offsets_[idle];
+        const auto end = idle_instance_offsets_[idle + 1U];
+        for (auto pos = begin; pos < end; ++pos) {
+            const AnimatedInstance& instance = animated_instances_[idle_instance_indices_[pos]];
+            ++idle_visited_;
+            const auto posed = renderer.set_prepared_skin_pose(instance.entity, instance.asset, palette, group);
+            if (!posed) {
+                idle_bind_failed_[idle] = 1;
+                upload_failures_.push_back("entity " + std::to_string(instance.entity) + " idle pose: "
+                                           + core::format_diagnostic(posed.error()));
+            }
         }
     }
     idle_skin_work_ = batch_guard.finish();
@@ -761,8 +800,11 @@ std::optional<animation::ClipPosition> SpacePopulation::capture_point_clip(const
 }
 
 const animation::Player* SpacePopulation::base_power_clip(const std::size_t ship, const std::size_t type) const noexcept {
+    if (base_power_clips_.empty()) return nullptr;
     const auto found = base_power_clips_.find(ship);
     if (found == base_power_clips_.end()) return nullptr;
+    if (type == animation::clip_types::shield_on) return found->second.shield_on.get();
+    if (type == animation::clip_types::shield_off) return found->second.shield_off.get();
     return (type == animation::clip_types::power_up ? found->second.up : found->second.down).get();
 }
 
@@ -902,10 +944,15 @@ void SpacePopulation::prepare_live_clip(const std::size_t index) {
     }
     fighter_sample.finish();
     row.pose = true;
-    // A visible unused root does not keep a wreck alive. Every piece must
-    // instead prove all of its actually weighted geometry bones hidden.
+    // A visible unused root does not keep a wreck alive. Check the same
+    // attachment or geometry bones that determine each piece's drawn pose.
     row.hidden = row.terminal && !row.geometry.empty();
-    for (const auto& used : row.geometry) {
+    for (const auto& [used, attachment] : row.geometry) {
+        if (attachment >= 0) {
+            const auto bone = static_cast<std::size_t>(attachment);
+            if (bone >= row.sample.bones.size() || row.sample.bones[bone].visible) row.hidden = false;
+            continue;
+        }
         if (used.size() != row.sample.bones.size()
             || std::none_of(used.begin(), used.end(), [](const auto value) { return value != 0; })) {
             row.hidden = false;
@@ -917,6 +964,26 @@ void SpacePopulation::prepare_live_clip(const std::size_t index) {
     FrameTimer fighter_palette(fighter ? &row.fighter_palette_ms : nullptr);
     if (row.consumed)
         row.palette = GodotRenderer::prepare_skin_pose(row.sample.bones);
+    // BP-47, WLAN-27: an explicitly attached skin follows its connection's
+    // visibility. Its weights still use the full transforms, including a
+    // hidden hilt's. Collapsing just that influence stretches the blade.
+    const auto& bones = row.sample.bones;
+    for (const auto clip : row.clips) {
+        const auto attachment = live_clip_instances_[clip].skin_attachment;
+        if (attachment < 0 || static_cast<std::size_t>(attachment) >= bones.size()) continue;
+        const bool visible = bones[static_cast<std::size_t>(attachment)].visible;
+        auto& palette = visible ? row.visible_skin : row.hidden_skin;
+        if (palette) continue;
+        if (visible && !row.hidden_skin && std::all_of(bones.begin(), bones.end(),
+                [](const auto& bone) { return bone.visible; })) break;
+        auto skin = bones;
+        for (auto& bone : skin) {
+            bone.visible = visible;
+            // All vertices of a hidden mesh must collapse to the same point.
+            if (!visible) bone.skin_asset = bone.model_asset = animation::Player::identity_matrix();
+        }
+        palette = GodotRenderer::prepare_skin_pose(skin);
+    }
 }
 
 bool SpacePopulation::pose_live_clips(GodotRenderer& renderer, const std::span<const LiveClipPose> poses,
@@ -935,9 +1002,12 @@ bool SpacePopulation::pose_live_clips(GodotRenderer& renderer, const std::span<c
             row.fighter_sample_ms = row.fighter_palette_ms = 0;
             row.player = nullptr;
             row.terminal = row.cached = row.hidden = row.consumed = row.pose = false;
+            row.clips = {};
             row.geometry.clear();
             row.sample.bones.clear();
             row.palette = {};
+            row.visible_skin = {};
+            row.hidden_skin = {};
             row.failure.clear();
         }
     };
@@ -963,16 +1033,18 @@ bool SpacePopulation::pose_live_clips(GodotRenderer& renderer, const std::span<c
                 >= static_cast<std::uint64_t>(row.player->playable_frames()) * request.position.subdivisions;
         const auto held = held_clips_.find(request.ship);
         row.cached = row.terminal && held != held_clips_.end() && held->second.position == request.position;
-        row.consumed = workers && !skin_uploads_off && !row.cached && !piece_index_.clips(request.ship).empty();
+        if (!skin_uploads_off && !row.cached) row.clips = piece_index_.clips(request.ship);
+        row.consumed = workers && !row.clips.empty();
         if (!row.terminal || row.cached) continue;
+        const auto clips = skin_uploads_off ? piece_index_.clips(request.ship) : row.clips;
         for (const auto piece : piece_index_.pieces(request.ship)) {
             const auto& geometry = pieces_[piece];
-            const auto clips = piece_index_.clips(request.ship);
-            const bool posed = std::any_of(clips.begin(), clips.end(), [&](const auto clip) {
+            const auto posed = std::find_if(clips.begin(), clips.end(), [&](const auto clip) {
                 return live_clip_instances_[clip].entity == geometry.instance.entity_id;
             });
-            row.geometry.push_back(posed ? renderer.skin_geometry_bones_view(geometry.instance.asset_id)
-                                          : std::span<const std::uint8_t>{});
+            if (posed == clips.end()) row.geometry.emplace_back(std::span<const std::uint8_t>{}, -1);
+            else row.geometry.emplace_back(renderer.skin_geometry_bones_view(geometry.instance.asset_id),
+                                           live_clip_instances_[*posed].skin_attachment);
         }
     }
     if (workers) {
@@ -1022,11 +1094,14 @@ bool SpacePopulation::pose_live_clips(GodotRenderer& renderer, const std::span<c
             for (animation::Matrix* matrix : {&bone.skin_asset, &bone.model_asset})
                 for (std::size_t entry = 0; entry < 12; ++entry) (*matrix)[entry] = 0.0F;
         }
-        if (!skin_uploads_off) for (const auto clip : piece_index_.clips(request.ship)) {
+        for (const auto clip : row.clips) {
             const auto& instance = live_clip_instances_[clip];
-            if (workers && held_poses_.take(instance.entity, instance.asset, row.palette)) continue;
-            const auto posed = workers
-                ? renderer.set_prepared_skin_pose(instance.entity, instance.asset, row.palette)
+            const auto attachment = static_cast<std::size_t>(instance.skin_attachment);
+            const auto& palette = attachment < bones.size() && (row.visible_skin || row.hidden_skin)
+                ? (bones[attachment].visible ? row.visible_skin : row.hidden_skin) : row.palette;
+            if (workers && held_poses_.take(instance.entity, instance.asset, palette)) continue;
+            const auto posed = workers || palette
+                ? renderer.set_prepared_skin_pose(instance.entity, instance.asset, palette)
                 : renderer.set_skin_pose(instance.entity, instance.asset, bones);
             if (!posed) {
                 failure_ = "entity " + std::to_string(instance.entity) + " live clip pose: "
@@ -1219,6 +1294,37 @@ std::optional<SpacePopulation::LiveShipEmitterView> SpacePopulation::live_ship_e
     return view;
 }
 
+// The emitter proxies read the live root, while the mesh pieces have already
+// been copied into this frame's render snapshot. Move both for this pose only.
+void SpacePopulation::shift_live_projectiles(const std::span<const ProjectileShift> shifts,
+    const std::span<sim::RenderInstance> instances) {
+    particles::lane::guard_main();
+    const auto translate = [](sim::math::Mat3x4& frame, const sim::math::Vec3& offset) {
+        auto& m = frame.rows;
+        sim::math::Vec3 moved;
+        if (!sim::math::try_add(m[0][3], offset.x, moved.x) || !sim::math::try_add(m[1][3], offset.y, moved.y)
+            || !sim::math::try_add(m[2][3], offset.z, moved.z)) return false;
+        m[0][3] = moved.x;
+        m[1][3] = moved.y;
+        m[2][3] = moved.z;
+        return true;
+    };
+    std::map<sim::EntityId, sim::math::Vec3> pieces;
+    for (const auto& [ship, offset] : shifts) {
+        if (!live_ship_drawn(ship) || !options_.placed_ships[ship].projectile_slot
+            || !live_shown_[ship] || !live_transforms_[ship]) continue;
+        const auto x = scene::fixed_from_binary32(offset.x), y = scene::fixed_from_binary32(offset.y);
+        const auto z = scene::fixed_from_binary32(offset.z), minus_y = scene::fixed_from_binary32(-offset.y);
+        if (!x || !y || !z || !minus_y || !translate(*live_transforms_[ship], {x.value(), y.value(), z.value()})) continue;
+        for (const auto entity : live_ship_entities(ship))
+            pieces.emplace(entity, sim::math::Vec3{x.value(), z.value(), minus_y.value()});
+    }
+    for (auto& instance : instances) {
+        const auto at = pieces.find(instance.entity_id);
+        if (at != pieces.end()) translate(instance.fixed_transform, at->second);
+    }
+}
+
 std::optional<sim::math::Mat3x4> SpacePopulation::live_transform(const LivePose& pose) const {
     if (!live_ship_drawn(pose.ship) || live_retired_[pose.ship]) return std::nullopt;
     const scene::Placement& placement = scene_->placements[decisions_[*live_decisions_[pose.ship]].scene_ordinal];
@@ -1288,6 +1394,7 @@ bool SpacePopulation::pose_live(const std::span<const LivePose> poses, const par
     posed_ships_.clear();
     posed_known_ = true;
     std::fill(live_defend_.begin(), live_defend_.end(), false);
+    if (!live_domes_.empty()) live_domes_.clear();
     std::fill(live_stealth_.begin(), live_stealth_.end(), false);
     std::fill(live_blast_charging_.begin(), live_blast_charging_.end(), false);
     std::fill(live_blast_charged_.begin(), live_blast_charged_.end(), false);
@@ -1319,11 +1426,22 @@ bool SpacePopulation::pose_live(const std::span<const LivePose> poses, const par
             return false;
         }
         live_transforms_[pose.ship] = *transform;
-        contact_live_ships_.insert_or_assign(pose.entity, pose.ship);
+        if (pose.ship >= contact_ship_entity_.size())
+            contact_ship_entity_.resize(live_shown_.size(), sim::invalid_entity_id);
+        if (contact_ship_entity_[pose.ship] != pose.entity) {
+            const auto [it, inserted] = contact_live_ships_.try_emplace(pose.entity, pose.ship);
+            if (!inserted && it->second != pose.ship) {
+                if (it->second < contact_ship_entity_.size() && contact_ship_entity_[it->second] == pose.entity)
+                    contact_ship_entity_[it->second] = sim::invalid_entity_id;
+                it->second = pose.ship;
+            }
+            contact_ship_entity_[pose.ship] = pose.entity;
+        }
         live_shown_[pose.ship] = true;
         live_pieces_later_[pose.ship] = pose.pieces_later;
         posed_ships_.push_back(pose.ship);
         live_defend_[pose.ship] = pose.defend_active;
+        if (pose.dome_upgraded) live_domes_.insert_or_assign(pose.ship, *pose.dome_upgraded);
         live_stealth_[pose.ship] = pose.stealth_active;
         live_blast_charging_[pose.ship] = pose.blast_charging;
         live_blast_charged_[pose.ship] = pose.blast_charged;
@@ -1349,10 +1467,14 @@ bool SpacePopulation::pose_live(const std::span<const LivePose> poses, const par
             states[index] = pose.hardpoints[index];
         }
     }
+    return true;
+}
+
+bool SpacePopulation::compose_live_pieces(const particles::StepExecutor* workers) {
     FrameTimer compose_timer(trace_frames_ ? &compose_ms_ : nullptr);
     gather_frame_pieces();
     if (!space::compose_population_pieces(std::span<GatedInstance>(pieces_), frame_pieces_, live_transforms_,
-            compose_errors_, workers, source_to_render)) {
+            compose_errors_, workers, source_to_render, contact_bones_)) {
         failure_ = "live piece pose workers failed";
         return false;
     }
@@ -1364,7 +1486,7 @@ bool SpacePopulation::pose_live(const std::span<const LivePose> poses, const par
         return false;
     }
     compose_timer.finish();
-    refresh_instances(workers);
+    refresh_instances(workers, true);
     return true;
 }
 
@@ -1628,6 +1750,7 @@ void SpacePopulation::retire_live_ship(GodotRenderer& renderer, const std::size_
     std::vector<animation::BonePose>{}.swap(contact_bones_[ship]);
     live_transforms_[ship].reset();
     std::erase_if(contact_live_ships_, [&](const auto& entry) { return entry.second == ship; });
+    if (ship < contact_ship_entity_.size()) contact_ship_entity_[ship] = sim::invalid_entity_id;
     if (ship < live_script_hidden_meshes_.size()) live_script_hidden_meshes_[ship].clear();
     live_shown_[ship] = false;
     piece_index_.reset_opacity(ship);
@@ -1666,6 +1789,10 @@ void SpacePopulation::rest_live_ship(GodotRenderer& renderer, const std::size_t 
 void SpacePopulation::restore_live_ship(GodotRenderer& renderer, const std::size_t ship) {
     const auto parked = parked_ships_.find(ship);
     if (parked == parked_ships_.end()) return;
+    // Room first: a refused allocation leaves all three lists as they were, in order.
+    space::reserve_geometric(pieces_, pieces_.size() + parked->second.pieces.size());
+    space::reserve_geometric(live_clip_instances_, live_clip_instances_.size() + parked->second.clips.size());
+    space::reserve_geometric(animated_instances_, animated_instances_.size() + parked->second.animated.size());
     for (const auto& piece : parked->second.pieces) {
         if (!piece.colour) continue;
         const auto& rgb = *piece.colour;

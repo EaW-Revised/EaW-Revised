@@ -22,6 +22,7 @@
 #include <iostream>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 
@@ -1534,6 +1535,7 @@ constexpr TypeId bombard_card = 9200;
 
 // LC-64..68: a held orbital bombardment card, its recharge, a two-salvo bombardment with scatter, and its save state.
 struct BombardRun {
+    std::map<std::uint64_t, LandStrikeView> support;
     std::map<std::uint64_t, RejectReason> outcome; // by command sequence
     std::vector<std::pair<std::uint64_t, Projectile>> shots; // completed tick, the new strike projectile
     bool card_after{};
@@ -1578,6 +1580,8 @@ BombardRun bombard_run(const Scene& scene, const std::vector<PlayerCommand>& scr
     std::uint64_t seen = 0;
     for (std::uint64_t tick = 0; tick < frames; ++tick) {
         const auto stepped = take(session.step(executor));
+        for (const auto& row : stepped.snapshot->land_strikes())
+            if (row.player == 1 && row.kind == LandStrikeKind::bombardment) result.support.emplace(tick, row);
         for (const auto& event : stepped.snapshot->events())
             if (event.order == OrderKind::land_strike) result.outcome[event.sequence] = event.reason;
         for (const auto& projectile : session.projectiles()) {
@@ -1613,10 +1617,15 @@ void orbital_bombardment(const std::shared_ptr<const LandTerrain>& terrain) {
     const std::vector<PlayerCommand> script{strike(5, 100), strike(30, 101), strike(50, 102),
         strike(51, 103, LandStrikeKind::bombing_run), strike(51, 104), strike(52, 105), strike(80, 106)};
     const auto run = bombard_run(scene, script, 140, serial);
+    expect(!run.support.at(5).charged && !run.support.at(5).ready
+        && run.support.at(30).charged && !run.support.at(30).ready
+        && run.support.at(50).ready && run.support.at(51).charged && !run.support.at(51).ready
+        && !run.support.at(80).charged && !run.support.at(80).ready,
+        "HCB-46a: meter follows the term but firing also requires recharge and no active salvo");
     expect(run.outcome.at(100) == RejectReason::ability_unavailable && run.outcome.at(101) == RejectReason::ability_unavailable
         && run.outcome.at(102) == RejectReason::ability_unavailable,
         "LC-68: no bombardment before the card is held and the recharge from the start has passed");
-    expect(run.outcome.at(103) == RejectReason::ability_unavailable, "LC-60: the bombing run is not offered yet");
+    expect(run.outcome.at(103) == RejectReason::ability_unavailable, "LC-58: a player with no bomber has no bombing run");
     expect(run.outcome.at(104) == RejectReason::none, "LC-64: an available bombardment accepts a revealed point");
     expect(run.outcome.at(105) == RejectReason::ability_unavailable, "LC-64: a bombardment under way refuses another call");
     expect(run.outcome.at(106) == RejectReason::ability_unavailable, "LC-68: the used card no longer allows a bombardment");
@@ -1663,7 +1672,9 @@ void orbital_bombardment(const std::shared_ptr<const LandTerrain>& terrain) {
     expect(quick.outcome.at(100) == RejectReason::none, "LC-68: a network game bombards as soon as the card is held");
     auto barred = scene;
     barred.setup.match_policy = SkirmishMatchPolicy{.allow_superweapons = false};
-    expect(bombard_run(barred, {strike(51, 100)}, 60, serial).outcome.at(100) == RejectReason::ability_unavailable,
+    const auto refused = bombard_run(barred, {strike(51, 100)}, 60, serial);
+    expect(refused.support.empty(), "HCB-46a: forbidden support has no HUD row");
+    expect(refused.outcome.at(100) == RejectReason::ability_unavailable,
         "LC-64: a match without superweapons offers no bombardment");
 
     // LC-65: a fogged point is refused before availability is read.
@@ -1694,6 +1705,297 @@ void orbital_bombardment(const std::shared_ptr<const LandTerrain>& terrain) {
     expect(!checkpoint::load_tactical_checkpoint(checkpoint_bytes(session),
         checkpoint::tactical_identities(scene.setup.content_identity), factory(plain.content), serial),
         "a save with bombardment records does not load into a battle without them");
+}
+
+constexpr TypeId bombing_card = 9201, bomber_type = 9300;
+
+// LC-58..63: a held bombing run card, the recharge from the start, a three-bomber run across the camera box and its bombs.
+Scene bombing_scene(const std::shared_ptr<const LandTerrain>& terrain) {
+    auto scene = make_scene(terrain, Mode{.fight = true});
+    auto& bombing = scene.content.land.bombing;
+    LandBombingRules::Player row;
+    row.player = 1;
+    auto& bomber = row.bomber;
+    bomber.type = bomber_type; bomber.speed = whole(10); bomber.lift = whole(5); bomber.turn = whole(3);
+    bomber.hover = whole(100); bomber.attack_range = whole(150);
+    bomber.pulses = 2; bomber.pulse_frames = 3; bomber.recharge_frames = 6;
+    ShotProfile shot; shot.damage = whole(11); shot.speed = whole(4); shot.max_travel = whole(2000);
+    bomber.shot = shot;
+    bombing.players = {row};
+    bombing.recharge_frames = 40;
+    bombing.box_min = {whole(100), whole(100), {}};
+    bombing.box_max = {whole(900), whole(700), {}};
+    bombing.preventions = {{shield_type, whole(100)}};
+    UpgradeProfile card; card.type = bombing_card; card.bombing_term = true; card.consume_after_bombing = true;
+    scene.content.economy.upgrades = {card};
+    BuildOption option;
+    option.type = bombing_card; option.kind = BuildKind::upgrade; option.queue = BuildQueue::upgrades;
+    option.price = whole(200); option.build_frames = option.ai_build_frames = 10; option.available = true;
+    scene.content.economy.menus.front().options.push_back(option);
+    return scene;
+}
+
+PlayerCommand bomb(std::uint64_t tick, std::uint64_t sequence, sim::math::Vec3 point = {whole(500), whole(500), {}}) {
+    return {{tick, 1, sequence}, {}, LandStrikePayload{LandStrikeKind::bombing_run, point}};
+}
+
+// HCB-46a/b: both services for the same player, with different purchases and recharge frames.
+void strike_hud(const std::shared_ptr<const LandTerrain>& terrain) {
+    auto scene = bombard_scene(terrain);
+    const auto runs = bombing_scene(terrain);
+    scene.content.land.bombing = runs.content.land.bombing;
+    scene.content.economy.upgrades.push_back(runs.content.economy.upgrades.front());
+    scene.content.economy.menus.front().options.push_back(runs.content.economy.menus.front().options.back());
+    const sim::InlineExecutor serial;
+    auto session = take(TacticalSession::create(scene.setup, scene.content));
+    must(session.submit({{0, 1, 1}, {4}, BuyPayload{bombing_card}}));
+    const auto bombing = LandStrikeKind::bombing_run;
+    const auto orbital = LandStrikeKind::bombardment;
+    const sim::math::Vec3 clear_point{whole(500), whole(500), {}};
+    const sim::math::Vec3 edge{whole(300), whole(500), {}};
+    const auto& rules = scene.content.land.bombing;
+    const auto check = [&](std::uint64_t tick, LandStrikeKind kind, sim::math::Vec3 point, bool expected_ready) {
+        must(session.submit({{tick, 1, tick}, {}, LandStrikePayload{kind, point}}));
+        while (session.completed_tick() < tick) take(session.step(serial));
+        const auto before = session.snapshot();
+        const auto rows = before->land_strikes();
+        const auto row = std::find_if(rows.begin(), rows.end(), [&](const LandStrikeView& view) {
+            return view.player == 1 && view.kind == kind;
+        });
+        expect(rows.size() == 2 && row != rows.end() && row->ready == expected_ready,
+            "HCB-46a: both services publish their own recharge and active state");
+        expect(!rules.prevents_strike(*before, 1, {kind, point}), "HCB-46b: the ordered point is clear for this kind");
+        const auto after = take(session.step(serial)).snapshot;
+        const auto events = after->events();
+        const auto order = std::find_if(events.begin(), events.end(), [&](const Event& event) {
+            return event.order == OrderKind::land_strike && event.sequence == tick;
+        });
+        expect(row != rows.end() && order != events.end() && row->ready == (order->kind == EventKind::order_accepted),
+            "HCB-46a: HUD readiness equals admission of a clear point on the next tick");
+    };
+    check(19, bombing, clear_point, false);
+    for (const auto& view : session.snapshot()->land_strikes())
+        expect(view.charged == (view.kind == bombing), "HCB-46a: only the bombing card is held");
+    must(session.submit({{20, 1, 20}, {4}, BuyPayload{bombard_card}}));
+    check(40, bombing, clear_point, false);
+    const auto ready = session.snapshot();
+    expect(rules.prevents_strike(*ready, 1, {bombing, edge})
+        && !rules.prevents_strike(*ready, 2, {bombing, edge})
+        && !rules.prevents_strike(*ready, 1, {bombing, {edge.x, edge.y, whole(1)}}),
+        "HCB-46b: bombing prevention includes the 3D edge and excludes the source's owner");
+    check(41, bombing, clear_point, true);
+    check(42, bombing, clear_point, false);
+    check(50, orbital, edge, false);
+    check(51, orbital, edge, true);
+    check(52, orbital, edge, false);
+}
+
+struct BombingTrace {
+    std::map<std::uint64_t, RejectReason> outcome;
+    std::vector<std::pair<std::uint64_t, Projectile>> bombs;
+    std::vector<std::vector<TacticalSession::LandBombingView>> views; // after each tick
+    std::vector<std::vector<UnitState>> live_bombers; // the live objects of the bomber type after each tick
+    std::set<sim::EntityId> destroyed;
+    bool card_after{};
+    Bytes end;
+};
+
+BombingTrace bombing_trace(const Scene& scene, const std::vector<PlayerCommand>& script, std::uint64_t frames,
+    const sim::PartitionExecutor& executor, std::optional<std::uint64_t> restore_at = std::nullopt) {
+    auto session = take(TacticalSession::create(scene.setup, scene.content));
+    must(session.submit({{0, 1, 1}, {4}, BuyPayload{bombing_card}}));
+    for (const auto& command : script) must(session.submit(command));
+    BombingTrace result;
+    std::uint64_t seen = 0;
+    for (std::uint64_t tick = 0; tick < frames; ++tick) {
+        const auto stepped = take(session.step(executor));
+        for (const auto& event : stepped.snapshot->events())
+            if (event.order == OrderKind::land_strike) result.outcome[event.sequence] = event.reason;
+        for (const auto& projectile : session.projectiles()) {
+            if (projectile.id <= seen) continue;
+            seen = projectile.id;
+            if (projectile.shooter == sim::invalid_entity_id) result.bombs.emplace_back(tick, projectile);
+        }
+        result.views.push_back(session.land_bombing_runs());
+        for (const auto& event : stepped.snapshot->events())
+            if (event.kind == EventKind::unit_destroyed) result.destroyed.insert(event.unit);
+        auto& bombers = result.live_bombers.emplace_back();
+        for (const auto& unit : session.units()) if (unit.type_id == bomber_type) bombers.push_back(unit);
+        if (restore_at && *restore_at == tick) {
+            const auto saved = checkpoint_bytes(session);
+            auto resumed = take(checkpoint::load_tactical_checkpoint(saved,
+                checkpoint::tactical_identities(scene.setup.content_identity), factory(scene.content), executor));
+            expect(checkpoint_bytes(resumed.session) == saved, "LC-61: a bombing run under way restores byte for byte");
+            session = std::move(resumed.session);
+        }
+    }
+    const auto& ledger = session.ledgers().front();
+    result.card_after = std::any_of(ledger.completed.begin(), ledger.completed.end(),
+        [](const CompletedBuild& held) { return held.type == bombing_card; });
+    result.end = checkpoint_bytes(session);
+    return result;
+}
+
+double real(const Fixed value) { return static_cast<double>(value.raw()) / static_cast<double>(Fixed::scale); }
+bool near_point(const sim::math::Vec3& a, const double x, const double y, const double z, const double tolerance = 0.01) {
+    return std::abs(real(a.x) - x) <= tolerance && std::abs(real(a.y) - y) <= tolerance && std::abs(real(a.z) - z) <= tolerance;
+}
+
+void bombing_runs(const std::shared_ptr<const LandTerrain>& terrain) {
+    const sim::InlineExecutor serial;
+    const auto scene = bombing_scene(terrain);
+    // The card completes at tick 11; the recharge from the start ends at tick 40, read by that tick's service. The enemy's
+    // prevention structure (unit 7) stands at (300, 600) with a radius of 100.
+    const std::vector<PlayerCommand> script{bomb(5, 200), bomb(40, 201, {whole(300), whole(500), {}}), bomb(40, 202),
+        bomb(41, 203), bomb(42, 204)};
+    const auto run = bombing_trace(scene, script, 170, serial);
+    expect(run.outcome.at(200) == RejectReason::ability_unavailable && run.outcome.at(202) == RejectReason::ability_unavailable,
+        "LC-59/61: no bombing run before the card is held and the full interval from the start has passed");
+    expect(run.outcome.at(201) == RejectReason::invalid_position,
+        "LC-63: a point exactly the prevention radius from an enemy structure is refused, before availability is read");
+    expect(run.outcome.at(203) == RejectReason::none, "LC-60: an available bombing run accepts a revealed point");
+    expect(run.outcome.at(204) == RejectReason::ability_unavailable, "LC-61: a run under way refuses another call");
+    expect(run.views.size() == 170 && run.views[39].size() == 1 && !run.views[39].front().available
+        && run.views[40].front().available, "LC-59: the recharge from the start ends on its frame");
+
+    // LC-60: the target (500, 500) lies straight above the box centre (500, 400), so the run enters at the bottom edge and
+    // leaves at the top, heading a quarter turn; the wing bombers fly 70 behind and 70 to either side.
+    const auto& started = run.views[41].front();
+    expect(started.active && !started.available && started.last_run_frame == 41 && started.bombers.size() == 3
+        && started.heading == Fixed::from_raw(Fixed::scale / 4), "LC-60: three bombers start on the run's heading");
+    if (started.bombers.size() == 3) {
+        expect(near_point(started.bombers[0].end, 500, 700, 0) && near_point(started.bombers[1].end, 430, 630, 0)
+            && near_point(started.bombers[2].end, 570, 630, 0), "LC-60: each bomber's path ends on the exit edge, offset");
+        expect(near_point(started.bombers[0].marker, 500, 500, 0) && near_point(started.bombers[1].marker, 430, 430, 0)
+            && near_point(started.bombers[2].marker, 570, 430, 0), "LC-60: each bomber's marker is the target offset the same way");
+    }
+    // Flight: every frame each bomber advances at most its speed along the heading, never turns, and pitches by at most its
+    // lift; it climbs towards Hover_Offset above the ground.
+    std::uint64_t ended = 0;
+    bool flown = true, climbed = false;
+    for (std::uint64_t tick = 42; tick < run.views.size() && !ended; ++tick) {
+        const auto& before = run.views[tick - 1].front();
+        const auto& after = run.views[tick].front();
+        if (!after.active) { ended = tick; break; }
+        if (after.bombers.size() != before.bombers.size()) continue; // a bomber left at its path's end
+        for (std::size_t i = 0; i < after.bombers.size(); ++i) {
+            const auto& a = before.bombers[i];
+            const auto& b = after.bombers[i];
+            const auto advance = real(b.position.y) - real(a.position.y);
+            flown = flown && std::abs(real(b.position.x) - real(a.position.x)) < 1e-3 && advance > 0 && advance <= 10.0001
+                && std::abs(real(b.pitch) - real(a.pitch)) <= 5.0001 && real(b.position.y) <= real(b.end.y);
+            climbed = climbed || real(b.position.z) >= 95;
+        }
+    }
+    expect(flown && climbed, "LC-60: a bomber flies straight at most its speed a frame, pitching within its lift, and climbs");
+    expect(ended > 41 + 60, "LC-61: the run lasts until the last bomber crosses its path's end");
+    // LC-60, LC-61: from the run's first frame its bombers are live objects of the caller, posed by their records; one that
+    // crosses its path's end leaves the battle without dying.
+    bool posed = run.live_bombers[40].empty();
+    for (std::uint64_t tick = 41; tick < run.views.size(); ++tick) {
+        const auto& view = run.views[tick].front();
+        const auto& live = run.live_bombers[tick];
+        posed = posed && live.size() == view.bombers.size();
+        for (std::size_t i = 0; posed && i < live.size(); ++i)
+            posed = live[i].entity_id == view.bombers[i].object && live[i].owner == 1
+                && live[i].position == view.bombers[i].position;
+    }
+    expect(posed, "LC-60: the run's bombers are live objects of the caller, posed by their records every frame");
+    std::set<sim::EntityId> flying;
+    for (const auto& bomber : started.bombers) flying.insert(bomber.object);
+    expect(flying.size() == 3 && !flying.contains(sim::invalid_entity_id)
+            && std::none_of(flying.begin(), flying.end(), [&](sim::EntityId id) { return run.destroyed.contains(id); }),
+        "LC-61: a bomber that crosses its path's end leaves the battle without dying");
+    if (ended) {
+        const auto& over = run.views[ended].front();
+        expect(over.bombers.empty() && over.available_frame == ended + 40 && !over.available,
+            "LC-61: the last bomber gone ends the run and starts the recharge");
+        expect(!run.card_after, "LC-61: the bombing run card is used up when the run ends");
+    }
+    // LC-69: bombs fall only while a bomber's marker is within its attack range, every bomber in step (their paths are
+    // translates), at the pulse delay within a burst and the recharge after it.
+    std::map<std::uint64_t, std::size_t> per_tick;
+    bool dropped = !run.bombs.empty();
+    for (const auto& [tick, shot] : run.bombs) {
+        ++per_tick[tick];
+        const auto& view = run.views[tick].front();
+        bool in_range = false;
+        for (const auto& bomber : view.bombers)
+            in_range = in_range || (horizontal(bomber.marker, shot.position) <= 150.0001
+                && horizontal(bomber.position, shot.position) < 1e-3);
+        dropped = dropped && in_range && shot.owner == 1 && shot.damage == whole(11) && real(shot.step.y) > 0
+            && std::abs(real(shot.step.x)) < 1e-3;
+    }
+    std::vector<std::uint64_t> gaps;
+    for (auto it = per_tick.begin(); it != per_tick.end(); ++it) {
+        dropped = dropped && it->second == 3;
+        if (it != per_tick.begin()) gaps.push_back(it->first - std::prev(it)->first);
+    }
+    for (std::size_t i = 0; i < gaps.size(); ++i) dropped = dropped && gaps[i] == (i % 2 == 0 ? 3U : 6U);
+    if (!per_tick.empty()) {
+        const auto first = per_tick.begin()->first;
+        const auto& prior = run.views[first - 1].front();
+        dropped = dropped && !prior.bombers.empty()
+            && horizontal(prior.bombers[0].position, prior.bombers[0].marker) > 150;
+    }
+    expect(dropped && per_tick.size() >= 4, "LC-69: three bombs a drop, 3 then 6 frames apart, from the frame the marker comes "
+        "into range, each released along its bomber's facing");
+
+    // LC-61: a bomber killed in combat drops out with its marker and the others fly on; the last one killed ends the run.
+    auto armed = scene;
+    DurabilityProfile hull;
+    hull.type_id = bomber_type; hull.max_hull = whole(4); hull.allow_diminishing_firepower = false;
+    armed.content.durability.profiles.push_back(hull);
+    std::sort(armed.content.durability.profiles.begin(), armed.content.durability.profiles.end(),
+        [](const auto& a, const auto& b) { return a.type_id < b.type_id; });
+    if (started.bombers.size() == 3) {
+        auto shooting = script;
+        shooting.push_back({{50, 1, 900}, {started.bombers[1].object}, DamagePayload{whole(100)}});
+        shooting.push_back({{52, 1, 901}, {started.bombers[0].object, started.bombers[2].object}, DamagePayload{whole(100)}});
+        const auto shot = bombing_trace(armed, shooting, 60, serial);
+        const auto& hit = shot.views[50].front();
+        expect(shot.views[49].front().bombers.size() == 3 && hit.active && hit.bombers.size() == 2
+                && hit.bombers[0].object == started.bombers[0].object && hit.bombers[1].object == started.bombers[2].object
+                && shot.destroyed.contains(started.bombers[1].object) && shot.live_bombers[50].size() == 2
+                && shot.views[51].front().active,
+            "LC-61: a bomber killed in combat drops out with its marker, and the others fly on");
+        const auto& last = shot.views[52].front();
+        expect(!last.active && last.bombers.empty() && last.available_frame == 52 + 40 && shot.live_bombers[52].empty()
+                && !shot.card_after,
+            "LC-61: the last bomber killed ends the run, starts the recharge and uses up the card");
+        const auto restored = bombing_trace(armed, shooting, 60, serial, 51);
+        expect(restored.end == shot.end, "LC-61: a restore after a bomber's death stays in step");
+    }
+    const auto resumed = bombing_trace(scene, script, 170, serial, 70);
+    expect(resumed.end == run.end && resumed.bombs.size() == run.bombs.size(), "LC-61: a restore mid-run stays in step");
+    test_support::ReverseOrderExecutor reverse(4);
+    expect(bombing_trace(scene, script, 170, reverse).end == run.end, "LC-60: the run does not depend on partition order");
+
+    // LC-63: just outside the radius, or within the caller's own structure's radius, the point is accepted.
+    const sim::math::Vec3 outside{whole(300), Fixed::from_raw(whole(500).raw() - 1), {}};
+    expect(bombing_trace(scene, {bomb(41, 300, outside)}, 45, serial).outcome.at(300) == RejectReason::none,
+        "LC-63: a point just beyond the prevention radius is accepted");
+    auto own = scene;
+    for (auto& unit : own.setup.units) if (unit.entity_id == 7) unit.owner = 1;
+    expect(bombing_trace(own, {bomb(41, 301, {whole(300), whole(500), {}})}, 45, serial).outcome.at(301) == RejectReason::none,
+        "LC-63: the caller's own structure does not prevent its run");
+    // A network game needs no recharge; a match without superweapons offers no run (LC-61).
+    auto network = scene;
+    network.setup.departure_policy = MultiplayerDeparturePolicy{{1, 2}};
+    expect(bombing_trace(network, {bomb(13, 400)}, 20, serial).outcome.at(400) == RejectReason::none,
+        "LC-61: a network game offers the run as soon as the card is held");
+    auto barred = scene;
+    barred.setup.match_policy = SkirmishMatchPolicy{.allow_superweapons = false};
+    expect(bombing_trace(barred, {bomb(41, 401)}, 45, serial).outcome.at(401) == RejectReason::ability_unavailable,
+        "LC-61: a match without superweapons offers no bombing run");
+    // The saved records must match the battle's bombing run rows.
+    auto plain = scene;
+    plain.content.land.bombing = {};
+    auto session = take(TacticalSession::create(scene.setup, scene.content));
+    take(session.step(serial));
+    expect(!checkpoint::load_tactical_checkpoint(checkpoint_bytes(session),
+        checkpoint::tactical_identities(scene.setup.content_identity), factory(plain.content), serial),
+        "a save with bombing run records does not load into a battle without them");
 }
 
 bool near(const sim::math::Vec3& position, const std::int64_t x, const std::int64_t y) {
@@ -1982,17 +2284,36 @@ void whole_company_fit(const std::shared_ptr<const LandTerrain>& terrain) {
     for (std::size_t y = 17; y <= 21; ++y) for (std::size_t x = 22; x <= 26; ++x) pocket[y][x] = '.';
     expect(all_at(drop_on(scene, pocket, false), 4, 480), "LR5-14: nobody moves from the transport to open ground close by");
     {
-        // One open row of cells leads to the second launcher's and the rear spotter's slots, too narrow for their padded bodies.
+        // One open row of cells leads to the second launcher's and the rear spotter's slots, narrower than the launcher.
         auto lane = wide;
         for (std::size_t x = 16; x <= 33; ++x) lane[15][x] = '.';
         const auto landed = drop_on(scene, lane, false);
-        const auto slots = take(land_company_placement_slots(binding, {clear_site.x, clear_site.y}, {}));
-        testing::require(landed.size() == 4, "LR5-14: a reachable slot without room loses nobody");
+        testing::require(landed.size() == 4, "LR5-14: a narrow way to a slot loses nobody");
         const sim::math::Vec2 transport{clear_site.x, clear_site.y};
         expect(landed[0].position == transport && landed[2].position == transport,
             "LR5-14: the members beside the lane stay at the transport");
-        expect(landed[1].position == slots[1].position && landed[3].position == slots[3].position,
-            "LR5-14: a member that finds no room near a reachable slot stands on the slot");
+        // The ground is tested one cell at a time (LP-03, LP-21), whatever the width of the body. So a member whose straight line
+        // is open is created at the transport like the others and sent to its slot.
+        auto narrow = scene;
+        narrow.content.land_terrain = make_field(lane).terrain;
+        for (auto& body : narrow.content.land.companies.front().members) body.locomotion.occupation_width = 1; // 1x1, as the loader gives
+        auto game = begin_mixed_drop(narrow);
+        const auto slots = take(land_company_placement_slots(binding, transport, {}, LandSlotUse::unload));
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            const auto created = 72 + 90 + 30 + (i + 1) * narrow.content.land.reinforcement.unload_frames;
+            while (game.completed_tick() <= created) take(game.step(serial));
+            const auto landings = game.land_landings();
+            testing::require(landings.size() == 1 && landings.front().deployed.size() == 2 * (i + 1), "LR5-11: one unit per hold");
+            const auto root = landings.front().deployed[2 * i];
+            const auto unit = game.unit_state(landings.front().deployed[2 * i + 1]);
+            expect(unit && sim::math::Vec2{unit->position.x, unit->position.y} == transport,
+                "LR5-13: a member with a narrow way is created at the transport");
+            const bool open = i == 1 || i == 3;
+            const auto& land = *checkpoint_detail::Access::state_for_testing(game).land;
+            const auto& order = land.requests.at(root);
+            expect(order.start == transport && order.end == (open ? slots[i].position : transport) && land.searches.contains(root) == open,
+                "LR5-14: a member whose straight line is open is sent to its slot, however narrow the way");
+        }
     }
     // An object on the same cell does refuse, by the member's hard box.
     constexpr TypeId object_type = 62;
@@ -3630,10 +3951,98 @@ void console_ground_contracts() {
     expect(!placed(600), "an obstacle cell under the footprint refuses it");
 }
 
+// #10887: the original's console places a building with services too, and it serves its owner like a bought one.
+void console_building_services(const std::shared_ptr<const LandTerrain>& terrain) {
+    constexpr TypeId building = 900;
+    constexpr std::int64_t rate = 2;
+    constexpr std::uint64_t frames = 30; // before the first capture changes any room
+    auto scene = make_scene(terrain, Mode{});
+    scene.setup.debug_permitted = true;
+    auto& content = scene.content;
+    content.land.console_structures = {{building, whole(30), whole(30), units::LandCollisionGroup::high_obstacle}};
+    DurabilityProfile health;
+    health.type_id = building; health.max_hull = whole(100);
+    content.durability.profiles.push_back(health);
+    IncomeProfile stream;
+    stream.source = building; stream.per_frame = whole(rate); stream.split_with_allies = false;
+    content.economy.income = {stream};
+    content.land.reinforcement.capacities.push_back({building, 2});
+    SpecialAbilityProfile aura;
+    aura.name = "Synthetic_Aura"; aura.kind = SpecialAbilityKind::force_healing;
+    aura.style = SpecialActivationStyle::ground_automatic; aura.initially_enabled = true;
+    aura.heal_amount = whole(5); aura.heal_range = whole(200); aura.heal_interval_frames = 10;
+    UnitAbilityProfile carrier;
+    carrier.type_id = building; carrier.special = {aura};
+    content.abilities.profiles = {carrier};
+    expect(land_console_freestanding(content.land, content.economy, content.durability, content.abilities, building) != nullptr,
+        "income, population room and a healing range keep a building in the console's list");
+
+    const sim::InlineExecutor serial;
+    auto idle = take(TacticalSession::create(scene.setup, content));
+    auto session = take(TacticalSession::create(scene.setup, content));
+    const auto id = session.next_entity_id();
+    PlayerCommand command{{0, 1, 1}, {}, ScriptCreateObjectPayload{
+        building, 1, {whole(800), whole(460), {}}, console_spawn_reference(1)}};
+    command.debug = true;
+    must(session.submit(command));
+    for (std::uint64_t tick = 0; tick < frames; ++tick) { take(idle.step(serial)); take(session.step(serial)); }
+    testing::require(session.unit_state(id).has_value(), "the building with services is placed");
+    const auto earned = session.ledgers()[0].credits.raw() - idle.ledgers()[0].credits.raw();
+    expect(earned >= whole(rate * static_cast<std::int64_t>(frames - 1)).raw()
+        && earned <= whole(rate * static_cast<std::int64_t>(frames)).raw(), "the placed building pays its owner every frame");
+    expect(session.ledgers()[1].credits == idle.ledgers()[1].credits, "the enemy gets nothing from it");
+    expect(session.land_reinforcement_room(1) == 2 && idle.land_reinforcement_room(1) == 0,
+        "the placed building adds its population room");
+
+    const auto saved = checkpoint_bytes(session);
+    auto loaded = take(checkpoint::load_tactical_checkpoint(saved,
+        checkpoint::tactical_identities(scene.setup.content_identity), factory(content), serial));
+    expect(loaded.work.resimulated_ticks == 0 && checkpoint_bytes(loaded.session) == saved, "it restores directly");
+    for (int tick = 0; tick < 10; ++tick) { take(session.step(serial)); take(loaded.session.step(serial)); }
+    expect(loaded.session.ledgers()[0] == session.ledgers()[0] && checkpoint_bytes(loaded.session) == checkpoint_bytes(session),
+        "it keeps paying after a restore");
+    const auto journal = take(parse_replay(take(write_replay(session.record()))));
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        platform::ThreadWorkerAdapter threads(workers);
+        auto playback = take(TacticalSession::from_replay(journal, content));
+        while (playback.completed_tick() < journal.final_tick_count) take(playback.step(threads));
+        expect(playback.canonical_state_bytes() == session.canonical_state_bytes(),
+            "the replay gives the same state on every worker count");
+    }
+}
+
+// #10887: a card without a price or a build time cannot be bought, but the console still places its company.
+void console_unbuyable_company(const std::shared_ptr<const LandTerrain>& terrain) {
+    auto scene = make_scene(terrain, Mode{});
+    scene.setup.debug_permitted = true;
+    scene.content.land.reinforcement.base_capacity = 4;
+    auto& option = scene.content.economy.menus.front().options.front();
+    option.available = false;
+    const auto& binding = scene.content.land.companies.front();
+    testing::require(binding.type == company_type && option.type == company_type, "the card sells the first company");
+    expect(land_console_company(scene.content.land, binding, scene.content.economy), "a company nobody can buy stays offered");
+    auto research = scene.content.economy;
+    research.menus.front().options.front().kind = BuildKind::upgrade;
+    expect(!land_console_company(scene.content.land, binding, research), "a research card is no company");
+
+    const sim::InlineExecutor serial;
+    auto session = take(TacticalSession::create(scene.setup, scene.content));
+    const auto id = session.next_entity_id();
+    PlayerCommand command{{0, 1, 1}, {}, ScriptCreateObjectPayload{
+        company_type, 1, {whole(800), whole(460), {}}, console_spawn_reference(1)}};
+    command.debug = true;
+    must(session.submit(command));
+    take(session.step(serial));
+    expect(session.unit_state(id).has_value() && !session.build_allowed(1, 4, company_type),
+        "the console places it while its card stays closed");
+}
+
 void contracts() {
     console_site_checks();
     console_ground_contracts();
     auto field = make_field(std::vector<std::string>(40, std::string(48, '.')));
+    console_building_services(field.terrain);
+    console_unbuyable_company(field.terrain);
     landing_pool_tokens(field.terrain);
     live_landing_contracts(field.terrain);
     const sim::InlineExecutor serial;
@@ -3751,6 +4160,8 @@ void contracts() {
     deploy_card_unload(field.terrain);
     landing_vulnerability(field.terrain);
     orbital_bombardment(field.terrain);
+    bombing_runs(field.terrain);
+    strike_hud(field.terrain);
     auto vehicles = mixed_scene(field.terrain, "BBB", 1U);
     for (auto& source : vehicles.content.land.companies.front().company.members) source.kind = units::LandObjectKind::vehicle;
     auto& vehicle = vehicles.content.land.companies.front();

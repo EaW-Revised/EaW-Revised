@@ -6,6 +6,7 @@
 
 #include "eawr/net/desync_monitor.hpp"
 #include "eawr/net/galactic_adapter.hpp"
+#include "eawr/net/galactic_join.hpp"
 #include "eawr/net/gns_transport.hpp"
 #include "eawr/net/lobby_session.hpp"
 #include "eawr/net/match_chat_hub.hpp"
@@ -16,6 +17,7 @@
 #include "eawr/platform/save_agreement_log.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <optional>
 #include <span>
@@ -25,6 +27,7 @@
 #include <iomanip>
 #include <limits>
 #include <map>
+#include <set>
 #include <sstream>
 
 namespace eawr::presentation::godot_backend {
@@ -177,6 +180,7 @@ public:
         return monitor->on_activated_input_delay(delay, retained);
     }
     core::Result<void> on_departure(net::PeerIndex peer, std::uint64_t tick) override { return monitor->on_departure(peer, tick); }
+    core::Result<void> on_vacant_peer(net::PeerIndex peer, std::uint64_t since) override { return monitor->on_vacant_peer(peer, since); }
     std::vector<net::PeerIndex> waiting_for_peers() const override { return monitor->waiting_for_peers(); }
     std::vector<net::PeerIndex> false_match_ends() const override { return monitor->false_match_ends(); }
     core::Result<void> settle_match_ends(std::span<const net::PeerIndex> lost = {}) override { return monitor->settle_match_ends(lost); }
@@ -222,7 +226,10 @@ struct PhaseCounters {
 class GalacticLanMatch::State {
 public:
     State(net::MessageTransport& transport, GalacticLanOptions options)
-        : transport_(transport), options_(std::move(options)) { diagnostics_.sink = options_.diagnostic_sink; }
+        : transport_(transport), options_(std::move(options)) {
+        diagnostics_.sink = options_.diagnostic_sink;
+        view_.entering = options_.entry.has_value(); // from the first look on, not from the first pass
+    }
 
     State(net::MessageTransport&, GalacticLanOptions options, std::shared_ptr<net::LobbyResult> result,
         net::DesyncMonitor& monitor, std::function<void(bool)> cadence, std::shared_ptr<void> lifetime)
@@ -239,9 +246,13 @@ public:
     }
 
     ~State() {
+        try { leave_before_the_first_pass(); } catch (...) { /* The host notices the closed link. */ }
         if (chat_) { chat_->detach(); net::ActiveMatchChat::retire(chat_.get()); }
         if (recovery_publication_) recovery_publication_->result.set_value(net::GalacticRecoveryRefusal::unavailable);
         if (recovery_begin_) recovery_begin_->result.set_value(net::GalacticRecoveryRefusal::unavailable);
+        for (auto* opening : {&seat_row_press_, &seat_row_opening_}) if (*opening) (*opening)->result.set_value(std::nullopt);
+        if (entry_begin_) entry_begin_->result.set_value({net::GalacticSeatRefusal::unavailable, entry_begin_->person.seat, 0});
+        for (auto& [peer, entry] : entries_) { static_cast<void>(peer); if (entry.result) entry.result->set_value({net::GalacticSeatRefusal::unavailable, entry.person.seat, 0}); }
         if (recovery_incident_ && recovery_incident_->result) recovery_incident_->result->set_value(net::GalacticRecoveryRefusal::unavailable);
         // #11178: dropped here and not with the members, which destroy the owner of transport_ (admission_) first: a transfer
         // still in flight gives its pinned link bounds back through that transport.
@@ -258,6 +269,38 @@ public:
     void remove_player(const sim::SeatId seat) {
         const std::lock_guard lock(mutex_);
         if (!session_ended_ && remove_pressed_.size() < net::max_match_seats) remove_pressed_.push_back(seat);
+    }
+    [[nodiscard]] std::future<GalacticLanSeatAnswer> accept_newcomer(GalacticLanNewcomer person) {
+        const auto seat = person.seat;
+        SeatEntryBegin begin{std::move(person), {}, 0};
+        auto result = begin.result.get_future();
+        const std::lock_guard lock(mutex_);
+        const bool closed = session_ended_ || entries_closed_;
+        if (closed || entry_begin_) begin.result.set_value({closed ? net::GalacticSeatRefusal::unavailable : net::GalacticSeatRefusal::busy, seat, 0});
+        else { begin.number = ++entry_requests_; entry_begin_ = std::move(begin); }
+        return result;
+    }
+    // Every request made up to now, the waiting one and those that run; never a later one. The second form: only those for this seat.
+    void cancel_newcomer(const sim::SeatId seat) {
+        const std::lock_guard lock(mutex_);
+        seat_cancelled_[seat.value] = entry_requests_;
+        if (!entry_begin_ || entry_begin_->person.seat != seat) return;
+        entry_begin_->result.set_value({net::GalacticSeatRefusal::cancelled, seat, 0});
+        entry_begin_.reset();
+    }
+    void cancel_newcomer() {
+        const std::lock_guard lock(mutex_);
+        entry_cancelled_ = entry_requests_;
+        if (!entry_begin_) return;
+        entry_begin_->result.set_value({net::GalacticSeatRefusal::cancelled, entry_begin_->person.seat, 0});
+        entry_begin_.reset();
+    }
+    // Hot join C3: the new people's names for later saves. Called under the live session's own lock, as may_save.
+    [[nodiscard]] std::vector<platform::LiveSaveSeating> seating_changes() const {
+        const std::lock_guard lock(mutex_);
+        std::vector<platform::LiveSaveSeating> rows;
+        for (const auto& person : view_.newcomers) rows.push_back({person.seat, person.name});
+        return rows;
     }
     [[nodiscard]] bool is_host() const { return transport_.self() == 0; }
     [[nodiscard]] sim::SeatId local_seat() const {
@@ -297,6 +340,7 @@ public:
         service_recovery_queries();
         if (!session_) {
             if (auto opened = open(context); !opened) return end_with_failure(opened.error());
+            if (options_.entry) begin_own_entry(now);
         }
         save_barrier_open_.store(session_->checkpoint_pending(), std::memory_order_release); // a recovery may have swapped the session
         attach_recovery_receiver(); recovery_now_ = now;
@@ -314,7 +358,10 @@ public:
             refuse_all("recovery_quarantined");
             return Tick::success(std::nullopt);
         }
+        if (auto grown = service_seat_rows(now); !grown) return end_with_failure(grown.error());
+        service_entry_stop();
         service_live_recovery(context, now);
+        service_seats(now);
         publish_rejoin_view(now);
         if (service_recovery_publication(context)) { hold_recovery_orders("recovery_publication_pending"); return Tick::success(std::nullopt); }
         if (recovery_incident_ && (transport_.self() == recovery_incident_->target
@@ -665,6 +712,7 @@ public:
 
     void session_ended() noexcept {
         try { flush_save_line(); } catch (...) { /* A log line never ends a session. */ }
+        try { close_seats(); } catch (...) { /* The others notice the closed link. */ }
         // #8814: orders held by a save barrier end with the live session, like the ones still in its inbox: nobody is left to
         // read a refusal, and a later step of this driver must not refuse them to another session.
         deferred_orders_.clear();
@@ -734,11 +782,11 @@ public:
         static_cast<void>(options_.repair_recovery_links());
         if (!options_.restart_recovery_repair) return;
         const auto count = transport_.peer_count();
-        if (repair_peer_open_.size() != count) repair_peer_open_.assign(count, true);
-        if (repair_peer_attached_.size() != count) repair_peer_attached_.assign(count, true);
+        if (repair_peer_open_.size() != count) repair_peer_open_.resize(count, true); // the table may have grown
+        if (repair_peer_attached_.size() != count) repair_peer_attached_.resize(count, true);
         bool dropped = false, down = false, returned = false;
         for (net::PeerIndex peer = 0; peer < count; ++peer) {
-            if (peer == transport_.self()) continue;
+            if (peer == transport_.self() || (vacant_seat(peer) && !coming_in(peer))) continue;
             const bool open = transport_.link(peer) == net::LinkState::open;
             if (options_.recovery_peer_attached) {
                 const bool attached = options_.recovery_peer_attached(peer);
@@ -796,6 +844,14 @@ public:
         return result;
     }
 
+    [[nodiscard]] std::future<std::optional<net::PeerIndex>> open_seat(const std::uint32_t slot) {
+        SeatRowRequest request{slot, {}}; auto result = request.result.get_future();
+        const std::lock_guard lock(mutex_);
+        if (session_ended_ || seat_row_press_) request.result.set_value(std::nullopt);
+        else seat_row_press_ = std::move(request);
+        return result;
+    }
+
     [[nodiscard]] std::future<net::GalacticRecoveryRefusal> publish_recovery(net::GalacticRecoveryPackage package,
         net::GalacticRecoveryWorker::Result candidate, std::vector<net::GalacticRecoveryProof> proofs,
         std::optional<net::SeatInput> rejoin) {
@@ -810,6 +866,8 @@ public:
 
 private:
 #include "galactic_lan_match_recovery.inc"
+#include "galactic_lan_match_seats.inc"
+#include "galactic_lan_match_join.inc"
 
     bool service_recovery_publication(platform::LiveGameStepContext& context) {
         using Refusal = net::GalacticRecoveryRefusal;
@@ -829,7 +887,8 @@ private:
         if (!adapter || (!request.preserve_owner && (!adapter->owned_game() || !context.adopt_recovered_owner)) || !package.session_frontier
             || request.candidate.frontier != package.frontier || package.seats.size() != options_.seats.size()) return refuse(Refusal::restore);
         if (context.game.completed_tick() > package.frontier.completed_tick) return refuse(Refusal::stale_barrier);
-        if (options_.seats.size() == 2 && context.game.completed_tick() == package.frontier.completed_tick
+        // Two take part: nobody can say which of the two histories is the campaign's.
+        if (request.proofs.size() == 2 && context.game.completed_tick() == package.frontier.completed_tick
             && adapter_->state_hash() != adapter->state_hash()) return refuse(Refusal::divergent_epoch);
         const auto state = recovery_digest(adapter->state_hash());
         if (!state || *state != package.frontier.state || adapter->completed_tick() != package.frontier.completed_tick)
@@ -900,7 +959,11 @@ private:
         if (!created) return refuse(Refusal::restore);
         auto session = std::make_unique<net::LockstepSession>(std::move(created).value());
         session->enable_departures([](sim::SeatCommandKey key) { return net::encode_galactic_input(key, galactic::SeatLeave{}); });
-        if (!session->restore_recovery_frontier(*package.session_frontier, std::move(request.rejoin))) return refuse(Refusal::malformed);
+        if (auto restored = session->restore_recovery_frontier(*package.session_frontier, std::move(request.rejoin)); !restored) {
+            diagnostics_.emit("recovery-frontier-refused", restored.error().message, transport_.self(),
+                "barrier=" + std::to_string(package.frontier.completed_tick) + " code=" + restored.error().code);
+            return refuse(Refusal::malformed);
+        }
         session->keep_removals(*session_); // who is still away does not know yet that it was removed
         if (!request.preserve_owner) {
             const auto services = std::static_pointer_cast<const platform::CampaignServiceConfiguration>(owned_adapter->runtime_services());
@@ -929,7 +992,7 @@ private:
         if (!request.preserve_owner) { // this peer is the one that came back
             ++rejoin_synced_count_; rejoin_synced_tick_ = package.frontier.completed_tick;
             rejoin_synced_ms_ = rejoin_started_ms_ && recovery_now_ >= rejoin_started_ms_ ? recovery_now_ - rejoin_started_ms_ : 0;
-            rejoin_started_ms_ = 0; rejoin_wanted_ = false;
+            rejoin_started_ms_ = 0; rejoin_wanted_ = false; // a new person is in at the release, not yet here
         }
         failed_.reset(); recovery_listening_ = false; recovery_auto_attempts_ = 0;
         wait_peers_.clear(); // the wait of the replaced core
@@ -945,7 +1008,7 @@ private:
             view_.completed_tick = package.frontier.completed_tick; view_.recovery_refusal.clear(); view_.recovery_anchor = package.checkpoint;
             view_.departed.clear();
             for (std::size_t peer = 0; peer < package.session_frontier->peers.size(); ++peer)
-                if (package.session_frontier->peers[peer].departed && !proved[peer]) view_.departed.push_back(options_.seats[peer].seat);
+                if (package.session_frontier->peers[peer].departed && !proved[peer] && !vacant_seat(static_cast<net::PeerIndex>(peer))) view_.departed.push_back(options_.seats[peer].seat);
             // A seat that is back is lost no more: a later drop of it is recorded afresh.
             std::erase_if(view_.departed_lost, [&](const sim::SeatId seat) {
                 return std::find(view_.departed.begin(), view_.departed.end(), seat) == view_.departed.end();
@@ -1007,7 +1070,7 @@ private:
         const bool kept = origin != BaseOrigin::agreed_save || carry_return_across_save(anchor, rebases ? bytes.get() : nullptr);
         const auto refusal = recovery_log_->checkpoint(anchor, std::move(bytes), options_.seats, rebases);
         if (refusal != net::GalacticRecoveryRefusal::none) recovery_refusal_ = std::string(net::galactic_recovery_reason(refusal));
-        else recovery_refusal_.clear();
+        else { recovery_refusal_.clear(); retain_entry_base(); }
         // A return that cannot be carried across the save would get a final log on another base than the one it restored: let that
         // attempt go (before any vote) and the returner asks again on the new base.
         if (!kept && refusal == net::GalacticRecoveryRefusal::none && recovery_incident_ && !recovery_incident_->voted && !recovery_incident_->commit_seen
@@ -1042,6 +1105,7 @@ private:
         session_options.completeness_timeout_ms = options_.completeness_timeout_ms;
         session_options.unconfirmed_departure = net::UnconfirmedDeparture::host_continues; // D5 configured fallback
         session_options.mesh = options_.mesh;
+        if (options_.configure_session) options_.configure_session(session_options);
         if (options_.adaptive_timing) {
             session_options.non_lan = true;
             session_options.adaptive_timing = net::AdaptiveTiming{.host = 0, .broadband = true, .rtt_ms = options_.adaptive_rtt_ms, .hold_on_expiry = true};
@@ -1122,12 +1186,19 @@ private:
     void service_removals(platform::LiveGameStepContext& context, const std::uint64_t now) {
         std::vector<sim::SeatId> pressed;
         { const std::lock_guard lock(mutex_); pressed.swap(remove_pressed_); }
-        if (!options_.kick_seat || transport_.self() != 0) return;
+        if (!may_remove_players()) return;
         const auto listed = [](const std::vector<sim::SeatId>& seats, const sim::SeatId seat) {
             return std::find(seats.begin(), seats.end(), seat) != seats.end();
         };
-        for (const auto seat : pressed)
-            if (const auto peer = peer_of(seat); peer && *peer != 0 && !kicked_.contains(*peer)) wanted_.try_emplace(*peer, false);
+        for (const auto seat : pressed) {
+            const auto peer = peer_of(seat);
+            // Hot join C3: somebody who is still on the way in has not played. The entry ends and the room denies them; there is no
+            // player for the agreed command to remove.
+            if (auto* entry = peer ? entry_of(*peer) : nullptr; entry && entry->handed_over() && !return_committed(*peer)) {
+                entry->stop = SeatRefusal::cancelled;
+                options_.kick_seat(*peer);
+            } else if (peer && *peer != 0 && !kicked_.contains(*peer)) wanted_.try_emplace(*peer, false);
+        }
         for (auto it = wanted_.begin(); it != wanted_.end();) {
             const auto peer = it->first;
             // A press during the player's return waits for it: the removal then takes the seat the return leaves them with.
@@ -1299,9 +1370,7 @@ private:
             hub.self = transport_.self();
             hub.host = 0; // peer zero offers the setup and hosts the room
             hub.roles = galactic_chat_roles(options_.seats, nullptr);
-            for (net::PeerIndex peer = 0; peer < options_.seats.size(); ++peer)
-                hub.seats.push_back(peer < options_.chat_labels.size() && !options_.chat_labels[peer].name.empty()
-                    ? options_.chat_labels[peer] : net::ChatSeatLabel{"Player " + std::to_string(peer + 1), peer});
+            hub.seats = chat_seat_labels();
             const std::lock_guard lock(chat_mutex_);
             chat_ = std::make_shared<net::MatchChatHub>(std::move(hub));
         }
@@ -1353,7 +1422,7 @@ private:
         const PauseNoticePublication publish_pause(view_, pause_notice_revision_);
         view_.completed_tick = adapter_->completed_tick();
         view_.recovery_refusal = recovery_refusal_;
-        view_.may_remove = options_.kick_seat && transport_.self() == 0;
+        view_.may_remove = may_remove_players();
         view_.recovery_anchor = recovery_log_ && recovery_log_->frontier().epoch && !recovery_split_
             ? std::optional{recovery_log_->frontier()} : std::nullopt;
         const auto& game = adapter_->game();
@@ -1396,7 +1465,8 @@ private:
             view_.phase = GalacticLanPhase::ended;
             view_.reason = GalacticLanReason::desync;
             view_.message = "The match state of the players diverged.";
-            if (options_.recovery_restore && options_.seats.size() == 2) {
+            // With two players left nobody can say which history is the campaign's, however many the table has room for.
+            if (options_.recovery_restore && monitor_->active_peers() < 3) {
                 recovery_split_ = true; if (recovery_log_) recovery_log_->invalidate();
                 recovery_refusal_ = view_.recovery_refusal = "divergent_epoch"; view_.recovery_anchor.reset();
             }
@@ -1412,7 +1482,8 @@ private:
         // A seat that left by an agreed departure is out until a recovery brings it back. Its transport edge may sit in
         // `connecting` while the host keeps a listener open; that must not turn the running match into "connecting".
         const auto departed_peer = [&](net::PeerIndex peer) {
-            return peer < options_.seats.size() && std::find(view_.departed.begin(), view_.departed.end(), options_.seats[peer].seat) != view_.departed.end();
+            return peer < options_.seats.size() && (vacant_seat(peer)
+                || std::find(view_.departed.begin(), view_.departed.end(), options_.seats[peer].seat) != view_.departed.end());
         };
         for (net::PeerIndex peer = 0; peer < transport_.peer_count(); ++peer)
             if (peer != transport_.self() && !departed_peer(peer) && transport_.link(peer) == net::LinkState::connecting) connected = false;
@@ -1436,7 +1507,7 @@ private:
         const bool batch_wait = !waiting.empty();
         if (!batch_wait) waiting = monitor_->waiting_for_peers();
         const auto mesh = session_->mesh_wait_status();
-        if (lost_since_.size() != transport_.peer_count()) lost_since_.assign(transport_.peer_count(), std::nullopt);
+        if (lost_since_.size() != transport_.peer_count()) lost_since_.resize(transport_.peer_count());
         GalacticLanDisconnect facts;
         bool any_down = false;
         for (net::PeerIndex peer = 0; peer < transport_.peer_count(); ++peer) {
@@ -1624,6 +1695,7 @@ std::shared_ptr<platform::LiveGameStepDriver> GalacticLanMatch::driver() {
         bool local_save_open() const noexcept override { return state_->local_save_open(); }
         bool save_barrier_open() const noexcept override { return state_->save_barrier_open(); }
         bool leave_settled() const noexcept override { return state_->leave_settled(); }
+        std::vector<platform::LiveSaveSeating> seating_changes() const override { return state_->seating_changes(); }
         void announce_failure(const core::Diagnostic& error) noexcept override { state_->announce_failure(error); }
         std::optional<platform::AgreedGameSave> take_agreed_save() override { return state_->take_agreed_save(); }
         void save_log_line(std::string_view line) override { state_->save_log_line(line); }
@@ -1645,7 +1717,11 @@ void GalacticLanMatch::remove_player(const sim::SeatId seat) { state_->remove_pl
 std::future<net::GalacticRecoveryRefusal> GalacticLanMatch::request_recovery(net::PeerIndex source) {
     return state_->request_recovery(source);
 }
+std::future<std::optional<net::PeerIndex>> GalacticLanMatch::open_seat(const std::uint32_t slot) { return state_->open_seat(slot); }
 std::future<net::GalacticRecoveryRefusal> GalacticLanMatch::request_rejoin() { return state_->request_rejoin(); }
+std::future<GalacticLanSeatAnswer> GalacticLanMatch::accept_newcomer(GalacticLanNewcomer person) { return state_->accept_newcomer(std::move(person)); }
+void GalacticLanMatch::cancel_newcomer() { state_->cancel_newcomer(); }
+void GalacticLanMatch::cancel_newcomer(const sim::SeatId seat) { state_->cancel_newcomer(seat); }
 void GalacticLanMatch::acceptance_drop_links(bool hold_repair) { state_->acceptance_drop_links(hold_repair); }
 void GalacticLanMatch::acceptance_release_repair() { state_->acceptance_release_repair(); }
 std::future<net::GalacticRecoveryRefusal> GalacticLanMatch::publish_recovery(net::GalacticRecoveryPackage package,

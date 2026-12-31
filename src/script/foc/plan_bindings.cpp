@@ -75,6 +75,52 @@ void stage(BindingContext& context, std::string operation, std::vector<Value> re
     context.issue_command(std::string(ai::verb_ai), std::move(arguments));
 }
 
+// #11911: the TaskForce as the calling script sees it. Add_Force acts at the call in the original, here with the other orders of the
+// service, so what this script has added since is laid over the engine's TaskForce. A release takes back only such an addition: the
+// rest of the list changes with the ordered commit, as before.
+class ForceNow {
+public:
+    explicit ForceNow(const ai::TaskForce* at) : at_(at) {}
+    [[nodiscard]] explicit operator bool() const { return at_ != nullptr; }
+    [[nodiscard]] const ai::TaskForce& operator*() const { return own_ ? *own_ : *at_; }
+    [[nodiscard]] const ai::TaskForce* operator->() const { return &**this; }
+    [[nodiscard]] std::size_t settled() const { return at_->units.size(); } // the entries before this script's own additions
+    void take(const std::string_view operation, const ValueList& order) {
+        const auto* object = order.size() > 2 ? as_handle(order[2], handle_game_object) : nullptr;
+        if (operation == "add_force" && object != nullptr && order.size() >= 5) {
+            const auto* fleet = as_handle(order[3], handle_game_object);
+            const auto* is_fleet = std::get_if<bool>(&order[4].data);
+            if (fleet == nullptr || is_fleet == nullptr) return;
+            if (!own_) own_ = *at_;
+            ai::add_to_force(*own_, object->id, fleet->id, {*is_fleet, std::nullopt}); // temporary script view
+        } else if (own_ && ((operation == "release" && object != nullptr) || operation == "release_all")) {
+            const auto added = own_->units.begin() + static_cast<std::ptrdiff_t>(at_->units.size());
+            own_->units.erase(std::remove_if(added, own_->units.end(),
+                [&](const sim::EntityId unit) { return operation == "release_all" || unit == object->id; }), own_->units.end());
+            std::erase_if(own_->last_target, [&](const auto& mark) {
+                return std::find(own_->units.begin(), own_->units.end(), mark.first) == own_->units.end(); });
+        }
+    }
+
+private:
+    const ai::TaskForce* at_;
+    std::optional<ai::TaskForce> own_;
+};
+bool in_galaxy(const Host& host) { return host.ai_world && host.ai_world->goal_mode() == "GALACTIC"; }
+ForceNow force_now(const BindingContext& context, const Host& host, const Value& value) {
+    ForceNow out(taskforce_of(host, value));
+    if (!out || !in_galaxy(host)) return out;
+    for (const auto& order : context.staged_commands()) {
+        if (order.verb != ai::verb_ai || order.arguments.size() < 2) continue;
+        const auto* operation = as_text(order.arguments[0]);
+        const auto* force = as_handle(order.arguments[1], ai::handle_taskforce);
+        if (operation != nullptr && force != nullptr && force->id == out->id) out.take(*operation, order.arguments);
+    }
+    return out;
+}
+// A list that Add_Force filled gives no fleet by itself when only fleets, or units outside one, were added.
+bool added_without_fleet(const ai::TaskForce& force) { return !force.units.empty() && !force.galactic_fleet && !force.last_target.empty(); }
+
 // The movers of a TaskForce order (EX-30): its live members that move.
 bool has_movers(const Host& host, const ai::TaskForce& taskforce) {
     for (const sim::EntityId member : taskforce.units) {
@@ -90,10 +136,11 @@ bool has_movers(const Host& host, const ai::TaskForce& taskforce) {
 // block; the returned block is nil when the order has nothing to do.
 Binding taskforce_move(HostPtr host, std::string kind, bool position_only) {
     return [host, kind, position_only](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
-        const ai::TaskForce* taskforce = taskforce_of(*host, arguments[0]);
-        if (taskforce == nullptr) return none();
+        const auto taskforce = force_now(context, *host, arguments[0]);
+        if (!taskforce) return none();
         if (arguments.size() < 2) return fail("TaskForce order: no destination");
         if (host->ai_world && host->ai_world->goal_mode() == "GALACTIC") {
+            if (kind == "move" && added_without_fleet(*taskforce)) return script_error_exit(context, "TaskForce Move_To: the TaskForce has no fleet");
             if (kind != "move" || taskforce->units.empty() || !taskforce->galactic_fleet) return none();
             const auto* plan = host->engine->plan(taskforce->plan);
             if (!plan || !host->engine->galactic_movement_reach(plan->id)) return fail("galactic Move_To requires retained goal reachability");
@@ -154,8 +201,8 @@ Binding taskforce_move(HostPtr host, std::string kind, bool position_only) {
     };
 }
 
-Binding taskforce_produce(HostPtr host) {
-    return [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+Binding taskforce_produce(HostPtr host, bool builds_pads = false) {
+    return [host, builds_pads](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         const auto* taskforce = taskforce_of(*host, arguments[0]);
         if (!taskforce) return none();
         const auto sequence = context.command_sequence();
@@ -179,8 +226,8 @@ Binding taskforce_produce(HostPtr host) {
             }
             if (!host->engine->plans()[plan->definition].magic) {
                 if (!host->galactic_execution || !host->engine->galactic_goal_for_plan(plan->player, plan->id)
-                    || taskforce->types.size() != taskforce->sources.size()
-                    || taskforce->types.size() != taskforce->producers.size()
+                    || (!taskforce->sources.empty() && taskforce->types.size() != taskforce->sources.size())
+                    || taskforce->sources.size() != taskforce->producers.size()
                     || std::find(taskforce->sources.begin(), taskforce->sources.end(), 1) != taskforce->sources.end())
                     return core::Result<ValueList>::failure(make_error(authoritative::codes::missing_api,
                         "galactic paid production requires selected retained sources and the native goal owner"));
@@ -194,17 +241,24 @@ Binding taskforce_produce(HostPtr host) {
                 else return fail("magic Produce_Force requires a live staging planet");
             }
             std::vector<Value> types;
-            for (const auto type : taskforce->types) if (type) types.push_back(handle(handle_type, type));
-            auto made = context.apply_immediate("galactic.magic_force", {handle(handle_player, plan->player),
-                handle(handle_game_object, staging), Value{std::move(types)}, arguments[0]});
+            if (!taskforce->sources.empty())
+                for (const auto type : taskforce->types) if (type) types.push_back(handle(handle_type, type));
+            // WGA-99/351: without a place nothing is created, and each requested type fails.
+            std::vector<Value> refused;
+            if (!staging) for (const auto& type : types) refused.push_back(Value{std::vector<Value>{type}});
+            auto made = !staging || types.empty() ? core::Result<ValueList>::success({Value{std::vector<Value>{}}, Value{std::move(refused)}})
+                : context.apply_immediate("galactic.magic_force", {handle(handle_player, plan->player),
+                    handle(handle_game_object, staging), Value{std::move(types)}, arguments[0]});
             if (!made) return made;
-            if (made.value().size() != 1 || !std::holds_alternative<std::vector<Value>>(made.value()[0].data))
+            if (made.value().size() != 2 || !std::holds_alternative<std::vector<Value>>(made.value()[0].data)
+                || !std::holds_alternative<std::vector<Value>>(made.value()[1].data))
                 return fail("native magic provider returned no actor list");
+            auto creations = std::move(made.value()[1]);
             // This command adopts already-created identities. It cannot spawn
             // again, and is rolled back alongside the private native writes.
             stage(context, "native_magic", {arguments[0], std::move(made).value()[0],
-                handle(handle_game_object, requested_stage), Value{synchronized}});
-        } else stage(context, "produce", {handle(ai::handle_taskforce, taskforce->id)});
+                handle(handle_game_object, requested_stage), Value{synchronized}, std::move(creations)});
+        } else stage(context, builds_pads ? "build_all" : "produce", {handle(ai::handle_taskforce, taskforce->id)});
         return one(handle(ai::handle_block, ai::block_id(context.instance(), sequence)));
     };
 }
@@ -225,7 +279,7 @@ std::vector<ai::PadPair> left_pad_pairs(const std::span<const authoritative::Scr
             const auto* ordered = as_handle(given[3], handle_type);
             if (site != nullptr && ordered != nullptr && takes_construction(site->id))
                 static_cast<void>(ai::take_pad_pair(pairs, static_cast<sim::tactical::TypeId>(ordered->id), site->id));
-        } else if (*operation == "produce") {
+        } else if (*operation == "build_all") {
             const auto* builder = host.engine->taskforce(force->id);
             if (builder == nullptr) continue;
             for (const auto& own : std::vector<ai::PadPair>(pairs))
@@ -235,31 +289,42 @@ std::vector<ai::PadPair> left_pad_pairs(const std::span<const authoritative::Scr
     return pairs;
 }
 
-// WBP-48: Build_All's block is finished from the start when every pad refused. The engine makes the block after the script service, so
-// the pass that gave the order answers from the order itself. False for every other block.
-bool refused_pad_production(const BindingContext& context, const Host& host, const std::uint64_t block) {
+// Before the engine adopts the command, both Lua queries must agree about
+// immediate creation, requests with no work and Build_All with no willing pad.
+bool staged_production_finished(const BindingContext& context, const Host& host, const std::uint64_t block) {
     if (host.engine == nullptr || host.ai_world == nullptr || !host.ai_world->available()) return false;
     const auto orders = context.staged_commands();
     const auto produces = [](const authoritative::ScriptCommand& order) {
-        const auto* operation = order.verb == ai::verb_ai && order.arguments.size() == 2 ? as_text(order.arguments[0]) : nullptr;
-        return operation != nullptr && *operation == "produce" ? as_handle(order.arguments[1], ai::handle_taskforce) : nullptr;
+        const auto* operation = order.verb == ai::verb_ai && order.arguments.size() >= 2 ? as_text(order.arguments[0]) : nullptr;
+        return operation != nullptr && (*operation == "produce" || *operation == "build_all" || *operation == "native_magic") ? as_handle(order.arguments[1], ai::handle_taskforce) : nullptr;
     };
     const auto order = std::find_if(orders.begin(), orders.end(), [&](const auto& row) {
         return produces(row) != nullptr && ai::block_id(row.issuer, row.sequence) == block; });
     if (order == orders.end()) return false;
     const auto* taskforce = host.engine->taskforce(produces(*order)->id);
     const auto* plan = taskforce != nullptr ? host.engine->plan(taskforce->plan) : nullptr;
-    if (plan == nullptr || !host.engine->selected_for_pad(*taskforce)) return false;
+    if (!plan) return false;
+    const auto& operation = *as_text(order->arguments[0]);
+    if (operation == "native_magic") return true;
     const auto before = orders.first(static_cast<std::size_t>(order - orders.begin()));
-    // An earlier order of the pass has taken the TaskForce's units; without one they are still to come.
-    if (std::none_of(before.begin(), before.end(), [&](const auto& row) {
-            const auto* force = produces(row);
-            return force != nullptr && force->id == taskforce->id;
-        })) for (const auto type : taskforce->types)
-            if (type != 0 && host.ai_world->economy().pads.child(type) == nullptr) return false;
+    const bool consumed = std::any_of(before.begin(), before.end(), [&](const auto& row) {
+        const auto* force = produces(row);
+        return force && force->id == taskforce->id;
+    });
+    const bool pads = operation == "build_all" && host.engine->selected_for_pad(*taskforce);
+    if (!consumed) for (const auto type : std::span(taskforce->types).first(taskforce->pending_orders()))
+        if (type && (!pads || !host.ai_world->economy().pads.child(type))) return false;
+    if (!pads) return true;
     const auto pairs = left_pad_pairs(before, host, *plan);
     return std::none_of(pairs.begin(), pairs.end(), [&](const ai::PadPair& pair) {
         return pair.of(*taskforce) && host.engine->pad_takes_construction(plan->player, pair.pad); });
+}
+
+// The TaskForce's fleet and its units, which find the fleet again when an Assemble_Fleet of the same service merged it away (WST-98).
+ValueList fleet_and_units(const ai::TaskForce& force) {
+    ValueList out{handle(handle_game_object, force.galactic_fleet)};
+    for (const auto unit : force.units) out.push_back(handle(handle_game_object, unit));
+    return out;
 }
 
 void register_taskforce(ScriptScheduler& scripts, const HostPtr& host, std::vector<core::Diagnostic>& errors) {
@@ -273,7 +338,7 @@ void register_taskforce(ScriptScheduler& scripts, const HostPtr& host, std::vect
     // EX-10 Produce_Force: a block over one build task per selected unit.
     method("Produce_Force", taskforce_produce(host));
     method("Attack_Move", taskforce_move(host, "attack_move", false));
-    method("Build_All", taskforce_produce(host));
+    method("Build_All", taskforce_produce(host, true));
     method("Get_Reserved_Build_Pads", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         const auto* taskforce = taskforce_of(*host, arguments[0]);
         const auto* plan = taskforce != nullptr && host->engine != nullptr ? host->engine->plan(taskforce->plan) : nullptr;
@@ -322,16 +387,16 @@ void register_taskforce(ScriptScheduler& scripts, const HostPtr& host, std::vect
     });
     // GAR-01: composition query only; a target's ownership is not part of capability.
     method("Is_Raid_Capable", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
-        const auto* force = taskforce_of(*host, arguments[0]);
+        const auto force = force_now(context, *host, arguments[0]);
         if (!force || !force->galactic_fleet) return one(boolean(false));
-        return context.query_immediate("galactic.fleet_raid_capable", {handle(handle_game_object, force->galactic_fleet)});
+        return context.query_immediate("galactic.fleet_raid_capable", fleet_and_units(*force));
     });
     method("Raid", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
-        const auto* force = taskforce_of(*host, arguments[0]);
+        const auto force = force_now(context, *host, arguments[0]);
         if (!force || !force->galactic_fleet || force->units.empty()) return fail("Raid: No units in TaskForce");
         const auto* world = dynamic_cast<const ai::GalacticWorld*>(host->ai_world.get());
         if (!world || !world->containing_planet(force->galactic_fleet)) return fail("Raid: fleet is not at a planet");
-        const auto capable = context.query_immediate("galactic.fleet_raid_capable", {handle(handle_game_object, force->galactic_fleet)});
+        const auto capable = context.query_immediate("galactic.fleet_raid_capable", fleet_and_units(*force));
         if (!capable) return capable;
         if (capable.value().size() != 1 || !std::get_if<bool>(&capable.value()[0].data)) return fail("Raid: capability reader did not answer");
         if (!std::get<bool>(capable.value()[0].data)) return script_error_exit(context, "Raid: TaskForce is not raid capable");
@@ -411,8 +476,10 @@ void register_taskforce(ScriptScheduler& scripts, const HostPtr& host, std::vect
     const auto containment = [host](std::string operation, galactic_ai::ActionKind kind) -> Binding {
         return [host, operation, kind](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
             if (arguments.empty() || !host->ai_world || host->ai_world->goal_mode() != "GALACTIC") return none();
-            const auto* force = taskforce_of(*host, arguments[0]);
+            const auto force = force_now(context, *host, arguments[0]);
             if (!force || force->units.empty()) return none();
+            if (kind == galactic_ai::ActionKind::regroup && added_without_fleet(*force))
+                return script_error_exit(context, "TaskForce Form_Units: the TaskForce has no fleet");
             if (!host->galactic_execution || !host->galactic_execution->supports(kind)) return fail("galactic containment requires its live world owner");
             if (kind == galactic_ai::ActionKind::land && !force->galactic_fleet) return none();
             const auto sequence = context.command_sequence(); stage(context, operation, {arguments[0]});
@@ -423,7 +490,7 @@ void register_taskforce(ScriptScheduler& scripts, const HostPtr& host, std::vect
     method("Land_Units", containment("galactic_land", galactic_ai::ActionKind::land));
     method("Invade", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         if (arguments.empty() || !host->ai_world || host->ai_world->goal_mode() != "GALACTIC") return none();
-        const auto* force = taskforce_of(*host, arguments[0]);
+        const auto force = force_now(context, *host, arguments[0]);
         if (!force || !force->galactic_fleet) return none();
         if (!host->galactic_execution || !host->galactic_execution->supports(galactic_ai::ActionKind::invade)) return fail("Invade requires its retained campaign queue owner");
         const auto sequence = context.command_sequence(); stage(context, "galactic_invade", {arguments[0]});
@@ -442,9 +509,9 @@ void register_taskforce(ScriptScheduler& scripts, const HostPtr& host, std::vect
     });
     method("Launch_Units", containment("galactic_launch", galactic_ai::ActionKind::launch));
     // EX-52: the largest combat power metric of the members.
-    method("Get_Self_Threat_Max", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
-        const ai::TaskForce* taskforce = taskforce_of(*host, arguments[0]);
-        if (taskforce == nullptr) return none();
+    method("Get_Self_Threat_Max", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        const auto taskforce = force_now(context, *host, arguments[0]);
+        if (!taskforce) return none();
         Real top{};
         for (const sim::EntityId member : taskforce->units) {
             const ViewUnit* unit = host->view->find(member);
@@ -454,9 +521,9 @@ void register_taskforce(ScriptScheduler& scripts, const HostPtr& host, std::vect
         return one(number(top));
     });
     // EX-54: preserve the single-precision fold in force membership order.
-    method("Get_Self_Threat_Sum", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
-        const ai::TaskForce* taskforce = taskforce_of(*host, arguments[0]);
-        if (taskforce == nullptr) return none();
+    method("Get_Self_Threat_Sum", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        const auto taskforce = force_now(context, *host, arguments[0]);
+        if (!taskforce) return none();
         Real total{};
         for (const sim::EntityId member : taskforce->units) {
             const auto* unit = host->view->find(member);
@@ -465,26 +532,61 @@ void register_taskforce(ScriptScheduler& scripts, const HostPtr& host, std::vect
         }
         return one(number(total));
     });
+    // #11911: Add_Force(object) appends one object to the list and does nothing else to it. A fleet stays one entry, a unit of another
+    // plan is shared, and the same object may stand there twice. Anything that is not a live object of the galaxy is a script error.
+    method("Add_Force", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        if (!in_galaxy(*host)) return fail("TaskForce Add_Force: only a plan of the galaxy is served");
+        const auto* taskforce = taskforce_of(*host, arguments[0]);
+        if (taskforce == nullptr) return none();
+        const auto* object = arguments.size() < 2 ? nullptr : as_handle(arguments[1], handle_game_object);
+        if (object == nullptr) return script_error_exit(context, "TaskForce Add_Force: parameter 1 is not a game object");
+        // The ordered native view of this service knows what it created and which fleets it merged away; the view of the last commit
+        // stands in without one. That view gives a fleet no type.
+        const auto place = context.query_immediate("galactic.fleet_of", {arguments[1]});
+        if (!place && place.error().code != authoritative::codes::missing_api) return place;
+        const bool placed = place && place.value().size() == 2;
+        const auto* seen = host->view->find(object->id);
+        bool is_fleet = seen != nullptr && seen->type == 0;
+        if (!placed && (seen == nullptr || (place && is_fleet)))
+            return script_error_exit(context, "TaskForce Add_Force: parameter 1 is a dead object");
+        auto fleet = handle(handle_game_object, 0);
+        if (placed) { fleet = place.value()[0]; is_fleet = std::get<bool>(place.value()[1].data); }
+        ValueList order{arguments[0], arguments[1], std::move(fleet), boolean(is_fleet)};
+        if (!seen) { // A same-service creation has no owner in the completed view yet.
+            auto owner = context.query_immediate("galactic.created_owner", {arguments[1]});
+            if (!owner) return owner;
+            if (!owner.value().empty()) order.push_back(owner.value().front());
+        }
+        stage(context, "add_force", std::move(order));
+        return none();
+    });
     method("Get_Force_Count", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
-        const ai::TaskForce* taskforce = taskforce_of(*host, arguments[0]);
+        const auto taskforce = force_now(context, *host, arguments[0]);
         auto immediate = galactic_immediate_query(context, *host, "galactic.taskforce_units", {arguments[0]});
         if (!immediate) return immediate;
         const auto extra = immediate.value().empty() ? 0 : std::get<std::vector<Value>>(immediate.value()[0].data).size();
         return one(number(LuaNumber(static_cast<std::int64_t>((taskforce ? taskforce->units.size() : 0) + extra))));
     });
     method("Is_Valid", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
-        const ai::TaskForce* taskforce = taskforce_of(*host, arguments[0]);
+        const auto taskforce = force_now(context, *host, arguments[0]);
         auto immediate = galactic_immediate_query(context, *host, "galactic.taskforce_units", {arguments[0]});
         if (!immediate) return immediate;
         const bool created = !immediate.value().empty() && !std::get<std::vector<Value>>(immediate.value()[0].data).empty();
-        return one(boolean(taskforce != nullptr && (!taskforce->units.empty() || created)));
+        return one(boolean(taskforce && (!taskforce->units.empty() || created)));
     });
     method("Get_Unit_Table", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
-        const ai::TaskForce* taskforce = taskforce_of(*host, arguments[0]);
+        const auto taskforce = force_now(context, *host, arguments[0]);
         std::vector<Value> units;
-        if (taskforce != nullptr) {
-            for (const sim::EntityId member : taskforce->units) {
-                if (host->view->find(member) != nullptr) units.push_back(handle(handle_game_object, member));
+        if (taskforce) {
+            for (std::size_t index = 0; index < taskforce->units.size(); ++index) {
+                // What this script has added since the last commit was live at the call; the view may not show it yet.
+                const auto member = taskforce->units[index];
+                if (index < taskforce.settled() && host->view->find(member) == nullptr) continue;
+                if (in_galaxy(*host) && ai::added_fleet(*taskforce, member)) { // merged away in this service
+                    const auto place = context.query_immediate("galactic.fleet_of", {handle(handle_game_object, member)});
+                    if (place && place.value().empty()) continue;
+                }
+                units.push_back(handle(handle_game_object, member));
             }
         }
         auto immediate = galactic_immediate_query(context, *host, "galactic.taskforce_units", {arguments[0]});
@@ -717,8 +819,7 @@ void register_blocks(ScriptScheduler& scripts, const HostPtr& host, std::vector<
     const auto method = [&](std::string_view name, Binding binding) {
         if (auto added = scripts.register_method(ai::handle_block, name, std::move(binding)); !added) errors.push_back(added.error());
     };
-    // EX-20: a block the engine has not taken yet (staged this service) is not finished, except a Build_All that every pad refused; a
-    // movement block also finishes when its TaskForce has no units left.
+    // EX-20: staged production may already be finished. A movement block also ends when its TaskForce has no units left.
     method("IsFinished", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         const Handle* found = as_handle(arguments[0], ai::handle_block);
         const ai::Block* block = found == nullptr || host->engine == nullptr ? nullptr : host->engine->block(found->id);
@@ -734,7 +835,7 @@ void register_blocks(ScriptScheduler& scripts, const HostPtr& host, std::vector<
             if (proposal) stage(context, "galactic_desire_poll", {arguments[0], Value::text(std::to_string(proposal->id))});
             return one(boolean(proposal || host->engine->frame() >= request->expiry));
         }
-        if (block == nullptr) return one(boolean(found != nullptr && refused_pad_production(context, *host, found->id)));
+        if (block == nullptr) return one(boolean(found != nullptr && staged_production_finished(context, *host, found->id)));
         if (block->kind == ai::Block::Kind::galactic_starbase) {
             const auto level = context.query_immediate("galactic.starbase_level", {handle(handle_game_object, block->destination_object)});
             if (!level) return level;
@@ -765,10 +866,11 @@ void register_blocks(ScriptScheduler& scripts, const HostPtr& host, std::vector<
         }
         return one(boolean(finished));
     });
-    method("Result", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
+    method("Result", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         const Handle* found = as_handle(arguments[0], ai::handle_block);
         const ai::Block* block = found == nullptr || host->engine == nullptr ? nullptr : host->engine->block(found->id);
-        if (block == nullptr) return none();
+        if (!block) return found && staged_production_finished(context, *host, found->id) ? one(boolean(true)) : none();
+        if (block->kind == ai::Block::Kind::produce && block->finished) return one(boolean(true));
         if (block->kind == ai::Block::Kind::galactic_starbase || block->kind == ai::Block::Kind::galactic_desire) return none();
         if (block->kind == ai::Block::Kind::galactic_invade && !block->galactic_request) return one(boolean(block->result));
         if (block->kind == ai::Block::Kind::galactic_invade && block->galactic_request) {
@@ -1442,15 +1544,16 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
                 [&](const AiPlayer& player) { return player.player == *local; });
             return present == host->setup.players.end() ? none() : one(handle(handle_player, *local));
         }
-        for (const AiPlayer& player : host->setup.players) {
-            if (upper(player.faction) == key) return one(handle(handle_player, player.player)); // a campaign keeps the authored case
-        }
-        // SSU-11: a campaign battle also answers the campaign's players that hold no side in it.
-        for (const auto& absent : host->setup.campaign_players) {
-            if (absent.faction == key) return one(handle(handle_player, absent.player));
-        }
+        // SSU-11: lobby order need not be ID order. Map owners participate even without a controller.
+        std::optional<sim::tactical::PlayerId> first;
+        for (const auto& player : host->setup.players)
+            if ((!first || player.player < *first) && upper(player.faction) == key) first = player.player;
+        for (const auto& player : host->setup.campaign_players)
+            if ((!first || player.player < *first) && player.faction == key) first = player.player;
+        if (first) return one(handle(handle_player, *first));
         const auto& known = host->setup.faction_names;
-        if (!known.empty() && !known.contains(key)) return script_error_exit(context, "Find_Player -- unknown faction " + *name + ".");
+        if (!known.empty() && !known.contains(key))
+            return script_error_exit(context, std::string(unknown_faction_prefix) + *name + ".");
         return none();
     });
     add("FindTarget", [host](BindingContext& context, const ValueList& arguments) {

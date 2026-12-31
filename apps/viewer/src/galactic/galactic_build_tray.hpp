@@ -55,9 +55,8 @@ public:
     // GBT-19: the queue strip stands in for the bar's queue slots while the tray places it.
     [[nodiscard]] bool queue_strip_active() const { return queue_strip_.active(); }
     // GBT-21: what stands behind the strip's "+N" slot under `control`, for its hover card (empty over anything else).
-    [[nodiscard]] std::vector<std::pair<sim::galactic::TypeId, std::size_t>> overflow_under(GalacticMode::State& state,
-        const godot::Control* control) {
-        return queue_strip_.overflow_under(state, control);
+    [[nodiscard]] const GalacticQueueStrip::Overflow* overflow_under(const godot::Control* control) const {
+        return queue_strip_.overflow_under(control);
     }
     // The queued entry of the strip slot under `control`, for the queue hover. Valid until the next call.
     [[nodiscard]] const viewer::galactic::QueueComponent* queue_row_under(GalacticMode::State& state, const godot::Control* control) {

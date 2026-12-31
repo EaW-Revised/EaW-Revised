@@ -36,7 +36,7 @@ bool TacticalSession::Impl::lucky_target_valid(const LiveUnit& source, const Liv
     const auto* owner = abilities.find(source.state.type_id);
     const auto* profile = combat.find_target_type(target.state.type_id);
     if (!nested || !owner || !profile || (source.nebula && source.nebula->present)
-        || !players_hostile(snapshot_players, source.state.owner, target.state.owner)
+        || !is_hostile_to(source.state.owner, target.state.owner)
         || !special_target_admitted(*nested, special_target_state(target, *profile))
         || !named_ability_enabled(named_ability_locks, source.state.owner, source.state.type_id, *nested)) return false;
     const auto index = static_cast<std::size_t>(nested - owner->special.data());

@@ -96,6 +96,15 @@ void HolsterState::move_bone(const std::uint64_t tick, const HolsterType& type) 
 
 std::optional<HolsterCue> HolsterState::service(const std::uint64_t tick, const HolsterType& type,
                                                 const std::uint32_t ticks_per_second, const HolsterInputs& inputs) noexcept {
+    // WLAN-27: release and catch set the bone silently. Neither is an ordinary
+    // draw decision, and a transition interrupted by release must not resume.
+    if (bone_ && (inputs.weapon_in_flight || in_flight_)) {
+        in_flight_ = inputs.weapon_in_flight;
+        drawn_ = !in_flight_;
+        start_ = end_ = 0;
+        offset_ = drawn_ ? type.drawn : type.holstered;
+        return std::nullopt;
+    }
     move_bone(tick, type);
     if (tick % holster_decision_ticks != 0) return std::nullopt;
     bool want = false;

@@ -658,7 +658,7 @@ no new frame-order claim follows from this walk.
 | WGUI-161 | Accepting options reads both tactical and strategic sliders and writes both profile settings. If either differs from the synchronizer's current setting, append one current wall timestamp to the local speed-change list and enqueue one options event containing **both** settings; unchanged acceptance adds neither. MP-06/WGM-119 supply valid indices **0..4** and wall targets **10/20/30/45/60** over **30** logical FPS. The submission path has no new permission recheck; slider enablement and shared event application are distinct owners. | debug build MPF-E17; MP-06; WGM-119 |
 | WGUI-162 | The speed-feedback receiver resolves the acting player's display name, adds `: ` and localized speed-changed text, uses that player's color, submits to the active disconnect dialog and appends one shared chat/history message without icon/callback. It adds neither the numeric new setting nor a voting/result prompt in this receiver. WGUI-88 is the same contract, now narrowed to the chat stream rather than inferred additional event-log types. Transport recipients and concurrent changes remain WGUI-MP-U04. | debug build MPF-E15; same WGUI-88 |
 | WGUI-163 | Stock XML authors `IDD_INGAME_CHAT_DIALOG` with no frame/background, disconnect kick-button art, message-font defaults and Droid Log colors. WGUI-82's explicit setup overrides remain distinct from those defaults. A bounded search of effective stock Lua for chat-send/message, disconnect and game-speed setter tokens found no policy owner; this is not proof that mods cannot add adapters. The 160-unit and local timing constants above come from code, not these XML inputs. | effective XML/Lua MPF-X01; WGUI-82/87 |
-| WGUI-164 | **Project policy, not retail parity:** approved shared control uses **1..8 human seats**, all on one coop side or exactly two opposing human sides, with data-driven AI factions elsewhere. Departing one seat removes that controller, leaving faction assets and remaining seats intact; agreed AI takeover occurs only after the faction's final human departs. Keep issuing seat separate from asset owner and local camera/selection. This intentionally differs from WGUI-159's galactic teardown branch and MP-37's retail tactical ownership transfers. | owner decisions, shared-control scope (legacy EAWR-2013); [multiplayer feasibility](../../research/multiplayer-feasibility.md), approved eight-seat shared control |
+| WGUI-164 | **Project policy, not retail parity:** approved shared control uses **1..8 human seats**, all on one coop side or on opposing human sides of one faction each (up to eight sides, DEV-54), with data-driven AI factions elsewhere. Departing one seat removes that controller, leaving faction assets and remaining seats intact; agreed AI takeover occurs only after the faction's final human departs. Keep issuing seat separate from asset owner and local camera/selection. This intentionally differs from WGUI-159's galactic teardown branch and MP-37's retail tactical ownership transfers. | owner decisions, shared-control scope (legacy EAWR-2013); [multiplayer feasibility](../../research/multiplayer-feasibility.md), approved eight-seat shared control |
 | WGUI-165 | The inspected options-event executor applies both speed settings before its multiplayer feedback branch. In multiplayer, an installed feedback receiver emits WGUI-162's notice; a remote issuer additionally gets the shared receive sound, a local issuer does not. This executor has no local host, alliance, vote or speed-throttle check. Thus WGUI-160's timestamp list is not updated here by a remote accepted change. This bounds the inspected executor only; roster/transport authorization and the outcome of competing events remain provider qualification WGUI-MP-U04. | debug build MPF-E18; MP-06; WGUI-160..162 |
 
 ### Implementation-readiness audit and provider seams
@@ -757,6 +757,21 @@ grab bar). Retail does not deduplicate a scheduled entry against a live one; thi
 type (DEV-4). Dead/delete-pending records
 leave on the next publication. The existing hero-selection path (WGUI-49/50) resolves
 the planet again at click time and moves the camera; hovering names the hero and class.
+
+**WGUI-89-T (project adapter, transit).** WGUI-89 requires a parent for a live
+portrait, and a fleet in flight is that parent. WGUI-49/50 require a planet for
+navigation. A click on a hero in flight does nothing in the original: no camera
+move and no selection, also on a double click (debug build). Keep a local hero
+whose live parent chain ends at a travelling local fleet, including through a
+transport. Give that portrait no planet and no camera or selection action.
+Never use the last orbit, a route endpoint or a cached actor location.
+
+Synthetic checks cover departure, a changed route and arrival at a discovered
+planet. Keep one full portrait through travel, prefer an existing parked
+duplicate and let live actors precede scheduled returns. Recheck ownership,
+death, deletion, missing parents and cycles on each publication. A click on a
+hero whose planet the player has not discovered moves the camera there, selects
+nothing and keeps the earlier selection (debug build).
 
 A retail debug-build capture (2026-10-20, 1280 by 720) places the local bar at the
 upper right, with circular portraits about 38 pixels wide at about 40-pixel pitch.

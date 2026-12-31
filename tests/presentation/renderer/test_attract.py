@@ -88,8 +88,12 @@ class AttractStructure(unittest.TestCase):
         self.assertEqual(events.count("if (!admits_battle_audio())"), 4)
         self.assertNotIn("options_.attract_silent", events)
         play = events[events.index("BattleAudio::play("):events.index("BattleAudio::event_backend()")]
-        gate = play[play.index("if (!admits_battle_audio()) {"):play.index("++requested_")]
+        # MAT-18: refusal returns inside the gate, before either counter lookup or insertion.
+        start = play.index("if (!admits_battle_audio()) {")
+        gate = play[start:play.index("}", start)]
+        self.assertIn("++attract_events_refused_", gate)
         self.assertIn("return std::nullopt;", gate)
+        self.assertLess(play.index("}", start), play.index("requested_"))
         self.assertLess(play.index("return std::nullopt;", play.index("if (!admits_battle_audio())")),
                         play.index("events_.admit("))
         self.assertNotIn("attract_silent &&", play)

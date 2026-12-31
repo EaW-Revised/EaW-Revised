@@ -2184,9 +2184,9 @@ void test_stealth_duration_modifiers() {
         && tactical::stealth_frames(seconds(80), decimal("1.25")) == 3000 && tactical::stealth_frames(seconds(180), decimal("1.5")) == 8100,
         "WST-03: the stock cloaks' lengthened counts (Vengeance, TIE Phantom, Peacebringer)");
     expect(tactical::stealth_frames(seconds(3), decimal("1.25")) == 112, "WST-03: the count truncates (112.5 frames)");
-    // 0.7 is just below 0.7 in Q24, so the exact product sits just below 210 and truncates to 209.
-    expect(decimal("0.7").raw() * 300 < 210 * Fixed::scale && tactical::stealth_frames(seconds(10), decimal("0.7")) == 209,
-        "WST-03: the exact Q24 product truncates on the edge, no host float");
+    expect(tactical::stealth_frames(seconds(10), decimal("0.7")) == 210
+            && tactical::stealth_frames(decimal("2.1"), seconds(1)) == 62,
+        "TC-05: cloak rounds the scaled seconds and the frame product before truncating");
     expect(tactical::stealth_frames(seconds(3), Fixed{}) == 90 && tactical::stealth_frames(seconds(3), decimal("-0.5")) == 90,
         "WST-03: a factor of 0 or less counts as 1");
     for (const unsigned scenario : {0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U}) {

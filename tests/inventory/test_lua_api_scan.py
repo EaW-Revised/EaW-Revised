@@ -167,6 +167,13 @@ class CommittedBaselineTests(unittest.TestCase):
         self.assertTrue(read["galactic_ai"].knows_global("Spawn_Unit"))
         self.assertFalse(read["galactic_evaluators"].knows_global("Spawn_Unit"))
 
+    def test_galactic_ai_scripts_assemble_fleets(self):
+        config = scan.load_config(CONFIG)
+        read = bindings.read_all(ROOT, config["hosts"], config["follow"])
+        self.assertTrue(read["galactic_ai"].knows_global("Assemble_Fleet"))
+        self.assertFalse(read["galactic_evaluators"].knows_global("Assemble_Fleet"))
+        self.assertTrue(read["galactic_ai"].knows_member("Add_Force"))
+
     def test_galactic_evaluators_list_planets_and_read_corruption(self):
         config = scan.load_config(CONFIG)
         read = bindings.read_all(ROOT, config["hosts"], config["follow"])["galactic_evaluators"]

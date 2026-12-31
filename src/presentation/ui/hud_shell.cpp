@@ -469,13 +469,17 @@ HudShell hud_shell(const data::ui::ShellAnchors& shell, const data::ui::CommandB
             out.superlaser_switch = std::move(laser);
         }
     }
-    if (const auto* component = catalog.find("sl_switch_recharge")) {
+    const auto recharge = [&](const char* name, std::optional<HudBar>& bar) {
+        const auto* component = catalog.find(name);
+        if (!component) return;
         data::ui::ShellAnchor placed;
-        placed.name = "sl_switch_recharge";
+        placed.name = name;
         if (const auto* anchor = shell.find(placed.name)) placed = *anchor;
         else if (const auto* bone = shell.find_bone(placed.name)) placed.origin = bone->origin;
-        if (placed.origin || shell.find(placed.name)) out.superlaser_recharge = shell_bar(placed, *component, out.diagnostics);
-    }
+        if (placed.origin || shell.find(placed.name)) bar = shell_bar(placed, *component, out.diagnostics);
+    };
+    recharge("sl_switch_recharge", out.superlaser_recharge);
+    recharge("pb_switch_recharge", out.bombardment_recharge);
     // HCB-47: the switch keeps its authored slot; its tooltip keys are the component's three Tooltip_Text tokens.
     if (const auto* anchor = shell.find("deathstar_switch")) {
         if (const auto* component = catalog.find("deathstar_switch")) {

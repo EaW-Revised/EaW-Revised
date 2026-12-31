@@ -39,6 +39,7 @@ struct LandAimDirection { double x{}, y{}; };
 [[nodiscard]] std::optional<float> land_aim_yaw(std::optional<float> previous, float movement_yaw,
     float degrees_per_tick, bool moving, LandAimDirection bearing, LandAimDirection muzzle) noexcept;
 struct LandClipInputs {
+    [[nodiscard]] bool turns_left() const noexcept;
     // WLAN-01 and LSL-02: the rates below compare XML speeds in authored units per frame.
     void set_linear_speeds(float world_speed, float world_maximum, float land_multiplier, std::uint32_t logical_fps) noexcept;
     LandMotion motion{LandMotion::stopped};
@@ -53,7 +54,7 @@ struct LandClipInputs {
     std::uint32_t stop_variant{}; // one based when the simulation has committed a stride region
     bool bike{}, walk_transition{}, pre_turn{}, spread_out{}, team{}, has_walk{}, has_crouch{}, has_turn{}, blending{}, stop_point{};
     std::uint8_t pivot_clip{}; // LR13-16: committed step, or zero for the viewer fallback
-    bool has_crouch_idle{}, turn_finished{}, aligning_start{};
+    bool has_crouch_idle{}, turn_finished{}, aligning_start{}, infantry{};
     // UA-04 on land (presentation only): ticks since this member's weapon last fired (land_no_shot: never), whether its
     // ATTACK clip has played to its end, which attack clips its model has, and the blend into ATTACK and ATTACKIDLE.
     std::uint32_t ticks_since_shot{land_no_shot};

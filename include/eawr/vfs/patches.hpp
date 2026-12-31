@@ -39,6 +39,7 @@ struct PatchFeature {
     std::string name; // the file name below the patch folder without its extension, lower case
     std::string layer_id;
     PatchState state{PatchState::applied};
+    bool identical_append{}; // at least one <append> was already in the mod
     std::string problem;            // why it failed: file, change, what was expected and what was found
     std::vector<std::string> files; // canonical paths it changed
     std::vector<std::string> notes; // changes that were already there, values of a weaker submod it replaced

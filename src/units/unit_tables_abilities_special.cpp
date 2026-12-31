@@ -168,9 +168,7 @@ void Loader::load_special_super_laser(UnitType& unit, sim::tactical::SpecialAbil
     special.beam_max_range = read("Activation_Max_Range");
     special.damage_per_frame = read("Damage_Per_Frame");
     // WSPL-03: Fire_Delay seconds x logical frames per second, truncated.
-    const auto delay = std::clamp<std::int64_t>(read("Fire_Delay").raw(), 0,
-        static_cast<std::int64_t>(sim::tactical::max_ability_frames) * Fixed::scale / sim::tactical::logical_frames_per_second);
-    special.fire_delay_frames = static_cast<std::uint32_t>(delay * sim::tactical::logical_frames_per_second / Fixed::scale);
+    special.fire_delay_frames = truncated_frames(read("Fire_Delay"), sim::tactical::max_ability_frames);
     special.beam_owner_particle = child_text("Owner_Particle_Effect");
     special.beam_owner_bone = child_text("Owner_Particle_Bone_Name");
     // WSPL-06: the authored line colour defaults to white.
@@ -190,9 +188,7 @@ void Loader::load_special_super_laser(UnitType& unit, sim::tactical::SpecialAbil
     special.laser_fire_frame = read("Fire_Frame");
     const auto sub_index = read("Attack_Anim_Sub_Index").raw() / Fixed::scale;
     special.laser_anim_sub_index = static_cast<std::uint32_t>(std::clamp<std::int64_t>(sub_index, 0, 0xffff));
-    const auto continuation = std::clamp<std::int64_t>(read("Fire_Continuation").raw(), 0,
-        static_cast<std::int64_t>(sim::tactical::max_ability_frames) * Fixed::scale / sim::tactical::logical_frames_per_second);
-    special.laser_continuation_frames = static_cast<std::uint32_t>(continuation * sim::tactical::logical_frames_per_second / Fixed::scale);
+    special.laser_continuation_frames = truncated_frames(read("Fire_Continuation"), sim::tactical::max_ability_frames);
     // WSPL-08: the model's attack clip `<model stem>_attack_NN.ala` (NN = Attack_Anim_Sub_Index) times Fire_Frame.
     // A model without that clip fires as soon as the aiming gate passes.
     // The viewer plays the file this shared resolution names (eawr::units::attack_clip_path).
@@ -236,8 +232,7 @@ void Loader::load_special_blast(UnitType& unit, sim::tactical::SpecialAbilityPro
         const auto charge = read("Charge_Up_Seconds", Fixed{});
         if (charge.raw() < 0 || charge.raw() > 3600 * Fixed::scale)
             report_.note(unit.id, "Charge_Up_Seconds", child_text("Charge_Up_Seconds"), "outside the supported charge range: held to it");
-        blast.charge_frames = static_cast<std::uint32_t>(std::clamp<std::int64_t>(
-            charge.raw(), 0, 3600 * Fixed::scale) * sim::tactical::logical_frames_per_second / Fixed::scale);
+        blast.charge_frames = truncated_frames(charge, 3600U * sim::tactical::logical_frames_per_second);
         blast.damage_multiplier = read("Damage_Multiplier", Fixed::from_raw(Fixed::scale));
         blast.charging_effect = child_text("Charging_Effect");
         blast.charged_effect = child_text("Charged_Effect");
@@ -279,12 +274,7 @@ void Loader::load_special_leech(UnitType& unit, sim::tactical::SpecialAbilityPro
         special.beam_min_range = read("Activation_Min_Range");
         special.beam_max_range = read("Activation_Max_Range");
         const auto duration = read("Duration_In_Secs");
-        const auto bounded_duration = std::clamp<std::int64_t>(duration.raw(), 0,
-            static_cast<std::int64_t>(sim::tactical::max_ability_frames) * Fixed::scale
-                / sim::tactical::logical_frames_per_second);
-        special.leech_duration_frames = static_cast<std::uint32_t>(std::clamp<std::int64_t>(
-            bounded_duration * sim::tactical::logical_frames_per_second / Fixed::scale,
-            0, sim::tactical::max_ability_frames));
+        special.leech_duration_frames = truncated_frames(duration, sim::tactical::max_ability_frames);
         const auto damage = read("Shield_Damage_Per_Second");
         special.damage_per_frame = Fixed::from_raw(damage.raw() / 30 + (damage.raw() % 30 + 15) / 30);
         special.leech_damage_bonus = read("Damage_Multiplier");
@@ -322,13 +312,8 @@ void Loader::load_special_corrupt(UnitType& unit, sim::tactical::SpecialAbilityP
                 "a minimum range above the maximum is kept at the maximum so the type still loads (LSL-P1)");
             special.corrupt_min_range = special.corrupt_max_range;
         }
-        const auto duration = std::min(read("Duration_In_Seconds"), Fixed::from_raw(
-            static_cast<std::int64_t>(sim::tactical::max_ability_frames) * Fixed::scale
-                / sim::tactical::logical_frames_per_second));
-        special.corrupt_duration_frames = static_cast<std::uint32_t>(std::clamp<std::int64_t>(
-            duration.raw() / Fixed::scale * sim::tactical::logical_frames_per_second
-                + duration.raw() % Fixed::scale * sim::tactical::logical_frames_per_second / Fixed::scale, 1,
-            sim::tactical::max_ability_frames));
+        special.corrupt_duration_frames = std::max(1U,
+            truncated_frames(read("Duration_In_Seconds"), sim::tactical::max_ability_frames));
         special.corrupt_drain_per_frame = ability_distance(report_, unit.id, "Shield_Drain_Per_Second",
             child_text("Shield_Drain_Per_Second"),
             Fixed::from_raw(read("Shield_Drain_Per_Second").raw() / sim::tactical::logical_frames_per_second));
@@ -355,9 +340,9 @@ void Loader::load_special_laser_defense(UnitType& unit, sim::tactical::SpecialAb
             constexpr auto limit = static_cast<std::uint64_t>(sim::tactical::max_defence_frames);
             const auto raw = seconds.raw();
             const auto magnitude = raw < 0 ? std::uint64_t{0} - static_cast<std::uint64_t>(raw) : static_cast<std::uint64_t>(raw);
-            // The first bound keeps the product in 64 bits.
+            // Bound the magnitude before converting it back to signed Q24.
             if (magnitude / Fixed::scale > limit / sim::tactical::logical_frames_per_second) return std::nullopt;
-            const auto frames = magnitude * sim::tactical::logical_frames_per_second / Fixed::scale;
+            const auto frames = truncated_frames(Fixed::from_raw(static_cast<std::int64_t>(magnitude)), sim::tactical::max_defence_frames + 1U);
             if (frames > limit) return std::nullopt;
             return raw < 0 ? std::uint32_t{0} : static_cast<std::uint32_t>(frames);
         };
@@ -405,7 +390,7 @@ void Loader::load_special_laser_defense(UnitType& unit, sim::tactical::SpecialAb
 void Loader::load_special_redirect(UnitType& unit, sim::tactical::SpecialAbilityProfile& special, const AbilityFields& child_text) {
     const auto special_kind = special.kind;
     if (special_kind == sim::tactical::SpecialAbilityKind::redirect_blaster) {
-        // WRB-01..WRB-04: Validate_Data's ranges; a value outside them is reported and cleared.
+        // WRB-01..WRB-04: the original's load-check ranges; a value outside them is reported and cleared.
         const auto read_range = [&](const std::string_view tag, const std::int64_t whole_max, const Fixed fallback,
                                     const bool clamp = false) {
             const auto value = child_text(tag);
@@ -431,7 +416,7 @@ void Loader::load_special_redirect(UnitType& unit, sim::tactical::SpecialAbility
         special.redirect_activate_sfx = child_text("SFXEvent_Activate");
     }
     if (special_kind == sim::tactical::SpecialAbilityKind::absorb_blaster) {
-        // WABS-02: Validate_Data reports a value outside its range and clears it to zero. The amount has no
+        // WABS-02: the original's load check reports a value outside its range and clears it to zero. The amount has no
         // upper bound there; ours saturates at the largest health.
         const auto read_range = [&](const std::string_view tag, const std::int64_t whole_max, const bool saturate) {
             const auto value = child_text(tag);

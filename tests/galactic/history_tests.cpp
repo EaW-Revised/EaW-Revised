@@ -204,6 +204,49 @@ void step_and_first_restore() {
     expect(scripted.world().history_archive().at(1).size() == 2,
         "scripted owner records once after AI, without the standalone recorder duplicating the turn");
 }
+void replay_history_between_ai_and_story() {
+    const eawr::sim::InlineExecutor executor;
+    const auto setup = fixture();
+    auto source = take(gc::GalacticSession::create(setup));
+    take(source.step(executor)); // no AI entries on the first sampling turn
+    const auto checkpoint = take(source.save_checkpoint_state());
+    enum class Journal { legacy, story_only, ai_then_story };
+    for (const bool window : {false, true}) for (const auto journal : {Journal::legacy, Journal::story_only, Journal::ai_then_story}) {
+        auto world = take(gc::GalacticSession::create(setup));
+        if (window) pass(world.load_checkpoint_state(checkpoint));
+        const auto start = world.completed_tick();
+        const auto speed = Fixed::from_raw(2 * Fixed::scale);
+        pass(world.submit({{start, {1}, 1}, gc::SetSpeed{false, speed}}));
+
+        // Use the existing recording format directly. Actor services of two players
+        // write on the same frontier, then story replaces the first balance.
+        std::vector<gc::NativeEffect> effects;
+        std::vector<gc::NativeAuthorRun> authors;
+        if (journal != Journal::story_only) {
+            effects.push_back({start + 1, 1, gc::NativeEffectPhase::barrier, gc::NativeEffectKind::cash, {1, 4}});
+            effects.push_back({start + 1, 2, gc::NativeEffectPhase::barrier, gc::NativeEffectKind::cash, {2, 5}});
+            if (journal == Journal::ai_then_story) authors.push_back({1, 2, {gc::NativeWriter::ai, 0}});
+        }
+        effects.push_back({start + 1, effects.size() + 1, gc::NativeEffectPhase::barrier, gc::NativeEffectKind::cash, {1, 6}});
+        if (journal != Journal::legacy) authors.push_back({effects.back().sequence, 1, {gc::NativeWriter::story, 0}});
+        world.set_native_effect_replayer(gc::NativeEffectKind::cash, [](auto& session, const auto& effect, const auto&) {
+            const std::array values{std::pair<gc::PlayerId, Fixed>{effect.payload[0], Fixed::from_raw(Fixed::scale * effect.payload[1])}};
+            return session.apply_battle_credits(values);
+        });
+        pass(world.stage_native_replay(effects, start + 1, 0, authors));
+        const auto tick = take(world.step(executor));
+        const auto& rows = world.history_archive().at(1);
+        const auto& other = world.history_archive().at(2);
+        const bool ai = journal == Journal::ai_then_story;
+        expect(rows.size() == start + 1 && other.size() == rows.size() && rows.back().frame == start
+            && rows.back().economy == (ai ? h(4) : h(2.25F)) && other.back().economy == (ai ? h(5) : h(7.5F)),
+            "history includes both AI writes before story and keeps the original sampling order without AI tags");
+        expect(tick.snapshot->history()->lines.front().samples == rows && tick.state_hash.get() == world.state_sha256(),
+            "the replay publishes and hashes the same history it retained");
+        expect(world.clock().strategic_speed == speed && tick.snapshot->player_economy()->players.front().credits == Fixed::from_raw(6 * Fixed::scale),
+            "the human order and final story balance survive the replay barrier");
+    }
+}
 void privacy_and_global_axes() {
     gc::HistoryArchive archives{{1, {{30,2,1,h(20),h(4)},{60,3,2,h(40),h(8)}}},
         {2, {{0,5,3,h(100),h(20)},{90,6,4,h(200),h(40)}}}};
@@ -263,7 +306,7 @@ void campaign_install_and_restore() {
 }
 }
 int main() {
-    try { binary32_contracts(); cadence_and_provider(); compact_and_restore(); owned_membership(); planetary_type_inputs(); step_and_first_restore(); privacy_and_global_axes(); campaign_install_and_restore(); }
+    try { binary32_contracts(); cadence_and_provider(); compact_and_restore(); owned_membership(); planetary_type_inputs(); step_and_first_restore(); replay_history_between_ai_and_story(); privacy_and_global_axes(); campaign_install_and_restore(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     if (failures) return 1;
     std::cout << "History provider, checkpoint and admission contracts passed\n";

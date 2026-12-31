@@ -5,6 +5,7 @@
 #include "eawr/data/tag_trace.hpp"
 #include "eawr/core/text.hpp"
 #include "eawr/presentation/ui/key_map.hpp"
+#include "eawr/presentation/ui/build_tray_queue.hpp"
 #include "eawr/presentation/ui/land_card_team.hpp"
 #include "eawr/presentation/ui/compact_player_roster.hpp"
 // The tactical HUD over a map (P2-20a, #83): `--eawr-hud tactical` draws the
@@ -495,7 +496,7 @@ void MapMode::play_story_movie(const std::string_view movie, const bool loop) {
 void MapMode::stop_story_movie() { if (state_->hud) state_->hud->stop_story_movie(); }
 
 bool MapMode::State::build_hud(Node3D& host, const std::optional<std::string>& context_name,
-                               const EnqueueLoadStep* enqueue) {
+                               const EnqueueLoadStep* enqueue, const bool finish) {
     core::load_profile::Scope load_scope(core::load_profile::Phase::hud);
     // #558: the overlay's parent; `--eawr-perf-overlay on` shows it from the first frame.
     perf_host = &host;
@@ -511,6 +512,7 @@ bool MapMode::State::build_hud(Node3D& host, const std::optional<std::string>& c
         }
     }
     hud_options->land_radar = live_options.land;
+    hud_options->bombardment = live_session && live_session->has_bombardment();
     hud = std::make_unique<TacticalHud>(*hud_options);
     hud_shortcut_keys.reset();
     // Over the 3D view on its own canvas layer. The host routes world input after
@@ -524,7 +526,7 @@ bool MapMode::State::build_hud(Node3D& host, const std::optional<std::string>& c
             hud.reset();
             return fail_ready(failure);
         });
-        queue([this, &host] { return finish_build_hud(host); });
+        if (finish) queue([this, &host] { return finish_build_hud(host); });
         return true;
     }
     if (!hud->build(*filesystem, catalog ? &*catalog : nullptr, planet_context, host)) {
@@ -532,7 +534,7 @@ bool MapMode::State::build_hud(Node3D& host, const std::optional<std::string>& c
         hud.reset();
         return false;
     }
-    return finish_build_hud(host);
+    return !finish || finish_build_hud(host);
 }
 
 bool MapMode::State::finish_build_hud(Node3D& host) {
@@ -591,7 +593,11 @@ bool MapMode::State::finish_build_hud(Node3D& host) {
                 return named->control_point(name);
             });
             BattleInput* input = battle.get();
-            hud->set_special_weapon_handler([input, live] { input->special_weapon_click(*live); });
+            hud->set_bombardment_handler([input, live] { input->strike_click(*live, sim::tactical::LandStrikeKind::bombardment); });
+            hud->set_special_weapon_handler([input, live] {
+                if (live->options().land) input->strike_click(*live, sim::tactical::LandStrikeKind::bombing_run);
+                else input->special_weapon_click(*live);
+            });
             hud->set_beacon_handler([input, live] { input->beacon_click(*live); });
             hud->set_superlaser_handler([input, live] { input->superlaser_click(*live); });
             TacticalHud* switch_hud = hud.get();
@@ -946,7 +952,11 @@ void MapMode::State::sync_cards() {
                         if (binding.seat == seat && binding.active) { owner = binding.player; break; }
                     if (const auto colour = live_session->participant_colour(seat, owner)) row.colour = colour;
                     if (snapshot) for (const auto& player : snapshot->players()) {
-                        if (player.player_id == owner) { row.team = player.team_id; row.has_team = !player.neutral; break; }
+                        if (player.player_id != owner) continue;
+                        row.team = player.team_id;
+                        row.has_team = !player.neutral;
+                        if (!row.spectator) row.ally = row.local || snapshot->relations().allied(live_session->local_player(), owner);
+                        break;
                     }
                 }
             }
@@ -1055,8 +1065,9 @@ void MapMode::State::sync_production() {
         if (production_queues != economy->queues) {
             production_queues = economy->queues;
             view.queue.clear();
-            for (const auto& slot : presentation::ui::layout_build_queue(economy->queues, 0))
-                view.queue.push_back({slot.component, name_of(slot.type), slot.progress, slot.percent, slot.entry_id});
+            for (const auto& slot : presentation::ui::layout_build_queue(economy->queues, 0, live.economy().max_queue))
+                view.queue.push_back({slot.component, name_of(slot.type), slot.progress, slot.percent, slot.entry_id,
+                    slot.count, slot.hidden, slot.refund, presentation::ui::build_tray::stack_queue(live.economy().max_queue)});
         }
         const auto presented_frame = static_cast<std::uint64_t>(std::max(0.0, live.presented_tick()));
         for (auto& slot : view.queue) {
@@ -1927,21 +1938,46 @@ void MapMode::State::sync_minimap() {
                 presentation::ui::minimap_point(view.extents, x, y), age);
         }
     }
-    const auto owner_colour = [&](const sim::tactical::PlayerId owner) {
+    const auto compute_owner_colour = [&](const sim::tactical::PlayerId owner) {
         if (const auto colour = live.player_colour(owner)) return data::ui::Rgba8{(*colour)[0], (*colour)[1], (*colour)[2], 255};
         return hud->faction_colour(live.player_faction(owner)).value_or(data::ui::Rgba8{100, 100, 100, 255});
+    };
+    struct CachedPlayerRadar {
+        sim::tactical::PlayerId player{};
+        data::ui::Rgba8 colour{};
+        bool hostile{};
+        presentation::ui::TacticalColourInput tactical;
+    };
+    std::vector<presentation::ui::MinimapPlayerColour> radar_players;
+    std::vector<CachedPlayerRadar> cached_players;
+    radar_players.reserve(latest->players().size());
+    cached_players.reserve(latest->players().size());
+    for (const auto& player : latest->players()) {
+        const auto col = compute_owner_colour(player.player_id);
+        radar_players.push_back({player.player_id, player.team_id, player.neutral, col});
+        cached_players.push_back({player.player_id, col,
+            latest->relations().hostile(live.local_player(), player.player_id),
+            live.tactical_colour_input(player.player_id)});
+    }
+    const auto find_cached_player = [&](const sim::tactical::PlayerId owner) -> const CachedPlayerRadar* {
+        for (const auto& entry : cached_players) if (entry.player == owner) return &entry;
+        return nullptr;
+    };
+    const auto owner_colour = [&](const sim::tactical::PlayerId owner) {
+        if (const auto* entry = find_cached_player(owner)) return entry->colour;
+        return compute_owner_colour(owner);
     };
     // #8355: with per-player unit colours on, a blip wears the colour of its model (own faction colour, mates' shades).
     const auto participant_blip_colour = [&](const sim::tactical::TacticalInstance& instance, const std::string& type,
                                              presentation::ui::MinimapUnit& blip) {
         if (const auto colour = live.minimap_unit_colour(instance, type))
             blip.owner_colour = data::ui::Rgba8{(*colour)[0], (*colour)[1], (*colour)[2], 255};
-        blip = presentation::ui::tactical_radar_unit(std::move(blip), live.tactical_colour_input(instance.owner));
+        if (const auto* entry = find_cached_player(instance.owner)) {
+            blip = presentation::ui::tactical_radar_unit(std::move(blip), entry->tactical);
+        } else {
+            blip = presentation::ui::tactical_radar_unit(std::move(blip), live.tactical_colour_input(instance.owner));
+        }
     };
-    std::vector<presentation::ui::MinimapPlayerColour> radar_players;
-    for (const auto& player : latest->players()) {
-        radar_players.push_back({player.player_id, player.team_id, player.neutral, owner_colour(player.player_id)});
-    }
     MinimapFrameTypes frame_types(minimap_type_names, *hud, live.tables());
     // WHZ-70/72: all hazard flags share the static mask, regardless of radar visibility or fog.
     if (!terrain) for (const auto& instance : latest->instances()) {
@@ -2012,8 +2048,10 @@ void MapMode::State::sync_minimap() {
     };
     const auto physical_blip = [&](const sim::tactical::TacticalInstance& instance) {
         const auto entity = instance.entity_id;
-        auto blip = make_blip(entity, instance.type_id, instance.owner,
-            sim::tactical::players_hostile(latest->players(), instance.owner, live.local_player()));
+        const auto* cached_owner = find_cached_player(instance.owner);
+        const bool hostile = cached_owner ? cached_owner->hostile
+            : latest->relations().hostile(live.local_player(), instance.owner);
+        auto blip = make_blip(entity, instance.type_id, instance.owner, hostile);
         blip.radar = live.radar_state(entity);
         blip.radar.display_enemies = display_enemies;
         blip.in_nebula = instance.in_nebula;
@@ -2045,6 +2083,8 @@ void MapMode::State::sync_minimap() {
     const auto& visible = live.visible_units();
     MinimapOrderedKeys member_ids(live.squadron_of());
     MinimapOrderedKeys team_ids(live.squadron_members());
+    const bool has_pads = !live.economy().pads.capture.empty();
+    view.units.reserve(latest->instances().size() / 4U + minimap_squadrons.rows.size() + 16U);
     // WNO-41: candidates come from copied live snapshots, independently of model visibility.
     for (const auto& instance : latest->instances()) {
         const auto entity = instance.entity_id;
@@ -2052,7 +2092,9 @@ void MapMode::State::sync_minimap() {
         if (member_ids.contains(entity) || team_ids.contains(entity)) continue;
         auto blip = physical_blip(instance);
         participant_blip_colour(instance, blip.type, blip);
-        if (const auto* pad_profile = live.economy().pads.point(instance.type_id)) {
+        // WNO-43: the capture colours are a capture point's; another space build pad keeps its owner's blip.
+        if (const auto* pad_profile = has_pads ? live.economy().pads.point(instance.type_id) : nullptr;
+            pad_profile && (terrain || pad_profile->captures)) {
             const auto capture_colour = [&](const sim::tactical::PlayerId owner) {
                 auto fallback = owner_colour(owner);
                 if (pad_profile->community_property) {
@@ -2206,7 +2248,7 @@ void MapMode::State::sync_minimap() {
         else if (terrain) memory.type = live.unit_type_name(stored.type);
         if (memory.type.empty()) continue;
         memory.owner_colour = owner_colour(stored.owner);
-        memory.hostile = sim::tactical::players_hostile(latest->players(), stored.owner, live.local_player());
+        memory.hostile = latest->relations().hostile(live.local_player(), stored.owner);
         memory.capture_point = stored.capture_point;
         memory.previously_revealed = true;
         memory.retained_model = true;
@@ -2318,6 +2360,8 @@ void MapMode::State::sync_battle_hud() {
     const bool results_shown = !options.borrowed_battle && (departure || (end && end->ended_frame));
     if (battle) {
         hud->set_special_weapon(battle->special_weapon_button(*live_session));
+        if (live_options.land)
+            hud->set_bombardment(battle->strike_button(*live_session, sim::tactical::LandStrikeKind::bombardment));
         hud->set_beacon(battle->beacon_enabled(*live_session), battle->beacon_targeting(), battle->beacon_cooldown());
         hud->set_superlaser_switch(battle->superlaser_switch(*live_session));
         hud->set_superweapon_switch(battle->superweapon_switch(*live_session, hud->superweapon_art()));

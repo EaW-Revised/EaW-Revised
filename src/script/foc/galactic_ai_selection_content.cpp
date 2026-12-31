@@ -1,6 +1,7 @@
 #include "galactic_ai_selection_content.hpp"
 #include "galactic_ai_selection_work.hpp"
 #include "eawr/core/gc_profile.hpp"
+#include "eawr/core/text.hpp"
 #include "eawr/sim/tactical/types.hpp"
 
 #include <algorithm>
@@ -107,6 +108,24 @@ std::vector<gc::TypeId> galactic_carrier_types(const GalacticSelectionContent& c
         return out;
     }
     return out;
+}
+
+bool galactic_magic_type(const GalacticSelectionContentType& source) noexcept {
+    const bool member = source.craft || (source.original
+        && (source.original->squadron_member.value_or(false) || source.original->ground_company_member.value_or(false)));
+    const bool super = source.original && std::ranges::any_of(source.original->category_mask,
+        [](const auto& category) { return core::iequals(category, "Super"); });
+    if (member || source.transport || super || source.starbase || source.ground_base) return false;
+    if (source.cinematic_only) return false; // WGA-253: the original drops such types when it reads the plan, as carriers too
+    if (!source.named_hero && source.value.cost < real(1)) return false;
+    if (source.named_hero && source.space_model) return false;
+    if (source.value.tech > 5 || !source.required_planets.empty() || !source.required_orbiting.empty()) return false;
+    return source.hyperspace_capable || source.company || source.value.structure;
+}
+
+bool galactic_magic_unlocked(const gc::ProductionPlayer& player, const gc::TechnologyType& type) noexcept {
+    const auto listed = [&](const std::vector<gc::TypeId>& list) { return std::binary_search(list.begin(), list.end(), type.type); };
+    return !listed(player.locked) && !listed(player.disabled) && (!type.initially_locked || listed(player.unlocked));
 }
 
 core::Result<gc::TypeId> galactic_starbase_proposal(const GalacticSelectionContent& content,
@@ -360,9 +379,11 @@ std::vector<std::string> unsupplied_stock_facts(const galactic_goals::GalacticPl
     std::vector<std::string> missing;
     if (authored.additional_cost.value_or(Real{}) != Real{})
         missing.push_back("stock nonzero AdditionalCost retained roster and paid-cost initialization");
-    // Only a requested unit needs the magic admission facts. PL-25: a plan that names no unit is valid with a required TaskForce.
-    if (plan.magic && std::any_of(plan.taskforces.begin(), plan.taskforces.end(), [](const auto& force) { return !force.teams.empty(); }))
-        missing.push_back("stock magic live lock, unlock, disable and named space hero admission");
+    // WGA-63: a stealing plan takes the player's own units of the type instead of making more. PL-25: a plan that names no unit
+    // (a cash drop) has nothing to take.
+    if (plan.magic && authored.magic_stealing.value_or(false)
+        && std::any_of(plan.taskforces.begin(), plan.taskforces.end(), [](const auto& force) { return !force.teams.empty(); }))
+        missing.push_back("stock MagicPlanStealing replacement of the player's own units");
     if (target && !plan.ignore_target && !plan.galactic_contrast_qualified)
         missing.push_back("stock plan-authored target contrast lists");
     if (plan.allow_free_store && !plan.magic && !freestore_present)
@@ -460,8 +481,25 @@ GalacticSelectionProvider stock_selection_provider(std::shared_ptr<const Galacti
         out->force_stages = stages.value();
         const gc::PlanetProduction* location{};
         for (const auto& row : state->production()->planets) if (row.planet == target) location = &row;
+        // Free creation has no producer whose admission could answer for faction and locks, so a magic plan reads the lists that
+        // admission reads: the player's build lists, and the complete type registry with affiliation and initial lock.
+        const auto& technology = state->production()->technology_types;
+        const auto registered = [&](gc::TypeId type) -> const gc::TechnologyType* {
+            const auto at = std::lower_bound(technology.begin(), technology.end(), type, [](const auto& row, auto id) { return row.type < id; });
+            return at != technology.end() && at->type == type ? &*at : nullptr;
+        };
+        const gc::ProductionPlayer* builder{};
+        for (const auto& row : state->production()->players) if (row.player == player) builder = &row;
+        if (plan.magic && !builder) return Result::failure(unavailable("stock selection production player missing"));
         std::set<gc::TypeId> proposals;
         for (const auto& force : plan.taskforces) for (const auto& team : force.teams) for (const auto type : team.types) {
+            if (plan.magic) {
+                const auto* row = registered(type);
+                if (!row || !std::binary_search(row->affiliated_players.begin(), row->affiliated_players.end(), player)) {
+                    out->foreign_types.insert(type);
+                    continue;
+                }
+            }
             const auto resolved = galactic_starbase_proposal(*content, location, type);
             if (!resolved) return Result::failure(resolved.error());
             if (resolved.value() != type) out->proposal_substitutions.emplace(type, resolved.value());
@@ -523,6 +561,16 @@ GalacticSelectionProvider stock_selection_provider(std::shared_ptr<const Galacti
             // HA-01/HA-04: a denied extra hero attach leaves an authored team
             // ordinary, with neutral hero weight and no object-script cost/escort gates.
             if (!source.special_weapon && !hero_attachment) facts.hero = false;
+            if (plan.magic) {
+                const auto* row = registered(id);
+                facts.magic_allowed = row && galactic_magic_type(source) && galactic_magic_unlocked(*builder, *row);
+                // WGA-63: the original replaces a named hero the player already has. Ours has no such replacement, so that hero is
+                // left out instead of being there twice. The creation asks again: the plan may name the hero for several places.
+                if (facts.magic_allowed && source.named_hero) facts.magic_allowed = std::none_of(state->actor_records().begin(),
+                    state->actor_records().end(), [&](const auto& actor) {
+                        return actor.owner == player && actor.original_type == id && !actor.dead && !actor.delete_pending;
+                    });
+            }
             // WGA-482: both base kinds use target admission/quotes, without
             // the special-structure instance and slot checks.
             facts.base = source.starbase || source.ground_base;
@@ -594,6 +642,7 @@ GalacticBuildSiteReader stock_build_site_reader(std::shared_ptr<const GalacticSe
         GalacticBuildSites out;
         out.forced = target && (row.value.structure || row.ground_base || row.starbase); // WGA-342: without a goal planet any planet may bid
         out.channel = row.value.channel;
+        out.build_seconds = row.value.build_seconds;
         // WGA-523: a type that must reach a staging planet and cannot travel gets no planet.
         if (!out.forced && staging && !row.hyperspace_capable && !row.company) return Result::success(std::move(out));
         const auto faction = content->faction_speed.find(player);

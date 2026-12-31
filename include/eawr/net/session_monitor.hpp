@@ -46,6 +46,15 @@ public:
         static_cast<void>(peer); static_cast<void>(tick);
         return core::Result<void>::success();
     }
+    // Hot join: the transport and the seat table have one more peer, `peer`, which counts as departed since tick `since`.
+    // A monitor that does not know this fails closed.
+    virtual core::Result<void> on_vacant_peer(PeerIndex peer, std::uint64_t since) {
+        static_cast<void>(peer); static_cast<void>(since);
+        core::Diagnostic error;
+        error.code = "EAWR-NET-1010";
+        error.message = "monitor does not support a growing seat table";
+        return core::Result<void>::failure(std::move(error));
+    }
     // Required summary/detail voters, including a freeze or terminal exchange.
     // Closed streams remain errors there; a real freeze never runs liveness expiry.
     virtual std::vector<PeerIndex> waiting_for_peers() const { return {}; }

@@ -133,6 +133,7 @@ struct ScriptEvaluators::Impl {
     std::shared_ptr<const detail::WorldView> memo_view;
     std::map<std::string, Answer> memo;
     Stats stats;
+    std::vector<authoritative::ScriptDiagnostic> faction_errors;
     PhaseSavepoint::Saved* phase{};
     bool phase_abandoned{};
     void retain_module(const std::string&, const Module&);
@@ -166,6 +167,7 @@ struct ScriptEvaluators::PhaseSavepoint::Saved {
     }
     std::shared_ptr<const detail::WorldView> view;
     Stats stats;
+    std::vector<authoritative::ScriptDiagnostic> faction_errors;
     std::uint64_t last_time{}, sequence{};
     bool settled{};
 };
@@ -183,6 +185,7 @@ core::Result<std::unique_ptr<ScriptEvaluators::PhaseSavepoint>> ScriptEvaluators
     if (impl_->phase || impl_->phase_abandoned || impl_->busy.load())
         return core::Result<std::unique_ptr<PhaseSavepoint>>::failure(evaluator_phase_error("evaluator phase needs its healthy idle owner"));
     auto saved = std::make_unique<PhaseSavepoint::Saved>(); saved->owner = impl_.get(); saved->executor = &executor;
+    saved->faction_errors = impl_->faction_errors;
     saved->view = impl_->memo_view; saved->stats = impl_->stats; saved->last_time = impl_->last_time_tick; saved->sequence = impl_->sequence;
     auto token = std::unique_ptr<PhaseSavepoint>(new PhaseSavepoint(std::move(saved))); impl_->phase = token->saved_.get();
     return core::Result<std::unique_ptr<PhaseSavepoint>>::success(std::move(token));
@@ -223,12 +226,16 @@ core::Result<void> ScriptEvaluators::PhaseSavepoint::rollback() {
     }
     if (saved_->memo) owner.memo = std::move(*saved_->memo);
     else saved_->restore_memo(owner.memo);
+    owner.faction_errors = std::move(saved_->faction_errors);
     owner.memo_view = std::move(saved_->view); owner.stats = saved_->stats;
     owner.last_time_tick = saved_->last_time; owner.sequence = saved_->sequence;
     owner.phase = nullptr; saved_->settled = true; return core::Result<void>::success();
 }
 ScriptEvaluators::ScriptEvaluators(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 ScriptEvaluators::~ScriptEvaluators() = default;
+std::vector<authoritative::ScriptDiagnostic> ScriptEvaluators::take_faction_errors() {
+    return std::exchange(impl_->faction_errors, {});
+}
 
 core::Result<std::shared_ptr<ScriptEvaluators>> ScriptEvaluators::create(
     const std::shared_ptr<Host>& host, const ScriptModules& modules) {
@@ -410,7 +417,14 @@ ScriptEvaluators::Outcome ScriptEvaluators::evaluate(std::string_view upper_name
     state.last_time_tick = *options.time_tick;
     for (const auto& load : serviced.value().loads) state.stats.instructions += static_cast<std::uint64_t>(load.instructions);
     std::string note;
-    for (const auto& diagnostic : serviced.value().diagnostics) note += diagnostic.code + ": " + diagnostic.message + "; ";
+    for (const auto& diagnostic : serviced.value().diagnostics) {
+        note += diagnostic.code + ": " + diagnostic.message + "; ";
+        // Only actual Lua calls log, never a memo hit. Evaluator instance IDs are local to this scheduler.
+        if (diagnostic.code == authoritative::codes::invalid_request && diagnostic.message.starts_with(detail::unknown_faction_prefix)) {
+            state.faction_errors.push_back(diagnostic);
+            state.faction_errors.back().script = module.path;
+        }
+    }
     if (std::find(serviced.value().removed_instances.begin(), serviced.value().removed_instances.end(), module.instance)
         != serviced.value().removed_instances.end()) {
         module.created = false;

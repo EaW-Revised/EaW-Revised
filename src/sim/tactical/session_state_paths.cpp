@@ -185,7 +185,7 @@ void TacticalSession::Impl::append_canonical_waypoints_state(std::vector<std::ui
                         append_fixed(bytes, route.fleet_offset.x);
                         append_fixed(bytes, route.fleet_offset.y);
                         append_fixed(bytes, route.fleet_heading);
-                        sim::detail::append_u32(bytes, route.fleet_pacing ? 1U : 0U);
+                        sim::detail::append_u32(bytes, static_cast<std::uint32_t>(route.fleet_pacing));
                     }
                 }
                 sim::detail::append_u32(bytes, unit.waypoints->active ? 1U : 0U);

@@ -11,14 +11,15 @@ namespace eawr::presentation::ui {
 
 namespace world_encyclopedia_detail {
 
-// The object's own SELECTABLE or DUMMY_TOOLTIP behaviour token (Behavior or SpaceBehavior).
-[[nodiscard]] inline bool own_admission(const data::EffectiveObject& object) {
+// CARD-22: only the current battle's behaviours supplement the shared list.
+[[nodiscard]] inline bool own_admission(const data::EffectiveObject& object, const bool land) {
     const auto matches = [](const std::string_view token, const std::string_view wanted) {
         return core::iequals(token, wanted);
     };
-    for (const auto tag : {std::string_view{"Behavior"}, std::string_view{"SpaceBehavior"}}) {
-        const auto* field = object.value(tag);
-        if (field == nullptr) continue;
+    for (const auto tag : {"Behavior", land ? "LandBehavior" : "SpaceBehavior"}) {
+        // ML-24: blank and TBD overrides preserve the inherited list, as for selection.
+        const auto field = object.single(tag);
+        if (!field) continue;
         const std::string_view raw = field->value.raw_text;
         auto begin = raw.find_first_not_of(" ,\t\r\n");
         while (begin != std::string_view::npos) {
@@ -39,17 +40,18 @@ namespace world_encyclopedia_detail {
 // is the unit a craft pick and a squadron icon report, but it is only a dummy; the world object
 // that carries the behaviour is the team container it creates (Create_Team_Type, else the generic
 // team), so that container's admission applies to it (CARD-21).
-[[nodiscard]] inline bool world_encyclopedia_admitted(const std::string_view type, const data::Catalog* objects) {
+[[nodiscard]] inline bool world_encyclopedia_admitted(const std::string_view type, const data::Catalog* objects,
+                                                      const bool land = false) {
     if (objects == nullptr) return false;
     const auto resolved = objects->resolve(type, data::Category::game_object);
     if (!resolved) return false;
-    if (world_encyclopedia_detail::own_admission(resolved.value())) return true;
+    if (world_encyclopedia_detail::own_admission(resolved.value(), land)) return true;
     const std::string team = core::trim(resolved.value().single_text("Create_Team_Type"), core::xml_whitespace);
     if (team.empty() && resolved.value().value("Squadron_Units") == nullptr) return false;
     if (!team.empty() && core::iequals(team, resolved.value().object_id)) return false;
     const auto container = objects->resolve(team.empty() ? std::string_view{"Team"} : std::string_view{team},
         data::Category::game_object);
-    return container && world_encyclopedia_detail::own_admission(container.value());
+    return container && world_encyclopedia_detail::own_admission(container.value(), land);
 }
 
 } // namespace eawr::presentation::ui

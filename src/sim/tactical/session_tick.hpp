@@ -1,9 +1,11 @@
 #pragma once
 
 #include "session_impl.hpp"
+#include "eawr/sim/tactical/formation.hpp"
 
 #include <array>
 #include <set>
+#include <span>
 
 namespace eawr::sim::tactical {
 
@@ -38,10 +40,12 @@ public:
         std::vector<EntityId> roots; // ascending static ids
         std::set<EntityId> sold_children;
     };
+    // `aloft`: the entrants, ascending, whose hovering host was off the ground when this tick's deaths were decided.
     core::Result<void> land_garrison_deaths(std::vector<LiveUnit>& live, std::vector<EntityId>& unloaded,
-        const LandPadRemovals* removals = nullptr);
+        std::span<const EntityId> aloft, const LandPadRemovals* removals = nullptr);
     void land_stage_quit(PlayerQuit quit, const Player& enemy);
     void land_commit_victory(std::vector<Event>& events);
+    void judge_lost_structures(const std::vector<LiveUnit>& live); // PU-06
     // LC-54..57: the shared economy and pad services on the land step (session_land_economy.cpp).
     core::Result<void> land_economy(std::vector<LiveUnit>& live, const std::vector<PlayerCommand>& economy_commands,
         std::vector<EntityId>& unloaded, std::vector<Event>& events, std::vector<core::Diagnostic>& diagnostics);
@@ -62,6 +66,13 @@ public:
 
 private:
     std::optional<BattleControllerPolicy> controller_rollback_;
+    struct DifficultyRollback {
+        std::vector<DifficultyScale> scales;
+        std::vector<Impl::OwnerProfiles> profiles;
+        std::vector<EconomyPlayer> accounts;
+        std::map<PlayerId, ScriptStoryPayload> switches;
+    };
+    std::optional<DifficultyRollback> difficulty_rollback_;
     bool controller_committed_{};
     void record_damage_change(const LiveUnit& target, math::Fixed before,
         EntityId source = invalid_entity_id, const UnitStage* staged = nullptr);
@@ -114,51 +125,26 @@ private:
     core::Result<void> prepare_targets();
     core::Result<void> hull_service();
     core::Result<void> targets();
+    // Scalar weapon-target overrides saved at each craft's commit turn (FS-42/FD-69)
+    // without copying CombatState::weapons.
+    using WeaponTargetInput = SessionStoreRegistry::TargetsScratch::WeaponTargetInput;
     core::Result<void> commit_weapon_targets(std::vector<LiveUnit>& moving,
         std::vector<std::optional<detail::CombatStep>>& combat_steps,
-        std::vector<std::optional<CombatState>>& weapon_inputs);
+        const std::vector<WeaponTargetInput>& weapon_inputs);
+    using SquadronSlot = SessionStoreRegistry::TargetsScratch::SquadronSlot;
     core::Result<void> prepare_weapon_targets(std::vector<LiveUnit>& moving,
         const std::map<EntityId, ArrivalState>& arrivals, const std::map<EntityId, EntityId>& craft_squadron,
-        std::vector<std::optional<CombatState>>& weapon_inputs, std::vector<bool>& weapon_idle,
+        std::span<const SquadronSlot> squadron_slots, std::span<const std::uint32_t> unit_squadron_slot,
+        const std::vector<WeaponTargetInput>& weapon_inputs, const std::vector<bool>& weapon_idle,
         std::map<EntityId, std::pair<std::size_t, EntityId>>& acquired, detail::MapStage<SquadronState>& minds,
         const detail::CombatWorld& view, std::vector<std::optional<detail::CombatStep>>& combat_steps,
         std::vector<std::optional<core::Diagnostic>>& combat_errors);
     // What a squadron's craft search with: the team's part, read once when the searches fall due.
-    struct TeamSearch {
-        bool enabled{};       // the team scans this frame
-        bool player_attack{}; // WSQ-41/47: the craft take the team's ordered target
-        bool approach{};
-        EntityId target{};
-        std::uint32_t target_hardpoint{no_hardpoint};
-        EntityId destination{}; // the formation's attack target
-        detail::FormationAttackContext formation;
-        math::Fixed divert{};
-        math::Vec3 anchor{};
-    };
-    struct MemberSearch {
-        bool present{};
-        bool searched{}; // `scanned` answers `team` and `before`
-        // The craft's own fields a share writes.
-        struct PriorTarget {
-            EntityId attack_target{};
-            bool direct{};
-            std::uint32_t attack_hardpoint{no_hardpoint};
-        } before;
-        TeamSearch team;
-        CombatState scanned;
-        void due(const TeamSearch& inputs, const CombatState& own) {
-            before = {own.attack_target, own.direct, own.attack_hardpoint};
-            team = inputs;
-            searched = false;
-        }
-        [[nodiscard]] bool stale(const CombatState& own, const EntityId destination) const {
-            return own.attack_target != before.attack_target || own.direct != before.direct
-                || own.attack_hardpoint != before.attack_hardpoint || team.destination != destination;
-        }
-    };
+    using TeamSearch = SessionStoreRegistry::TargetsScratch::TeamSearch;
+    using MemberSearch = SessionStoreRegistry::TargetsScratch::MemberSearch;
     [[nodiscard]] TeamSearch team_search(EntityId id, const SquadronFrame& frame, const SquadronState& state,
         const std::vector<LiveUnit>& moving, const detail::CombatWorld& view,
-        const std::map<EntityId, std::vector<const DurabilityState*>>& team_records) const;
+        std::span<const DurabilityState* const> records) const;
     static void search_member_target(const detail::CombatWorld& view, const detail::CombatUnit& craft,
         const CombatState& own, MemberSearch& search);
     core::Result<void> refresh_target_inputs(std::vector<LiveUnit>& moving,
@@ -222,6 +208,7 @@ private:
     struct CommandOrders;
     struct CommandHandlers;
     struct PlanLanes;
+    FleetPassBudget passing_budget;
     core::Result<void> land_object_commands(const std::vector<LandObjectCommand>& object_commands);
     void land_converted_attrition();
     // WLEN-57: these grants live only until the reinforcement phase of this tick.
@@ -345,6 +332,8 @@ private:
     core::Result<void> finalize_fog(const std::vector<UnitState>& positions, const SensorField& sensing,
         const std::vector<Impl::HeldReveal>& held_reveals, const std::vector<CombatEvent>& combat_events,
         const detail::CombatWorld& view);
+    // WGT-30: the invader or the defender when it gets overwhelming odds on this frame, which happens once for each.
+    [[nodiscard]] std::optional<PlayerId> overwhelming_odds() const;
     core::Result<void> finalize_visibility(const std::vector<UnitState>& positions, const SensorField& sensing,
         const std::vector<EntityId>& disabled_revealers);
     core::Result<void> finalize_outcomes();
@@ -382,9 +371,15 @@ private:
     // OR-08, FO-03 (WMV-13): a squadron's attack order while its owner does not see the target.
     void service_squadron_sight(LiveUnit& unit, SquadronState& state, const detail::CombatUnit& target, bool seen);
     [[nodiscard]] Event destruction_event(const std::uint64_t tick, const EventKind kind, const UnitState& unit,
-        const std::uint32_t hardpoint = 0, const PlayerId killer = 0);
+        const std::uint32_t hardpoint = 0, const PlayerId killer = 0, const bool killed = true); // PU-06: false for a deleted pad
     void sync_radar_creations(const UnitStage& staged, EntityId first, EntityId next);
     void track_victory_change(const UnitState* before, const UnitState* after, bool evaluate);
+    // PU-06: remembers a killed ground structure of a land battle until the next judgement.
+    void note_lost_structure(const UnitState& lost);
+    // PU-06: marks the owners of the structures lost since the last call, with their allies, when none of them has one standing.
+    // `standing` holds the owners of the structures that stand now.
+    [[nodiscard]] bool stands_as_ground_structure(const LiveUnit& unit) const;
+    void mark_beaten(const std::vector<PlayerId>& standing);
     void pay_bounty(TypeId victim, PlayerId owner, PlayerId killer);
     // MAT-15: a destroyed object's type goes back to its owner's pool in an attract session. Called
     // once per destruction, in destruction order; `garrison` and `team_member` are the object's
@@ -443,6 +438,7 @@ private:
     std::optional<core::Diagnostic> victory_error_;
     std::optional<core::Diagnostic> bounty_error_;
     std::vector<BattleLoss> pending_losses_;
+    std::vector<PlayerId> lost_structure_owners_; // PU-06: owners of the ground structures killed this tick, not judged yet
     struct PoolReturn final {
         PlayerId owner{};
         TypeId type{};
@@ -465,6 +461,7 @@ private:
     std::set<PlayerId> special_disabled_by_hardpoint_;
     std::map<EntityId, TswState> tsw_; // transactional tick copy of the TSW records (TSW-02)
     TswWorld tsw_world_; // transactional tick copy of the victory hold, destroyed targets and planet fact (TSW-09/10)
+    std::optional<CombatTable::ScriptStances> pending_stances_; // TL-24: copy only on a directional edit
     StoryWorld story_world_; // transactional tick copy of the story battle's victory waits and retreat blocks (WST-45)
     NamedAbilityLocks named_ability_locks_;
     std::optional<Impl::RadarRoster> radar_roster_; // copied only on a radar lifecycle change
@@ -478,6 +475,8 @@ private:
         std::uint32_t pulse{};
     };
     std::vector<SpecialShot> special_shots_;
+    std::vector<JammingEffect> jammer_views_;
+    std::vector<EntityId> jammer_activations_; // WJM-02, including holders that also have a static shield
     std::vector<EntityId> projectile_defence_order_; // ordered activation notifications, committed only on success
     std::vector<LiveUnit> object_turn_births_; // sparse turn creations join after indexed tracking rows
     // DS-T1: born during an ordered death hook, relevant to victory immediately,
@@ -535,6 +534,10 @@ private:
         std::optional<std::vector<CraftView>> craft_views;
         std::optional<std::map<EntityId, SquadronFrame>> squadron_frames;
         std::optional<std::map<EntityId, EntityId>> craft_squadron;
+        std::vector<const SquadronFrame*> craft_frames;
+        std::vector<EntityId> craft_containers;
+        std::vector<const SquadronFrame*> unit_frames;
+        std::vector<EntityId> unit_containers;
         std::optional<std::uint64_t> dogfight_cone_tests;
     };
     std::optional<CraftPrep> craft_prep_;

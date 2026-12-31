@@ -26,6 +26,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -74,9 +75,12 @@ struct ChatLine {
     bool system{};              // "<name> has left the game": built locally from the agreed departure, never networked
     std::string text;           // empty for a departure line (the UI words it); the cheat's verb for a cheat line
     // DC-7 #8374: "<name> used <cheat>", built locally from the executed, replay-recorded debug command; never networked.
-    // `announcement` is its identity (the battle's debug-command ordinal + 1), so a window shows each one once.
+    // `announcement` is its identity (the battle's debug-command ordinal + 1), so a window shows each one once. A departure line
+    // counts its own: a seat that somebody else took can be left a second time.
     bool cheat{};
     std::uint64_t announcement{};
+    // Hot join: who this line is from, when somebody else plays the seat now. Empty: the seat's label in `seats`.
+    std::optional<ChatSeatLabel> former{};
     friend bool operator==(const ChatLine&, const ChatLine&) = default;
 };
 
@@ -136,6 +140,10 @@ public:
     void set_ping_roster(std::vector<MatchPingService::Seat> seats);
     // An agreed departure: later chat requests from the seat are refused and the window shows one "left the game" line.
     void depart(PeerIndex seat);
+    // The seat is played again (its player returned, or a new person took it): its chat requests are accepted from now on.
+    void come_back(PeerIndex seat);
+    // Hot join: another person plays the seat from now on. What the former one said and did here keeps their name and colour.
+    void replace_player(PeerIndex seat, ChatSeatLabel label);
     // DC-7 #8374: one local "<seat> used <verb>" line for an executed cheat. `id` is the battle's debug-command ordinal + 1:
     // announcing the same id twice (a recovered session replays its record) keeps one line. Local only, never re-sent.
     void announce_cheat(PeerIndex seat, std::uint64_t id, std::string verb);

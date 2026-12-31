@@ -32,6 +32,7 @@ public:
     void add(EntityId id, const CullBox& bounds);          // CO-04
     void remove(EntityId id);                              // CO-06
     void moved(EntityId id, const CullBox& bounds);        // CO-05
+    void moved_ordered(EntityId id, const CullBox& bounds, std::size_t& cursor); // CO-05 ascending-ID fast path
     void service(std::uint64_t frame);                     // CO-07
     [[nodiscard]] bool service_due(std::uint64_t frame) const noexcept;
     [[nodiscard]] bool contains(EntityId id) const noexcept { return links_.find(id) != nullptr; }
@@ -49,12 +50,14 @@ private:
     struct Node {
         CullBox box{};
         std::vector<EntityId> links; // in order; a link's slot is its index
+        std::vector<CullBox> link_boxes; // non-serialized cache parallel to `links` for linear query scans
         std::int32_t parent{-1};
         std::int32_t child[2]{-1, -1};
     };
     struct Link {
         CullBox bounds{};
         std::int32_t node{};
+        std::uint32_t slot{}; // non-serialized index inside nodes_[node].links
     };
     // The links by ascending ID, in one block: a staged tick copies a whole tree, and queries look links up all the time.
     // Members enter in ascending ID, so an insertion is an append except when an old ID comes back.
@@ -66,6 +69,7 @@ private:
         };
         [[nodiscard]] const Link* find(EntityId id) const noexcept;
         [[nodiscard]] Link* find(EntityId id) noexcept;
+        [[nodiscard]] Link* find_ordered(EntityId id, std::size_t& cursor) noexcept;
         [[nodiscard]] const Link& at(EntityId id) const;
         [[nodiscard]] Link& at(EntityId id);
         void insert_or_assign(EntityId id, const Link& link);
@@ -82,7 +86,10 @@ private:
     };
 
     void attach(std::int32_t node, EntityId id);
+    void attach_link(std::int32_t node, EntityId id, Link& link);
     void detach(std::int32_t node, EntityId id);
+    void detach_link(std::int32_t node, EntityId id, const Link& link);
+    void moved_link(EntityId id, Link& link, const CullBox& bounds);
     [[nodiscard]] std::int32_t containing(std::int32_t node, const CullBox& bounds) const;
     void rebuild();
     void subdivide(std::int32_t node, const CullBox& split_box, std::uint32_t depth);

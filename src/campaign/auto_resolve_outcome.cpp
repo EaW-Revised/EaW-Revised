@@ -1,4 +1,5 @@
 #include "eawr/campaign/auto_resolve_outcome.hpp"
+#include "eawr/campaign/tactical_return.hpp"
 
 #include <algorithm>
 #include <map>
@@ -10,7 +11,21 @@ template <typename T> core::Result<T> fail(std::string message) {
     core::Diagnostic error; error.code = std::string(sim::galactic::diagnostic_codes::invalid_setup);
     error.message = std::move(message); return core::Result<T>::failure(std::move(error));
 }
+} // namespace
+bool valid_solver_record(const AutoResolveSolverRecord& r) {
+    if (r.scale_shift >= 64) return false;
+    if (r.verdict > 3 || r.units.size() > sim::galactic::galactic_max_objects) return false;
+    for (std::size_t i = 0; i < r.share.size(); ++i)
+        if (r.losses[i] > 2 || r.starting_strength[i].raw() < 0 || r.share[i].raw() < 0
+            || r.share[i].raw() > sim::math::Fixed::scale) return false;
+    std::set<sim::EntityId> seen;
+    for (const auto& unit : r.units)
+        if (!unit.id || !seen.insert(unit.id).second || unit.damage.raw() < 0) return false;
+    return true;
+}
+namespace {
 bool valid(const AutoResolveOutcomeApplication& a) {
+    if (a.solver_record && !valid_solver_record(*a.solver_record)) return false;
     if (!a.planet || a.planet_type.empty() || !a.result.conflict || !a.invader || !a.defender || a.invader == a.defender
         || (a.result.winner != a.invader && a.result.winner != a.defender)
         || (a.result.retreat_player && (*a.result.retreat_player == a.result.winner
@@ -267,6 +282,9 @@ core::Result<void> apply_auto_resolve_outcome(sim::galactic::GalacticSession& ga
         for (const auto& [id, killer] : blows) killers.push_back({id, killer});
         if (auto removed = galaxy.apply_battle_losses(a.destroyed, killers); !removed) return removed;
     }
+    if (a.land) {
+        if (auto grouped = regroup_after_auto_resolve(galaxy, a.planet, services.companies); !grouped) return grouped;
+    }
     if (a.pending_superweapon_victory) {
         // WAR-47: existing outcome journal already carries this trusted result producer.
         const auto loser = a.result.winner == a.invader ? a.defender : a.invader;
@@ -300,9 +318,21 @@ core::Result<std::vector<std::uint8_t>> encode_auto_resolve_outcome(const AutoRe
     put(a.learning.size(), 4);
     for (const auto& r : a.learning) { put(r.player, 4); put(r.id, 8); text(r.type); put(r.survived, 1); }
     // WAR-43a: an optional tail, so an outcome without cleared structures keeps its exact bytes (and journal hashes).
-    if (!a.structure_losses.empty()) {
+    if (!a.structure_losses.empty() || a.solver_record) {
         put(a.structure_losses.size(), 4);
         for (const auto& r : a.structure_losses) { text(r.original_type); put(r.owner, 4); }
+    }
+    if (a.solver_record) {
+        const auto& r = *a.solver_record;
+        put(1, 1); // solver record format
+        put(r.verdict, 1); put(r.scale_shift, 4);
+        for (std::size_t i = 0; i < r.share.size(); ++i) {
+            put(r.losses[i], 1); put(static_cast<std::uint64_t>(r.starting_strength[i].raw()), 8);
+            put(static_cast<std::uint64_t>(r.share[i].raw()), 8);
+        }
+        put(r.units.size(), 4);
+        for (const auto& unit : r.units) { put(unit.id, 8); put(static_cast<std::uint64_t>(unit.damage.raw()), 8); }
+        put(0, 4); // WGT-24: no lasting damage
     }
     if (b.size() > 1'048'576) return fail<std::vector<std::uint8_t>>("outcome payload exceeds boundary limit");
     return core::Result<std::vector<std::uint8_t>>::success(std::move(b));
@@ -331,8 +361,22 @@ core::Result<AutoResolveOutcomeApplication> decode_auto_resolve_outcome(const st
     for (std::size_t i = 0; i < learning; ++i) { AutoResolveLearning r; r.player = static_cast<std::uint32_t>(get(4)); r.id = get(8); r.type = text(); r.survived = flag(); a.learning.push_back(std::move(r)); }
     if (!failed && at != b.size()) {
         const auto losses = count(8);
-        if (!failed && !losses) failed = true; // the tail is written only when it has entries
+        if (!losses && at == b.size()) failed = true;
         for (std::size_t i = 0; i < losses; ++i) { AutoResolveRecordEntry r; r.original_type = text(); r.owner = static_cast<std::uint32_t>(get(4)); a.structure_losses.push_back(std::move(r)); }
+    }
+    if (!failed && at != b.size()) {
+        auto& r = a.solver_record.emplace();
+        if (get(1) != 1) failed = true;
+        r.verdict = static_cast<std::uint8_t>(get(1));
+        r.scale_shift = static_cast<std::uint32_t>(get(4));
+        const auto fixed = [&] { return sim::math::Fixed::from_raw(static_cast<std::int64_t>(get(8))); };
+        for (std::size_t i = 0; i < r.share.size(); ++i) {
+            r.losses[i] = static_cast<std::uint8_t>(get(1));
+            r.starting_strength[i] = fixed(); r.share[i] = fixed();
+        }
+        const auto units = count(16);
+        for (std::size_t i = 0; i < units; ++i) r.units.push_back({get(8), fixed()});
+        if (get(4)) failed = true;
     }
     if (failed || at != b.size() || !valid(a)) return fail<AutoResolveOutcomeApplication>("malformed outcome payload");
     return core::Result<AutoResolveOutcomeApplication>::success(std::move(a));

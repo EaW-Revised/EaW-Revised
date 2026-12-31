@@ -109,6 +109,26 @@ void deferred_revalidation() {
     input.service_deferred(planets, CameraState::overview);
     assert(input.service_deferred(planets, CameraState::overview).changed && input.selected == 1);
 }
+// A person who takes a faction the computer played starts on its home planet like everybody else, though the first view shows
+// nothing discovered.
+void start_home_waits_for_discovery() {
+    const std::vector<InputPlanet> dark{{1, {}, 1, false}, {2, {}, 2, false}, {3, {}, 1, false}};
+    StartHome start{1};
+    assert(start.service(dark, 1) == 0 && start.waiting == 1); // the first view: the start selection is dropped after this
+    assert(start.service(dark, 0) == 0 && start.waiting == 1); // however long the way in takes
+    assert(start.service(planets, 0) == 1 && start.waiting == 0);
+    assert(start.service(planets, 0) == 0); // once: clearing the selection later keeps it clear
+    start = {1};
+    assert(start.service(planets, 1) == 0 && start.waiting == 0); // everybody else: discovered and selected from the first view on
+    start = {1};
+    assert(start.service(planets, 3) == 0 && start.waiting == 0); // the player chose another planet first
+    start = {2};
+    assert(start.service(planets, 0) == 0 && start.waiting == 0); // the faction lost its home and does not see it: no other planet instead
+    start = {99};
+    assert(start.service(planets, 0) == 0 && start.waiting == 0);
+    start = {};
+    assert(start.service(planets, 0) == 0); // no authored home
+}
 void navigation_and_heroes() {
     MapInput input;
     assert(input.navigate(planets, 1, Navigation::next, CameraState::overview).target == 1);
@@ -1258,6 +1278,12 @@ void fleet_panels_follow_the_retail_layouts() {
     const auto unnamed = plan({&counted, &counted_too}, false);
     assert(unnamed.panel[0]->groups.size() == 4 && unnamed.panel[0]->groups[0].count == 1 && unnamed.panel[0]->groups[1].count == 6);
     assert(unnamed.panel[0]->groups[2].type == 201 && unnamed.panel[0]->groups[3].unknown == 2U && unnamed.panel[0]->groups[3].count == 1);
+    // A type revealed only by Fleet 1 must not open a new encyclopedia tooltip.
+    const std::array sources{&counted, &counted_too};
+    const std::array boxes{panel_card(2, false, -1, {{301, 1}, {201, 1}}, 22)};
+    const auto revealed = plan_fleet_panels(sources, true, 12, boxes);
+    assert(revealed.panel[0]->groups[0].type == 301 && revealed.tooltip_type(0, 0) == 0);
+    assert(revealed.tooltip_type(0, 1) == 201);
     // Several other fleets merge: same type sums, groups without a type or a number stay separate.
     auto crowd = plan({&enemy, &second_enemy}, false);
     assert(crowd.panel[0]->groups.size() == 4 && crowd.panel[0]->groups[0].count == 16 && crowd.panel[0]->count == 40);
@@ -1336,6 +1362,68 @@ void hero_map_collection_is_local_stable_and_live() {
     travelling.fleets->front().motion.transit.emplace();
     const auto transit = collect_map_heroes(*gc::GalacticSnapshot::native_view(base, std::move(travelling)), 1, names, art);
     assert((transit == std::vector<HeroMapEntry>{{7, 23, 1}})); // Parked duplicate remains; no transit destination invented.
+}
+void hero_map_follows_fleet_transit() {
+    namespace gc = eawr::sim::galactic;
+    struct Look { bool named_hero{true}; std::string icon{"pilot.tga"}; bool hero{true}; std::int64_t hero_rank{25}; };
+    const std::map<gc::TypeId, std::string> names{{7, "pilot"}};
+    const std::map<std::string, Look> art{{"pilot", {}}};
+    const auto base = std::make_shared<const gc::GalacticSnapshot>(0, gc::GalacticClock{},
+        std::vector<gc::GalacticPlayer>{}, std::vector<gc::Planet>{{1, {}, 1}, {2, {}, 2}, {3, {}, 1}},
+        std::vector<gc::Route>{}, std::vector<gc::Fleet>{}, std::vector<gc::GalacticEvent>{});
+    gc::Fleet fleet{10, 1, 1, {{30, 8}}};
+    std::vector<gc::CensusObject> actors{{10, 0, 1, 1, 1}, {21, 7, 1, 1, 30, false, false, 7},
+        {30, 8, 1, 1, 10, false, false, 8}};
+    const auto snapshot = [&] {
+        gc::NativeSnapshotChanges changes;
+        changes.fleets = std::vector{fleet};
+        changes.actors = std::make_shared<const std::vector<gc::CensusObject>>(actors);
+        return gc::GalacticSnapshot::native_view(base, std::move(changes));
+    };
+    const auto collect = [&] { return collect_map_heroes(*snapshot(), 1, names, art); };
+    MapInput input;
+    const auto click = [&] {
+        return input.hero(planets, true, false, first_hero_planet(*snapshot(), 7), CameraState::overview, false);
+    };
+    assert((collect() == std::vector<HeroMapEntry>{{7, 21, 1}}));
+    assert(click().position && input.selected == 1);
+
+    // WGUI-89-T: departure clears the orbit and planet fields, retaining the nested parents.
+    fleet.orbit = actors[0].container = 0;
+    for (auto& actor : actors) actor.planet = 0;
+    fleet.motion.transit.emplace().path = {1, 2};
+    const std::vector<HeroMapEntry> travelling{{7, 21, 0}};
+    assert(collect() == travelling);
+    const std::array pending{gc::HeroReturnView{7, 1, 2, 0, 100}};
+    assert(collect_map_heroes(*snapshot(), 1, names, art, pending) == travelling);
+    fleet.motion.transit->path = {1, 3};
+    actors[1].planet = 1; // A stale cache cannot turn a reroute into an arrival.
+    assert(collect() == travelling);
+    const auto moving = click();
+    assert(!moving.accepted && !moving.position && !moving.target && input.selected == 1);
+    actors[1].owner = 2; assert(collect().empty()); actors[1].owner = 1;
+    fleet.owner = 2; assert(collect().empty()); fleet.owner = 1;
+    actors[1].dead = true; assert(collect().empty());
+    const auto scheduled = collect_map_heroes(*snapshot(), 1, names, art, pending);
+    assert(scheduled.size() == 1 && scheduled.front().scheduled && !scheduled.front().actor);
+    actors[1].dead = false;
+    actors[0].delete_pending = true; assert(collect().empty()); actors[0].delete_pending = false;
+    actors[2].container = 21; assert(collect().empty());
+    actors[2].container = 99; assert(collect().empty());
+    actors[2].container = 10;
+    actors.erase(actors.begin()); // Fleet shells need not have a census row.
+    assert(collect() == travelling);
+    actors.front().container = 10; // The hero can also travel as a direct fleet member.
+    fleet.members = {{21, 7}, {30, 8}};
+    assert(collect() == travelling);
+    fleet.motion.transit.reset();
+    assert(collect().empty()); // No orbit and no journey.
+    fleet.orbit = 2;
+    assert(!click().accepted && input.selected == 1); // Not discovered: no selection.
+    fleet.orbit = 3;
+    assert((collect() == std::vector<HeroMapEntry>{{7, 21, 3}}));
+    const auto arrived = click();
+    assert(arrived.accepted && arrived.position && arrived.target == 3 && input.selected == 3);
 }
 void hero_map_order_follows_retail_slots() {
     namespace gc = eawr::sim::galactic;
@@ -1850,11 +1938,12 @@ int main() {
     space_proof_selects_reachable_authored_defenders();
     scheduled_hero_map_uses_published_frames();
     hero_map_collection_is_local_stable_and_live();
+    hero_map_follows_fleet_transit();
     hero_map_order_follows_retail_slots();
     hero_strip_shows_every_hero_in_rows();
     hero_bar_frame_art_variant_follows_the_count();
     galaxy_overlay_layers_put_tooltips_above_the_advisor();
-    selection_and_caller_gates(); filtered_steps(); deferred_revalidation(); navigation_and_heroes();
+    selection_and_caller_gates(); filtered_steps(); deferred_revalidation(); start_home_waits_for_discovery(); navigation_and_heroes();
     rectangle_and_widget_drop_order(); wheel_radar_and_typed_commands();
     inward_refocus_immediately_focuses();
     published_discovery_is_player_specific();

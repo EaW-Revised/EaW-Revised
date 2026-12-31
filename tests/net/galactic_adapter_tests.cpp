@@ -5,6 +5,7 @@
 #include "eawr/campaign/synthetic.hpp"
 #include "eawr/net/desync_monitor.hpp"
 #include "eawr/net/galactic_adapter.hpp"
+#include "eawr/net/galactic_join.hpp"
 #include "eawr/net/galactic_recovery.hpp"
 #include "eawr/checkpoint/game.hpp"
 #include "../../src/sim/galactic/checkpoint_fields_internal.hpp"
@@ -310,6 +311,7 @@ void classification_and_codec() {
     expect(static_cast<bool>(accepted(2, galactic::DebugSetPlanetOwner{planet, 2})), "versus seat 2 is a human seat");
     expect(net::galactic_payload_authority(galactic::PostLoadFixup{}) == net::GalacticPayloadAuthority::engine_only
             && net::galactic_payload_authority(galactic::SeatRejoin{}) == net::GalacticPayloadAuthority::engine_only
+            && net::galactic_payload_authority(galactic::SeatAdmit{}) == net::GalacticPayloadAuthority::engine_only
             && net::galactic_payload_authority(galactic::ObserverCommand{}) == net::GalacticPayloadAuthority::engine_only
             && net::galactic_payload_authority(galactic::RecheckOrbit{}) == net::GalacticPayloadAuthority::engine_only
             && net::galactic_payload_authority(galactic::SeatLeave{}) == net::GalacticPayloadAuthority::human_wire,
@@ -328,7 +330,7 @@ void classification_and_codec() {
     expect(std::get<galactic::SeatKick>(kicked.payload).seat.value == 2, "the removed seat survives the wire");
 
     for (const auto& payload : std::vector<galactic::CommandPayload>{
-             galactic::PostLoadFixup{}, galactic::SeatRejoin{}, galactic::RecheckOrbit{planet}}) {
+             galactic::PostLoadFixup{}, galactic::SeatRejoin{}, galactic::SeatAdmit{1, 0, 1}, galactic::RecheckOrbit{planet}}) {
         const auto refused = accepted(1, payload);
         expect(!refused && refused.error().code == net::session_errors::admission, "engine-only payloads never cross the human wire");
     }
@@ -455,6 +457,7 @@ void child_hash_and_execution_refusal() {
     const auto battle = require(adapter.step());
     expect(adapter.refused().size() == 1 && battle.completed_tick == 2,
         "another conflict's tactical command is refused at execution without ending lockstep");
+    expect(game.producer_sequences().at(key.seat) == key.sequence, "recovery keeps the spent key of the stale tactical order");
     const auto tick = adapter.take_tick();
     expect(tick && tick->diagnostics.size() == 1 && tick->diagnostics.front().message == adapter.refused().front().message,
         "execution refusal is published with its completed tick");
@@ -669,6 +672,8 @@ void shared_clock_limit_at_execution() {
                         "the other human's 2.5x is refused by the sim at the same completed tick on both peers");
                     expect(rig.adapters[peer]->refused().size() == 1,
                         "the speed change past the budget is refused during execution, not while receiving");
+                    expect(rig.games[peer]->producer_sequences().at(rig.humans[0]) == refused_speed.sequence,
+                        "the refused clock order still consumes its network sequence");
                     const eawr::sim::SeatCommandKey probe{20, rig.humans[0], 99};
                     expect(bool(rig.adapters[peer]->validate({probe, require(net::encode_galactic_input(probe, galactic::PauseGalaxy{}))})),
                         "wire admission does not depend on the already exhausted execution budget");
@@ -1485,6 +1490,35 @@ void checkpoint_recovery_contracts() {
         package = require(net::decode_galactic_recovery_log(incoming.bytes(), bytes));
         auto trailing_wire = wire; trailing_wire.push_back(0);
         expect(!net::decode_galactic_recovery_log(trailing_wire, bytes), "trailing sealed-log bytes refuse");
+        if (peers < galactic::galactic_max_human_seats) {
+            // Hot join (#11147): the table grows by a row. The packages made afterwards name it, and it alone changes them.
+            net::GalacticRecoveryLog grown(4096);
+            expect(grown.checkpoint(anchor, bytes, seats) == Refusal::none, "a log on the smaller table opens");
+            grown.add_seat({{peers + 20}, true});
+            for (const auto& row : package.ticks) static_cast<void>(grown.append(row.tick, row.inputs, row.state));
+            net::GalacticRecoveryPackage served;
+            expect(grown.package(peers - 1, {anchor, {peers}}, served) == Refusal::none && served.seats.size() == peers + 1
+                && served.seats.back().seat.value == peers + 20 && served.frontier == package.frontier, "a player of the smaller table is served the grown one");
+            expect(grown.package(peers, {anchor, {peers + 20}}, served) == Refusal::none, "the new row can ask for the base");
+            expect(grown.package(peers, {anchor, {peers}}, served) == Refusal::seat_binding, "the new row cannot claim another seat");
+            net::GalacticRecoveryLog empty(4096); empty.add_seat({{peers + 20}, true});
+            expect(empty.package(0, {anchor, {1}}, served) == Refusal::unavailable, "a log without a base stays unavailable");
+            const net::GalacticTableRow row{peers, 5, {peers + 20}, 1234};
+            for (const bool answer : {false, true}) {
+                const auto frame = net::encode_galactic_table_row({row, answer});
+                const auto read = require(net::decode_galactic_table_row(frame));
+                expect(read.row == row && read.answer == answer && net::galactic_recovery_kind(frame.front()), "a seat row crosses the wire unchanged");
+                auto bad = frame; bad.push_back(0);
+                expect(!net::decode_galactic_table_row(bad), "a seat row with a tail is refused");
+                bad = frame; bad.pop_back();
+                expect(!net::decode_galactic_table_row(bad), "a short seat row is refused");
+                bad = frame; bad[1] = 2;
+                expect(!net::decode_galactic_table_row(bad), "a seat row with an unknown flag is refused");
+            }
+            for (const auto& wrong : {net::GalacticTableRow{8, 5, {30}, 9}, net::GalacticTableRow{1, 5, {30}, 9}, net::GalacticTableRow{3, 9, {30}, 9},
+                     net::GalacticTableRow{3, 5, {0}, 9}, net::GalacticTableRow{3, 5, {30}, galactic::galactic_max_ticks + 1}})
+                expect(!net::decode_galactic_table_row(net::encode_galactic_table_row({wrong, false})), "a seat row out of range is refused");
+        }
         {
             // Hot join PR B (G7): the fence sends only the ticks after the returner's staged frontier. Joined to what the returner
             // staged, the delta is the package the survivors voted on, digest included.
@@ -1674,6 +1708,107 @@ void checkpoint_recovery_contracts() {
         expect(log.package(peers - 1, {anchor, {peers}}, hostile) == Refusal::unavailable,
             "an unconfirmed split invalidates the shared checkpoint");
         std::cout << "checkpoint recovery peers=" << peers << " workers=" << workers << " state=" << live_hash << '\n';
+    }
+}
+
+// WGS-P12 (#11147): the adapter takes one agreed admission of a new seat into a running game. Two running peers (different worker
+// counts) and a newcomer that starts from the base install the same admission; a player's own SeatAdmit is refused, the newcomer's
+// input for later ticks is accepted before the admission's tick runs, and the recovery log carries the admission, so a player who
+// returns after the join replays it to the same state.
+void running_seat_admission_contracts() {
+    using Refusal = net::GalacticRecoveryRefusal;
+    constexpr std::uint64_t base_tick = 7, join_tick = 11, final_tick = 18;
+    constexpr std::uint32_t newcomer = 6; // seats 1 and 2 are the humans of faction 1, seats 3 to 5 the AI issuers
+    std::map<galactic::PlayerId, std::string> reference;
+    for (const galactic::PlayerId faction : {1U, 2U}) for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const auto label = "admission to faction " + std::to_string(faction) + ", " + std::to_string(workers) + " workers: ";
+        auto setup = coop_policy_setup(2);
+        setup.networked_transport = true; // as every room is; only a multiplayer game admits a seat
+        const auto identities = eawr::checkpoint::game_identities(setup);
+        const eawr::platform::ThreadWorkerAdapter executor(workers), other(workers == 8U ? 1U : 8U);
+        std::vector<std::unique_ptr<GameSession>> games;
+        std::vector<std::unique_ptr<net::GalacticSessionAdapter>> adapters;
+        for (int peer = 0; peer < 2; ++peer) {
+            games.push_back(std::make_unique<GameSession>(require(GameSession::create(setup))));
+            adapters.push_back(std::make_unique<net::GalacticSessionAdapter>(*games.back(), peer == 0 ? executor : other));
+        }
+        for (std::uint64_t tick = 0; tick < base_tick; ++tick) for (auto& adapter : adapters) require(adapter->step());
+        require(games[0]->retain_network_resume_state(adapters[0]->checkpoint_network_state()));
+        const auto bytes = std::make_shared<const Bytes>(require(eawr::checkpoint::save_game_checkpoint(*games[0], identities)));
+        const auto restore_game = [&identities](const Bytes& from) {
+            eawr::checkpoint::GameLoadOptions options; options.script_requirement = eawr::campaign::ScriptRequirement::none;
+            const eawr::sim::InlineExecutor inline_executor;
+            auto restored = eawr::checkpoint::load_game_checkpoint(from, identities, options, inline_executor);
+            if (!restored) throw std::runtime_error(restored.error().message);
+            return std::make_shared<GameSession>(std::move(restored).value().session);
+        };
+        const auto joined_game = restore_game(*bytes); // the newcomer's own game, from the base
+        adapters.push_back(std::make_unique<net::GalacticSessionAdapter>(*joined_game, executor));
+        net::GalacticRecoveryAnchor anchor{1, base_tick, {}, recovery_digest(adapters[0]->state_hash())}; anchor.lineage.fill(17);
+        net::GalacticRecoveryLog log(1U << 16U);
+        expect(log.checkpoint(anchor, bytes, {{{1}, true}, {{2}, true}, {{newcomer}, true}}) == Refusal::none, label + "the log opens with the grown seat row");
+        const auto input_of = [](const std::uint32_t seat, const std::uint64_t tick, const std::uint64_t sequence, const galactic::CommandPayload& payload) {
+            const eawr::sim::SeatCommandKey key{tick, {seat}, sequence};
+            return net::SeatInput{key, require(net::encode_galactic_input(key, payload))};
+        };
+        for (std::uint64_t tick = base_tick; tick < final_tick; ++tick) {
+            std::vector<net::SeatInput> inputs;
+            if (tick == 9) inputs.push_back(input_of(1, tick, 1, galactic::PauseGalaxy{}));
+            if (tick == join_tick) {
+                inputs.push_back(input_of(2, tick, 1, galactic::ResumeGalaxy{})); // an ordinary order of the same tick
+                const auto planned = require(games[0]->plan_seat_admission(faction));
+                const auto admission = input_of(planned.key.seat.value, tick, planned.key.sequence, planned.payload);
+                expect(planned.key.seat.value == newcomer, label + "the new seat is one above the highest");
+                const auto later = input_of(newcomer, tick + 2, 1, galactic::PauseGalaxy{});
+                for (auto& adapter : adapters) {
+                    const auto sent = adapter->validate(admission);
+                    expect(!sent && sent.error().message.find("not a player command") != std::string::npos, label + "a player-sent admission is refused");
+                    expect(!adapter->install(std::array{admission}), label + "an admission nobody agreed on cannot be installed");
+                    expect(!adapter->validate(later), label + "the seat is unknown before the agreement");
+                    auto forged = std::get<galactic::SeatAdmit>(planned.payload); ++forged.human_side;
+                    expect(!adapter->validate_recovery_input(input_of(newcomer, tick, 0, forged)), label + "an admission the seat table does not give is refused");
+                    expect(!adapter->validate_recovery_input(input_of(newcomer, tick + 1, 0, planned.payload)), label + "another tick is refused");
+                    const auto before = adapter->state_hash();
+                    require(adapter->validate_recovery_input(admission));
+                    expect(!adapter->validate_recovery_input(admission), label + "one agreed admission at a time");
+                    expect(!adapter->install(std::array{input_of(newcomer, tick, 0, forged)}), label + "the agreement covers that one admission only");
+                    expect(static_cast<bool>(adapter->validate(later)), label + "the newcomer's later input is accepted before the tick runs");
+                    expect(adapter->state_hash() == before, label + "the agreement alone changes nothing");
+                }
+                inputs.push_back(admission);
+            }
+            if (tick == join_tick + 2) inputs.push_back(input_of(newcomer, tick, 1, galactic::PauseGalaxy{}));
+            if (tick == join_tick + 4) inputs.push_back(input_of(newcomer, tick, 2, galactic::ResumeGalaxy{}));
+            for (auto& adapter : adapters) { require(adapter->install(inputs)); require(adapter->step()); }
+            for (auto& adapter : adapters)
+                expect(adapter->state_hash() == adapters[0]->state_hash()
+                    && require(adapter->canonical_input()) == require(adapters[0]->canonical_input()), label + "every peer agrees after every tick");
+            if (tick == join_tick + 2) expect(games[1]->galaxy().clock().pause_depth == 1, label + "the newcomer's order runs");
+            expect(log.append(tick, inputs, recovery_digest(adapters[0]->state_hash())) == Refusal::none, label + "the log takes the tick");
+        }
+        const auto seats = games[1]->galaxy().seats();
+        const auto seated = std::find_if(seats.begin(), seats.end(), [](const auto& row) { return row.seat_id.value == newcomer; });
+        const auto issuer = std::find_if(seats.begin(), seats.end(), [&](const auto& row) { return row.kind == eawr::sim::SeatKind::ai && row.player == faction; });
+        expect(seated != seats.end() && seated->active && seated->player == faction && seated->human_side_id == faction
+            && issuer != seats.end() && !issuer->active, label + "the seat plays its faction and no AI seat acts beside it");
+        // Player 2 comes back after the join: its restored game takes the admission from the log.
+        net::GalacticRecoveryPackage package;
+        expect(log.package(1, {anchor, {2}}, package) == Refusal::none, label + "a later returner is served the log");
+        package = require(net::decode_galactic_recovery_log(require(net::encode_galactic_recovery_log(package)), bytes));
+        net::GalacticRecoveryWorker worker;
+        const net::GalacticRecoveryWorker::Restore restore = [&restore_game, workers](const auto& candidate)
+            -> eawr::core::Result<std::unique_ptr<net::SessionAdapter>> {
+            auto adapter = net::GalacticSessionAdapter::owned(restore_game(*candidate.bytes), std::make_shared<eawr::platform::ThreadWorkerAdapter>(workers));
+            if (!adapter) return eawr::core::Result<std::unique_ptr<net::SessionAdapter>>::failure(adapter.error());
+            return eawr::core::Result<std::unique_ptr<net::SessionAdapter>>::success(std::move(adapter).value());
+        };
+        expect(worker.start(package, restore) == Refusal::none, label + "the catch-up starts");
+        const auto result = wait_recovery(worker, package.frontier);
+        expect(result && result->refusal == Refusal::none && result->owner && result->owner->state_hash() == adapters[0]->state_hash(),
+            label + "the returner replays the admission to the same state");
+        auto& expected = reference[faction];
+        if (expected.empty()) expected = adapters[0]->state_hash();
+        expect(expected == adapters[0]->state_hash(), label + "every worker count gives the same state");
     }
 }
 
@@ -1923,12 +2058,15 @@ void one_seat_cannot_use_up_the_command_limit() {
         require(adapter.install(std::vector{input(0, 1, 0, order(1)), input(0, 2, share, order(2)), input(0, 2, share + 1, order(2))}));
         require(adapter.step());
         const auto cursors = game.producer_sequences();
-        expect(cursors.contains(eawr::sim::SeatId{1}) && !cursors.contains(eawr::sim::SeatId{2}), "only the seat inside its share is admitted");
+        const auto executed = game.record().commands;
+        expect(executed.size() == 1 && executed.front().key.seat == eawr::sim::SeatId{1}, "only the seat inside its share is admitted");
+        expect(cursors.at({1}) == 0 && cursors.at({2}) == share + 1, "both rejected attempts still consumed their network keys");
         expect(adapter.refused().size() == 1 && adapter.refused().front().code == galactic::diagnostic_codes::resource_limit,
             "the flood is reported once for the tick");
         require(adapter.install(std::vector{input(1, 1, 1, order(1)), input(1, 2, share + 2, galactic::SeatLeave{})}));
         require(adapter.step());
-        expect(game.producer_sequences().contains(eawr::sim::SeatId{2}) && adapter.refused().size() == 1, "the flooding seat's departure is admitted");
+        expect(game.producer_sequences().at({2}) == share + 2 && adapter.refused().size() == 1
+            && !game.galaxy().seats()[1].active, "the flooding seat's departure is admitted");
         hashes.push_back(adapter.state_hash());
     }
     expect(hashes[0] == hashes[1], "both peers agree");
@@ -1945,6 +2083,7 @@ int main() {
         forced_mismatch_bundles();
         recovered_membership_frontier_contracts();
         checkpoint_recovery_contracts();
+        running_seat_admission_contracts();
         catch_up_judge_contracts();
         classification_and_codec();
         child_hash_and_execution_refusal();

@@ -117,6 +117,7 @@ struct Difficulty {
 // the file has no tag (PG-01 to PG-04).
 struct Constants {
     bool uses_fog_space{};                    // AIUsesFogOfWarSpace, SK-45 / TCFA-11
+    bool uses_fog_land{};                     // AIUsesFogOfWarLand, WLAI-46
     Real region_size{real(2000)};              // AI_SpaceEvaluatorRegionSize
     Real fog_cell_size{real(100)};             // DesiredSpaceFOWCellSize
     std::int64_t fog_cells_per_threat_cell{4}; // AI_FogCellsPerThreatCell
@@ -143,6 +144,7 @@ struct AiData {
     Constants constants;
     EquationSet equations;
     std::vector<std::string> rejected_templates; // AI-54: why each was dropped, as startup diagnostic lines
+    std::vector<std::string> rejected_records;   // AI-16: "path: record: why" of each record load_ai_data_files left out
 };
 
 // WTA-46: the adjustment a player of `type` runs at `level` (EASY / NORMAL / HARD, any case; empty is
@@ -159,9 +161,13 @@ struct AiData {
 // `xml` holds ai_xml_files() by logical path; `converters` give Converter[...] constants.
 [[nodiscard]] core::Result<AiData> load_ai_data(
     const std::map<std::string, std::string, std::less<>>& xml, const ConverterFunction& converters);
+enum class BadRecord : std::uint8_t {
+    fail_load, // one record that does not parse fails the load
+    skip,      // it is left out and named in AiData::rejected_records; the other records of its file stay (AI-16)
+};
 // Same validated parser, explicit mode closure; tactical required files stay unchanged.
 [[nodiscard]] core::Result<AiData> load_ai_data_files(
     const std::map<std::string, std::string, std::less<>>& xml, const ConverterFunction& converters,
-    const std::vector<std::string>& paths);
+    const std::vector<std::string>& paths, BadRecord bad_record = BadRecord::fail_load);
 
 } // namespace eawr::script::foc::ai

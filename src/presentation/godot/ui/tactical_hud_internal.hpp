@@ -204,6 +204,11 @@ public:
         if (Rect2(Vector2(), get_size()).has_point(click->get_position())) left_release_action_();
     }
     // #459: what a press does (the time panel's buttons and the options button).
+    void set_down_action(std::function<void()> action) {
+        if (!down_action_) connect("button_down", callable_mp(this, &EawrHudButton::on_button_down));
+        down_action_ = std::move(action);
+    }
+    void on_button_down() { if (down_action_) down_action_(); }
     void set_action(std::function<void()> action) { action_ = std::move(action); }
     // #5857 (WST-75): the press a FORCE_CLICK_GUI reward makes. It takes the human press's path, minus the pointer: a
     // toggle control changes its pressed state first, then the same action runs. A disabled or hidden control ignores it,
@@ -323,6 +328,8 @@ public:
     }
     [[nodiscard]] bool has_kit_face() const { return kit_face_ != nullptr; }
     void set_kit_text(const String& text) { if (kit_face_) kit_face_->set_text(text); }
+    // The width the kit face needs for its caption between the end caps (0 without a face).
+    [[nodiscard]] float kit_text_width() const { return kit_face_ ? kit_face_->get_minimum_size().x : 0.0F; }
     void sync_kit_face() {
         if (!kit_face_) return;
         kit_face_->set_forced_state(looks_disabled() ? KitState::disabled : order_selected_ || is_pressed() ? KitState::pressed
@@ -393,6 +400,8 @@ public:
         queue_redraw();
     }
     [[nodiscard]] bool shared_cell() const { return portrait_cell_; }
+    // The hover/selected/disabled art layer. It is a state of the resting button, not part of its picture.
+    [[nodiscard]] bool is_state_art(const Node* child) const { return child && child == special_overlay_; }
     void copy_cell_drawing_to(EawrHudButton& target, std::optional<String> count = {}, bool base_only = false,
         bool draw_base = true) const {
         if (!order_icon_) return;
@@ -623,7 +632,7 @@ private:
     EawrUiButton* kit_face_{};
     bool soft_disabled_{};
     [[nodiscard]] bool looks_disabled() const { return is_disabled() || soft_disabled_; }
-    std::function<void()> action_;
+    std::function<void()> action_, down_action_;
     std::function<void()> left_release_action_;
     // #3075: once per hover entry, only from the normal state (not disabled or selected).
     void hover_sound() {
@@ -761,6 +770,11 @@ struct TacticalHud::State final {
     model::RetreatButtonView retreat_view;
     std::function<void()> retreat_handler;
     // HCB-47: the Death Star switch (icons[0] the base art, then the alternates), its readout and the three tooltip keys.
+    EawrHudButton* pb_button{};
+    EawrSuperlaserBar* pb_bar{};
+    Ref<Texture2D> pb_base, pb_ready;
+    model::SpecialWeaponButton pb_view;
+    std::function<void()> pb_handler;
     EawrHudButton* sl_button{};
     EawrHudButton* sl_card{};
     EawrSuperlaserBar* sl_bar{};

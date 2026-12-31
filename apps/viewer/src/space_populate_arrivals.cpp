@@ -6,12 +6,14 @@
 #include "eawr/presentation/hull_surface_diagnostic.hpp"
 #include "frame_timer.hpp"
 #include "render_profile_viewport.hpp"
+#include "surface_texture_plan.hpp"
 
 #include "family_textures.hpp"
 #include "missing_texture.hpp"
 #include "space_populate_internal.hpp"
 #include "shield_shell.hpp"
 #include "compose_texture_cache.hpp"
+#include "texture_prefetch_policy.hpp"
 #include "eawr/scene/model_prefetch.hpp"
 #include "eawr/scene/shader_routes.hpp"
 #include "eawr/scene/texture_prefetch.hpp"
@@ -24,10 +26,13 @@
 #include "eawr/presentation/animation/animation.hpp"
 #include "eawr/presentation/animation/land_holster.hpp"
 #include "eawr/presentation/animation/unit_clips.hpp"
+#include "eawr/sim/tactical/land_abilities.hpp"
 #include "eawr/presentation/animation/land_presence.hpp"
+#include "eawr/presentation/live/base_shield_dome.hpp"
 #include "eawr/presentation/ui/pads.hpp"
 #include "eawr/presentation/particles/map_attachment_owner.hpp"
 #include "eawr/sim/math/geometry.hpp"
+#include "surface_bind_poses.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -57,10 +62,7 @@ namespace {
     return probe(cache, "data/art/models/", name, model_suffixes);
 }
 
-template<class Vector>
-void reserve_geometric(Vector& values, const std::size_t wanted) {
-    if (wanted > values.capacity()) values.reserve(std::max(wanted, values.capacity() * 2));
-}
+using space::reserve_geometric;
 
 using TeamColour = std::optional<std::array<std::uint8_t, 3>>;
 
@@ -180,7 +182,7 @@ void report_texture_prefetch(const scene::TexturePrefetchStats& stats) {
 struct SpacePopulation::ComposeBatch final {
     // The budget covers both ordinary and translated textures, including live arrivals.
     ComposeTextureCache textures;
-    std::set<std::tuple<std::string, std::uint32_t, std::uint32_t>> planned_surfaces;
+    SurfaceTexturePlan planned_surfaces;
     std::map<std::pair<std::size_t, std::size_t>, std::vector<std::string>> shader_waits;
     // The initial load's texture read-ahead; declared after `textures` so it is joined first when the batch goes.
     std::unique_ptr<scene::TexturePrefetch> prefetch;
@@ -201,6 +203,7 @@ struct SpacePopulation::ComposeBatch final {
         sim::math::Mat3x4 local{sim::math::identity_matrix()};  // its frame in the ship's model space
         bool live_clip{};                   // posed by its ship's PlacedShip::clip (#81)
         bool shield{};                      // its ship's shield shell (#427)
+        std::optional<bool> dome_upgraded{}; // LBS-12: that shell is a base shield's dome, in this colour
         std::optional<std::uint32_t> alternate{};
         bool cloak{};                       // its ship's STEALTH sub-object (WST-12)
         bool cloak_hidden{};                // hidden while its ship is cloaked (WST-12)
@@ -212,8 +215,12 @@ struct SpacePopulation::ComposeBatch final {
         std::string diagnostic_model{};
         render_categories::HullPart diagnostic_part{render_categories::HullPart::unclassified};
         std::optional<std::uint32_t> model_mesh{};
+        std::int32_t skin_attachment{-1};
     };
     std::vector<Piece> pieces;
+    // Keep each map placement together, including its attached art. Live slots have their own piece index.
+    struct MapRange final { std::size_t decision, first, end; };
+    std::vector<MapRange> map_ranges;
     // A one-ship scene has a fixed catalog, mount, mesh detail and domain for this load. The pose, colours and animation
     // are bound separately: a battle repeats every reserve type for each player at that player's own pose. (The pose is
     // part of the key only without Options::share_ship_builds.) Keep indices only across vector growth.
@@ -285,6 +292,7 @@ struct SpacePopulation::ComposeBatch final {
         bool hull{};
     };
     std::vector<UnuploadedBounds> unuploaded_bounds;
+    SurfaceBindPoses surface_poses;
     // Keyed by model path, mesh and submesh: a model shared by placements or
     // hardpoints is uploaded once.
     std::map<std::tuple<std::string, std::uint32_t, std::uint32_t, TeamColour>, std::optional<SurfaceUpload>> uploads;
@@ -370,6 +378,8 @@ struct SpacePopulation::ComposeBatch final {
     // and what the pieces so far gave (the pick bounds of the unuploaded surfaces are grown once).
     struct CommitProgress final {
         std::size_t next_piece{};
+        std::size_t next_map_range{};
+        std::optional<MapObject> pending_camera_object;
         std::optional<sim::EntityId> entity;
         bool bounds_done{};
         float farthest{};
@@ -438,7 +448,8 @@ void SpacePopulation::report_compose_digest(const ComposeBatch& batch) const {
             optional(piece.gate->bone);
         }
         number((piece.live_clip ? 1U : 0U) | (piece.shield ? 2U : 0U) | (piece.cloak ? 4U : 0U) | (piece.cloak_hidden ? 8U : 0U)
-            | (piece.colorizable ? 16U : 0U) | (piece.cloak_shown ? 32U : 0U));
+            | (piece.colorizable ? 16U : 0U) | (piece.cloak_shown ? 32U : 0U)
+            | (piece.dome_upgraded ? (*piece.dome_upgraded ? 128U : 64U) : 0U));
         colour(piece.colour);
     }
     std::size_t turrets = 0;
@@ -454,7 +465,7 @@ void SpacePopulation::report_compose_digest(const ComposeBatch& batch) const {
             ++turrets;
             number(hardpoint); number(turret.turret); optional(turret.barrel); optional(turret.muzzle); optional(turret.idle);
             number(turret.parent_model ? 1U : 0U); number(turret.bind_bones.size());
-            matrix(turret.attachment_frame);
+            optional(turret.attachment_bone);
         }
     }
     std::size_t builds = 0;
@@ -472,6 +483,8 @@ void SpacePopulation::prepare_compose_slots(bool appending) {
         bind_players_.clear();
         live_decisions_.clear(); hull_surface_assets_.clear(); live_models_.clear(); live_shown_.clear(); live_pieces_later_.clear();
         posed_ships_.clear(); posed_known_ = false;
+        camera_objects_.clear();
+        camera_faded_ships_.clear();
         model_mesh_names_.clear(); live_mesh_names_.clear(); live_script_hidden_meshes_.clear();
         land_treads_.clear();
         land_holster_bones_.clear();
@@ -553,6 +566,9 @@ void SpacePopulation::log_unknown_shaders(const scene::Placement& placement) {
 }
 
 namespace {
+constexpr animation::IdlePlayback sword_spin_playback{
+    .loop = true, .random_start = false, .rate = {sim::tactical::LandAttackProfile::sword_throw_rate, 1}};
+
 // Where the scene builder places a composed ship.
 template <typename PlacedShip>
 [[nodiscard]] assets::Placement live_source(const PlacedShip& ship) {
@@ -670,6 +686,20 @@ bool SpacePopulation::classify_arrival(ComposeContext& context, const std::size_
         return false;
     }
     scene::Placement placed = std::move(placements.front());
+    // WLAB-56: the flying object loops its own spin in the model slot. Keep an ordinary
+    // projectile's idle binding if the named model has no spin clip.
+    if (ship.projectile_slot && domain() == sim::tactical::BattleDomain::land && effective
+        && core::iequals(effective.value().single_text("Projectile_Category"), "LIGHT_SABER")) {
+        const auto spin = animation::model_clip_paths(placed.model_path, animation::clip_types::sword_spin,
+            [&](const std::string& path) { return static_cast<bool>(filesystem.stat(path)); },
+            effective.value().single_text("Land_Model_Anim_Override_Name"));
+        if (!spin.empty()) {
+            placed.idle_animation = spin.front();
+            placed.idle_animation_status = "corpus_naming_observed";
+            placed.idle_animation_provenance.tag = "SWORDSPIN";
+            projectile_idle_playbacks_[ship.object_id] = sword_spin_playback;
+        }
+    }
     // WBS-01: a type with damage stages needs every alternate's meshes, as a construction child does. A space construction
     // child keeps its own effects (BP-77).
     live_damage_stages_[ship_index] = (domain() == sim::tactical::BattleDomain::land || !ship.construction) && effective
@@ -849,8 +879,15 @@ bool SpacePopulation::bind_base_power_clips(ComposeContext& context, const std::
     const auto& slot = options_.placed_ships[ship];
     if (slot.death_clone || slot.projectile_slot || slot.placement_preview) return false;
     const auto object = context.resolve(placement.object_id, data::Category::game_object);
-    const auto* needs = object ? object->value("Requires_Base_Power") : nullptr;
-    if (!needs || !data::retail::boolean(needs->value.raw_text).value_or(false)) return false;
+    if (!object) return false;
+    const auto text = [&](const std::string_view tag) {
+        const auto* value = object->value(tag);
+        return value ? core::trim_view(value->value.raw_text, core::xml_whitespace) : std::string_view{};
+    };
+    const bool power = !slot.land_motion && data::retail::boolean(text("Requires_Base_Power")).value_or(false);
+    const bool shield = domain() == sim::tactical::BattleDomain::land && !slot.construction
+        && live::has_base_shield_dome(text("Behavior"), text("LandBehavior"), text("Base_Shield_Always_Off"));
+    if (!power && !shield) return false;
     const auto* override_tag = object->value(domain() == sim::tactical::BattleDomain::land
         ? "Land_Model_Anim_Override_Name" : "Space_Model_Anim_Override_Name");
     const std::string override_name = override_tag
@@ -861,8 +898,20 @@ bool SpacePopulation::bind_base_power_clips(ComposeContext& context, const std::
         const auto bound = paths.empty() ? std::nullopt : bind_composed_clip(context, placement, model, paths.front());
         return bound ? clips_[*bound] : nullptr;
     };
-    BasePowerClipSet set{bind(animation::clip_types::power_down), bind(animation::clip_types::power_up)};
-    if (!set.down && !set.up) return false;
+    BasePowerClipSet set;
+    if (power) {
+        set.down = bind(animation::clip_types::power_down);
+        set.up = bind(animation::clip_types::power_up);
+    }
+    if (shield) {
+        const auto on = animation::clip_type_index(text("Shield_On_Anim"));
+        const auto off = animation::clip_type_index(text("Shield_Off_Anim"));
+        if (on && off) {
+            set.shield_on = bind(*on);
+            set.shield_off = bind(*off);
+        }
+    }
+    if (!set.down && !set.up && !set.shield_on && !set.shield_off) return false;
     base_power_clips_.insert_or_assign(ship, std::move(set));
     return true;
 }
@@ -913,7 +962,8 @@ const SpacePopulation::SurfaceUpload* SpacePopulation::upload_composed_surface(C
     const auto key = std::make_tuple(path, mesh_index, submesh_index, TeamColour{});
     auto found = uploads.find(key);
     if (found == uploads.end()) {
-        found = uploads.emplace(key, upload_surface(renderer, filesystem, cache, textures, next_asset, path, mesh_index, submesh_index, selector, texture_path, TeamColour{},
+        found = uploads.emplace(key, upload_surface(renderer, filesystem, cache, textures, batch.surface_poses,
+            next_asset, path, mesh_index, submesh_index, selector, texture_path, TeamColour{},
             path + " mesh " + std::to_string(mesh_index) + " submesh " + std::to_string(submesh_index))).first;
     }
     return found->second ? &*found->second : nullptr;
@@ -936,6 +986,59 @@ const SpacePopulation::SurfaceUpload* SpacePopulation::upload_composed_planet_su
         found = uploads.emplace(key, std::move(uploaded)).first;
     }
     return found->second ? &*found->second : nullptr;
+}
+
+void SpacePopulation::count_files(ComposeContext& context, FileCount& count, const std::size_t first, const std::size_t last) {
+    const auto size_of = [&](const std::string& path) -> std::uint64_t {
+        const auto file = context.filesystem.stat(path);
+        return file ? file.value().size : 0;
+    };
+    // The files an upload of the surface asks for: those its material samples, not every texture the model names for it. A
+    // translated effect can also sample a default of its own (plan_shader_sampler).
+    const auto sampled = [&](const scene::Surface& drawn) {
+        std::vector<std::string> paths;
+        const auto* selector = scene::material_selector(drawn);
+        const bool all = drawn.planet_effect || (!drawn.translated && selector == nullptr);
+        std::vector<std::string_view> names{"BaseTexture"};
+        if (selector != nullptr) for (const SampledBinding& slot : sampled_bindings(*selector)) names.emplace_back(slot.name);
+        for (const scene::TextureBinding& binding : drawn.textures)
+            if (all || std::any_of(names.begin(), names.end(), [&](const std::string_view name) { return ieq(binding.parameter, name); }))
+                paths.push_back(binding.resolved);
+        if (context.renderer.shader_translation_enabled())
+            context.renderer.visit_shader_samplers(drawn.shader, [&](const std::string_view parameter, const std::string_view declared) {
+                paths.push_back(ComposeTextureCache::shader_file(context.filesystem, drawn.textures, parameter, declared));
+            });
+        return paths;
+    };
+    for (std::size_t index = first; index < std::min(last, decisions_.size()); ++index) {
+        const scene::SpacePlacementDecision& decision = decisions_[index];
+        if (decision.role != scene::SpaceRole::drawn) continue;
+        const scene::Placement& placement = scene_->placements[decision.scene_ordinal];
+        // Ships of one type with one model need the same files. Two types can share a model and mount different ones.
+        if (!count.types.emplace(core::to_lower(decision.object_id), core::to_lower(placement.model_path)).second) continue;
+        const auto model = core::to_lower(placement.model_path);
+        if (count.models.insert(model).second) ++count.files.models;
+        // The textures of what is mounted on a ship are known only when its model is read: they are not in the sum.
+        for (const auto& attachment : decision.hardpoints)
+            if (!attachment.model.empty())
+                if (const auto path = probe_model(context.cache, attachment.model); !path.empty())
+                    if (const auto [entry, added] = count.mounted.try_emplace(core::to_lower(path)); added) entry->second = size_of(path);
+        const auto surface = [&](const std::size_t which) {
+            const scene::Surface& drawn = placement.surfaces[which];
+            if (!count.surfaces.emplace(model, which).second) return;
+            // With the stream of binormals, which some materials do without: the most it can be.
+            count.files.model_bytes += surface_gpu_bytes(drawn.vertices, drawn.indices, drawn.skinned, true);
+            for (const std::string& path : sampled(drawn)) {
+                if (path.empty() || !count.textures.insert(core::to_lower(path)).second) continue;
+                const auto bytes = size_of(path);
+                if (bytes == 0) continue;
+                count.files.texture_bytes += texture_card_bytes(path, bytes);
+                ++count.files.textures;
+            }
+        };
+        for (const std::size_t which : decision.drawn_surfaces) surface(which);
+        for (const auto& decal : decision.damage_decals) if (decal.selected_lod) surface(decal.surface); // as the upload does
+    }
 }
 
 void SpacePopulation::start_texture_prefetch(ComposeContext& context, ComposeBatch& batch) {
@@ -966,20 +1069,13 @@ void SpacePopulation::offer_texture_prefetch(ComposeContext& context, ComposeBat
         const scene::Placement& placement = scene_->placements[decision.scene_ordinal];
         const auto ship = batch.ship_by_decision[decision_index];
         const bool cloak_ship = ship && options_.placed_ships[*ship].stealth_shell;
-        bool first_upload = true;
         const auto offer = [&](const std::string& path, const scene::TextureProcessing processing) {
-            if (first_upload) batch.textures.plan_use(path, processing, decision_index);
+            batch.textures.plan_use(path, processing, decision_index);
             batch.prefetch->offer(path, decision_index, processing);
         };
         for (const std::size_t index : decision.drawn_surfaces) {
             const scene::Surface& surface = placement.surfaces[index];
-            if (surface.effect_missing) continue;
-            if (cloak_ship && cloak_shell_surface(surface.mesh_name, surface.shader)) continue;
-            // upload_composed_surface shares one upload across placements and
-            // team colours. Later copies never ask for these pixels again.
-            first_upload = batch.planned_surfaces.emplace(
-                placement.model_path, surface.mesh_index, surface.submesh_index).second;
-            if (options_.attract_texture_plan && !first_upload) continue;
+            if (!batch.planned_surfaces.needs_textures(placement.model_path, surface, cloak_ship)) continue;
             std::string texture_path;
             for (const scene::TextureBinding& binding : surface.textures) {
                 if (ieq(binding.parameter, "BaseTexture")) texture_path = binding.resolved;
@@ -1005,7 +1101,7 @@ void SpacePopulation::offer_texture_prefetch(ComposeContext& context, ComposeBat
             }
             // The hand material is still built for fallback. Ask the same admitted programs
             // as the upload about any other samplers, including defaults absent from the model.
-            if (first_upload && context.renderer.shader_translation_enabled()) {
+            if (context.renderer.shader_translation_enabled()) {
                 context.renderer.visit_shader_samplers(surface.shader, [&](std::string_view parameter, std::string_view name) {
                     auto path = batch.textures.plan_shader_sampler(context.filesystem, surface.textures,
                         parameter, name, decision_index);
@@ -1059,7 +1155,10 @@ IdlePlacement SpacePopulation::composed_idle_placement(ComposeContext& context, 
         idle.playback = declared.playback;
         if (declared.rejected_rate) idle_rate_rejected_[placement.object_id] = *declared.rejected_rate;
     }
-    idle.start_frame = placement_start_frame(placement, clips_[clip]->playable_frames());
+    if (placement.idle_animation_provenance.tag == "SWORDSPIN") {
+        idle.playback = sword_spin_playback;
+        idle.start_frame = 0;
+    } else idle.start_frame = placement_start_frame(placement, clips_[clip]->playable_frames());
     idle_playbacks_[placement.object_id] = idle.playback;
     return idle;
 }
@@ -1071,7 +1170,7 @@ void SpacePopulation::keep_unuploaded_bounds(ComposeBatch& batch, scene::VfsAsse
     // The surface's own load steps may run after the cache dropped its raw model pointers: take a held copy, as the upload does.
     const auto loaded = cache.shared_model(model_path);
     if (!loaded) return;
-    const SurfaceUpload extent = measure_surface(*loaded.value(), mesh_index, submesh_index);
+    const SurfaceUpload extent = measure_surface(loaded.value(), mesh_index, submesh_index, &batch.surface_poses);
     if (extent.minimum[0] > extent.maximum[0]) return;  // a surface with no vertices has no extent
     batch.unuploaded_bounds.push_back({*live_ship, local, extent.minimum, extent.maximum, hull});
 }
@@ -1148,11 +1247,13 @@ void SpacePopulation::compose_hull_pieces(ComposeContext& context, ComposeBatch&
             pieces.push_back({upload, placement.transform->matrix, std::nullopt, gate, live_ship,
                               sim::math::identity_matrix()});
             pieces.back().model_mesh = surface.mesh_index;
+            const auto& mesh = model->meshes.at(surface.mesh_index);
+            if (mesh.bone > 0 && !mesh.submeshes.at(surface.submesh_index).skin_bones.empty())
+                pieces.back().skin_attachment = mesh.bone;
             if (live_ship && !gate && !surface.effect_missing && !texture_path.empty()
                 && domain() == sim::tactical::BattleDomain::land && options_.placed_ships[*live_ship].land_motion
                 && !options_.placed_ships[*live_ship].death_clone && animation::land_treads::tread_mesh(surface.mesh_name)
                 && !renderer.translated_asset(upload->renderer_asset)) {
-                const auto& mesh = model->meshes.at(surface.mesh_index);
                 const auto& bones = contact_bones_[*live_ship];
                 const auto definition = resolve(placement.object_id, data::Category::game_object);
                 if (definition && mesh.bone >= 0 && static_cast<std::size_t>(mesh.bone) < bones.size()
@@ -1164,7 +1265,6 @@ void SpacePopulation::compose_hull_pieces(ComposeContext& context, ComposeBatch&
                 }
             }
             if (render_categories::ablation != "off") {
-                const auto& mesh = model->meshes.at(surface.mesh_index);
                 pieces.back().diagnostic_part = render_categories::hull_part(mesh, mesh.submeshes.at(surface.submesh_index),
                     model->bones, diagnostic_turret_roots, diagnostic_roots_complete);
             }
@@ -1381,6 +1481,8 @@ void SpacePopulation::compose_shell_pieces(ComposeContext& context, ComposeBatch
             pieces.push_back(piece);
         }
     }
+    if (live_ship && domain() == sim::tactical::BattleDomain::land)
+        compose_dome_pieces(context, batch, decision, placement, *model, *live_ship);
     // WST-12: the STEALTH sub-object of a live ship with a STEALTH ability, drawn with its
     // qualified shield material while the cloak is on.
     if (cloak_ship) {
@@ -1415,6 +1517,72 @@ void SpacePopulation::compose_shell_pieces(ComposeContext& context, ComposeBatch
     }
 }
 
+// LBS-12: the shell and its animated cone share a colour. Only the shell determines the reach.
+void SpacePopulation::compose_dome_pieces(ComposeContext& context, ComposeBatch& batch,
+    const scene::SpacePlacementDecision& decision, const scene::Placement& placement, const assets::Model& model,
+    const std::size_t ship) {
+    const auto& slot = options_.placed_ships[ship];
+    if (slot.placement_preview || slot.death_clone || slot.projectile_slot || slot.construction) return;
+    const auto object = context.resolve(placement.object_id, data::Category::game_object);
+    if (!object) return;
+    const auto text = [&](const std::string_view tag) {
+        const auto* value = object->value(tag);
+        return value ? core::trim_view(value->value.raw_text, core::xml_whitespace) : std::string_view{};
+    };
+    if (!live::has_base_shield_dome(text("Behavior"), text("LandBehavior"), text("Base_Shield_Always_Off"))) return;
+    std::string& status = base_shield_domes_[decision.object_id];
+    const auto shield = shield_mesh_index(model);
+    if (!shield) {
+        status = "no SHIELD sub-object";
+        return;
+    }
+    const auto normal = live::parse_dome_colour(text("Shield_Normal_Color"));
+    const auto upgraded_colour = live::parse_dome_colour(text("Shield_Upgraded_Color"));
+    const assets::Mesh& mesh = model.meshes[*shield];
+    std::string problem;
+    const auto compose = [&](const std::uint32_t index) {
+        const auto& surface = model.meshes[index];
+        for (std::uint32_t submesh = 0; submesh < surface.submeshes.size(); ++submesh) {
+            const std::string& shader = surface.submeshes[submesh].shader;
+            if (!shield_program(shader)) {
+                problem = surface.name + " submesh " + std::to_string(submesh) + " shader " + shader + " not drawn";
+                continue;
+            }
+            for (const bool upgraded : {false, true}) {
+                const auto colour = live::dome_colour(upgraded, normal, upgraded_colour);
+                // Generators of several types share a model, so the key carries the colour. No model path has a '|'.
+                std::string key = placement.model_path + "|dome|" + std::to_string(index);
+                for (const float channel : colour) key += ' ' + std::to_string(std::bit_cast<std::uint32_t>(channel));
+                auto found = batch.shell_uploads.find({key, submesh});
+                if (found == batch.shell_uploads.end()) {
+                    std::string cause;
+                    found = batch.shell_uploads.emplace(std::pair{key, submesh},
+                        upload_shell(context.renderer, context.filesystem, context.cache, batch.textures, batch.next_asset,
+                            placement.model_path, index, submesh, cause, false, colour)).first;
+                    if (!found->second) problem = cause;
+                }
+                if (!found->second) continue;
+                ComposeBatch::Piece piece{&*found->second, placement.transform->matrix, std::nullopt, std::nullopt, ship,
+                                          sim::math::identity_matrix()};
+                piece.shield = true;
+                piece.dome_upgraded = upgraded;
+                piece.model_mesh = index;
+                batch.pieces.push_back(piece);
+            }
+        }
+    };
+    compose(*shield);
+    if (const auto cone = shield_mesh_index(model, "shield_cone")) compose(*cone);
+    if (!problem.empty()) {
+        status = problem;
+        return;
+    }
+    const auto& matrix = placement.transform->matrix.rows;
+    const float scale = std::hypot(to_float(matrix[0][0]), to_float(matrix[1][0]), to_float(matrix[2][0]));
+    status = "composed; reaches " + std::to_string(live::dome_reach({mesh.bounds_min.x, mesh.bounds_min.y},
+        {mesh.bounds_max.x, mesh.bounds_max.y}, scale)) + " of radius " + std::string(text("Base_Shield_Radius"));
+}
+
 void SpacePopulation::compose_piece_animation(ComposeContext& context, ComposeBatch& batch,
     const scene::Placement& placement, const assets::Model* model, const std::optional<std::size_t>& live_ship,
     std::size_t first_piece) {
@@ -1422,7 +1590,7 @@ void SpacePopulation::compose_piece_animation(ComposeContext& context, ComposeBa
     auto& pieces = batch.pieces;
     using Piece = ComposeBatch::Piece;
     if (std::any_of(pieces.begin() + static_cast<std::ptrdiff_t>(first_piece), pieces.end(),
-            [](const Piece& piece) { return piece.upload->pose.has_value(); })) {
+            [](const Piece& piece) { return piece.upload->pose != nullptr; })) {
         const std::string live_clip_path = live_ship ? options_.placed_ships[*live_ship].clip : std::string{};
         // #6554: a SUPER_LASER's attack clip plays over the model's idle clip, which both stay bound.
         const bool clip_over_idle = live_ship && !live_clip_path.empty() && options_.placed_ships[*live_ship].clip_over_idle;
@@ -1455,13 +1623,13 @@ void SpacePopulation::compose_piece_animation(ComposeContext& context, ComposeBa
             const auto exists = [&](const std::string& path) { return static_cast<bool>(context.filesystem.stat(path)); };
             // WLAN-03..05, 10, 11: every clip type the land presenter can select, as named in clip_types.
             namespace clips = animation::clip_types;
-            constexpr std::array<std::size_t, 32> types{clips::walk, clips::move, clips::turn_left, clips::turn_right, clips::turn_left_begin,
+            constexpr std::array<std::size_t, 35> types{clips::walk, clips::move, clips::turn_left, clips::turn_right, clips::turn_left_begin,
                 clips::turn_left_end, clips::turn_right_begin, clips::turn_right_end, clips::move_start, clips::move_end_first,
                 clips::move_end_first + 1, clips::move_end_first + 2, clips::move_end_last, clips::turn_left_half,
                 clips::turn_left_quarter, clips::turn_right_half, clips::turn_right_quarter, clips::walk_move, clips::crouch_move,
                 clips::crouch_idle, clips::attack, clips::attack_idle, clips::deploy, clips::undeploy,
                 clips::rope_drop, clips::troopdrop, clips::rope_lift, clips::ropeslide, clips::ropeland,
-                clips::force_lightning_attack, clips::hacking, clips::repairing};
+                clips::force_lightning_attack, clips::hacking, clips::repairing, clips::sword_throw, clips::sword_control, clips::sword_catch};
             const auto bind_land_clip = [&](const std::string& path, const bool deployment) -> std::optional<std::size_t> {
                 const auto key = std::make_pair(placement.model_path, path);
                 auto found = land_clip_bindings_.find(key);
@@ -1527,6 +1695,10 @@ void SpacePopulation::compose_piece_animation(ComposeContext& context, ComposeBa
                 const auto paths = animation::model_clip_paths(placement.model_path, type, exists, override_name);
                 if (!paths.empty()) land[type] = bind_land_clip(paths.front(), false);
             }
+            // LBS-12: a generator in a motion slot can still have its own shield clips.
+            if (std::any_of(pieces.begin() + static_cast<std::ptrdiff_t>(first_piece), pieces.end(),
+                    [](const Piece& piece) { return piece.dome_upgraded.has_value(); }))
+                bind_base_power_clips(context, *live_ship, placement, *model);
             for (std::size_t index = first_piece; index < pieces.size(); ++index)
                 if (pieces[index].upload->pose) pieces[index].live_clip = true;
         } else if (live_ship && placement.capture_point
@@ -1557,7 +1729,7 @@ void SpacePopulation::compose_piece_animation(ComposeContext& context, ComposeBa
                 }
             }
             if (clip && (live_clip_path.empty() || clip_over_idle)) bind_idle();
-            // UA-05: over the idle or build clip above, posed only while the power goes or comes back.
+            // UA-05, LBS-12: power transitions and shield clips can take over from idle.
             if (live_ship && bind_base_power_clips(context, *live_ship, placement, *model)) {
                 for (std::size_t index = first_piece; index < pieces.size(); ++index)
                     if (pieces[index].upload->pose) pieces[index].live_clip = true;
@@ -1700,7 +1872,7 @@ void SpacePopulation::compose_hardpoint_pieces(ComposeContext& context, ComposeB
             pose = bind_poses.emplace(placement.model_path, std::move(bones)).first;
         }
         const std::size_t attachment_index = static_cast<std::size_t>(bone - model->bones.begin());
-        // The attached model's root sits at the bone's bind frame. Every
+        // Start at the bind frame until the owner has a live pose. Every
         // FoC Model_To_Attach is authored about its own root, also those
         // whose skeleton repeats owner bone names; an identity frame
         // stacked them at the hull origin (#136; docs/asset-formats.md,
@@ -1735,7 +1907,7 @@ void SpacePopulation::compose_hardpoint_pieces(ComposeContext& context, ComposeB
                 if (auto shared = bind_players_.bind(path, *attached)) {
                     TurretBinding binding;
                     binding.turret = *turret;
-                    binding.attachment_frame = *frame;
+                    binding.attachment_bone = attachment_index;
                     binding.barrel = bone_index(text("Barrel_Bone_Name"));
                     binding.muzzle = bone_index(text("Fire_Bone_A"));
                     binding.player = std::move(shared);
@@ -1870,6 +2042,10 @@ void SpacePopulation::compose_draw_pieces(ComposeContext& context, ComposeBatch&
             core::load_profile::detail_composed(placement.model_path);
             compose_hull_pieces(context, batch, decision, decision_index, placement, model, live_ship, colour, cloak_ship);
         }
+        if (appending && live_ship && renderer.play_uploads()) {
+            prefetch_arrival_hull(options_.placed_ships[*live_ship], std::span(std::as_const(pieces)).subspan(first_piece),
+                [&](const sim::AssetId asset) { renderer.prefetch_textures(std::span(&asset, 1)); });
+        }
         {
             core::load_profile::Scope scope(core::load_profile::Phase::compose_shell);
             compose_shell_pieces(context, batch, decision, placement, model, live_ship, cloak_ship);
@@ -1882,6 +2058,8 @@ void SpacePopulation::compose_draw_pieces(ComposeContext& context, ComposeBatch&
             core::load_profile::Scope scope(core::load_profile::Phase::compose_hardpoints);
             compose_hardpoint_pieces(context, batch, decision, decision_index, placement, model, live_ship, colour, cloak_ship);
         }
+        if (!live_ship && first_piece < pieces.size())
+            batch.map_ranges.push_back({decision_index, first_piece, pieces.size()});
         if (render_categories::ablation != "off")
             for (std::size_t p = first_piece; p < pieces.size(); ++p) pieces[p].diagnostic_model = placement.model_path;
         // One line per distinct reason.
@@ -1931,6 +2109,23 @@ bool SpacePopulation::commit_composed_pieces(ComposeContext& context, ComposeBat
         for (const auto& kept : batch.unuploaded_bounds) grow_pick_bounds(kept.live, kept.local, kept.minimum, kept.maximum, kept.hull);
         batch.commit.bounds_done = true;
     }
+    // An append takes its ids before its first piece: if it fails half way, what comes next still gets higher ones, and the
+    // clip and idle lists stay ascending (space::entries_of).
+    if (composed_) next_arrival_piece_ = std::max(next_arrival_piece_, next_entity + (pieces.size() - batch.commit.next_piece));
+
+    const auto begin_camera_object = [&](const ComposeBatch::MapRange& range) {
+        const auto& decision = decisions_[range.decision];
+        const auto& placement = scene_->placements[decision.scene_ordinal];
+        if (!placement.transform) return;
+        // Some background models use ordinary hull surfaces and belong to this population.
+        if (const auto object = context.resolve(decision.object_id, data::Category::game_object)) {
+            const auto tags = scene::space_object_tags(*object);
+            if (tags.background || tags.nebula) return;
+        }
+        auto& object = batch.commit.pending_camera_object.emplace();
+        object.position = apply(placement.transform->matrix, {});
+        object.parts.reserve(range.end - range.first);
+    };
 
     for (std::size_t piece_index = batch.commit.next_piece; piece_index < pieces.size(); ++piece_index) {
         // A budgeted commit (the initial load) hands the frame back between pieces; the pieces keep their order.
@@ -1942,6 +2137,7 @@ bool SpacePopulation::commit_composed_pieces(ComposeContext& context, ComposeBat
         const Piece& piece = pieces[piece_index];
         const sim::EntityId entity = next_entity++;
         const auto* owner = piece.live ? &options_.placed_ships[*piece.live] : nullptr;
+        if (owner) renderer.set_object_type(entity, owner->object_id);
         if (const auto drive = batch.treads.find(piece_index); drive != batch.treads.end())
             land_treads_[*piece.live].push_back({entity, *piece.model_mesh, drive->second, {}});
         if (render_categories::ablation != "off" && piece.live && owner && !owner->death_clone
@@ -1970,9 +2166,21 @@ bool SpacePopulation::commit_composed_pieces(ComposeContext& context, ComposeBat
             : owner && owner->projectile_slot ? render_categories::Role::unknown
             : render_categories::Role::hull);
         pieces_.push_back({{entity, piece.upload->renderer_asset, source_to_render(piece.source)}, piece.gate,
-                           piece.live, piece.local, piece.shield, piece.alternate, piece.cloak, piece.cloak_hidden,
+                           piece.live, piece.local, piece.shield, piece.dome_upgraded, piece.alternate, piece.cloak, piece.cloak_hidden,
                            piece.blast_charged, piece.colour, piece.colorizable, piece.model_mesh,
-                           piece.upload->pose.has_value(), piece.cloak_shown});
+                           piece.upload->pose != nullptr, piece.cloak_shown});
+        // Ranges follow piece order. Keep a partial object in the batch until its last piece.
+        if (batch.commit.next_map_range < batch.map_ranges.size()) {
+            const auto& range = batch.map_ranges[batch.commit.next_map_range];
+            auto& pending = batch.commit.pending_camera_object;
+            if (piece_index == range.first) begin_camera_object(range);
+            if (pending) pending->parts.push_back(entity);
+            if (piece_index + 1 == range.end) {
+                if (pending) camera_objects_.push_back(std::move(*pending));
+                pending.reset();
+                ++batch.commit.next_map_range;
+            }
+        }
         if (piece.live && !piece.shield && !piece.cloak && !piece.gate
             && (!piece.alternate || *piece.alternate == 0))
             hull_surface_assets_[*piece.live].push_back(piece.upload->renderer_asset);
@@ -1991,7 +2199,7 @@ bool SpacePopulation::commit_composed_pieces(ComposeContext& context, ComposeBat
                                                    + core::format_diagnostic(posed.error()));
             if (piece.idle) animated_instances_.push_back({entity, piece.upload->renderer_asset, *piece.idle});
             if (piece.live_clip) {
-                live_clip_instances_.push_back({*piece.live, entity, piece.upload->renderer_asset});
+                live_clip_instances_.push_back({*piece.live, entity, piece.upload->renderer_asset, piece.skin_attachment});
                 clip_rest_.insert_or_assign(piece.upload->renderer_asset, *piece.upload->pose);
             }
         }
@@ -2011,6 +2219,32 @@ bool SpacePopulation::commit_composed_pieces(ComposeContext& context, ComposeBat
     }
     batch.commit.next_piece = pieces.size();
     return true;
+}
+
+void SpacePopulation::apply_camera_fade(GodotRenderer& renderer, const viewer::SpaceCameraFade& fade,
+                                        const std::set<std::size_t>& retreat_slots) {
+    for (auto& object : camera_objects_) {
+        const float opacity = fade.opacity(object.position, false);
+        if (object.opacity == opacity) continue;
+        renderer.set_object_opacity(object.parts, opacity);
+        object.opacity = opacity;
+    }
+
+    // Leave the cached fog/cloak opacity intact. Reapply the camera factor after the live step,
+    // restoring the current base even for a slot that just left the frame or joined the retreat.
+    std::set<std::size_t> faded;
+    for (const auto ship : posed_ships_) {
+        if (!live_transforms_[ship] || retreat_slots.contains(ship)) continue;
+        const float factor = fade.opacity(apply(*live_transforms_[ship], {}), backdrop_ships_[ship]);
+        if (factor >= 1.0F) continue;
+        renderer.set_object_opacity(piece_index_.entities(ship), factor * piece_index_.opacity(ship));
+        faded.insert(ship);
+    }
+    for (const auto ship : camera_faded_ships_) {
+        if (!faded.contains(ship))
+            renderer.set_object_opacity(piece_index_.entities(ship), piece_index_.opacity(ship));
+    }
+    camera_faded_ships_.swap(faded);
 }
 
 bool SpacePopulation::finish_composed_range(ComposeContext& context, bool appending, sim::AssetId next_asset,
@@ -2105,6 +2339,8 @@ bool SpacePopulation::enqueue_compose_range(std::shared_ptr<ComposeOwner> owner,
     auto range = std::make_shared<Range>(shared_batch);
     range->owner = std::move(owner);
     if (appending) range->append = *append_range;
+    std::function<void(const BattleFiles&)> counted;
+    if (!appending) counted = std::exchange(on_files_counted_, {}); // goes with the steps when the load is dropped
     prepare_compose_slots(appending);
     if (!appending) range->batch.layout_by_ship.resize(options_.placed_ships.size());
     // Initial compose only: the ships' models decode on reader threads while the classification steps run. The steps ask the
@@ -2186,6 +2422,31 @@ bool SpacePopulation::enqueue_compose_range(std::shared_ptr<ComposeOwner> owner,
         }
         return ok;
     });
+    // Ahead of the steps that make the first texture of a ship. Most decisions repeat a type and cost one lookup.
+    if (counted) {
+        struct CountStep final {
+            SpacePopulation* population;
+            std::shared_ptr<Range> range;
+            std::shared_ptr<FileCount> count;
+            std::function<void(const BattleFiles&)> counted;
+            EnqueueLoadStep enqueue;
+            std::size_t first{};
+            bool operator()() const {
+                constexpr std::size_t decisions_per_step = 2048;
+                const std::size_t last = first + decisions_per_step;
+                population->count_files(range->owner->context, *count, first, last);
+                if (last < population->decisions_.size()) {
+                    CountStep next = *this;
+                    next.first = last;
+                    enqueue(std::move(next));
+                } else {
+                    counted(with_mounted_models(count->files, count->models, count->mounted));
+                }
+                return true;
+            }
+        };
+        enqueue(CountStep{this, range, std::make_shared<FileCount>(), counted, enqueue});
+    }
     enqueue([this, range, first_asset_id, first_entity_id, enqueue, appending] {
         auto& initial_context = range->owner->context;
         auto& initial_renderer = initial_context.renderer;
@@ -2420,6 +2681,8 @@ bool SpacePopulation::enqueue_compose_range(std::shared_ptr<ComposeOwner> owner,
                         layout->attachment_issues.assign(decision.missing.begin()
                             + static_cast<std::ptrdiff_t>(cursor->attachment_issues), decision.missing.end());
                 }
+                if (!cursor->live_ship && cursor->first_piece < pieces.size())
+                    batch.map_ranges.push_back({decision_index, cursor->first_piece, pieces.size()});
                 if (batch.models_ahead) batch.models_ahead->close(decision_index);
                 // One line per distinct reason.
                 std::sort(decision.missing.begin(), decision.missing.end());
@@ -2541,9 +2804,16 @@ bool SpacePopulation::compose_range(ComposeContext& context, const std::size_t f
     const auto first_piece = pieces_.size();
     const auto first_clip = live_clip_instances_.size();
     prepare_compose_slots(appending);
+    std::function<void(const BattleFiles&)> counted;
+    if (!appending) counted = std::exchange(on_files_counted_, {}); // also gone when the compose fails
     {
         core::load_profile::Scope scope(core::load_profile::Phase::compose_classify);
         if (!classify_arrivals(context, first_ship, first_decision)) return false;
+    }
+    if (counted) {
+        FileCount count;
+        count_files(context, count, 0, decisions_.size());
+        counted(with_mounted_models(count.files, count.models, count.mounted));
     }
     // The light exists before any hull upload, so with shadows on every hull
     // compiles the shadow-receiving variant. The distance is refined below.
@@ -2689,11 +2959,11 @@ GodotRenderer::ProxyResult SpacePopulation::append_model_proxies(GodotRenderer& 
                 if (piece.gate) piece.gate->decision = first_decision + offset;
                 // A fixed bone pose still follows the moving projectile root.
                 bool fixed_projectile_pose = projectile_without_turrets;
-                for (const auto& entry : live_clip_instances_) if (entry.entity == source_entity) {
+                for (const auto& entry : space::entries_of(live_clip_instances_, source_entity)) {
                     clips.push_back({first_ship + offset, piece.instance.entity_id, entry.asset});
                     fixed_projectile_pose = false;
                 }
-                for (const auto& entry : animated_instances_) if (entry.entity == source_entity) {
+                for (const auto& entry : space::entries_of(animated_instances_, source_entity)) {
                     animated.push_back({piece.instance.entity_id, entry.asset, copy_idle(entry.idle)});
                     fixed_projectile_pose = false;
                 }

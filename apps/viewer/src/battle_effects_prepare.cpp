@@ -9,6 +9,7 @@
 #include "eawr/data/tag_trace.hpp"
 #include "eawr/data/xml.hpp"
 
+#include "eawr/presentation/live/ability_blasts.hpp"
 #include "eawr/presentation/space/space.hpp"
 #include "eawr/scene/scene.hpp"
 #include "eawr/battle/start.hpp"
@@ -183,7 +184,7 @@ std::optional<assets::Texture> BattleEffectsData::decode_particle_texture(const 
 void BattleEffectsData::prepare_effect_constants() {
     laser_scales_ = presentation_constants::load_lasers(*filesystem_);
     if (auto constants = data::load_document(*filesystem_, "data/xml/gameconstants.xml")) {
-        // OF-01/02: retain the authored effects and space scale, including mod overrides.
+        // OF-01/02/06: the same effect types use the active battle's model and emitter scale.
         constexpr std::array<std::string_view, 4> tags{"GUI_Move_Command_Ack_Effect",
             "GUI_Double_Click_Move_Command_Ack_Effect", "GUI_Attack_Move_Command_Ack_Effect",
             "GUI_Guard_Move_Command_Ack_Effect"};
@@ -193,7 +194,7 @@ void BattleEffectsData::prepare_effect_constants() {
                 data::tag_trace::used(child);
                 move_particles_[index] = trim(child.raw_text);
             }
-            if (lower(child.name) == "gui_move_acknowledge_scale_space") {
+            if (lower(child.name) == (land_ ? "gui_move_acknowledge_scale_land" : "gui_move_acknowledge_scale_space")) {
                 data::tag_trace::used(child);
                 const auto values = numbers(child.raw_text);
                 if (!values.empty() && values.front() > 0.0F) move_scale_ = values.front();
@@ -297,46 +298,19 @@ void BattleEffectsData::prepare_unit_looks(const units::UnitTables& tables, cons
             // The simulation skips unresolved positions when building its muzzle list.
             for (const auto& muzzle : type.muzzle_bones)
                 if (muzzle.position) looks.land_muzzle_bones.push_back(muzzle.owner_bone_index);
+            for (const auto& hp : type.hardpoints) {
+                const auto& a = hp.fire_a.position ? hp.fire_a : hp.attachment;
+                looks.land_fire_bones.push_back({a.owner_bone_index, hp.fire_b.owner_bone_index});
+            }
         }
         // ABG-18: heal events index the runtime team handlers, not the purchase template.
         looks.healing = type.kind == units::UnitKind::squadron ? type.team_special_abilities : type.special_abilities;
-        for (const auto& handler : looks.healing) {
-            if (handler.kind != tactical::SpecialAbilityKind::force_healing || handler.heal_lightning.empty()
-                || healing_lightning_.contains(handler.heal_lightning)) continue;
-            const auto document = data::load_document(*filesystem_, "data/xml/lightningeffecttypes.xml");
-            if (!document) continue;
-            for (const auto& effect : document.value().root.children) {
-                const auto name = std::find_if(effect.attributes.begin(), effect.attributes.end(), [](const auto& attribute) {
-                    return lower(attribute.name) == "name";
-                });
-                if (name == effect.attributes.end() || lower(name->value) != lower(handler.heal_lightning)) continue;
-                HealLightning look;
-                const auto read = [&](const std::string_view tag_name) {
-                    for (const auto& child : effect.children) if (lower(child.name) == lower(tag_name)) {
-                        data::tag_trace::used(child); return numbers(child.raw_text);
-                    }
-                    return std::vector<float>{};
-                };
-                const auto scalar = [&](const std::string_view tag_name) { const auto v = read(tag_name); return v.empty() ? 0.0F : v[0]; };
-                for (const auto& child : effect.children) if (lower(child.name) == "texture_name") {
-                    data::tag_trace::used(child); look.texture = trim(child.raw_text);
-                }
-                look.width_min = scalar("Width_Min"); look.width_max = scalar("Width_Max");
-                look.fade_min = scalar("Fadeout_Time_Min"); look.fade_max = scalar("Fadeout_Time_Max");
-                look.interval_min = scalar("Bolt_Creation_Interval_Min"); look.interval_max = scalar("Bolt_Creation_Interval_Max");
-                look.detail = static_cast<std::uint32_t>(std::clamp(scalar("Detail"), 1.0F, 64.0F));
-                look.bolts = static_cast<std::uint32_t>(std::clamp(scalar("Number_Bolts"), 0.0F, 128.0F));
-                const auto displacement = read("Displace");
-                for (std::size_t i = 0; i < std::min(displacement.size(), look.displacement.size()); ++i) look.displacement[i] = displacement[i];
-                const auto colour = [&](const std::string_view tag_name) {
-                    const auto v = read(tag_name);
-                    return v.size() >= 4 ? particles::Color{v[0] / 255.0F, v[1] / 255.0F, v[2] / 255.0F, v[3] / 255.0F} : particles::Color{};
-                };
-                look.start = colour("Color_Start"); look.end = colour("Color_End");
-                healing_lightning_.emplace(handler.heal_lightning, std::move(look));
-            }
-        }
         if (type.ranged_target_z_adjust) looks.target_height = to_float(*type.ranged_target_z_adjust);
+        for (const auto& attack : type.land_attacks) {
+            if (attack.kind != tactical::AbilityKind::saber_throw || attack.saber_name.empty()) continue;
+            looks.ability_weapons.emplace(tactical::object_weapon, look_of(attack.saber_name));
+            break;
+        }
         for (const auto& special : type.special_abilities) {
             if (special.kind != tactical::SpecialAbilityKind::corrupt_systems) continue;
             looks.corrupt_target_particle = special.corrupt_target_particle;
@@ -439,7 +413,7 @@ void BattleEffectsData::prepare_unit_looks(const units::UnitTables& tables, cons
             // first of a list, as for Death_Explosions.
             const std::string spin = tag(object.value(), "Spin_Away_On_Death_Explosion");
             looks.spin_explosion = trim(std::string_view(spin).substr(0, spin.find(',')));
-            if (land_) {
+            {
                 looks.own_wreck = lower(type.id);
                 add_wreck_look(type.id);
                 for (const data::EffectiveValue& entry : object.value().values) {
@@ -628,7 +602,7 @@ std::vector<const std::string*> BattleEffectsData::prewarm_references() const {
             for (const auto& weapon : *weapons) {
                 const auto& look = weapon.second;
                 for (const auto* name : {&look.detonation, &look.lifetime_detonation, &look.ground_detonation,
-                        &look.death_explosion, &look.armor_reduced, &look.shield_absorbed}) warm(*name);
+                        &look.ability_blast, &look.armor_reduced, &look.shield_absorbed}) warm(*name);
             }
         }
         for (const auto* name : {&looks.death_explosion, &looks.spin_explosion, &looks.leech_effect, &looks.laser_owner_particle,
@@ -642,6 +616,7 @@ std::vector<const std::string*> BattleEffectsData::prewarm_references() const {
         for (const auto& handler : looks.healing) {
             warm(handler.heal_particle);
             warm(handler.heal_owner_particle);
+            warm(handler.jamming_owner_particle);
         }
     }
     return result;
@@ -762,6 +737,10 @@ void BattleEffectsData::prepare_data(const units::UnitTables& tables, const tact
                                      const unsigned model_readers) {
     core::load_profile::Scope load_scope(core::load_profile::Phase::particles);
     prepare_effect_constants();
+    const auto object_of = [&](const std::string& name) -> std::shared_ptr<const data::EffectiveObject> {
+        auto object = catalog_->resolve_shared(name, data::Category::game_object);
+        return object ? std::move(object).value() : nullptr;
+    };
     const auto look_of = [&](const std::string& projectile) {
         ProjectileLook look;
         look.projectile = projectile;
@@ -796,6 +775,8 @@ void BattleEffectsData::prepare_data(const units::UnitTables& tables, const tact
         look.ground_detonation = tag(value, "Projectile_Ground_Detonation_Particle");
         const auto death_explosions = type_list(value, "Death_Explosions");
         if (!death_explosions.empty()) look.death_explosion = death_explosions.front();
+        const auto blast = look.death_explosion.empty() ? nullptr : object_of(look.death_explosion);
+        look.ability_blast = live::ability_blast_particle(look.death_explosion, blast.get(), look.lifetime_detonation);
         look.armor_reduced = tag(value, "Projectile_Object_Armor_Reduced_Detonation_Particle");
         look.shield_absorbed = tag(value, "Projectile_Absorbed_By_Shields_Particle");
         return look;

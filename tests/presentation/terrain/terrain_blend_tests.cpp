@@ -200,6 +200,47 @@ void shared_corner_tests() {
            "GND-01: a cell of another patch does not raise the corner");
 }
 
+void water_view_tests() {
+    using namespace eawr::presentation::water_view;
+    // An area as a camera sees it: narrow near the eye, wide far away.
+    Area seen;
+    for (const Place& corner : {Place{-100.0F, 0.0F}, Place{100.0F, 0.0F}, Place{400.0F, -600.0F}, Place{-400.0F, -600.0F}}) seen.add(corner);
+    expect(overlaps(seen, {-10.0F, -20.0F, 10.0F, -10.0F}) && overlaps(seen, {-2000.0F, -2000.0F, 2000.0F, 2000.0F}),
+           "a piece inside the picture and one around it are seen");
+    expect(overlaps(seen, {380.0F, -900.0F, 700.0F, -580.0F}), "a piece at a corner of the picture is seen");
+    expect(!overlaps(seen, {250.0F, -200.0F, 570.0F, 0.0F}), "a piece beside the slanted edge is not seen, though the boxes meet");
+    expect(!overlaps(seen, {-50.0F, 10.0F, 50.0F, 300.0F}), "a piece behind the picture is not seen");
+    const std::vector<Rectangle> pieces{{250.0F, -200.0F, 570.0F, 0.0F}, {-50.0F, 10.0F, 50.0F, 300.0F}};
+    expect(!any_seen(seen, pieces) && !any_seen(seen, {}) && !any_seen(Area{}, pieces), "no mirror picture without water in view");
+
+    // The horizon in the middle of the picture: the eye 10 above the water looks along -z, half angles of 45 degrees, far plane 100.
+    const Rectangle sea{-1000.0F, -1000.0F, 1000.0F, 1000.0F};
+    View level{.eye = {0.0F, 10.0F, 0.0F}, .right = {1.0F, 0.0F, 0.0F}, .up = {0.0F, 1.0F, 0.0F}, .ahead = {0.0F, 0.0F, -1.0F},
+        .tan_x = 1.0F, .tan_y = 1.0F, .near_plane = 1.0F, .far_plane = 100.0F};
+    const Area ahead = seen_area(level, 0.0F, sea);
+    expect(overlaps(ahead, {-5.0F, -80.0F, 5.0F, -75.0F}) && overlaps(ahead, {-5.0F, -99.0F, 5.0F, -98.0F}),
+           "water straight ahead is seen up to the far plane");
+    expect(overlaps(ahead, {90.0F, -99.0F, 94.0F, -96.0F}), "so is water at the far corners, farther from the eye than the far plane is deep");
+    expect(!overlaps(ahead, {-5.0F, -120.0F, 5.0F, -101.0F}), "nothing is seen behind the far plane");
+    expect(!overlaps(ahead, {-5.0F, -9.0F, 5.0F, -6.0F}) && !overlaps(ahead, {-5.0F, 20.0F, 5.0F, 30.0F}),
+           "nor below the lower edge of the picture, nor behind the eye");
+    expect(!overlaps(ahead, {60.0F, -50.0F, 70.0F, -40.0F}), "nor beside it");
+    // Straight down: a square under the eye, as wide as the height.
+    View down = level;
+    down.up = {0.0F, 0.0F, -1.0F};
+    down.ahead = {0.0F, -1.0F, 0.0F};
+    const Area below = seen_area(down, 0.0F, sea);
+    expect(below.count >= 4 && overlaps(below, {9.0F, 9.0F, 12.0F, 12.0F}) && !overlaps(below, {10.5F, -2.0F, 12.0F, 2.0F}),
+           "looking down, the picture's square is seen");
+    down.far_plane = 9.0F;
+    expect(seen_area(down, 0.0F, sea).count == 0, "water deeper than the far plane is not seen");
+    // Upwards: the water leaves the picture.
+    View upward = level;
+    upward.up = {0.0F, 0.6F, 0.8F};
+    upward.ahead = {0.0F, 0.8F, -0.6F};
+    expect(!any_seen(seen_area(upward, 0.0F, sea), std::vector<Rectangle>{sea}), "a camera that looks up sees no water");
+}
+
 void hole_corner_tests() {
     using namespace eawr::presentation::terrain;
     // Slot 2 is a hole at one corner; slot 1 is paving (marked) or natural ground beside it, slot 0 natural ground.
@@ -562,6 +603,34 @@ void water_plane_tests() {
     }
     expect(cells == 299U * 139U && indexed, "LWD-01: a large map is split into blocks without a gap");
 
+    // The same plane in tiles: every cell once, each tile no wider than 16 cells, one place and one opacity on a common line.
+    for (std::size_t index = 0; index < large.terrain->samples.size(); ++index) {
+        large.terrain->samples[index].height_sample = static_cast<std::int16_t>(static_cast<int>(index * 7919U % 23U) - 14);
+    }
+    const auto read_plane = [&](const std::size_t block) {
+        std::map<std::array<float, 4>, int> drawn; // the corner and the opacity of every triangle's corner, and how often
+        float widest = 0.0F;
+        const auto blocks = water_model(plane, large, false, block);
+        for (const auto& mesh : blocks.meshes) {
+            widest = std::max({widest, mesh.bounds_max.x - mesh.bounds_min.x, mesh.bounds_max.y - mesh.bounds_min.y});
+            for (const auto index : mesh.submeshes[0].indices) {
+                const auto& vertex = mesh.submeshes[0].vertices[index];
+                ++drawn[{vertex.position.x, vertex.position.y, vertex.position.z, vertex.color.w}];
+            }
+        }
+        return std::tuple{std::move(drawn), widest, blocks.meshes.size()};
+    };
+    const auto [whole_drawn, whole_width, whole_count] = read_plane(water_block);
+    const auto [tile_drawn, tile_width, tile_count] = read_plane(water_tile);
+    expect(whole_drawn == tile_drawn && !tile_drawn.empty(), "the tiles draw the plane's cells once, with the same opacity");
+    expect(tile_width <= 16.0F * large.terrain->cell_spacing && whole_width > tile_width && tile_count == 19U * 9U && whole_count == 6U,
+           "a tile spans at most 16 cells");
+    for (auto& sample : large.terrain->samples) sample.height_sample = 10;
+    large.terrain->samples[20 * 300 + 40].height_sample = -10;
+    const auto pond = water_model(plane, large, false, water_tile);
+    expect(pond.meshes.size() == 1 && near_value(pond.meshes[0].bounds_max.x - pond.meshes[0].bounds_min.x, 2.0F * large.terrain->cell_spacing),
+           "a tile without water is not there, and a tile's bounds hold only its water");
+
     const auto rows = scroll_rows({.size = 100.0F, .turn = 1.5707963F, .speed = 0.05F, .direction = 3.1415927F});
     expect(near_value(rows.u[0], 0.0F) && near_value(rows.u[1], 0.01F) && near_value(rows.v[0], -0.01F) && near_value(rows.v[1], 0.0F)
                && near_value(rows.per_second[0], -0.05F) && near_value(rows.per_second[1], 0.0F),
@@ -683,6 +752,7 @@ void run_blend_tests() {
     shadow_landing_tests();
     layer_order_tests();
     hole_corner_tests();
+    water_view_tests();
     shared_corner_tests();
     retail_projection_tests();
     rotation_sign_tests();

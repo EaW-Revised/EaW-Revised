@@ -24,6 +24,8 @@ void MapMode::State::write_report_scene(std::ostream& output) const {
         << ", \"triangles\": " << triangle_count
         << ", \"blend\": {\"adapter\": " << json(land_look::terrain_adapter_id)
         << ", \"layers\": " << terrain_blend.layers
+        << ", \"layer_textures\": " << terrain_blend.layer_textures
+        << ", \"layers_compressed\": " << (terrain_blend.layers_compressed ? "true" : "false")
         << ", \"layer_edge\": " << terrain_blend.layer_edge
         << ", \"unresolved_layers\": " << terrain_blend.unresolved_layers
         << ", \"relief\": {\"drawn\": " << (terrain_blend.reliefs != 0 ? "true" : "false")
@@ -87,6 +89,8 @@ void MapMode::State::write_report_scene(std::ostream& output) const {
         << ", \"plane_family\": " << (water.plane ? water.plane->family : 0U)
         << ", \"plane_height\": " << (water.plane ? water.plane->height : 0.0F)
         << ", \"plane_look\": " << json(std::string(land_look::water_look_name(water.look)))
+        << ", \"plane_pieces\": " << water.plane_pieces
+        << ", \"mirror_drawn\": " << (renderer && renderer->mirror_drawn() ? "true" : "false")
         << ", \"plane_drawn\": " << (water.plane_drawn ? "true" : "false")
         << ", \"rivers_drawn\": " << water.rivers_drawn
         << ", \"water_decoration_tracks_drawn\": " << water.water_decoration_tracks_drawn

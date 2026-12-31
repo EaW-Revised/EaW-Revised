@@ -50,7 +50,7 @@ class MapModeStructureCases:
         self.assertNotIn("vertex.position = asset_to_render", terrain)
         self.assertIn("vertex.position = position;", terrain)
         renderer = source_text("src/presentation/godot/renderer_upload.cpp")
-        self.assertIn("axis_convert(vertex.position)", renderer)
+        self.assertIn("axis_convert(basis ? basis->point(vertex.position) : vertex.position)", renderer)
 
 
     def test_skydome_keeps_its_bone_and_draws_at_far_depth(self):

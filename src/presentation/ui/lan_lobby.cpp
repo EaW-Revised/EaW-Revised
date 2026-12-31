@@ -379,6 +379,10 @@ std::vector<LobbyGame> arrange_games(const std::span<const LobbyGame> games, con
     return shown;
 }
 
+std::string running_game_text(const std::uint32_t free_seats) {
+    return "In progress, " + std::to_string(free_seats) + (free_seats == 1 ? " free seat" : " free seats");
+}
+
 LobbyRowText lobby_row_text(const LobbyGame& game) {
     LobbyRowText row;
     row.name = game.name;
@@ -386,7 +390,7 @@ LobbyRowText lobby_row_text(const LobbyGame& game) {
     // #4576: filled seats, the humans among them in brackets when both are known, over all seats.
     row.players = std::to_string(game.taken()) + (game.filled ? " (" + std::to_string(game.players) + "P)" : "") + "/"
         + std::to_string(game.max_players);
-    row.map = game.map;
+    row.map = game.running ? running_game_text(game.free_seats) + (game.other_mods ? " - other mods" : "") + (game.map.empty() ? "" : " - " + game.map) : game.map;
     row.ping = game.ping_ms == 0 ? std::string("?") : std::to_string(game.ping_ms) + "ms";
     return row;
 }
@@ -403,12 +407,18 @@ JoinVerdict check_join(const LobbyGame* selected, const std::string_view local_n
         verdict.key = "TEXT_LAN_LOBBY_SELECT_GAME_FIRST";
         return verdict;
     }
+    if (selected->running && selected->other_mods) {
+        verdict.check = JoinCheck::version_mismatch;
+        verdict.literal = "The host plays with other mods or data.";
+        return verdict;
+    }
     if (!selected->version_matches) {
         verdict.check = JoinCheck::version_mismatch;
         verdict.key = "TEXT_VERSION_MISMATCH";
         return verdict;
     }
-    if (selected->open() == 0) {
+    // Of a running game only the free seats count: a player who left for good still has one of the slots.
+    if (selected->running ? selected->free_seats == 0 : selected->open() == 0) {
         verdict.check = JoinCheck::game_full;
         verdict.key = "TEXT_GAME_FULL";
         return verdict;

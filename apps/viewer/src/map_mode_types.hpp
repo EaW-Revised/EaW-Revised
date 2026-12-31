@@ -18,6 +18,7 @@
 #include "battle_story_text.hpp"
 #include "collision_overlay_view.hpp"
 #include "battlecam_auto_fov.hpp"
+#include "gpu_memory_trace.hpp"
 #include "battlecam_chase.hpp"
 #include "battlecam_lag.hpp"
 #include "battlecam_pose_guard.hpp"
@@ -138,6 +139,9 @@ struct MapMode::State final {
     [[nodiscard]] bool begin_land_session(Node3D&, const assets::Map&);
     [[nodiscard]] bool ready_land_live(Node3D&, const assets::Map&, std::vector<sim::RenderInstance>&, sim::AssetId&, sim::EntityId&,
                                        const EnqueueLoadStep* enqueue = nullptr);
+    // The scene of a land battle, once the interface is there.
+    [[nodiscard]] bool compose_land_live(Node3D&, const assets::Map&, std::vector<sim::RenderInstance>&, sim::AssetId&, sim::EntityId&,
+                                         const EnqueueLoadStep* enqueue);
     [[nodiscard]] bool finish_ready_land_live(bool complete_loading = true);
     void complete_land_loading();
     [[nodiscard]] std::optional<int> process_land_live(double delta, const core::tick_profile::Recording& ui_recording);
@@ -364,8 +368,9 @@ struct MapMode::State final {
     LanRecoveredNotice lan_recovered_notice;
     // Builds the HUD when asked for; false with `failure` set when the shell
     // cannot be read.
+    // `finish`: also tie it to the battle. Without it the caller calls finish_build_hud() once the battle is there.
     [[nodiscard]] bool build_hud(godot::Node3D& host, const std::optional<std::string>& context_name,
-                                 const EnqueueLoadStep* enqueue = nullptr);
+                                 const EnqueueLoadStep* enqueue = nullptr, bool finish = true);
     [[nodiscard]] bool finish_build_hud(godot::Node3D& host);
     // #558: the performance overlay (docs/ui/perf-overlay.md), built the first time it is shown.
     // `--eawr-perf-overlay on` shows it from the first frame; the F3 key toggles it in any run.
@@ -655,16 +660,23 @@ struct MapMode::State final {
     // P1-06 #27 land look: blend layers, sky surfaces, approximate water and
     // the default framing (land_look.hpp).
     land_look::TerrainBlendReport terrain_blend;
-    bool ground_relief{}; // the choice; a scene without lights draws none, nor does a map whose relief textures were refused
+    bool ground_relief{true}; // the choice, off only for checks; a scene without lights draws none, nor does a map whose relief textures were refused
     // A developer's check: this one of the relief's two textures counts as refused.
     GodotRenderer::PairRefusal ground_relief_refusal{GodotRenderer::PairRefusal::none};
     bool ground_relief_unpacked{}; // the same: they are not compressed
     [[nodiscard]] GodotRenderer::TextureArrayStorage relief_storage() const {
         return ground_relief_unpacked ? GodotRenderer::TextureArrayStorage::unpacked : GodotRenderer::TextureArrayStorage::blocks;
     }
+    // The ground's colour textures stay block-compressed on the card (#12877): a quarter of the memory, and a faster load.
+    GodotRenderer::TextureArrayStorage ground_colours{GodotRenderer::TextureArrayStorage::blocks};
     [[nodiscard]] bool draws_ground_relief() const { return ground_relief && policy != lighting::Policy::off; }
     land_look::WaterComposition water;
-    land_look::WaterLook water_look{land_look::WaterLook::standard};
+    land_look::WaterLook water_look{land_look::WaterLook::standard}; // the choice
+    // What the choice means on this map and card: set before the ground and the objects are uploaded, which join the mirror picture.
+    land_look::WaterLook water_drawn{land_look::WaterLook::soft_shore};
+    land_look::WaterRefusal water_refusal{land_look::WaterRefusal::none};
+    std::uint32_t water_mirror_edge{}; // 0: the game's own size
+    std::uint32_t water_mirror_made{}; // the size the picture was asked for with; 0: there is none
     std::string requested_view;
     std::optional<float> requested_zoom;
     std::optional<float> requested_yaw;
@@ -697,6 +709,7 @@ struct MapMode::State final {
         std::string detail;
     };
     std::map<std::uint64_t, AttachedClip> attached_clips;
+    std::vector<AttachedRide> attached_rides; // of the current plan, until the provider has them (sync_space_attached)
     MapOwnerInput attached_owners;
     std::size_t attached_budget{};
     bool attached_budget_reported{}; // the load notes for points without a budget are out
@@ -1047,6 +1060,11 @@ struct MapMode::State final {
     bool live_population_prepared{false};
     bool space_finalize_pending{};
     [[nodiscard]] SpacePopulateHook make_population_hook();
+    void expect_battle_memory(const BattleFiles& files);
+    void note_battle_picture() const; // what the main view holds, once the battle has drawn
+    // The picture targets, light lists and shadow map of the main view with these settings.
+    [[nodiscard]] std::uint64_t battle_picture_bytes(const RenderSettings& settings, std::uint32_t width, std::uint32_t height) const;
+    BattleMemoryHold battle_memory;
     void collect_capture_variants(scene::VfsAssetCache& cache, PlacementComposition& work);
     void collect_placement_colours(PlacementComposition& work);
     void upload_placement_surfaces(scene::VfsAssetCache& cache, PlacementComposition& work, sim::AssetId& next_asset, float wind_speed);

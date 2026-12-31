@@ -247,6 +247,48 @@ int main() {
         view.pending_retreat.offered = true; view.join = true;
         assert(!pending_retreat_enabled(view, false));
     }
+    {
+        // #14112: the land prompt. "Call off the attack" takes the Retreat button's place for the invader, whatever the solo option or
+        // the room rule of space battles says; the defender has Auto-Resolve alone.
+        using R = eawr::campaign::PendingRetreatRefusal;
+        const auto text = [](std::string_view key) { return std::string(key); };
+        BattleDialogView land; land.phase = BattleDialogPhase::choice; land.involved = land.pending_land = land.land_prompt = true;
+        land.conflict = 9; land.planet = "Moon"; land.auto_allowed = true; land.local_invader = true; land.pending_retreat = {true, R::none, 0};
+        for (const bool multiplayer : {false, true}) for (const bool allowed : {false, true}) {
+            land.pending_multiplayer = multiplayer; land.solo_pending_retreat = land.pending_retreat_room_rule = allowed;
+            assert(pending_retreat_visible(land) && pending_retreat_enabled(land, false) && !pending_retreat_enabled(land, true));
+            assert(battle_auto_enabled(land, false));
+            auto defender = land; defender.local_invader = false; defender.pending_retreat = {false, R::unavailable, 0};
+            assert(!pending_retreat_visible(defender) && !pending_retreat_enabled(defender, false) && battle_auto_enabled(defender, false));
+        }
+        assert(pending_retreat_caption_key(true) == "TEXT_EAWR_CALL_OFF_ATTACK");
+        assert(pending_retreat_caption_key(false) == "TEXT_EAWR_PENDING_RETREAT");
+        assert(pending_retreat_tooltip(land, text) == "TEXT_EAWR_CALL_OFF_ATTACK_TIP");
+        land.pending_multiplayer = false;
+        assert(pending_battle_title(land, text) == "MoonTEXT_TACTICAL_LAND_BATTLE_IS_PENDING");
+        // A side that voted waits as in space; its sentence does not speak of a Begin nobody has.
+        auto waiting = land; waiting.pending_multiplayer = waiting.waiting_for_opponent = true; waiting.auto_allowed = false;
+        waiting.fight_refusal = waiting.auto_refusal = BattleClickRefusal::side_voted_auto; waiting.pending_retreat = {false, R::already_chose, 0};
+        waiting.pending_countdown = 12;
+        assert(pending_battle_title(waiting, text) == "Moon: TEXT_WAITING_FOR_OPPONENT 12");
+        assert(battle_prompt_notice_key(waiting) == "TEXT_EAWR_BATTLE_LAND_SIDE_CHOSE_AUTO");
+        assert(!battle_auto_enabled(waiting, false) && pending_retreat_visible(waiting) && !pending_retreat_enabled(waiting, false));
+        assert(pending_retreat_tooltip(waiting, text) == "TEXT_EAWR_PENDING_RETREAT_CHOSEN");
+        // Why no fight can start is never the player's business at a land prompt; a space prompt says it, after its own refusal.
+        auto silent = land; show_tactical_refusal(silent, "no provider"); assert(silent.refusal.empty());
+        auto space = land; space.land_prompt = space.pending_land = false;
+        auto told = space; show_tactical_refusal(told, "no provider"); assert(told.refusal == "no provider");
+        show_tactical_refusal(told, "another"); assert(told.refusal == "no provider");
+        told = space; told.phase = BattleDialogPhase::progress; show_tactical_refusal(told, "no provider"); assert(told.refusal.empty());
+        // The answered conflict keeps its prompt until its result; another conflict or phase never takes it over.
+        auto answered = land; answered.land_prompt = false; answered.fight_allowed = true; answered.pending_retreat = {false, R::not_pending, 0};
+        answered.refusal = answered.tactical_refusal = "no provider";
+        auto next = answered; keep_land_prompt(next, land);
+        assert(next.land_prompt && !next.fight_allowed && next.refusal.empty() && !pending_retreat_enabled(next, false));
+        next = answered; next.conflict = 10; keep_land_prompt(next, land); assert(!next.land_prompt);
+        next = answered; next.phase = BattleDialogPhase::progress; keep_land_prompt(next, land); assert(!next.land_prompt);
+        next = answered; keep_land_prompt(next, BattleDialogView{}); assert(!next.land_prompt && next.refusal == "no provider");
+    }
 
     assert(auto_resolve_progress(0, 10) == 1);
     assert(auto_resolve_progress(10 * .6666, 10) == 0);

@@ -2,7 +2,7 @@ find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
 
 add_executable(tactical_station_upgrade_tests station_upgrade_tests.cpp station_allocations.cpp
     station_garrison_tests.cpp station_production_tests.cpp)
-target_link_libraries(tactical_station_upgrade_tests PRIVATE eawr::sim eawr::platform)
+target_link_libraries(tactical_station_upgrade_tests PRIVATE eawr::sim eawr::platform eawr::ui_model)
 target_compile_features(tactical_station_upgrade_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(tactical_station_upgrade_tests)
 add_test(NAME tactical_station_upgrade_contracts COMMAND tactical_station_upgrade_tests)

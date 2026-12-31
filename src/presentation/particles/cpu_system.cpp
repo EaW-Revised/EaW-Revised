@@ -117,6 +117,16 @@ float mix(const float first,const float last,float amount,const Interpolation in
     return first+(last-first)*amount;
 }
 float sample_track(const ScalarTrack& track,const float time,const float fallback=0.0F){
+    if (track.samples) {
+        // PS-55: lookup spans 31 intervals although construction divides by 32.
+        const auto& samples = *track.samples;
+        const float position = saturated(time) * static_cast<float>(samples.size() - 1);
+        const auto index = static_cast<std::size_t>(position);
+        if (index == 0) return samples.front();
+        if (index >= samples.size() - 1) return samples.back();
+        const float weight = position - static_cast<float>(index);
+        return samples[index] * (1.0F - weight) + samples[index + 1] * weight;
+    }
     if(track.keys.empty()){return fallback;}
     if(track.keys.size()==1||time<=track.keys.front().time){return track.keys.front().value;}
     const auto next=std::find_if(track.keys.begin()+1,track.keys.end(),[&](const ScalarKey& key){return time<=key.time;});
@@ -128,9 +138,19 @@ std::uint8_t color_byte(const float value){
     return static_cast<std::uint8_t>(saturated(value)*255.0F);
 }
 bool varying_track(const ScalarTrack& track){
+    // PS-55: cached values and even their blend can vary despite equal keys.
+    if(track.samples)return true;
     // Check interior keys too: a pulse often starts and ends at the same value.
     return track.keys.size()>1&&std::any_of(track.keys.begin()+1,track.keys.end(),
         [&](const ScalarKey& key){return key.value!=track.keys.front().value;});
+}
+float curve_age(const Particle& particle,const AloParticleVersion version,const float now,const float elapsed){
+    if(version==AloParticleVersion::legacy_v1){
+        if(particle.inverse_lifetime<=0)return 1.0F;
+        return elapsed>0?saturated(elapsed*particle.inverse_lifetime):0.0F;
+    }
+    const float lifetime=particle.death_time-particle.spawn_time;
+    return lifetime>0?saturated((now-particle.spawn_time)/lifetime):1.0F;
 }
 using ColorCache=std::array<std::array<std::uint8_t,4>,32>;
 void legacy_color_cache(const ScalarTrack& track,ColorCache& cache,const std::size_t channel){
@@ -574,7 +594,11 @@ void CpuSystem::initialize_particle(Particle& particle,const EmitterDefinition& 
     // PL-01: legacy births use the post-load sampler; constants keep their saved default.
     if(emitter.lifetime_range){
         const auto range=*emitter.lifetime_range;
-        particle.death_time=spawn_time+(range.minimum==range.maximum?range.minimum:random(range.minimum,range.maximum));
+        const float lifetime=range.minimum==range.maximum?range.minimum:random(range.minimum,range.maximum);
+        particle.death_time=spawn_time+lifetime;
+        // PS-55: adding the spawn timestamp can lose bits of the sampled lifetime.
+        if(definition_.version==AloParticleVersion::legacy_v1)
+            particle.inverse_lifetime=lifetime>0?1.0F/lifetime:0.0F;
     }else if(emitter.lifetime_variation>0)particle.death_time+=random(0,emitter.lifetime_variation)*emitter.lifetime;
     particle.size_scale=1.0F;
     if(emitter.size_variation>0)particle.size_scale+=random(-emitter.size_variation,emitter.size_variation);
@@ -602,8 +626,7 @@ void CpuSystem::initialize_particle(Particle& particle,const EmitterDefinition& 
     if(emitter.creator_id==35&&emitter.mesh_mode!=MeshSpawnMode::every_vertex){
         // Mesh emission: the debug build offsets random samples by half the
         // sampled billboard half-extent, along the normalized world normal.
-        const float lifetime=particle.death_time-particle.spawn_time;
-        const float relative=lifetime>0?saturated((time_-particle.spawn_time)/lifetime):1.0F;
+        const float relative=curve_age(particle,definition_.version,time_,time_-spawn_time);
         const float size=std::max(0.0F,particle.size_scale*sample_track(emitter.size,relative,1)*dynamic_size_);
         particle.position+=mesh_offset_normal*(emitter.mesh_surface_offset*size*0.5F);
     }
@@ -619,8 +642,8 @@ void CpuSystem::initialize_particle(Particle& particle,const EmitterDefinition& 
 }
 
 void CpuSystem::update_particle(Particle& particle,const EmitterDefinition& emitter,const float delta){
-    const float lifetime=particle.death_time-particle.spawn_time;
-    const float relative=lifetime>0?saturated((time_-particle.spawn_time)/lifetime):1.0F;
+    if(definition_.version==AloParticleVersion::legacy_v1)particle.elapsed+=delta;
+    const float relative=curve_age(particle,definition_.version,time_,particle.elapsed);
     const auto& state=emitters_[particle.emitter_index];
     if(definition_.version==AloParticleVersion::legacy_v1){
         particle.color=cached_color(state.color_cache,relative,particle.color_offset);
@@ -693,8 +716,7 @@ core::Result<void> CpuSystem::set_dynamic(const float size,const float energy){
     dynamic_size_=size;
     for(auto& particle:particles_){
         const auto& emitter=definition_.emitters[particle.emitter_index];
-        const float lifetime=particle.death_time-particle.spawn_time;
-        const float age=lifetime>0?saturated((time_-particle.spawn_time)/lifetime):1;
+        const float age=curve_age(particle,definition_.version,time_,particle.elapsed);
         particle.size=std::max(0.0F,particle.size_scale*sample_track(emitter.size,age,1)*dynamic_size_);
     }
     return core::Result<void>::success();

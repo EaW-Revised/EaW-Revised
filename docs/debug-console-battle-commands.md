@@ -38,11 +38,13 @@ the company's display name when available. For example, `su Darth_Team_Land_MP` 
 at the cursor. Each physical member needs a drawable model and the company must fit in one creation reference block.
 For a model-less hero with a valid `Unique_Ground_Unit`, the vehicle takes the model slot and population share.
 The hero rides aboard with a separate entity ID. Only the vehicle and its command wrapper take script references.
-Unavailable offers and unsupported passengers stay excluded.
+A company whose purchase card cannot be bought is offered too. Companies with unsupported passengers stay excluded.
 Tab also lists loose mobile bodies, placed as a single object without a population charge, and structures with a
 drawable model and a footprint (authored hard extents, else the model's collision box for a map obstacle), which can
-stand on open ground without a pad. A structure that has
-abilities, income, population, reinforcement or garrison rows is left out, as are unfinished `UC_` objects. An
+stand on open ground without a pad. A structure with
+abilities, income, a healing range or population room is offered too and works for its owner like a bought one. Left out are
+unfinished `UC_` objects, build pads, reinforcement points, scripted structures and spawners, structures that respawn, and
+those whose starting units a map script releases. An
 occupied point refuses a structure, and so does a cliff, water, obstacle or otherwise impassable cell anywhere under a
 structure's footprint. A loose body or free-standing structure faces the map origin, as in the original;
 a whole company keeps its owner's reinforcement facing.
@@ -66,8 +68,8 @@ For a fixed build pad, choose the completed structure's name. The pad must offer
 Aim within its hard footprint. The site needs no sight. Occupied, blocked or cooling pads and pads
 with an earlier build request refuse the order. The structure uses the pad's attachment and collision body.
 It locks capture on that pad until removal and follows the ordinary child and parent destruction rules.
-It cannot produce, sell or yield a refund. Tab omits income sources, scripted spawners, unsupported ability
-profiles and results without drawable models or a bound pad footprint.
+It pays its owner, adds population room, heals and uses its abilities like a bought one. It cannot produce, sell or
+yield a refund. Tab omits scripted spawners and results without drawable models or a bound pad footprint.
 
 In space a spawned unit is simulated, selectable, controllable and drawn like any other, for any owner and any type: no faction
 or purchase-row gate sits on the spawn or draw path. Cross-faction spawn is allowed: an Imperial type for a Rebel player and the reverse, in any mod chain. Each created entity

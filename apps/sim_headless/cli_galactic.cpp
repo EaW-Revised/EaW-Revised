@@ -4,7 +4,9 @@
 #include "cli_galactic_install.hpp"
 #include "json.hpp"
 
+#include "eawr/campaign/auto_resolve_settings.hpp"
 #include "eawr/campaign/game_session.hpp"
+#include "eawr/vfs/vfs.hpp"
 #include "eawr/campaign/synthetic.hpp"
 #include "eawr/core/gc_tick_trace.hpp"
 #include "eawr/sim/galactic/replay.hpp"
@@ -116,12 +118,12 @@ namespace {
 namespace galactic = eawr::sim::galactic;
 
 constexpr std::string_view usage =
-    "expected --galactic-replay <file> --hash-out <file.csv> [--workers <n|hardware>], or "
+    "expected --galactic-replay <file> --hash-out <file.csv> [--mod-root <leaf;parent;...>] [--workers <n|hardware>], or "
     "--galactic <campaign.json> [--game-root <install>] [--ticks <n>] [--workers <n|hardware>] "
     "with at least one of --hash-out <file.csv>, --replay-out <file>, --census-out <file.json>, or "
     "--galactic <installed campaign name> --game-root <install> [--mod-root <leaf;parent;...>] [--ticks <n>] [--play <n> [--play-buy <structure type>]] "
     "[--live <n> [--live-galactic-frames <n>] [--live-battle-limit <n>] --live-ai on [--live-goals <n>] [--live-perception <equation>] [--gc-tick-trace <file.jsonl>] [--live-fingerprint on]] "
-    "[--seed <n>] [--workers <n|hardware>] [--census-out <report.json>] [--lobby-prepare on] "
+    "[--seed <n>] [--workers <n|hardware>] [--census-out <report.json>] [--lobby-prepare on] [--auto-resolve-report <file.txt> [--auto-resolve-pairs <type:type,...>]] "
     "(staged start from installed data; lobby timing accepts auto for the largest hostable campaign)";
 
 struct GalacticOptions {
@@ -140,6 +142,8 @@ struct GalacticOptions {
     std::uint64_t live_battle_limit{9000}; // --live-battle-limit (0 = any)
     bool live_ai{};
     bool lobby_prepare{};
+    std::string auto_resolve_report;
+    std::string auto_resolve_pairs;
     bool live_ai_given{};
     std::string perception_trace;
     std::string gcai_diag; // --gcai-diag noapply,delay:N: sets EAWR_GCAI_DIAG (race hunt switches)
@@ -202,6 +206,10 @@ struct GalacticOptions {
         } else if (argument == "--lobby-prepare") {
             if (value != "on") return std::nullopt;
             options.lobby_prepare = true;
+        } else if (argument == "--auto-resolve-report") {
+            options.auto_resolve_report = value;
+        } else if (argument == "--auto-resolve-pairs") {
+            options.auto_resolve_pairs = value;
         } else if (argument == "--live-galactic-frames") {
             const auto result = std::from_chars(value.data(), value.data() + value.size(), options.live_galactic_frames);
             if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || options.live_galactic_frames == 0
@@ -285,7 +293,7 @@ struct GalacticOptions {
     if (options.save_continue && (options.save_loop_directory.empty() || options.save_continue + 2 >= options.save_every))
         return std::nullopt;
     if (!options.play_buy.empty() && !options.play_ticks) return std::nullopt;
-    const bool installed_only = !options.play_buy.empty() || options.seed.has_value() || options.lobby_prepare || options.play_ticks || options.live_ticks || options.live_ai_given || options.goals_every || !options.perception_trace.empty() || !options.tick_trace.empty() || options.fingerprint;
+    const bool installed_only = !options.auto_resolve_report.empty() || !options.play_buy.empty() || options.seed.has_value() || options.lobby_prepare || options.play_ticks || options.live_ticks || options.live_ai_given || options.goals_every || !options.perception_trace.empty() || !options.tick_trace.empty() || options.fingerprint;
     if (!options.replay_path.empty()) {
         if (installed_only) return std::nullopt;
         if (options.hash_path.empty() || ticks || !options.game_root.empty() || !options.replay_out_path.empty()
@@ -501,7 +509,18 @@ int run_galactic(const int argc, const char* const argv[]) {
         const std::vector<std::uint8_t> data(bytes->begin(), bytes->end());
         const auto replay = galactic::parse_replay(data, options->replay_path);
         if (!replay) return report(replay.error());
-        auto session = eawr::campaign::GameSession::from_replay(replay.value());
+        std::uint64_t fingerprint{};
+        if (!options->mod_root.empty()) {
+            const auto layers = eawr::vfs::mod_chain_roots(options->mod_root);
+            auto chain = eawr::vfs::resolve_manifest_chain(layers);
+            if (!chain) return report(chain.error());
+            std::vector<eawr::vfs::MountSpec> mounts;
+            for (auto& manifest : chain.value()) mounts.push_back(std::move(manifest.mount));
+            auto files = eawr::vfs::Vfs::mount(mounts);
+            if (!files) return report(files.error());
+            fingerprint = eawr::campaign::auto_resolve_file_fingerprint(files.value());
+        }
+        auto session = eawr::campaign::GameSession::from_replay(replay.value(), fingerprint);
         if (!session) return report(session.error());
         const auto csv = run_ticks(session.value(), replay.value().final_tick_count, options->workers);
         if (!csv) return 3;
@@ -548,6 +567,8 @@ int run_galactic(const int argc, const char* const argv[]) {
         request.live_battle_limit = options->live_battle_limit;
         request.live_ai = options->live_ai;
         request.lobby_prepare = options->lobby_prepare;
+        request.auto_resolve_report = options->auto_resolve_report;
+        request.auto_resolve_pairs = options->auto_resolve_pairs;
         request.goals_every = options->goals_every;
         request.save_loop_directory = options->save_loop_directory;
         request.hero_choice = options->hero_choice;

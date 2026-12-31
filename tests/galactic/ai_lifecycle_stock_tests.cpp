@@ -226,8 +226,51 @@ void mounted_properties_equation() {
     auto unknown = fixture();
     unknown.xml["data/xml/enum/gameobjectpropertiestype.xml"] = setup.xml.at("data/xml/enum/gameobjectpropertiestype.xml");
     unknown.xml[path] = "<Equations><Desire_Props>(Variable_Target.HardPointHealth {Parameter_Property_Flags = GameObjectPropertiesType[Unknown_Name]} > 0)</Desire_Props></Equations>";
-    expect(!a::include_mounted_ai_files(unknown).empty() && !unknown.xml.contains(path),
-        "an unknown properties name still skips the file with a diagnostic");
+    expect(a::include_mounted_ai_files(unknown).empty() && unknown.xml.contains(path), "an unknown properties name does not skip the file");
+    const auto partial = must(a::load_data(unknown));
+    expect(!partial.equations.find("desire_props") && partial.rejected_records.size() == 1
+        && partial.rejected_records.front().starts_with(path + ": equation Desire_Props: "),
+        "the equation with the unknown properties name is left out and named");
+}
+// AI-16, RGC-46: an equation file with a good, a bad and another good record keeps both good ones and names the bad one.
+void partial_files_keep_their_good_records() {
+    auto setup = fixture();
+    const std::string equations = "data/xml/ai/perceptualequations/partial.xml";
+    const std::string templates = "data/xml/ai/templates/partial.xml";
+    const std::string goals = "data/xml/ai/goals/partial.xml";
+    const std::string functions = "data/xml/ai/goalfunctions/partial.xml";
+    setup.xml[equations] = "<Equations><Before>3</Before><Bad>1 + </Bad><After>5</After></Equations>";
+    setup.xml[templates] = "<AITemplates><First><Priority>1</Priority></First>"
+        "<Odd><Priority>1</Priority><Tactical_Budget_Allowance><Offensive>often</Offensive></Tactical_Budget_Allowance></Odd>"
+        "<Last><Priority>2</Priority></Last></AITemplates>";
+    // The other readers refuse no record that is well-formed XML: an unreadable allowance is 0 (LSA-47), an unreadable goal
+    // number keeps its default.
+    setup.xml[goals] = "<Goals><Early><GameMode>Galactic</GameMode></Early><Odd><Time_Limit>soon</Time_Limit></Odd>"
+        "<Late><GameMode>Galactic</GameMode></Late></Goals>";
+    setup.xml[functions] = "<FunctionSet><E1><Goal>Early</Goal><Function>Before</Function></E1><E2/>"
+        "<E3><Goal>Late</Goal><Function>After</Function></E3></FunctionSet>";
+    const auto xml = setup.xml;
+    expect(a::include_mounted_ai_files(setup).empty() && setup.xml == xml, "one bad record skips no file");
+    const auto data = must(a::load_data(setup));
+    expect(data.equations.find("Before") && data.equations.find("After") && !data.equations.find("Bad"),
+        "the equations before and after the bad one load");
+    expect(data.templates.contains("FIRST") && data.templates.contains("LAST"), "the templates before and after the odd one load");
+    expect(data.templates.at("ODD").tactical_allowances.at("OFFENSIVE") == *ai::parse_real("0"), "an unreadable allowance reads as 0");
+    expect(data.goals.contains("EARLY") && data.goals.contains("LATE"), "the goals around the odd one load");
+    const auto& set = data.function_sets.at("PARTIAL");
+    for (const std::string goal : {"EARLY", "LATE"})
+        expect(std::any_of(set.begin(), set.end(), [&](const auto& entry) { return entry.goal == goal; }),
+            "the goal functions around the empty one load");
+    const auto lines = a::unresolved_goal_equations(data, setup.players);
+    const auto named = [&](const std::string& start) {
+        return std::count_if(lines.begin(), lines.end(), [&](const std::string& line) { return line.starts_with(start); });
+    };
+    expect(lines.size() == 1 && named("galactic AI record skipped: " + equations + ": equation Bad: ") == 1,
+        "the log names the bad record once, with its file");
+    std::vector<std::string> skipped;
+    const auto perception = must(a::load_perception_equations(setup.xml, skipped));
+    expect(perception.find("Before") && perception.find("After") && !perception.find("Bad") && skipped.size() == 1
+        && skipped.front().starts_with(equations + ": equation Bad: "), "a host without the goal system keeps the good equations too");
 }
 // AI-54: a template naming an equation nothing defines (Yoden's budgets) is rejected with a line, and the player that lists it
 // still starts; it is never a startup refusal.
@@ -326,15 +369,15 @@ void mounted_validation_work() {
         setup.xml[prefix + name + ".xml"] = "<Equations><" + name + ">Fixture[ok]</" + name + "></Equations>";
     }
     const auto skipped = a::include_mounted_ai_files(setup);
-    expect(skipped.size() == 1 && rejected == 1,
-        "first-wins shadowed expressions are not compiled and rejected files publish no partial equations");
-    expect(converted == count + 1, "each additional unshadowed equation is compiled once during discovery");
+    expect(skipped.empty() && rejected == 1,
+        "first-wins shadowed expressions are not compiled and a bad equation does not skip its file");
+    expect(converted == count, "each additional unshadowed equation is compiled once during discovery");
     const auto data = must(a::load_data(setup));
     const auto* recovered = data.equations.find("Recovered");
     const auto* one = data.equations.find("One");
-    expect(recovered && one && recovered->program.front().value == a::Number(7)
+    expect(recovered && one && recovered->program.front().value == a::Number(1)
         && one->program.front().value == a::Number(1),
-        "transactional equation addition preserves recovery and initial duplicate precedence");
+        "the first readable definition of a name wins, also from a file with a bad equation (RGC-46)");
 }
 void cadence() {
     Rig rig;
@@ -771,8 +814,10 @@ void pending_ai_start() {
         core::Result<void> initialize(a::gc::PlayerId player) override {
             const auto owner = manager.lock();
             expect(owner->ai_pending(player), "a player still waits while its own AI initializes");
-            expect(owner->ai_pending(3), "the last player waits through every earlier initialization");
+            expect(owner->ai_pending(4), "the last player waits through every earlier initialization");
             expect(player == 2 || !owner->ai_pending(2), "an earlier player answers once its own AI is initialized");
+            expect(!owner->ai_pending(1) && owner->ai_pending(3) == (player == 2) && owner->ai_pending(5),
+                "human profiles initialize in ID order before, between and after computer turns");
             seen.emplace_back(player, owner->ai_pending_count());
             return core::Result<void>::success();
         }
@@ -784,31 +829,34 @@ void pending_ai_start() {
         a::WorldInput world;
         std::shared_ptr<const a::WorldInput> copy_world() const override { return std::make_shared<const a::WorldInput>(world); }
         core::Result<a::Number> equation(std::string_view name, const a::QueryContext&) const override {
-            const bool waiting = manager.lock()->ai_pending(3);
+            const bool waiting = manager.lock()->ai_pending(4);
             return core::Result<a::Number>::success(a::Number((name == "TriggerA" && waiting) || (name == "LeaveA" && !waiting) ? 1 : 0));
         }
         std::optional<a::gc::PlanetId> containing_planet(sim::EntityId) const override { return {}; }
     };
-    auto setup = fixture(); auto last = setup.players.front(); last.player = 3; setup.players.push_back(last);
+    auto setup = fixture(); auto last = setup.players.front(); last.player = 4; setup.players.push_back(last);
     const auto services = std::make_shared<Asking>(); const auto queries = std::make_shared<Counting>();
-    const auto manager = must(a::Manager::create(setup, {queries, {}, {}, services, {}, {}, {}}));
+    a::Capabilities capabilities{queries, {}, {}, services, {}, {}, {}};
+    capabilities.human_profiles = {1, 3, 5};
+    const auto manager = must(a::Manager::create(setup, capabilities));
     services->manager = manager; queries->manager = manager;
     auto scripts = scheduler();
-    expect(manager->ai_pending(2) && manager->ai_pending(3) && !manager->ai_pending(9) && manager->ai_pending_count() == 2,
+    expect(manager->ai_pending(2) && manager->ai_pending(4) && !manager->ai_pending(9) && manager->ai_pending_count() == 5,
         "every AI waits before its first service; a player without one never does");
     must(manager->service({0, 0}, {}, scripts));
-    expect(services->seen == std::vector<std::pair<a::gc::PlayerId, std::size_t>>{{2, 2}, {3, 1}}, "the players initialize one after another");
-    expect(!manager->ai_pending(2) && !manager->ai_pending(3) && manager->ai_pending_count() == 0, "no AI waits after its first service");
+    expect(services->seen == std::vector<std::pair<a::gc::PlayerId, std::size_t>>{{2, 4}, {4, 2}}, "the players initialize one after another");
+    expect(!manager->ai_pending(2) && !manager->ai_pending(4) && manager->ai_pending_count() == 0, "no AI waits after its first service");
     for (std::uint64_t frame = 1; frame <= 8; ++frame) { queries->world.clocks = {frame, frame}; must(manager->service({frame, frame}, {}, scripts)); }
     const auto state = manager->lifecycle();
     expect(services->cleared == 2 && state.players.front().activation_order == std::vector<std::size_t>{0}
         && state.players.back().activation_order == std::vector<std::size_t>{0},
         "each start-up template leaves when the count arrives and clears its player's equations once");
     // A restored game that already started has nothing waiting; a retired provider never answers later, so it does not wait.
-    Rig restored(setup); must(restored.manager->restore_lifecycle(state));
-    expect(restored.manager->ai_pending_count() == 0, "a restored started game has no waiting AI");
-    Rig retired(setup); must(retired.manager->retire_provider(3, a::NativeProviderFault::result));
-    expect(!retired.manager->ai_pending(3) && retired.manager->ai_pending(2) && retired.manager->ai_pending_count() == 1, "a retired provider does not wait");
+    auto restored = must(a::Manager::create(setup, capabilities));
+    must(restored->restore_lifecycle(state));
+    expect(!restored->ai_pending(5) && restored->ai_pending_count() == 0, "a restored started game has no waiting AI");
+    Rig retired(setup); must(retired.manager->retire_provider(4, a::NativeProviderFault::result));
+    expect(!retired.manager->ai_pending(4) && retired.manager->ai_pending(2) && retired.manager->ai_pending_count() == 1, "a retired provider does not wait");
 }
 void restore() {
     Rig original; original.step(0, 0); original.step(1, 1);
@@ -1210,7 +1258,7 @@ void player_type_replacement() {
     }
 }
 int main(int argc, char** argv) {
-    try { if (argc > 1 && std::string_view(argv[1]) == "--bounded") bounded_diagnostics(argc > 2 ? static_cast<std::size_t>(std::stoul(argv[2])) : 1); else if (argc > 1 && std::string_view(argv[1]) == "--state") contributor_state(); else if (argc > 1) installed_loading(); else { mounted_equation_files(); mounted_space_equation_and_unresolved_entries(); mounted_properties_equation(); mounted_template_files(); rejected_template(); sparse_difficulty_levels(); mounted_validation_work(); category_width(); cadence(); virtual_window(); phase_rollback(); native_retirement_state(); startup_window_state(); stood_down_state(); configured_cadence(); templates(); template_failure_consumers(); pending_ai_start(); restore(); reversal_funding(); equal_funding_write(); worker_equality(); player_type_replacement(); } }
+    try { if (argc > 1 && std::string_view(argv[1]) == "--bounded") bounded_diagnostics(argc > 2 ? static_cast<std::size_t>(std::stoul(argv[2])) : 1); else if (argc > 1 && std::string_view(argv[1]) == "--state") contributor_state(); else if (argc > 1) installed_loading(); else { mounted_equation_files(); mounted_space_equation_and_unresolved_entries(); mounted_properties_equation(); partial_files_keep_their_good_records(); mounted_template_files(); rejected_template(); sparse_difficulty_levels(); mounted_validation_work(); category_width(); cadence(); virtual_window(); phase_rollback(); native_retirement_state(); startup_window_state(); stood_down_state(); configured_cadence(); templates(); template_failure_consumers(); pending_ai_start(); restore(); reversal_funding(); equal_funding_write(); worker_equality(); player_type_replacement(); } }
     catch (const std::exception& error) { ++failures; std::cerr << error.what() << '\n'; }
     return failures ? 1 : 0;
 }

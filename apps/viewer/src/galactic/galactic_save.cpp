@@ -225,6 +225,7 @@ void GalacticSaveControls::publish_save() {
         hints.automatic_summary = std::move(encoded).value();
     }
     if (state_.tactical) hints.battle = viewer::galactic::SavedBattleView{state_.conflict, request.seat, state_.tactical->save_view()};
+    hints.build_tab = {request.seat, state_.production_tabs.space()};
     request.presentation_hints = view_hints(std::move(hints));
     token_ = state_.game->request_save(std::move(request));
     save_wait_.start(steady_ms(), state_.game->completed_tick());
@@ -350,6 +351,9 @@ bool GalacticSaveControls::accept_loaded(std::unique_ptr<platform::PreparedLiveR
     state_.audio_event_cursor = 0; state_.acknowledged_battle_summary = hints.acknowledgement; state_.presented_conflict.reset();
     state_.briefing_conflict = hints.briefing; state_.briefing_done = hints.briefing_done;
     state_.restored_battle_view = hints.battle;
+    // Clear the previous planet's ground lock before the restored selection applies its own restrictions.
+    state_.production_tabs = {};
+    if (hints.build_tab.space_for(seat)) state_.production_tabs.press_space();
     state_.fleet_gui_indices = hints.fleet_indices; state_.fleet_layout_dirty = true;
     state_.reset_fleet_projection();
     state_.map_input.selected = hints.selected; state_.selected_planet = hints.selected; state_.selected_hud = {};

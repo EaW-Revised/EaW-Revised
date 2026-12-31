@@ -155,6 +155,7 @@ public:
         combatant.id = value->id;
         combatant.type = chosen->name;
         combatant.transport = is_transport(*chosen);
+        combatant.transport_object = value->kind == AutoResolveObjectKind::transport;
         combatant.named_hero = chosen->named_hero.value_or(false);
         combatant.tactical = value->tactical;
         combatant.hero_type = hero->name;

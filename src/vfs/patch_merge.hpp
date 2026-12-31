@@ -35,8 +35,8 @@ public:
     [[nodiscard]] virtual std::optional<std::string> original(const std::string& path) = 0;
     // A file beside the patch, by its path below the patch folder.
     [[nodiscard]] virtual std::optional<std::string> side(const std::string& name) = 0;
-    // The texts of every script with this file name (no folder, no extension, lower case).
-    [[nodiscard]] virtual std::vector<std::string> scripts(const std::string& name) = 0;
+    // The texts of every script with this file name (no folder, no extension, lower case). Use mount winners for identical appends.
+    [[nodiscard]] virtual std::vector<std::string> scripts(const std::string& name, bool mounted) = 0;
     // What earlier features changed in the file `current` gives, in merge order.
     [[nodiscard]] virtual std::vector<Earlier> earlier(const std::string&) { return {}; }
     // Who wrote what in the text `current` gives, and the PatchFeature::id() of such a writer.
@@ -45,6 +45,7 @@ public:
 };
 
 struct Outcome {
+    bool identical_append{};
     std::string problem; // empty: the patch applies
     std::map<std::string, std::string> files; // canonical path -> merged text
     std::vector<std::string> notes;

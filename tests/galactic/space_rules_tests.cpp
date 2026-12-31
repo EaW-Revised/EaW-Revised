@@ -314,6 +314,25 @@ void proof() {
             destroyed ? "WSW-07: a destroyed conflict planet disables every side's special weapons at entry"
                       : "WSW-07: an intact conflict planet allows every side's special weapons");
     }
+    {
+        // WGT-30 (legacy #11880): the entry records a network battle, its two sides and whether the conflict switches the rule off.
+        auto marked = built.value();
+        expect(static_cast<bool>(campaign::apply_space_rules(marked, inputs, rules)), "WGT-30: the entry binds");
+        auto& fight = marked.conflict;
+        const auto marks = [&](const bool network) {
+            campaign::record_network_conflict(fight, network);
+            return fight.tactical.campaign->network_conflict;
+        };
+        using Marks = tactical::CampaignNetworkConflict;
+        expect(marks(true) == Marks{fight.invader, fight.defender, false}, "WGT-30: a network battle records its invader and defender");
+        expect(static_cast<bool>(tactical::validate_setup(fight.tactical)), "WGT-30: the marked setup is valid");
+        fight.corruption_mission = true;
+        expect(marks(true) == Marks{fight.invader, fight.defender, true}, "WGT-30: a corruption mission switches the rule off");
+        expect(!marks(false), "WGT-30: a battle on one machine records nothing");
+        fight.corruption_mission = false;
+        fight.tutorial = true;
+        expect(marks(true) == Marks{fight.invader, fight.defender, true}, "WGT-30: a tutorial battle switches the rule off");
+    }
     expect(static_cast<bool>(campaign::apply_space_rules(built.value(), inputs, rules)), "campaign policy applies transactionally");
     const auto& entry = built.value();
     if (!entry.conflict.tactical.campaign) return;

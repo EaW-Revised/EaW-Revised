@@ -1,5 +1,6 @@
 #include "eawr/campaign/tactical_return_live.hpp"
 #include "eawr/campaign/load_notes.hpp"
+#include "eawr/campaign/space_entry.hpp"
 #include "eawr/campaign/starting_forces.hpp"
 #include "eawr/core/ascii.hpp"
 #include "eawr/data/retail_values.hpp"
@@ -19,6 +20,10 @@ namespace {
 template<class T> core::Result<T> fail(std::string message) {
     core::Diagnostic d; d.code = std::string(gc::diagnostic_codes::invalid_setup);
     d.message = "tactical return content: " + std::move(message); return core::Result<T>::failure(std::move(d));
+}
+const data::XmlNode* find_child(const data::XmlNode& constants, std::string_view tag) {
+    for (const auto& child : constants.children) if (child.name == tag) return &child;
+    return nullptr;
 }
 core::Result<Fixed> number(const data::XmlNode& node) {
     const auto value = data::retail::float_value(node.raw_text);
@@ -142,7 +147,8 @@ core::Result<void> bind_stock_hero_returns(GameSession& game, std::shared_ptr<co
 }
 namespace {
 // WR-86/87: one participant's retreat rules from its faction content (countdown, playability, tutorial permission).
-core::Result<tactical::RetreatPlayer> faction_retreat_player(const Inputs& input, const gc::PlayerId player, const bool tutorial) {
+core::Result<tactical::RetreatPlayer> faction_retreat_player(const Inputs& input, const gc::PlayerId player, const bool tutorial,
+    Fixed* seconds = nullptr) {
     const auto binding = std::find_if(input.plan.player_bindings().begin(), input.plan.player_bindings().end(),
         [&](const auto& row) { return row.player.player_id == player; });
     if (binding == input.plan.player_bindings().end()) return fail<tactical::RetreatPlayer>("participant faction is unbound");
@@ -156,6 +162,7 @@ core::Result<tactical::RetreatPlayer> faction_retreat_player(const Inputs& input
         auto authored = number(countdown->value); if (!authored) return core::Result<tactical::RetreatPlayer>::failure(authored.error());
         faction_seconds = authored.value();
     }
+    if (seconds) *seconds = faction_seconds;
     auto duration = frames(faction_seconds); if (!duration) return core::Result<tactical::RetreatPlayer>::failure(duration.error());
     bool can_retreat = false;
     if (playable) {
@@ -186,19 +193,54 @@ core::Result<tactical::RetreatFactionMods> faction_retreat_mods(const Inputs& in
     return core::Result<tactical::RetreatFactionMods>::success(mods);
 }
 } // namespace
+core::Result<tactical::CompanyReturnRules> company_return_rules(const data::XmlNode& constants,
+    const data::Catalog& catalog, const CampaignSetupPlan& plan, core::LoadNoteBuffer* notes) {
+    using Result = core::Result<tactical::CompanyReturnRules>;
+    tactical::CompanyReturnRules rules;
+    // xml-fallback: Transport_Refill_Threshold
+    if (const auto* child = find_child(constants, "Transport_Refill_Threshold")) {
+        const auto threshold = number(*child);
+        if (!threshold) return Result::failure(threshold.error());
+        rules.threshold = threshold.value();
+    } else {
+        campaign_load_note(notes, "EAWR-LOAD-0352", nullptr, "GameConstants", "Transport_Refill_Threshold",
+            units::fixed_decimal(rules.threshold), "code default (WGC-02)", core::LoadCategory::retail_accepts);
+    }
+    for (const auto& binding : plan.type_bindings()) {
+        const auto* type = plan.original_type(binding.id);
+        if (!type) continue;
+        if (type->named_hero.value_or(false)) rules.excluded.push_back(binding.id);
+        if (type->company_units.empty()) continue;
+        auto effective = catalog.resolve(type->name, data::Category::game_object);
+        if (!effective && stock_name_skippable(effective.error())) continue;
+        if (!effective) return Result::failure(effective.error());
+        const auto support = effective.value().single_text("Ignore_For_Reoptimization");
+        if (support.empty()) {
+            if (!data::retail::boolean(effective.value().single_text("Is_Homogeneous")).value_or(true))
+                rules.excluded.push_back(binding.id);
+            continue;
+        }
+        const auto bindings = plan.type_bindings();
+        const auto unit = std::find_if(bindings.begin(), bindings.end(), [&](const auto& candidate) {
+            const auto& name = candidate.original_type;
+            return std::equal(name.begin(), name.end(), support.begin(), support.end(),
+                [](unsigned char a, unsigned char b) { return core::ascii_upper(a) == core::ascii_upper(b); });
+        });
+        // An unbound name cannot produce a replacement. Preserve that company's survivors.
+        if (unit == bindings.end()) rules.excluded.push_back(binding.id);
+        else rules.support_types.emplace(binding.id, unit->id);
+    }
+    return Result::success(std::move(rules));
+}
 core::Result<StockTacticalReturnServices> prepare_stock_tactical_return(const vfs::Vfs& filesystem,
     const data::Catalog& catalog, const CampaignSetupPlan& plan, RetreatLocomotorQualifier locomotor) {
     auto constants = data::load_document(filesystem, "Data/XML/GameConstants.xml");
     if (!constants) return core::Result<StockTacticalReturnServices>::failure(constants.error());
     // #10518: an omitted constant keeps the code default (WGC-02): respawn 10 s, no attrition, no countdown.
     core::LoadNoteBuffer notes;
-    const auto find_child = [&](const std::string_view tag) -> const data::XmlNode* {
-        const auto at = std::find_if(constants.value().root.children.begin(), constants.value().root.children.end(),
-            [&](const auto& row) { return row.name == tag; });
-        return at == constants.value().root.children.end() ? nullptr : &*at;
-    };
+    const auto& root = constants.value().root;
     const auto read = [&](const std::string_view tag, const std::int64_t omitted) -> core::Result<Fixed> {
-        const auto* node = find_child(tag);
+        const auto* node = find_child(root, tag);
         if (!node) {
             campaign_load_note(&notes, "EAWR-LOAD-0352", nullptr, "GameConstants", tag, std::to_string(omitted),
                 "code default (WGC-02)", core::LoadCategory::retail_accepts);
@@ -214,9 +256,12 @@ core::Result<StockTacticalReturnServices> prepare_stock_tactical_return(const vf
     const auto seconds = read("Space_Retreat_Allowed_Countdown_Seconds", 0);
     // FL-23: a fraction, so the omitted value is not one of the whole numbers `read` takes.
     // xml-fallback: Squadron_Refill_Threshold
-    const auto refill = find_child("Squadron_Refill_Threshold") ? read("Squadron_Refill_Threshold", 0)
+    const auto refill = find_child(root, "Squadron_Refill_Threshold") ? read("Squadron_Refill_Threshold", 0)
         : core::Result<Fixed>::success(Fixed::from_raw(Fixed::scale / 2));
-    if (!hero || !factor || !seconds || !refill) return fail<StockTacticalReturnServices>("required return constants are unavailable");
+    auto companies = company_return_rules(root, catalog, plan, &notes);
+    if (!companies) return core::Result<StockTacticalReturnServices>::failure(companies.error());
+    if (!hero || !factor || !seconds || !refill)
+        return fail<StockTacticalReturnServices>("required return constants are unavailable");
     auto lockout = frames(seconds.value()); if (!lockout) return core::Result<StockTacticalReturnServices>::failure(lockout.error());
     auto input = std::make_shared<Inputs>(Inputs{catalog, plan, hero.value(), std::clamp(factor.value(), Fixed{}, Fixed::from_raw(Fixed::scale)), lockout.value(), refill.value()});
     StockTacticalReturnServices services;
@@ -228,11 +273,13 @@ core::Result<StockTacticalReturnServices> prepare_stock_tactical_return(const vf
         if (!starting) return core::Result<void>::failure(starting.error());
         return bind_stock_hero_returns(game, std::move(starting).value());
     };
-    services.bind = [input, locomotor](const ConflictRecord& conflict, tactical::TacticalContent& content) -> core::Result<void> {
+    services.bind = [input, locomotor, rules = std::move(companies).value()](const ConflictRecord& conflict,
+        tactical::TacticalContent& content) -> core::Result<void> {
         tactical::RetreatConfig config; config.rules.campaign = true; config.rules.lockout_frames = input->lockout;
         config.attrition_factor = input->factor;
         config.flight_qualified = true;
         content.motion.squadrons.refill_threshold = input->refill;
+        content.motion.companies = rules;
         // WIN-03 / WGT-60/91: active authored INTERDICT slots prevent every
         // enemy player's retreat, independent of radius or the passive XML flag.
         const auto prevent = [&](const sim::EntityId id, const tactical::TypeId type, const tactical::PlayerId owner) {
@@ -248,10 +295,21 @@ core::Result<StockTacticalReturnServices> prepare_stock_tactical_return(const vf
                 config.prevention.push_back(std::move(source));
             }
         };
-        for (const auto& unit : conflict.tactical.units) prevent(unit.entity_id, unit.type_id, unit.owner);
+        // WR-43: an owned object with the TACTICAL_SUPER_WEAPON behaviour forbids the retreat. The conflict's recorded ship of the
+        // Super category (WGT-20) does not decide it: a mod's ship can have the category without the behaviour.
+        const auto superweapon = [&](const sim::EntityId id, const tactical::TypeId type) {
+            const auto* profile = content.combat.find(type);
+            if (profile && profile->tactical_super_weapon) config.superweapons.push_back(id);
+        };
+        for (const auto& unit : conflict.tactical.units) {
+            prevent(unit.entity_id, unit.type_id, unit.owner);
+            superweapon(unit.entity_id, unit.type_id);
+        }
         if (conflict.tactical.campaign) for (const auto& reserve : conflict.tactical.campaign->reserves) {
             const auto* deployment = content.economy.hero(reserve.type);
-            prevent(reserve.id, deployment ? deployment->deployed : reserve.type, reserve.owner);
+            const auto type = deployment ? deployment->deployed : reserve.type;
+            prevent(reserve.id, type, reserve.owner);
+            superweapon(reserve.id, type); // counts once it is deployed
         }
         for (const auto player : {conflict.invader, conflict.defender}) {
             auto row = faction_retreat_player(*input, player, conflict.tutorial);
@@ -288,7 +346,6 @@ core::Result<StockTacticalReturnServices> prepare_stock_tactical_return(const vf
             if (locomotor) { auto allowed = locomotor(tactical_type); if (!allowed) return core::Result<void>::failure(allowed.error()); actor.locomotor_allowed = allowed.value(); }
             config.actors.push_back(actor);
         }
-        if (conflict.superweapon) config.superweapons.push_back(conflict.superweapon);
         if (auto valid = tactical::validate_retreat_rules(config.rules); !valid) return valid;
         content.retreat = std::move(config); return core::Result<void>::success();
     };
@@ -300,9 +357,10 @@ core::Result<StockTacticalReturnServices> prepare_stock_tactical_return(const vf
             return nullptr;
         };
         for (const auto player : {conflict.invader, conflict.defender}) {
-            auto row = faction_retreat_player(*input, player, conflict.tutorial);
+            PendingRetreatSide side;
+            auto row = faction_retreat_player(*input, player, conflict.tutorial, &side.countdown_seconds);
             if (!row) return core::Result<PendingRetreatRules>::failure(row.error());
-            PendingRetreatSide side; side.player = player; side.playable = row.value().playable;
+            side.player = player; side.playable = row.value().playable;
             side.tutorial_allowed = row.value().tutorial_allowed;
             rules.sides.push_back(side);
         }
@@ -386,10 +444,7 @@ core::Result<StockTacticalReturnServices> prepare_stock_tactical_return(const vf
             rules.actors.push_back(actor);
         }
         // #10517: what a retreat would give up decides whether a side with no unit that can leave may still retreat (a forfeit).
-        for (auto& side : rules.sides)
-            for (const auto& force : conflict.forces)
-                if (pending_retreat_left_behind(conflict, force, side.player, false) || pending_retreat_station_of(conflict, force, side.player))
-                    { side.forfeit_assets = true; break; }
+        for (auto& side : rules.sides) side.forfeit_assets = pending_retreat_forfeits(conflict, side.player);
         return core::Result<PendingRetreatRules>::success(std::move(rules));
     };
     services.hero = [input](const ConflictRecord& conflict, const ConflictForce& force, const ForceResult& result,

@@ -1,6 +1,7 @@
 #pragma once
 #include "relay_directory_codec.hpp"
 #include "relay_prefix_budget.hpp"
+#include "relay_secret.hpp"
 #include <deque>
 #include <map>
 #include <optional>
@@ -26,10 +27,14 @@ public:
     void set_bridge_hooks(BridgeHooks hooks) { bridge_ = std::move(hooks); }
     // N-peer room scope (slice N3): the room service shares the admission commit and the room's lobby state.
     void set_room_scope(RoomService* scope) { scope_ = scope; }
-    struct ScopeInfo { std::uint32_t capacity{}; bool passworded{}, bridged{}; };
+    struct ScopeInfo { std::uint32_t capacity{}; bool passworded{}, bridged{}; PasswordRecord password; };
     // Host-only: the room must belong to this principal and ownership capability and not be closed or started.
     std::optional<ScopeInfo> scope_info(const std::string& room, const std::string& credential, const std::string& principal);
     void scope_state(const std::string& room, bool locked, bool closed);
+    // The room's public text, as every browser sees it before Start; empty once the row is gone.
+    std::optional<OnlineRoomMetadata> listing(const std::string& room) const;
+    // Spends one password check of this prefix and of the whole service; false: over the limit.
+    bool hash_allowed(const std::string& prefix, Time);
     Bytes request(std::uint64_t client, const std::string& prefix, const Bytes&, Time, PrefixBudgets&,
         std::optional<PasswordHashInput>* pending = nullptr, const PasswordHashOutput* completed = nullptr);
     void invalidate_bridge(const std::string& invitation);
@@ -49,7 +54,8 @@ private:
     struct Member { std::uint32_t seat{}; std::string name, principal; bool muted{}; };
     struct Room {
         OnlineRoomRow row;
-        std::string ownership, principal, prefix, salt, password_hash;
+        std::string ownership, principal, prefix;
+        PasswordRecord password;
         std::string bridge_invitation, bridge_ownership;
         bool bridge_bound{}, bridge_consumed{}, scope_locked{}, scope_closed{};
         Time expires{};
@@ -71,7 +77,6 @@ private:
     Room* member_room(std::uint64_t);
     void restate_scoped_occupancy(Room&); // the row of a scoped room is the seat table, clamped to [1, capacity]
     Room* owned(const std::string&, const std::string&, const std::string&);
-    bool hash_allowed(const std::string& prefix, Time);
 };
 // PBKDF2-HMAC-SHA256, 120,000 iterations, 128-bit random salt, 256-bit result.
 // Hashes and plaintext are never encoded in a response.

@@ -472,6 +472,8 @@ void EawrLanLobby::leave_staging() {
     cancel_join();
     impl_->host_password.clear();
     if (match_) { match_->lobby_leave(); match_->cancel(); }
+    // Somebody who asked a running LAN game for a seat had a match object of its own.
+    if (impl_->join_selection.source() == model::LobbySourceKind::lan && lan_match_) match_ = lan_match_;
     impl_->launch.reset();
     impl_->offered.reset();
     impl_->locked = false;

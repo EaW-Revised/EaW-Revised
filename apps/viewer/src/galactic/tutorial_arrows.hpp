@@ -14,8 +14,8 @@
 namespace eawr::presentation::godot_backend {
 
 // WST-124: the tutorial cursor. FLASH_GUI, FLASH_PLANET_GUI and FLASH_PRODUCTION_CHOICE put the animated tutorial arrow model on
-// a command-bar button, a planet control or a build button; HIDE_TUTORIAL_CURSOR takes one away. At most ten arrows show, drawn
-// additively over the HUD as the model's idle animation turns them.
+// a command-bar button, a planet control or a build button; HIDE_TUTORIAL_CURSOR takes one away. There are ten places
+// for arrows, drawn additively over the HUD as the model's idle animation turns them.
 struct TutorialArrowsState {
     godot::Control* layer{};
     std::optional<assets::Model> model;

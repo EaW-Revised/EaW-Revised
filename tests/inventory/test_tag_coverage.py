@@ -111,6 +111,49 @@ class SceneReportTests(unittest.TestCase):
                 self.assertTrue(any("scene must be campaign or menu" in problem
                                     for problem in tag_registry.registry_problems(changed, None, None)))
 
+    def test_land_scene_exception_requires_reviewed_application(self) -> None:
+        # #12076: a row whose every consumer runs in land battles, applied or with a named gap.
+        rows, _ = tag_coverage.build_sets(TRACE, read_file)
+        row = {"tag": "Unread_Tag", "classes": ["SpaceUnit"], "status": "applied",
+               "area": "combat", "basis": "reviewed", "scene": "land", "note": "LC-31: land battles only.",
+               "applied": [{"code": "src/units/unit_tables_land.cpp#mounts", "rules": ["LC-31"], "types": ["land"]}]}
+        partial = {**row, "status": "partial", "missing_types": ["space hardpoints"], "ticket": 650}
+        for good in (row, partial):
+            with self.subTest(status=good["status"]):
+                _value, failures = tag_coverage.scene_report(rows, registry(good), [])
+                self.assertFalse(any("Unread_Tag" in failure for failure in failures))
+                self.assertFalse(any("scene must be" in problem
+                                     for problem in tag_registry.registry_problems(registry(good), None, None)))
+        for change in ({"scene": "Land"}, {"scene": ["land"]}, {"basis": "auto"}, {"note": ""},
+                       {"applied": [{**row["applied"][0], "rules": []}]},
+                       {"applied": [row["applied"][0], {**APPLIED[0], "rules": []}]}):
+            with self.subTest(change=change):
+                changed = registry({**row, **change})
+                _value, failures = tag_coverage.scene_report(rows, changed, [])
+                self.assertTrue(any("no loader of the M2 scene reads it" in failure for failure in failures))
+                self.assertTrue(any("land with an applied or partial row" in problem
+                                    for problem in tag_registry.registry_problems(changed, None, None)))
+
+    def test_land_only_rows_are_not_required_of_the_m2_scene(self) -> None:
+        # #12076, #12410: checked-in rows that only land battles read.
+        checked_in = tag_registry.load_registry(ROOT / "docs" / "tag-coverage" / "statuses.json")
+        tags = ("GroundInfantry/Abilities/Proximity_Mines_Ability/Mine_Type",
+                "GroundInfantry/Abilities/Proximity_Mines_Ability/Number_Of_Mines",
+                "GroundInfantry/Abilities/Proximity_Mines_Ability/Trigger_Radius",
+                "HardPoint/Fire_When_Deployed", "HardPoint/Fire_When_Undeployed",
+                "GroundVehicle/Abilities/Generic_Attack_Ability/Damage_Type",
+                "GroundVehicle/Abilities/Eat_Attack_Ability/Damage_Type",
+                "GroundVehicle/Abilities/Arc_Sweep_Attack_Ability/Damage_Type",
+                "GroundInfantry/Unit_Abilities_Data/Unit_Ability/Mod_Flag",
+                "GroundVehicle/Unit_Abilities_Data/Unit_Ability/Owner_Attachment_Bone")
+        statuses = {tag_registry.pair_key(object_class, tag): row["status"]
+                    for object_class, tag, row in tag_registry.expand(checked_in)}
+        for tag in tags:
+            self.assertIn(statuses[tag_registry.pair_key(*tag_registry.split_key(tag))], ("applied", "partial"), tag)
+        rows = {tag: tag_coverage.Row(tag, occurrences=1) for tag in tags}
+        _value, failures = tag_coverage.scene_report(rows, checked_in, [])
+        self.assertEqual(failures, [])
+
     def test_menu_constants_are_not_required_of_the_m2_scene(self) -> None:
         # #3115, #3315: the attract settings and the staging credits bounds, read by the front end only.
         tags = ("Main_Menu_Demo_Attract_Mode", "Demo_Attract_Maps", "Demo_Attract_Map_Cycle_Delay_Seconds",

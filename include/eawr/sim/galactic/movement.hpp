@@ -5,6 +5,9 @@
 #include <span>
 
 namespace eawr::sim::galactic {
+// WGM-153: the logical orbit slot is independent of the fleet's world position.
+[[nodiscard]] core::Result<void> place_fleet_in_orbit(FleetMotion& motion, math::Vec3 planet);
+
 struct FleetDeparture {
     math::Fixed base_speed{};
     std::vector<EntityId> packed, left_behind;

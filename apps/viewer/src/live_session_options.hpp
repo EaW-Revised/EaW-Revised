@@ -82,6 +82,7 @@ struct ScheduledOrder final {
     enum class Purchase : std::uint8_t { none, buy, reinforce };
     Purchase purchase{Purchase::none};
     std::string type_name;
+    sim::tactical::LandStrikeKind strike{sim::tactical::LandStrikeKind::bombardment}; // unit holds the issuing player
 };
 
 struct ScriptedInput final {

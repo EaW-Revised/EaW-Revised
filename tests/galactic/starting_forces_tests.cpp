@@ -215,6 +215,17 @@ void guards_and_hostility() {
     expect(fixture.place(10).value().fleets.size() == 1, "neutral non-ally is not a hostile orbital owner");
     fixture.galaxy.fleets[0].owner = 2;
     fixture.live(8).skips_combat = true;
+    fixture.galaxy.planets = {{1, {f(5), {}, {}}, 1}};
+    for (std::uint8_t occupied = 0; occupied < 3; ++occupied) {
+        Fixture company = fixture;
+        company.galaxy.fleets.resize(occupied);
+        if (occupied == 2) company.galaxy.fleets[1] = {52, 3, 1, {{53, 7}}, 2, {}};
+        auto placed = company.place(10);
+        expect(placed && placed.value().fleets.size() == 1 && placed.value().fleets.front().orbit_slot == (occupied + 1) % 3
+            && placed.value().fleets.front().motion.position == eawr::sim::math::Vec3{f(23), f(10), {}}
+            && placed.value().fleets.front().motion.facing == eawr::sim::math::Vec3{{}, f(1), {}},
+            "an orbiting company has the same position and facing in every guard slot");
+    }
     auto guard = fixture.place(10);
     expect(guard && guard.value().fleets[0].orbit_slot == 2, "stealth member selects first globally empty guard slot");
     fixture.galaxy.fleets.push_back({52, 3, 1, {{53, 7}}, 2, {}});
@@ -290,11 +301,15 @@ void starting_ships_take_the_first_orbit_slot() {
     // WGM-134 (#11279): creation names the first orbit slot itself, whatever already stands at the planet. The open-slot
     // chooser (WGM-35) belongs to arrivals and relinks.
     Fixture fixture;
+    fixture.galaxy.planets = {{1, {f(-4), f(3), f(5)}, 1}};
     const auto place = [&](const gc::TypeId type, const gc::PlayerId owner, const eawr::sim::EntityId next) {
         auto request = fixture.request(type); request.owner = owner;
         auto placed = cp::place_starting_force(fixture.inputs, request, next, fixture.galaxy, fixture.context);
         expect(bool(placed) && placed.value().fleets.size() == 1, "a starting unit places one outer fleet");
         if (!placed || placed.value().fleets.empty()) return std::uint8_t{99};
+        const auto& motion = placed.value().fleets.front().motion;
+        expect(motion.position == eawr::sim::math::Vec3{f(14), f(13), f(5)}
+            && motion.facing == eawr::sim::math::Vec3{{}, f(1), {}}, "starting ships and squadrons enter orbit beside the planet");
         fixture.galaxy.fleets.push_back(placed.value().fleets.front());
         return placed.value().fleets.front().orbit_slot;
     };
@@ -701,6 +716,29 @@ void representation_contracts(const gc::GalacticSetup& setup, std::shared_ptr<co
             && std::none_of(objects.begin(), objects.end(), [&](const auto& object) { return object.id == held; })
             && snapshot->production()->planets.front().space_level == 1, "the space structure leaves with the level-one base");
         expect(bool(world.step(executor)), "the galaxy advances after the removal");
+    }
+    for (const bool player : {false, true}) for (std::uint8_t slot = 0; slot < 3; ++slot) {
+        auto owner = gc::GalacticSession::create(setup).value();
+        auto batch = (player ? owner.begin_native_actions(1, 4) : owner.begin_native_actions(4)).value();
+        const auto id = batch.next_entity_id();
+        const gc::GalacticSession::NativeProductionRequest ship{1, 1, 7, {}};
+        const auto build = cp::stock_native_force_shadow_builder(inputs, ship);
+        const auto made_ship = batch.create_force(ship, [&](const auto& view, auto first) {
+            auto result = build(view, first);
+            if (result) for (auto& row : result.value().fleets) {
+                row.orbit_slot = slot;
+                row.motion = {}; // A provider can supply an unpositioned shell.
+            }
+            return result;
+        }, executor);
+        const auto* staged = batch.fleet(id);
+        expect(made_ship && staged && staged->orbit_slot == slot
+            && staged->motion.position == eawr::sim::math::Vec3{f(18), f(10), {}}
+            && staged->motion.facing == eawr::sim::math::Vec3{{}, f(1), {}},
+            "script and AI creation expose the orbit point before publication");
+        expect(made_ship && owner.commit_native_actions(batch) && owner.snapshot()->fleets().back().id == id
+            && owner.snapshot()->fleets().back().motion.position == eawr::sim::math::Vec3{f(18), f(10), {}},
+            "the published ship keeps the staged position");
     }
     auto transitions = gc::GalacticSession::create(setup); if (!transitions) return;
     auto& moving = transitions.value(); moving.set_hash_verification(true);
@@ -2377,8 +2415,9 @@ void root_checkpoint_and_parity(bool positive_planet = false, bool due_heroes = 
             expect(game.return_state().heroes.empty() && snapshot->fleets().size() == 2,
                 "ordinary, company and squadron heroes consume only successful primary placement");
             expect(snapshot->fleets().front().orbit == 2 && snapshot->fleets().front().members.front().type == 7
-                && snapshot->fleets().front().motion.position == setup.planets[1].position,
-                "lost-planet hero lands at nearest owned planet center, rather than first-owned planet");
+                && snapshot->fleets().front().motion.position == eawr::sim::math::Vec3{f(20), f(10), {}}
+                && snapshot->fleets().front().motion.facing == eawr::sim::math::Vec3{{}, f(1), {}},
+                "lost-planet hero enters orbit beside the nearest owned planet");
             expect(snapshot->control()->planets[1].landed.size() == 2
                 && snapshot->movement()->contents.size() == 3
                 && snapshot->movement()->contents.front().children.size() == 2
@@ -2518,6 +2557,10 @@ void root_checkpoint_and_parity(bool positive_planet = false, bool due_heroes = 
             hashes.push_back(stepped.value().state_hash.get());
         }
         const auto full = game.galaxy().snapshot();
+        for (const auto& row : full->fleets())
+            expect(row.motion.position == eawr::sim::math::Vec3{f(18), f(10), {}}
+                && row.motion.facing == eawr::sim::math::Vec3{{}, f(1), {}},
+                "the purchased squadron and overflow company share the starting fleets' orbit point");
         expect(full->control()->planets[0].landed.size() == 2 && full->fleets().back().id == 25
             && full->fleets().back().members[0] == gc::FleetMember{22, 9}
             && full->movement()->contents.back().children == std::vector<gc::FleetMember>{{23, 8}, {24, 8}}

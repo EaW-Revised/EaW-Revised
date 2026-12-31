@@ -1,4 +1,5 @@
 #include "damage_support.hpp"
+#include "../../apps/sim_headless/calibration_result.hpp"
 #include "eawr/diagnostics/memory_capacity.hpp"
 #include "../../src/sim/tactical/combat_internal.hpp"
 #include "eawr/platform/sim_workers.hpp"
@@ -27,7 +28,52 @@ static_assert(std::is_same_v<decltype(std::declval<tactical::CollisionMesh&>().n
     const tactical::CollisionNode&>);
 static_assert(sizeof(tactical::CollisionMesh) == 48, "DG-36: shared buffers reduce per-mesh metadata from 64 to 48 bytes");
 
+static void calibration_contact() {
+    using sim_headless::calibration::Contact;
+    auto table = combat();
+    table.profiles[0].weapons[0].shot->damage = units(400);
+    auto health = durability();
+    health.profiles[2].hardpoints.clear();
+    std::string baseline, reference;
+    for (const auto workers : {0U, 1U, 2U, 4U, 8U}) {
+        auto made = tactical::TacticalSession::create(
+            setup({unit(1, shooter_type, 1, at(0, 0)), unit(2, corvette_type, 2, at(300, 0), true)}),
+            sensors(), health, {}, std::nullopt, table);
+        expect(static_cast<bool>(made), "calibration duel creates");
+        if (!made) return;
+        auto world = std::move(made).value();
+        const eawr::platform::ThreadWorkerAdapter executor(workers ? workers : 1U);
+        Contact contact;
+        if (workers) contact.positions(0, world.units());
+        std::string hashes;
+        for (unsigned i = 0; i < 60; ++i) {
+            const auto step = world.step(executor);
+            expect(static_cast<bool>(step), "calibration duel steps");
+            if (!step) return;
+            const auto& tick = step.value();
+            hashes += tick.state_sha256;
+            if (workers) {
+                contact.positions(tick.completed_tick, world.units());
+                contact.events(tick.snapshot->combat_events(), tick.snapshot->events());
+            }
+            if (!world.unit_state(2)) break;
+        }
+        if (!workers) {
+            baseline = hashes;
+            continue;
+        }
+        expect(!baseline.empty() && hashes == baseline, "observing the duel preserves every tick hash");
+        expect(contact.first_damage && contact.first_damage == contact.first_loss,
+            "a lethal first shot records both events even after the target leaves");
+        expect(contact.closest_tick == 0 && contact.distance_raw() == units(300).raw(),
+            "stationary opponents retain the deployment distance and earliest tick");
+        if (workers == 1) reference = contact.fields();
+        expect(contact.fields() == reference, "contact bytes agree on 1/2/4/8 workers");
+    }
+}
+
 void test_first_projectile_contact() {
+    calibration_contact();
     namespace d = tactical::detail;
     tactical::CombatProfile profile;
     profile.collision = tactical::CollisionBox{at(-5, -5, -5), at(5, 5, 5)};

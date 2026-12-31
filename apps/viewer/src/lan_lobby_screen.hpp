@@ -165,6 +165,8 @@ public:
         bool options_open{}, credits_custom{}, credits_enabled{};
         std::string pending_retreat_tooltip; // DEV-43: what the retreat rule says On does (Advanced checkbox or joiner line)
         bool pending_retreat{}; // DEV-43: the room's retreat rule (the open draft, else the published options)
+        bool modern_auto_resolve{}, auto_resolve_difficulty{}; // #14110: the room's auto-resolve rules (the open draft, else the published options)
+        std::vector<std::string> auto_resolve_rows; // the open dialog's two rule rows: "open", "locked" or "hidden", "|" and the tooltip
         bool cheats_permitted{}; // DC-7 #8374: the host's Allow-cheats switch (the open draft, else the selection / the offered options)
         std::optional<net::GalacticLobbyOptions> galactic_options; // the published options, separate from the modal draft
         std::string difficulty_shown; // the words the room's difficulty shows as (the Difficulty line): the stack's own AI caption, else Easy/Normal/Hard
@@ -297,6 +299,8 @@ private:
     void finish_old_battle_history_recovery();
     bool restore_fixture(int seconds);
     bool recover_fixture(unsigned battles);
+    bool sides_fixture(unsigned sides);
+    bool open_saved_seat_choices();
     // #8952 fixture (--eawr-lan-do refuse_fixture:<code>): the same refusal a real restore ends in, with the code the step names
     // (the internal message "reconstructed section differs: ..." of EAWR-CKP-0109); the host gets the popup, a guest only the chat line.
     bool refuse_fixture(const std::string& code);
@@ -385,6 +389,11 @@ private:
     void refresh_online_rooms();
     void join_online_selected();
     void begin_online_join(const std::string& game, const std::string& room, const std::string& password);
+    bool ask_running_game();
+    void join_running_game(const std::string& game, const std::string& room, const std::string& password);
+    bool make_newcomer(const std::string& password);
+    void refresh_faction_choice(const LanView& view);
+    bool choose_faction(std::size_t row);
     void open_password_prompt(const presentation::ui::LobbyGame& game);
     void close_password_prompt();
     void submit_password(const std::string& typed);

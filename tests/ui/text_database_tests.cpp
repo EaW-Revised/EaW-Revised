@@ -3,6 +3,7 @@
 // MasterTextFile_English.dat is also loaded read-only through the FoC VFS.
 
 #include "eawr/data/ui/text_database.hpp"
+#include "eawr/data/ui/auto_resolve_text.hpp"
 #include "eawr/core/prepared_content.hpp"
 
 #include "../support/process_cpu.hpp"
@@ -323,6 +324,10 @@ void missing_key_contracts() {
     expect(static_cast<bool>(loaded), "missing-key fixture loads");
     if (!loaded) return;
     TextLookup lookup(loaded.value());
+    for (const auto& label : ui::auto_resolve_texts) {
+        expect(lookup.contains(label.key) && lookup.text(label.key) == label.english && !label.english.empty(),
+               "auto-resolve panel keys have English fallbacks");
+    }
     expect(lookup.text("TEXT_PRESENT") == u"present", "present key renders its value");
     expect(lookup.diagnostics().empty(), "present key reports nothing");
     expect(lookup.text("TEXT_ABSENT") == u"TEXT_ABSENT", "missing key renders the key text");
@@ -400,6 +405,9 @@ void missing_key_contracts() {
         "TEXT_EAWR_NET_GAME_CONTINUES", "TEXT_EAWR_NET_KEEPING_OPEN", "TEXT_EAWR_NET_KEEP_OPEN", "TEXT_EAWR_NET_QUIT",
         "TEXT_EAWR_NET_CHAT", "TEXT_EAWR_NET_YOU_LOST", "TEXT_EAWR_NET_REJOIN", "TEXT_EAWR_ROSTER_REMOVE", "TEXT_EAWR_NET_KICK",
         "TEXT_EAWR_NET_KICK_NAMED", "TEXT_EAWR_NET_REMOVING", "TEXT_EAWR_NET_REMOVED", "TEXT_EAWR_NET_YOU_REMOVED",
+        "TEXT_EAWR_ALLOW_JOINING", "TEXT_EAWR_ALLOW_JOINING_TIP", "TEXT_EAWR_JOIN_ASKS", "TEXT_EAWR_JOIN_PICK", "TEXT_EAWR_JOIN_PICK_TAKEN", "TEXT_EAWR_JOIN_PICK_FREE", "TEXT_EAWR_JOIN_PICK_BESIDE", "TEXT_EAWR_JOIN_PICK_COMPUTER", "TEXT_EAWR_JOIN_PLAYED", "TEXT_EAWR_JOIN_WAS_REMOVED",
+        "TEXT_EAWR_JOIN_TIME", "TEXT_EAWR_JOIN_ACCEPT", "TEXT_EAWR_JOIN_REFUSE", "TEXT_EAWR_JOIN_ASKING", "TEXT_EAWR_JOIN_CONNECTING",
+        "TEXT_EAWR_JOIN_LOADING", "TEXT_EAWR_JOIN_BATTLE", "TEXT_EAWR_JOIN_RETURNING", "TEXT_EAWR_JOIN_JOINED", "TEXT_EAWR_JOIN_FAILED",
         "TEXT_EAWR_NET_CONTINUE_ALONE", "TEXT_EAWR_SAVE_NO_ANSWER", "TEXT_EAWR_SAVE_THIS_PC_ONLY"}) {
         const auto text = lookup.text(key);
         expect(!text.empty() && text != std::u16string(key.begin(), key.end()), "a players list word resolves in the project text table");

@@ -19,6 +19,7 @@ bool EawrLanLobby::action_options(const std::string& argument,
             if (key == "custom") state_->gc_custom->set_pressed_no_signal(value == "on");
             else if (key == "cheats") state_->gc_cheats->set_pressed_no_signal(value == "on");
             else if (key == "retreat") state_->gc_pending_retreat->set_pressed_no_signal(value == "on"); // DEV-43
+            else if (key == "joining") state_->gc_joining->set_pressed_no_signal(value == "on");
             else if (key == "heroes") state_->gc_heroes->set_pressed_no_signal(value == "on");
             else if (key == "credits") state_->gc_credits->set_text(text(value));
             else if (key == "start_tech") state_->gc_start_tech->set_text(text(value));
@@ -33,8 +34,18 @@ bool EawrLanLobby::action_options(const std::string& argument,
             }
             else if (key == "auto_resolve") {
                 std::uint32_t picked{};
-                if (!number(value, picked) || picked > net::galactic_lobby_max_auto_resolve) return false;
-                state_->gc_auto_resolve->select(static_cast<int>(picked));
+                if (!number(value, picked)) return false;
+                const auto choice = galactic_auto_resolve_choice(picked);
+                if (galactic_auto_resolve_choices[choice].value != picked) return false; // not offered in a campaign room
+                state_->gc_auto_resolve->select(static_cast<int>(choice));
+            }
+            else if (key == "auto_resolve_rules") { // #14110; a locked or hidden row takes no edit, as for a player
+                if (state_->gc_auto_rules->is_disabled() || !state_->gc_auto_rules->is_visible() || (value != "original" && value != "modern")) return false;
+                state_->gc_auto_rules->select(value == "modern" ? 1 : 0);
+            }
+            else if (key == "auto_resolve_difficulty") {
+                if (state_->gc_auto_difficulty->is_disabled() || !state_->gc_auto_difficulty->is_visible()) return false;
+                state_->gc_auto_difficulty->set_pressed_no_signal(value == "on");
             } else return false;
             process_options();
             return true;
@@ -238,9 +249,15 @@ void EawrLanLobby::build_galactic_options_overlay() {
     panel->set_size(state.canvas->get_size());
     panel->set_mouse_filter(Control::MOUSE_FILTER_STOP);
     state.canvas->add_child(panel);
+    // #14110 / RF-07: the two auto-resolve rule rows sit under the auto-resolve row; the rows below them, and the dialog's end, move
+    // down by the rows a mod has not withdrawn.
+    const auto& rules_rule = ActiveSettings::features().rule(model::RevisedFeature::modern_auto_resolve);
+    const auto& difficulty_rule = ActiveSettings::features().rule(model::RevisedFeature::auto_resolve_difficulty);
+    const bool difficulty_offered = rules_rule.offered && difficulty_rule.offered;
+    const float below = (rules_rule.offered ? 55.0F : 0.0F) + (difficulty_offered ? 55.0F : 0.0F);
     auto* frame = memnew(ColorRect);
     frame->set_color(Color(0.04F, 0.07F, 0.11F, 1.0F));
-    frame->set_size(Vector2(920, 700));
+    frame->set_size(Vector2(920, 745 + below));
     frame->set_position((panel->get_size() - frame->get_size()) * 0.5F);
     panel->add_child(frame);
     const auto place = [frame](Control* control, const char* name, float x, float y, float width, float height) {
@@ -278,17 +295,35 @@ void EawrLanLobby::build_galactic_options_overlay() {
     label("EAWR_GC_AUTO_LABEL", "Auto-resolve", 400);
     state.gc_auto_resolve = memnew(EawrUiCombo);
     place(state.gc_auto_resolve, "EAWR_GC_AUTO_RESOLVE", 460, 400, 440, 38);
-    for (const char* caption : galactic_auto_resolve_captions) state.gc_auto_resolve->add_item(caption);
+    for (const auto& choice : galactic_auto_resolve_choices) state.gc_auto_resolve->add_item(choice.caption);
+    // #14110: which rules resolve a battle, in the words of the Tweaks page.
+    auto* rules_label = label("EAWR_GC_AUTO_RULES_LABEL", "", 455);
+    rules_label->set_text(resolved(resources_->text, "TEXT_AR_RULE"));
+    state.gc_auto_rules = memnew(EawrUiCombo);
+    place(state.gc_auto_rules, "EAWR_GC_AUTO_RULES", 460, 455, 440, 38);
+    state.gc_auto_rules->add_item(resolved(resources_->text, "TEXT_AR_ORIGINAL"));
+    state.gc_auto_rules->add_item(resolved(resources_->text, "TEXT_AR_MODERN"));
+    state.gc_auto_difficulty = memnew(EawrUiCheck);
+    state.gc_auto_difficulty->set_text(resolved(resources_->text, "TEXT_AR_DIFFICULTY"));
+    place(state.gc_auto_difficulty, "EAWR_GC_AUTO_DIFFICULTY", 20, 510, 880, 38);
+    rules_label->set_visible(rules_rule.offered);
+    state.gc_auto_rules->set_visible(rules_rule.offered);
+    state.gc_auto_difficulty->set_visible(difficulty_offered);
+    if (rules_rule.fixed) {
+        state.gc_auto_rules->set_disabled(true);
+        state.gc_auto_rules->set_tooltip_text(resolved(resources_->text, "TEXT_EAWR_SET_BY_MOD"));
+    }
+    if (difficulty_rule.fixed) state.gc_auto_difficulty->set_tooltip_text(resolved(resources_->text, "TEXT_EAWR_SET_BY_MOD"));
     // #6156: the battle-vote timeout between different human sides; a whole number of seconds the host edits, clamped on Accept.
-    state.gc_vote_timeout = edit("EAWR_GC_VOTE_TIMEOUT", "Battle vote timeout (seconds)", 455);
+    state.gc_vote_timeout = edit("EAWR_GC_VOTE_TIMEOUT", "Battle vote timeout (seconds)", 455 + below);
     state.gc_cheats = memnew(EawrUiCheck);
     state.gc_cheats->set_text(resolved(resources_->text, "TEXT_EAWR_ALLOW_CHEATS"));
-    place(state.gc_cheats, "EAWR_GC_CHEATS", 20, 505, 880, 38);
+    place(state.gc_cheats, "EAWR_GC_CHEATS", 20, 505 + below, 880, 38);
     // DEV-43 (#9634): the room rule for Retreat at the battle prompt; every joiner sees it in the room's option lines.
     state.gc_pending_retreat = memnew(EawrUiCheck);
     state.gc_pending_retreat->set_text(resolved(resources_->text, "TEXT_EAWR_ALLOW_PENDING_RETREAT"));
     state.gc_pending_retreat->set_tooltip_text(resolved(resources_->text, "TEXT_EAWR_ALLOW_PENDING_RETREAT_TIP"));
-    place(state.gc_pending_retreat, "EAWR_GC_PENDING_RETREAT", 20, 550, 880, 38);
+    place(state.gc_pending_retreat, "EAWR_GC_PENDING_RETREAT", 20, 550 + below, 880, 38);
     // RF-07: a mod that withdraws the rule hides the check; one that fixes it locks it.
     const auto& retreat_rule = ActiveSettings::features().rule(model::RevisedFeature::pending_battle_retreat);
     state.gc_pending_retreat->set_visible(retreat_rule.offered);
@@ -296,7 +331,12 @@ void EawrLanLobby::build_galactic_options_overlay() {
         state.gc_pending_retreat->set_disabled(true);
         state.gc_pending_retreat->set_tooltip_text(resolved(resources_->text, "TEXT_EAWR_SET_BY_MOD"));
     }
-    state.gc_error = label("EAWR_GC_ERROR", "", 595);
+    state.gc_joining = memnew(EawrUiCheck);
+    state.gc_joining->set_text(resolved(resources_->text, "TEXT_EAWR_ALLOW_JOINING"));
+    state.gc_joining->set_tooltip_text(resolved(resources_->text, "TEXT_EAWR_ALLOW_JOINING_TIP"));
+    place(state.gc_joining, "EAWR_GC_JOINING", 20, 595 + below, 880, 38);
+    state.gc_joining->set_visible(match_->offers_joining_after_start());
+    state.gc_error = label("EAWR_GC_ERROR", "", 640 + below);
     state.gc_error->set_size(Vector2(880, 45));
     for (const auto& [caption, id, x] : {
             std::tuple{"Accept", "EAWR_OPT_ACCEPT", 20.0F},
@@ -305,7 +345,7 @@ void EawrLanLobby::build_galactic_options_overlay() {
         auto* button = memnew(EawrUiButton);
         button->set_text(caption);
         button->set_fit_to_rect(true);
-        place(button, id, x, 645, 280, 40);
+        place(button, id, x, 690 + below, 280, 40);
         button->connect("pressed", callable_mp(this, &EawrLanLobby::on_pressed).bind(String(id)));
     }
     panel->hide();
@@ -342,6 +382,7 @@ void EawrLanLobby::show_galactic_options_values() {
     state.gc_heroes->set_pressed_no_signal(edit.allow_heroes);
     state.gc_cheats->set_pressed_no_signal(edit.cheats_permitted);
     state.gc_pending_retreat->set_pressed_no_signal(edit.pending_retreat);
+    state.gc_joining->set_pressed_no_signal(match_->joining_after_start());
     const auto& campaigns = impl_->galactic_backend->campaigns();
     const auto campaign = std::find_if(campaigns.begin(), campaigns.end(), [&](const auto& value) { return value.name == edit.campaign; });
     // Only the difficulties the campaign's AI types author, under the stock AI captions like single player's levels; a
@@ -366,7 +407,14 @@ void EawrLanLobby::show_galactic_options_values() {
     }
     if (state.gc_difficulty->get_item_count() == 0) selected = add_choice(edit.difficulty);
     state.gc_difficulty->select(selected >= 0 ? selected : fallback >= 0 ? fallback : 0);
-    state.gc_auto_resolve->select(static_cast<int>(edit.auto_resolve));
+    state.gc_auto_resolve->select(static_cast<int>(galactic_auto_resolve_choice(edit.auto_resolve)));
+    {
+        // #14110: Original has no difficulty switch, so its greyed check shows what Modern would start with.
+        const bool modern = edit.auto_resolve_selection.solver == sim::galactic::AutoResolveSolverId::modern;
+        state.gc_auto_rules->select(modern ? 1 : 0);
+        state.gc_auto_difficulty->set_pressed_no_signal(modern ? edit.auto_resolve_selection.difficulty_modifiers
+            : ActiveSettings::features().session_value(model::RevisedFeature::auto_resolve_difficulty) != 0);
+    }
     state.gc_vote_timeout->set_text(text(std::to_string(edit.vote_timeout)));
     state.gc_vote_timeout->set_tooltip_text(text("Seconds a battle vote waits between different human sides, "
         + std::to_string(net::galactic_lobby_min_vote_timeout) + " to " + std::to_string(net::galactic_lobby_max_vote_timeout)
@@ -395,6 +443,7 @@ void EawrLanLobby::reset_galactic_options() {
     const auto campaign = std::find_if(campaigns.begin(), campaigns.end(), [&](const auto& value) { return value.name == edit.campaign; });
     edit.difficulty = campaign != campaigns.end() ? sim::galactic::lobby_default_difficulty(*campaign, "Normal_Default") : "Normal_Default";
     edit.auto_resolve = net::galactic_lobby_default_auto_resolve;
+    edit.auto_resolve_selection = new_room_auto_resolve_rules(); // #14110
     // As when the room opened: the data's AutoResolveVoteDefaultTimeOut (owner decision 2026-11-30).
     if (campaign != campaigns.end())
         if (const auto fresh = net::default_galactic_lobby_options(*campaign, edit.difficulty, edit.seed, edit.input_delay)) edit.vote_timeout = fresh.value().vote_timeout;
@@ -411,7 +460,8 @@ void EawrLanLobby::close_galactic_options(const bool accept) {
         edited.pending_retreat = state.gc_pending_retreat->is_pressed();
         edited.allow_heroes = !edited.custom || state.gc_heroes->is_pressed();
         edited.difficulty = utf8(String(state.gc_difficulty->get_item_metadata(state.gc_difficulty->get_selected())));
-        edited.auto_resolve = static_cast<std::uint32_t>(state.gc_auto_resolve->get_selected());
+        edited.auto_resolve = galactic_auto_resolve_choices[state.gc_auto_resolve->get_selected() == 0 ? 0U : 1U].value;
+        edited.auto_resolve_selection = net::galactic_lobby_auto_resolve_rules(state.gc_auto_rules->get_selected() == 1, state.gc_auto_difficulty->is_pressed());
         const auto integer = [](EawrUiEdit* control, std::int64_t& value) {
             const auto typed = utf8(control->get_text());
             const auto parsed = std::from_chars(typed.data(), typed.data() + typed.size(), value);
@@ -447,6 +497,7 @@ void EawrLanLobby::close_galactic_options(const bool accept) {
             state.gc_error->set_text(text(room && room->notice ? room->notice->message : "The room is no longer editable."));
             return;
         }
+        match_->set_joining_after_start(state.gc_joining->is_pressed());
         impl_->rows_signature.clear();
     }
     state.galactic_editing.reset();
@@ -523,6 +574,9 @@ void EawrLanLobby::process_options() {
     if (state_->galactic_editing) {
         state_->galactic_editing->cheats_permitted = state_->gc_cheats->is_pressed();
         state_->galactic_editing->pending_retreat = state_->gc_pending_retreat->is_pressed();
+        const bool modern = state_->gc_auto_rules->get_selected() == 1; // #14110
+        state_->galactic_editing->auto_resolve_selection = net::galactic_lobby_auto_resolve_rules(modern, state_->gc_auto_difficulty->is_pressed());
+        state_->gc_auto_difficulty->set_disabled(!modern || ActiveSettings::features().rule(model::RevisedFeature::auto_resolve_difficulty).fixed.has_value());
         const bool custom = state_->gc_custom->is_pressed();
         if (custom != state_->gc_custom_shown) {
             // Off to on starts from the authored numbers, held to the limits; on to off shows the authored numbers again.

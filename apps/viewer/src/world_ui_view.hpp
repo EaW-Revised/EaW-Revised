@@ -78,6 +78,12 @@ public:
         const ui::AbilityState* abilities{}; // the same provider as the unit cards
         struct AreaPreview final { std::array<float, 3> position; float radius; };
         std::optional<AreaPreview> area_preview;
+        struct StrikePreview {
+            sim::tactical::LandStrikeKind kind;
+            std::array<float, 2> centre;
+            bool valid{};
+        };
+        std::optional<StrikePreview> strike_preview;
         // #848 V-5d: false while either overview level is on: no unit bracket (health and shield
         // bars) draws. Circles, squadron icons and reticles do not read it (V-5e).
         bool waypoints{};
@@ -169,7 +175,6 @@ private:
         bool targetable{};
         std::array<float, 3> local{};
         std::optional<std::uint32_t> land_bone;
-        sim::math::Vec3 land_bind{};
     };
     struct TypeUi final {
         std::string name;
@@ -290,6 +295,15 @@ private:
     godot::RID area_preview_instance_;
     godot::Ref<godot::ShaderMaterial> area_ground_material_; // the same art on land ground, made when first drawn there
     GroundRing area_ground_;
+    struct StrikeArt {
+        float side{};
+        godot::Ref<godot::ShaderMaterial> valid, blocked;
+    };
+    StrikeArt bombing_art_, bombardment_art_;
+    GroundRing strike_ground_;
+    godot::RID strike_instance_;
+    std::optional<bool> strike_preview_valid_;
+    float strike_preview_side_{};
     float area_preview_scale_{1.0F};
     std::optional<float> area_preview_side_drawn_;
     godot::RID scenario_;

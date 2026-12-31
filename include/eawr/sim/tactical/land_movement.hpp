@@ -55,6 +55,7 @@ struct LandLocomotionProfile {
 struct LandTurnLimits {
     math::Fixed maximum_speed{}, turn_rate{}, deceleration{}, minimum_fraction{}, close_enough{};
     bool turns{}; // false: a member does not turn (or the squad has no speed): heading and speed are never limited
+    bool walking{}; // WLPA-90: fit a single walker's bend to its full-speed turning chord
 };
 // WLPA-90: the fraction of the top speed a body may carry onto `segment` after turning from the unit heading `heading`.
 // With w the turn rate in radians per second, d the segment length and theta the corner angle: the smaller of
@@ -112,6 +113,7 @@ struct LandWalkerMotion {
     std::uint8_t variant{};
     bool turn_only{}; // LC-31: the chase heading has no travel leg.
     math::Vec2 prior_step{}; // actual displacement, including world-coordinate rounding
+    math::Fixed move_step{}; // active MOVE playback rate in frames per tick, including yaw
     friend bool operator==(const LandWalkerMotion&, const LandWalkerMotion&) = default;
 };
 
@@ -200,9 +202,10 @@ struct LandMovingSquad {
     bool has_mapped{};
     std::uint8_t straggler_wait_remaining{land_straggler_wait_visits};
     // WLPA-90: the heading the first corner of `path` is measured from (the squad's facing when the path was installed),
-    // including the last steering correction on a direct walking redirect,
-    // and whether the path ends at a splice anchor that a new path will continue (no end-point slowdown there).
+    // including the last steering correction on a direct walking redirect. Once a walking departure aligns,
+    // the first leg itself becomes the reference so later steering cannot reinstate the departure limit.
     math::Fixed turn_start_heading{};
+    // The path ends at a splice anchor that a new path will continue (no end-point slowdown there).
     bool awaiting_splice{};
     // LMF-01: the lead squad of the formation this squad was last ordered into by a group move (zero: none) and its slot
     // there (forward, side from the formation destination). Retained so a restored session knows its formations.
@@ -354,8 +357,9 @@ public:
     [[nodiscard]] bool turn_towards(std::size_t squad, math::Vec2 point, std::uint64_t following_start);
     // True from an accepted turn_towards until its order ends: the route is the heading marker, not a walk.
     [[nodiscard]] bool turning_on_spot(std::size_t squad) const;
-    // LC-31: a lone standing body drops what is left of its walk and stays where it is.
-    void settle(std::size_t squad);
+    // LC-31: align the path anchor with the standing body. A replacement keeps the
+    // peer's contact route just as drop_order does for a replacement Move (WLPA-105).
+    void settle(std::size_t squad, bool replaced = false);
     // WLPA-88: the node a walking container finishes its current segment at. Present only for a squad that is
     // translating on its own path (non-generic, following, no contact route, not turning, a node left to walk).
     // A re-order searches from this node and splices the result in, so the squad never stops for the search.
@@ -391,6 +395,9 @@ public:
     [[nodiscard]] std::optional<math::Vec2> brake(std::size_t squad);
     // Standalone body, no path. Reuse the walk pivot until the heading is met.
     [[nodiscard]] bool turn_in_place(std::size_t squad, math::Vec2 point, math::Fixed turret_yaw_degrees);
+    // WLAB-35: the opening can play out without committing the body to a step.
+    enum class PivotStop { none, opening, committed };
+    [[nodiscard]] PivotStop finish_turn_step(std::size_t squad, math::Fixed seconds);
     // WLAB-35: end the walk to a stationary mark on the first sample in range.
     void finish_point_approach(std::size_t squad, math::Vec2 point, math::Fixed turret_yaw_degrees);
     // FC-44, WLAB-35: a replacement path interrupts the first stop pose.
@@ -428,11 +435,12 @@ public:
     // `squad_sides` (empty, or one entry per squad in squad order) is each squad's side for the contact rules: the team of a
     // non-neutral owner, or a negative value for none. Two squads on different non-negative sides are hostile (WHZ-51): a
     // moving body never pushes a hostile idle body (WLPA-57). `team_gaps` (empty, or one entry per squad) is 20 times the
-    // formation spacing of a team's container type, which pads its open spot (WLPA-25); zero for anything else. Both are
-    // derived by the session every tick, never saved.
+    // formation spacing of a team's container type, which pads its open spot (WLPA-25). Push predictions
+    // are indexed by member, with the team interval for container bodies. All are derived every tick.
     [[nodiscard]] core::Result<void> service_contacts(const LandOccupancy& occupancy,
         const PartitionExecutor& executor, std::uint64_t synchronization_frame,
-        std::span<const std::int64_t> squad_sides = {}, std::span<const math::Fixed> team_gaps = {});
+        std::span<const std::int64_t> squad_sides = {}, std::span<const math::Fixed> team_gaps = {},
+        std::span<const LandPushPrediction> push_predictions = {});
     [[nodiscard]] std::span<const LandContact> contacts() const noexcept { return state_.contacts; }
     // Preserves nonmember occupations. Dynamic members keep zero static restriction bits;
     // swept pair admission and the late retained-contact service own their local restrictions.
@@ -538,6 +546,9 @@ private:
     [[nodiscard]] static bool leads(const Body& x, const Body& y, bool enabled) noexcept;
     // WLPA-95 / stopped-pair overlap: the oriented-box intersection coefficient of two bodies (zero when separated).
     [[nodiscard]] static math::Fixed box_overlap(const Body& x, const Body& y);
+    // A vehicle can end inside a parked vehicle's disc if its swept box stays clear.
+    [[nodiscard]] bool clear_vehicle_approach(const Body& mover, const Body& parked, math::Vec2 from, math::Vec2 to) const;
+    [[nodiscard]] bool idle_team_push(const LandContact& row, const Body& actor) const;
     std::vector<Body> bodies_;
     std::vector<LandPadBody> pads_;
     [[nodiscard]] static bool valid_pads(std::span<const LandPadBody> pads) noexcept;
@@ -566,7 +577,7 @@ private:
         math::Fixed facing{}, speed{}, stop_velocity{};
         LandWalkState state{};
         math::Fixed transition_frame{};
-        math::Fixed stride_cursor{};
+        math::Fixed stride_cursor{}, move_step{};
         std::uint8_t stop_variant{};
         LandMemberMotionInput motion_input{};
         LandStrafeLeg strafe_leg{};
@@ -589,7 +600,8 @@ private:
         math::Vec2 terrain_target{};
         bool start_admitted{true};
         bool airborne{};
-        bool braking_to_stop{}, walking_turn{}, redirect_stop{}, finish_leg{}, point_end{};
+        bool braking_to_stop{}, walking_turn{}, routed_start{}, redirect_stop{}, finish_leg{}, point_end{}, awaiting_footfall{};
+        std::optional<math::Fixed> aligned_course{};
         LandPivotStep pivot{};
         bool turning{};
         std::uint8_t straggler_wait_remaining{land_straggler_wait_visits};

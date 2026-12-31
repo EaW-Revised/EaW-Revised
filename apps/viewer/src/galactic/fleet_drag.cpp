@@ -21,28 +21,34 @@ Control* EawrFleetDrag::ghost_of(const Control& source, const Vector2 grab,
     auto* card = memnew(Control); card->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
     root->add_child(card);
     card->set_position(-grab); card->set_size(source.get_size()); card->set_modulate(source.get_modulate());
-    const auto add_art = [card](const Ref<Texture2D>& texture, Rect2 rect, Color self, Color tint) {
+    const auto add_art = [card](const Ref<Texture2D>& texture, Rect2 rect, Color self, Color tint,
+        const Ref<Material>& material) {
         if (texture.is_null()) return;
         auto* art = memnew(TextureRect); art->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
         art->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE); art->set_stretch_mode(TextureRect::STRETCH_SCALE);
         art->set_texture(texture); art->set_self_modulate(self); art->set_modulate(tint);
+        art->set_material(material); // Additive art is black without its blend mode.
         card->add_child(art); art->set_position(rect.position); art->set_size(rect.size);
     };
     if (const auto* button = Object::cast_to<TextureButton>(&source); button && draw_base) {
         // GHUD-S97: drag backing is the normal quad; hover/selection effects do not travel.
         const auto texture = button->get_texture_normal();
-        add_art(texture, Rect2({}, source.get_size()), button->get_self_modulate(), Color(1, 1, 1, 1));
+        add_art(texture, Rect2({}, source.get_size()), button->get_self_modulate(), Color(1, 1, 1, 1), button->get_material());
     }
     if (const auto* button = Object::cast_to<EawrHudButton>(&source); button && button->shared_cell()) {
         auto* cell = memnew(EawrHudButton);
         cell->set_mouse_filter(Control::MOUSE_FILTER_IGNORE); cell->set_size(source.get_size());
         card->add_child(cell); button->copy_cell_drawing_to(*cell, text, base_only, draw_base);
     }
+    const auto* hud_source = Object::cast_to<EawrHudButton>(&source);
     for (std::int32_t index = 0; index < source.get_child_count(); ++index) {
         const auto* child = Object::cast_to<Control>(source.get_child(index));
         if (!child || !child->is_visible() || Object::cast_to<EawrFleetDrag>(child) || base_only) continue;
+        // GHUD-S97: a held button is neither hovered nor selected, so its state art stays behind (#14084).
+        if (hud_source && hud_source->is_state_art(child)) continue;
         if (const auto* image = Object::cast_to<TextureRect>(child)) {
-            add_art(image->get_texture(), image->get_rect(), image->get_self_modulate(), image->get_modulate());
+            add_art(image->get_texture(), image->get_rect(), image->get_self_modulate(), image->get_modulate(),
+                image->get_material());
         } else if (auto* copy = Object::cast_to<Control>(child->duplicate())) {
             copy->set_mouse_filter(Control::MOUSE_FILTER_IGNORE); card->add_child(copy);
             if (auto* label = Object::cast_to<Label>(copy); label && text) label->set_text(*text);

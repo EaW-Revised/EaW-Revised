@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -371,6 +372,29 @@ void take(Change& positions, Change& axes, units::BonePoint& a, const units::Bon
     if (a.axes.has_value() == b.axes.has_value()) a.axes = b.axes;
 }
 
+// The same for a bone's frame: column 3 is the position, the others are the axes.
+void take(Change& positions, Change& axes, eawr::sim::math::Mat3x4& a, const eawr::sim::math::Mat3x4& b) {
+    positions.take(units::detail::translation(a), units::detail::translation(b));
+    const auto left = units::detail::axes(a);
+    const auto right = units::detail::axes(b);
+    for (std::size_t i = 0; i < 3; ++i) axes.take(left[i], right[i]);
+    a = b;
+}
+
+// The land rig takes three kinds of frames from the model's bones: its root, the frame of a mount's socket and the local
+// frames of a skeleton without an idle clip. Its keys come from the animation files, which are not rounded, so they stay
+// compared like everything else in it. Another number of mounts or frames is not rounding and stays a difference.
+void take(Change& positions, Change& axes, eawr::sim::tactical::LandWeaponRig& a, const eawr::sim::tactical::LandWeaponRig& b) {
+    if (!a.data || !b.data) return;
+    auto rig = std::make_shared<eawr::sim::tactical::LandWeaponAnimation>(*a.data); // the loaded one is shared and constant
+    take(positions, axes, rig->root, b.data->root);
+    if (rig->mounts.size() == b.data->mounts.size())
+        for (std::size_t i = 0; i < rig->mounts.size(); ++i) take(positions, axes, rig->mounts[i].bind, b.data->mounts[i].bind);
+    if (rig->local_bind.size() == b.data->local_bind.size())
+        for (std::size_t i = 0; i < rig->local_bind.size(); ++i) take(positions, axes, rig->local_bind[i], b.data->local_bind[i]);
+    a.data = std::move(rig);
+}
+
 // GDR-30 sorts a rounded mesh's corners, so triangles are compared corner to nearest corner.
 void take(Change& corners, std::vector<units::CollisionMesh>& a, const std::vector<units::CollisionMesh>& b) {
     if (a.size() != b.size()) return;
@@ -388,7 +412,7 @@ void take(Change& corners, std::vector<units::CollisionMesh>& a, const std::vect
 
 void describe(units::UnitType rounded, const units::UnitType& exact) {
     Change fire, fire_axes, attach, attach_axes, targets, target_axes, muzzles, muzzle_axes, corners, box, crushers, footprint, bays,
-        rests, other, other_axes;
+        rests, rig, rig_axes, other, other_axes;
     if (rounded.hardpoints.size() == exact.hardpoints.size()) {
         for (std::size_t i = 0; i < rounded.hardpoints.size(); ++i) {
             auto& a = rounded.hardpoints[i];
@@ -433,6 +457,7 @@ void describe(units::UnitType rounded, const units::UnitType& exact) {
             rests.take(rounded.bone_rests[i].second, exact.bone_rests[i].second);
         rounded.bone_rests = exact.bone_rests;
     }
+    take(rig, rig_axes, rounded.land_rig, exact.land_rig);
     take(other, other_axes, rounded.build_attachment, exact.build_attachment);
     // The footprint's half extents are read off the same collision meshes.
     for (auto [a, b] : {std::pair{&rounded.footprint.collision_x, &exact.footprint.collision_x},
@@ -477,6 +502,8 @@ void describe(units::UnitType rounded, const units::UnitType& exact) {
     footprint.print("footprint half extents");
     bays.print("fighter bay axes");
     rests.print("bone rest positions read by scripts");
+    rig.print("land rig positions");
+    rig_axes.print("land rig axes");
     other.print("other bone points");
     other_axes.print("other bone axes");
     expect(rounded == exact, exact.id + ": nothing but the bone-derived values differs");
@@ -525,6 +552,7 @@ void describe(units::UnitType rounded, const units::UnitType& exact) {
     EAWR_DIFFERS(property_bits);
     EAWR_DIFFERS(ai_combat_power);
     EAWR_DIFFERS(has_space_evaluator);
+    EAWR_DIFFERS(has_land_evaluator);
     EAWR_DIFFERS(tech_level);
     EAWR_DIFFERS(base_level);
     EAWR_DIFFERS(previous_base_levels);
@@ -609,6 +637,7 @@ void describe(units::UnitType rounded, const units::UnitType& exact) {
     EAWR_DIFFERS(bone_rests);
     EAWR_DIFFERS(muzzle_bones);
     EAWR_DIFFERS(deployment_anim_rate);
+    EAWR_DIFFERS(land_rig);
     EAWR_DIFFERS(deploy_poses);
     EAWR_DIFFERS(object_turret);
     EAWR_DIFFERS(deployed_weapon);

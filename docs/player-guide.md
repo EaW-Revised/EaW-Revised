@@ -123,7 +123,8 @@ An older launcher (0.1.37) can still ask the game for it: the engine then draws 
 ## Firewall and multiplayer
 
 Offline skirmish needs no network access. LAN and online play open network ports; Windows may then ask
-whether to allow `Godot_v4.7.2-stable_win64.exe` (the engine in the `godot` folder) on private networks.
+whether to allow `EAWR Engine.exe` (shown as "Godot Engine") on private networks. That is the game's engine; it lies in
+`%LOCALAPPDATA%\EaW Revised\engine` for every version you install, so your answer lasts across updates.
 EAWR itself never adds firewall rules or asks for administrator rights. It changes router
 settings only if the host selects **Map router TCP port for Internet play**. All players
 of a match must run the same EAWR version.

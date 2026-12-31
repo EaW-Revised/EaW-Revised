@@ -68,7 +68,21 @@ void GalacticMode::State::story_movie_key(const InputEventKey& key) {
 void GalacticMode::State::close_full_movie() {
     full_movie.reset();
     full_movie_cursor = 0;
-    if (std::exchange(full_movie_stopped_music, false) && audio && !tactical) audio->ambient(true);
+    if (!full_movie_stopped_music) return;
+    full_movie_stopped_music = false;
+    if (!audio) return;
+
+    // As in service_battle_dialog, a hidden prompt can still have a fight or a summary behind it.
+    const auto frame = battle_dialog_frame();
+    const auto action = audio::movie_music_return({
+        .prompt = (battle_dialog && battle_dialog->visible()) || frame.pending_conflict || frame.conflict || frame.summary_hold != 0,
+        .loading = loading != nullptr,
+        .mounted = tactical != nullptr,
+        .prompt_music = audio->prompt_music(),
+    });
+    // service_full_movie calls us again while settled. Once battle audio takes over it handles its own return.
+    if (action == audio::MovieMusicReturn::wait) full_movie_stopped_music = true;
+    if (action == audio::MovieMusicReturn::resume) audio->ambient(true);
 }
 
 bool GalacticMode::story_movie_playing() const { return state_->full_movie_cursor != 0; }

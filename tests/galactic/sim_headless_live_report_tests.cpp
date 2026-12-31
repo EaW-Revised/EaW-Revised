@@ -1,4 +1,5 @@
 #include "galactic_support.hpp"
+#include "../../apps/sim_headless/calibration_result.hpp"
 #include "../../apps/sim_headless/cli_galactic_install_report.hpp"
 #include "../../apps/sim_headless/cli_memory_checkpoint.hpp"
 #include "eawr/platform/live_game_session.hpp"
@@ -18,6 +19,21 @@ using galactic_test::expect;
 using sim_headless::cli::InstalledCampaignReport;
 using sim_headless::cli::LiveScriptFaults;
 using eawr::platform::LiveGameSession;
+
+void calibration_losses() {
+    using namespace sim_headless::calibration;
+    std::vector<Slot> fleet{{1, 120, false}, {1, 80, true}, {2, 60, true}, {2, 40, false}};
+    auto result = tally(fleet);
+    expect(result.winner == 0 && result.lost[0] == 120 && result.lost[1] == 40
+        && result.survivors[0] == std::vector<std::size_t>{1}
+        && result.survivors[1] == std::vector<std::size_t>{0},
+        "a timeout keeps both sides' losses and side-local survivor indices");
+    fleet[2].alive = false;
+    result = tally(fleet);
+    expect(result.winner == 1 && result.lost[1] == 100, "elimination counts all destroyed value");
+    fleet[1].alive = false;
+    expect(tally(fleet).winner == 0, "mutual destruction has no winner");
+}
 
 void live_failure_report(const std::filesystem::path& report_path) {
     std::map<std::string, std::size_t> script_faults;
@@ -177,6 +193,7 @@ void memory_sampler_release(const std::filesystem::path& report_path) {
 
 int main(int argc, char** argv) {
     if (argc != 2) return 2;
+    calibration_losses();
     live_failure_report(argv[1]);
     other_stops();
     victory_report(argv[1]);

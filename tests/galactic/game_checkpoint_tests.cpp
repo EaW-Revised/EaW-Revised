@@ -2263,6 +2263,30 @@ void child_return_and_future_input() {
     }
 }
 void child_roundtrip() {
+    {
+        auto legacy = setup(true);
+        legacy.space_fleet_grouping = true;
+        auto entry = child(legacy);
+        entry.tactical.circle_parking = true;
+        auto source = take(campaign::GameSession::create(legacy));
+        check(source.stage_battle(entry, {}, eawr::campaign::ScriptRequirement::none));
+        const eawr::sim::InlineExecutor executor;
+        for (int i = 0; i < 4; ++i) (void)take(source.step(executor));
+        const auto ids = cp::game_identities(legacy);
+        cp::GameLoadOptions load;
+        load.script_requirement = eawr::campaign::ScriptRequirement::none;
+        load.content = [](const auto&) { return eawr::core::Result<tactical::TacticalContent>::success({}); };
+        const auto bytes = take(cp::save_game_checkpoint(source, ids));
+        auto resumed = take(cp::load_game_checkpoint(bytes, ids, load, executor));
+        expect(take(cp::save_game_checkpoint(resumed.session, ids)) == bytes, "circle campaign recaptures before stepping");
+        (void)take(resumed.session.step(executor));
+        expect(resumed.session.battle()->space_movement_rules().sides == tactical::SpaceMovementRules{}.sides,
+            "campaign battle switches on its first resumed tick");
+        const auto next = take(cp::save_game_checkpoint(resumed.session, ids));
+        auto again = take(cp::load_game_checkpoint(next, ids, load, executor));
+        expect(take(again.session.step(executor)).state_hash.get() == take(resumed.session.step(executor)).state_hash.get(),
+            "a second campaign save keeps the transition");
+    }
     const auto config = setup(true); const auto identities = cp::game_identities(config); const auto conflict = child(config);
     const eawr::sim::InlineExecutor serial;
     cp::GameLoadOptions options; options.script_requirement = eawr::campaign::ScriptRequirement::none;

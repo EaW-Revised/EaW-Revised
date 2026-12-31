@@ -28,6 +28,7 @@
 #include "upload_identity_pool.hpp"
 #include "texture_budget.hpp"
 #include "model_digest_memo.hpp"
+#include "mesh_rest_pose.hpp"
 #include "model_recipe.hpp"
 #include "texture_recipe.hpp"
 #include "texture_census.hpp"
@@ -84,6 +85,8 @@ using namespace godot;
 // Private declarations shared by the Godot renderer implementation files.
 namespace eawr::presentation::godot_backend {
 
+namespace detail { class MeshUploadChecks; }
+
 [[nodiscard]] std::string utf8(const String& value);
 [[nodiscard]] Transform3D transform_from(const std::array<float, 16>& matrix);
 [[nodiscard]] Projection godot_matrix(const SphChannelMatrix& matrix);
@@ -96,12 +99,14 @@ struct ReflectedUniform final {
     Variant::Type type{Variant::NIL};
     std::int64_t hint{};
     std::string hint_string;
+    // SH-42 #13184: the one token-derived fact a late binding check needs, precomputed at admission so the cache need
+    // not keep the whole tokenised source. True only for a sampler Godot fills itself (screen/depth/normal-roughness).
+    bool engine_supplied{};
 };
 
 struct CachedShader final {
     RID shader;
     std::vector<ReflectedUniform> uniforms;
-    std::vector<std::string> tokens;
     ~CachedShader();
 };
 
@@ -271,7 +276,36 @@ public:
         std::size_t surfaces{};
         std::vector<std::uint8_t> used;
     };
+    struct SharedIdleBatchEntry final {
+        std::shared_ptr<SharedIdleSkeleton> skeleton;
+        const SkinPosePalette<Transform3D>* prev_prepared{};
+        std::vector<std::uint8_t> diff;
+    };
+    [[nodiscard]] SharedIdlePlan& shared_idle_plan_slot(const std::uint64_t group) {
+        if (group < 4096U) {
+            if (shared_idle_plans_vec_.size() <= group) shared_idle_plans_vec_.resize(group + 1U);
+            auto& plan = shared_idle_plans_vec_[group];
+            if (plan.surfaces == 0U) shared_idle_plan_keys_.push_back(group);
+            return plan;
+        }
+        return shared_idle_plans_[group];
+    }
+    [[nodiscard]] const SharedIdlePlan* find_shared_idle_plan(const std::uint64_t group) const noexcept {
+        if (group < shared_idle_plans_vec_.size()) {
+            const auto& plan = shared_idle_plans_vec_[group];
+            return plan.surfaces != 0U ? &plan : nullptr;
+        }
+        if (shared_idle_plans_.empty()) return nullptr;
+        const auto found = shared_idle_plans_.find(group);
+        return found == shared_idle_plans_.end() ? nullptr : &found->second;
+    }
+    void clear_shared_idle_plans() noexcept {
+        for (const std::uint64_t group : shared_idle_plan_keys_) shared_idle_plans_vec_[group].surfaces = 0U;
+        shared_idle_plan_keys_.clear();
+        if (!shared_idle_plans_.empty()) shared_idle_plans_.clear();
+    }
     struct TranslatedValues;
+    struct BatchGroup;
     struct Instance final {
         sim::AssetId asset_id{};
         RID rid;
@@ -284,6 +318,7 @@ public:
         // created afterwards, so batching keys on this value, never on the asset's current flag.
         bool created_casts{true};
         bool shadow_only{}; // the asset's flag when the RID was created
+        bool mirrored{}; // on the mirror picture's layer
         bool reserved_proxy{};
         bool applied_visible{true};
         std::uint64_t category_submit_frame{~std::uint64_t{0}};
@@ -300,6 +335,7 @@ public:
         // transform lives in a group's multimesh slot. Leaving the group just unhides it.
         bool batch_hidden{}, batch_dirty{}, translated_parameters{}, translated_groupable{};
         std::uint32_t batch_group{}, batch_slot{};
+        BatchGroup* batch_group_ptr{};
         // Skeleton-free rigid piece: the bone it hangs on, or -1 (skeleton or unskinned), and
         // that bone's palette matrix; the engine instance carries object_transform x bone_transform.
         std::int32_t rigid_bone{-1};
@@ -348,7 +384,8 @@ public:
         std::shared_ptr<const SkinPosePalette<Transform3D>> prepared, std::uint64_t shared_idle_group = 0);
     [[nodiscard]] core::Result<void> bind_skin_pose_body(sim::EntityId entity_id, sim::AssetId asset_id,
         const Resource& resource,
-        std::shared_ptr<const SkinPosePalette<Transform3D>> prepared, std::uint64_t shared_idle_group);
+        std::shared_ptr<const SkinPosePalette<Transform3D>> prepared, std::uint64_t shared_idle_group,
+        bool& idle_tracked);
     // PF idle skin: the viewer skips a placement whose palette did not change, but only while every one of
     // its instances still holds that palette. Anything that writes, replaces or frees such a skeleton (or an
     // idle bind that did not land) records the placement here; the viewer drains the list before its next
@@ -503,6 +540,15 @@ public:
         return shadow_only_.contains(asset_id) ? RenderingServer::SHADOW_CASTING_SETTING_SHADOWS_ONLY
             : casts ? RenderingServer::SHADOW_CASTING_SETTING_ON : RenderingServer::SHADOW_CASTING_SETTING_OFF;
     }
+    [[nodiscard]] bool set_mirror(GodotRenderer::MirrorPicture mirror);
+    void aim_mirror(const FixedCamera& camera, float aspect);
+    void orient_mirror_sun(const Transform3D& sun);
+    void apply_mirror_params(RenderingServer& rendering, const RID& material, const MaterialDescription& source) const;
+    void free_mirror(RenderingServer& rendering);
+    [[nodiscard]] bool in_mirror(const std::array<float, 4>& sphere) const;
+    void set_mirrored(sim::EntityId entity_id, bool mirrored);
+    // Puts a piece on the mirror's layer, or takes it off, as mirrored_entities_ says.
+    void join_mirror(RenderingServer& rendering, sim::EntityId entity_id, Instance& instance) const;
 
     // Live counts over registered resources: a failed upload is not counted
     // and a released resource is subtracted.
@@ -614,7 +660,7 @@ public:
         idle_misses_.clear();
         skin_batch_.clear();
         shared_idle_batch_.clear();
-        shared_idle_plans_.clear();
+        clear_shared_idle_plans();
     }
     [[nodiscard]] SkinPoseWork end_skin_batch() {
         skin_profile_ = false;
@@ -622,7 +668,7 @@ public:
         idle_misses_.clear();
         skin_batch_.clear();
         shared_idle_batch_.clear();
-        shared_idle_plans_.clear();
+        clear_shared_idle_plans();
         return skin_work_;
     }
 
@@ -751,7 +797,8 @@ public:
         const std::string_view name, const assets::Texture& texture);
 
     [[nodiscard]] static std::shared_ptr<GodotRenderer::PreparedTextureArray> prepare_texture_array(
-        std::vector<assets::Texture> layers, std::uint32_t edge, unsigned threads, GodotRenderer::TextureArrayStorage storage);
+        std::vector<assets::Texture> layers, std::uint32_t edge, unsigned threads, GodotRenderer::TextureArrayStorage storage,
+        std::size_t allowed_work);
     [[nodiscard]] static GodotRenderer::TextureArrayStorage texture_array_storage(
         const GodotRenderer::PreparedTextureArray& prepared) noexcept;
     [[nodiscard]] core::Result<void> register_prepared_texture_array(
@@ -806,21 +853,26 @@ private:
     [[nodiscard]] core::Result<void> failure(const std::string_view code, std::string message);
 
     // Instanced hulls (renderer_batching.cpp). All of this is inert unless hull_batching::enabled.
+public:
     struct BatchGroup final {
         RID multimesh, instance;
         sim::AssetId asset{};
-        std::uint32_t capacity{}, members{};
+        std::uint32_t capacity{}, members{};           // CPU slots include members outside the view
+        std::uint32_t buffer_capacity{};               // MultiMesh rows for the compacted visible set
         std::uint64_t surfaces{};
-        bool casts{true}, dirty{};
+        bool casts{true}, dirty{}, mirrored{};
         std::uint64_t cull_serial{~std::uint64_t{0}};  // the view_serial_ this group was last uploaded for
         std::uint32_t drawn{};                          // members the engine draws (all of them with culling off)
-        std::vector<float> uploaded;                    // the rows of the last upload; empty when the engine's buffer is new
+        PackedFloat32Array upload_buffer;               // reused MultiMesh buffer; first drawn * 12 floats hold the last upload
         std::array<float, 4> local_sphere{};          // rest-pose centre xyz + radius
         std::vector<float> transforms;                // capacity * 12, row-major 3x4 per slot
         std::vector<std::array<float, 4>> spheres;    // per-slot world bounding sphere
         std::vector<std::array<float, 4>> casters;    // of shadow meshes: per slot the caster_sphere, by which the limit goes
     };
-    struct BatchCounters final { std::uint64_t flushes{}, uploads{}, audits{}, repairs{}, key_builds{}, slots_seen{}, slots_drawn{}; };
+private:
+    struct BatchCounters final {
+        std::uint64_t flushes{}, uploads{}, audits{}, repairs{}, key_builds{}, slots_seen{}, slots_drawn{}, buffer_rows{};
+    };
     [[nodiscard]] bool batch_active() const noexcept;
     void batch_mark(sim::EntityId entity);
     void batch_mark_asset(sim::AssetId asset);
@@ -987,7 +1039,7 @@ private:
     [[nodiscard]] bool upload_mesh(RenderingServer& rendering, const ModelView& source, Resource& target,
         bool authored_binormals = false, bool resident = true,
         legacy::AuthoredNormal authored_normal = legacy::AuthoredNormal::unread, bool clump_centres = false,
-        StreamPlaces::Shape* places = nullptr);
+        StreamPlaces::Shape* places = nullptr, const detail::MeshUploadChecks* checks = nullptr);
     // Tells our own grass shader where the mesh of its cards lies in the model, unless the land map already did (G-03).
     static void bind_clump_frame(RenderingServer& rendering, Resource& resource);
     [[nodiscard]] bool admit_resource(RenderingServer& rendering, sim::AssetId asset, Resource& resource);
@@ -1067,8 +1119,9 @@ private:
     [[nodiscard]] static std::optional<PooledTexture> make_pooled(RenderingServer& rendering,
         const assets::Texture& source, const detail::GpuItem& item, std::uint32_t drop);
     void commit_pooled(RenderingServer& rendering, PooledTexture pooled);
-    [[nodiscard]] static Stream::Job stream_job(RenderingServer& rendering, const detail::TextureRecipe& recipe);
-    void stream_request(RenderingServer& rendering, const Resource& resource, bool urgent);
+    [[nodiscard]] static Stream::Job stream_job(RenderingServer& rendering, const detail::TextureRecipe& recipe,
+        bool arrival = false);
+    void stream_request(RenderingServer& rendering, const Resource& resource, bool urgent, bool arrival = false);
     void stream_install(RenderingServer& rendering, sim::AssetId asset);
     void stream_service(RenderingServer& rendering, std::uint64_t tick);
     // An asset starts to wait for its textures, and stops: served, released or evicted.
@@ -1081,6 +1134,7 @@ private:
     void chain_install(RenderingServer& rendering);
     detail::WantedChains chains_;
     detail::TextureWaiters stream_waiters_;
+    detail::ArrivalTextureWindow arrival_textures_;
     StreamPlaces stream_places_; // where the pieces of the waiting assets are
     std::set<sim::AssetId> stream_pending_; // Resource::stream_pending says the same of one asset
     detail::PendingTextureGate stream_gate_;
@@ -1095,6 +1149,12 @@ private:
     std::optional<std::array<float, 3>> ambient_;
     std::optional<GodotRenderer::WindState> wind_;
     bool scene_bloom_active_{};
+    // The mirror picture of flat water.
+    std::optional<GodotRenderer::MirrorPicture> mirror_;
+    std::unordered_set<sim::EntityId> mirrored_entities_;
+    RID mirror_viewport_, mirror_camera_, mirror_environment_, mirror_compositor_, mirror_light_, mirror_light_instance_;
+    water_view::Rectangle mirror_area_{}; // around all pieces of the water
+    bool mirror_drawn_{};
     RID sun_light_;
     RID sun_instance_;
     bool depth_clamp_noted_{};  // EAWR-RENDER-0009 is printed once
@@ -1137,12 +1197,15 @@ private:
     bool skin_batch_active_{};
     // Each idle index has exactly one prepared palette object in a batch;
     // pointer identity therefore identifies its placement for this batch only.
-    std::unordered_map<const SkinPosePalette<Transform3D>*, std::shared_ptr<SharedIdleSkeleton>> shared_idle_batch_;
+    std::unordered_map<const SkinPosePalette<Transform3D>*, SharedIdleBatchEntry> shared_idle_batch_;
     std::unordered_map<std::uint64_t, SharedIdlePlan> shared_idle_plans_;
-    static void detach_shared_idle(RenderingServer& rendering, Instance& instance);
+    std::vector<SharedIdlePlan> shared_idle_plans_vec_;
+    std::vector<std::uint64_t> shared_idle_plan_keys_;
+    [[nodiscard]] static bool detach_shared_idle(RenderingServer& rendering, Instance& instance);
     static void release_instance_skeleton(RenderingServer* rendering, Instance& instance);
     static void retire_replaced_skeleton(RenderingServer& rendering, Instance& instance);
     BillboardPoseScratch<Transform3D> billboard_pose_;
+    detail::RigidRestCache rigid_rest_;
     // Per-entity light scale RGB (set_light_scale); absent means (1, 1, 1).
     std::unordered_map<sim::EntityId, std::array<float, 3>> light_scales_;
     std::unordered_map<sim::EntityId, std::array<float, 2>> tread_offsets_;

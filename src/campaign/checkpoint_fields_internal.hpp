@@ -13,6 +13,20 @@ template <> struct Fields<::eawr::campaign::PendingLandMission> {
     template <class A, class T> static void apply(A& a, T& v) { a(v.request, v.planet, v.invader, v.defender, v.attacker, v.plot); }
 };
 
+template <> struct Fields<AutoResolveSelection> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.solver, v.version, v.fingerprint, v.difficulty_modifiers);
+    }
+};
+template <> struct Fields<::eawr::campaign::AutoResolveSolverUnit> {
+    template <class A, class T> static void apply(A& a, T& v) { a(v.id, v.damage); }
+};
+template <> struct Fields<::eawr::campaign::AutoResolveSolverRecord> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.verdict, v.losses, v.share, v.scale_shift, v.starting_strength, v.units);
+    }
+};
+
 template <> struct Fields<::eawr::campaign::Arbitration> {
     template <class A, class T> static void apply(A& a, T& v) {
         a(v.route, v.forced_tactical, v.overrun);

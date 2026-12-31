@@ -22,8 +22,9 @@ struct DeviceMemory final {
 struct DeviceBlocks final {
     std::uint64_t used{}, taken{}, taken_system{};
 };
-// The figures of the last finished sample, and a request for the next one on the render thread. It never waits.
-[[nodiscard]] DeviceBlocks sample_device_blocks();
+// The figures of the last finished sample, and a request for the next one on the render thread. It never waits, unless asked to:
+// then the figures are those of now, with everything that was sent to the card before.
+[[nodiscard]] DeviceBlocks sample_device_blocks(bool wait = false);
 
 // A cached process-wide sample, refreshed explicitly before live target changes.
 // Pending is distinct from a completed, unsupported probe:

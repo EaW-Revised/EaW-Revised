@@ -314,7 +314,7 @@ core::Result<auth::ValueList> story_reachable_target(const StoryTargetFacts& fac
         std::erase_if(candidates, [&](auto candidate) { return !search.reachable(*reach, found->build->rows, source, candidate); });
     }
     std::optional<GalacticScriptView> general;
-    if (players.script_world) general.emplace(GalacticScriptView{*players.script_world, snapshot, nullptr});
+    if (players.script_world) general.emplace(*players.script_world, snapshot);
     std::vector<gc::PlanetId> scored;
     std::vector<Real> scores;
     std::size_t unavailable{};

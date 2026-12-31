@@ -17,6 +17,7 @@
 #endif
 
 #include "galactic_ai_plans.hpp"
+#include "ai_equations.hpp"
 #include "../../src/platform/galactic/ai_plan_load_notes.hpp"
 #include "eawr/script/script_text.hpp"
 #include "eawr/core/degradation_ledger.hpp"
@@ -250,6 +251,34 @@ end
         expect(value && std::get<ai::Real>(value->data) == ai::real(17),
             "frozen inventory supports a computed runtime require and its transitive non-plan dependency");
     }
+    {
+        ai::AiData data;
+        data.goals.try_emplace("ONE").first->second.mode = "GALACTIC";
+        data.goals.try_emplace("OTHER").first->second.mode = "LAND";
+        const auto unknown = with_override(script, "Category = 'Missing | Absent'");
+        const auto other = with_override(script, "Category = 'Other'");
+        const std::string root = "data/scripts/ai/";
+        std::map<std::string, std::string> modules{
+            {root + "spacemode/moda.lua", script}, {root + "spacemode/modb.lua", script},
+            {root + "landmode/l.lua", other}};
+        const auto baseline = must(g::load_campaign_plan_catalog({}, modules, data));
+        // D would open MODB's bucket first. L is known and registers even though only battles use it.
+        modules.emplace(root + "d.lua", unknown);
+        const auto filtered = must(g::load_campaign_plan_catalog({}, modules, data));
+        const std::vector<std::string> candidates{"MODA", "MODB"};
+        expect(filtered.registered_names == std::vector<std::string>{"MODA", "MODB", "L"}
+            && filtered.plans.size() == 2 && filtered.unused_plans == 1
+            && mentions(filtered.skipped_plans, "no known goal in its Category"),
+            "unknown-only goals take no slot, mixed goals register and known battle plans keep their slot");
+        const auto walk = ai::loaded_plan_walk(baseline.registered_names, candidates);
+        expect(walk == std::vector<std::size_t>{0, 1} && ai::loaded_plan_walk(filtered.registered_names, candidates) == walk,
+            "an unknown-only root plan leaves the campaign walk unchanged");
+        modules.emplace(root + "moda.lua", unknown);
+        const auto later = must(g::load_campaign_plan_catalog({}, modules, data));
+        expect(later.registered_names == filtered.registered_names && later.skipped_plans.size() == 2
+            && plan(later, "MODA").module == root + "spacemode/moda.lua",
+            "an unknown-only definition leaves its name free for the later mixed plan");
+    }
     // RGC-163: the five directories feed one registry in the debug build's order; the directory does not pick the mode.
     {
         const std::map<std::string, std::string> five{{"data/scripts/interventions/event.lua", script}, {"data/scripts/ai/storyarc/arc.lua", script},
@@ -262,6 +291,7 @@ end
             "five plan directories load in directory order; nested folders, other extensions and the library do not");
         // The runtime admits a plan from the four later directories only when a galactic goal names it; the first directory keeps all.
         const auto galactic_only = must(g::load_plan_catalog({}, five, [](const auto& definition) { return definition.name == "LAND" || definition.name == "EVENT"; }));
+        expect(galactic_only.registered_names == order, "PL-01: galactic admission retains the full registration order");
         order.clear();
         for (const auto& definition : galactic_only.plans) order.push_back(definition.name);
         expect(order == std::vector<std::string>{"EXAMPLE", "LAND", "EVENT"} && galactic_only.unused_plans == 2,

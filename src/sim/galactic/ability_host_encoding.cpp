@@ -118,8 +118,17 @@ std::optional<PreparedAbility> decode_prepared_ability(std::span<const std::uint
     p.kind = static_cast<AbilityKind>(kind); p.price = math::Fixed::from_raw(price);
     p.absence = math::Fixed::from_raw(absence); p.owned = owned != 0; return p;
 }
+namespace {
+bool own_absence(const SabotageAbilityProfile& s) {
+    return s.respawn_minimum.raw() || s.respawn_maximum.raw();
+}
+bool sabotage_absence(const GalacticAbilitySetup& setup) {
+    return std::any_of(setup.profiles.begin(), setup.profiles.end(), [](const auto& p) { return p.sabotage && own_absence(*p.sabotage); });
+}
+} // namespace
 void encode_ability_setup(std::vector<std::uint8_t>& out, const GalacticAbilitySetup& setup) {
-    put_u32(out, ability_setup_version); put_i64(out, setup.default_hero_absence.raw()); // WGCH-200: per-planet policy replaces tutorial admission
+    const bool prevented = !setup.siphon_preventing_types.empty(), absence = prevented || sabotage_absence(setup);
+    put_u32(out, prevented ? ability_setup_version : absence ? sabotage_absence_setup : oldest_ability_setup); put_i64(out, setup.default_hero_absence.raw()); // WGCH-200: per-planet policy replaces tutorial admission
     put_u32(out, static_cast<std::uint32_t>(setup.profiles.size()));
     for (const auto& p : setup.profiles) {
         put_u8(out, static_cast<std::uint8_t>(p.ground_activated.size()));
@@ -172,6 +181,7 @@ void encode_ability_setup(std::vector<std::uint8_t>& out, const GalacticAbilityS
         if (p.destruction) { text_value(out, p.destruction->name); put_u8(out, p.destruction->initially_enabled ? 1 : 0); }
         put_u8(out, p.sabotage ? 1 : 0);
         if (p.sabotage) { text_value(out, p.sabotage->name); put_u8(out, p.sabotage->initially_enabled ? 1 : 0); put_i64(out, p.sabotage->cost_factor.raw()); }
+        if (p.sabotage && absence) { put_i64(out, p.sabotage->respawn_minimum.raw()); put_i64(out, p.sabotage->respawn_maximum.raw()); }
         put_u8(out, p.neutralize ? 1 : 0);
         if (p.neutralize) {
             const auto& n = *p.neutralize;
@@ -226,10 +236,14 @@ void encode_ability_setup(std::vector<std::uint8_t>& out, const GalacticAbilityS
     }
     put_u32(out, static_cast<std::uint32_t>(setup.generic_hero_types.size()));
     for (const auto type : setup.generic_hero_types) put_u64(out, type);
+    if (prevented) {
+        put_u32(out, static_cast<std::uint32_t>(setup.siphon_preventing_types.size()));
+        for (const auto type : setup.siphon_preventing_types) put_u64(out, type);
+    }
 }
 std::optional<GalacticAbilitySetup> decode_ability_setup(std::span<const std::uint8_t> bytes) {
     sim::detail::Reader in(bytes); GalacticAbilitySetup result; std::uint32_t version{}, count{}; std::int64_t value{};
-    if (!in.read_u32(version) || version != ability_setup_version || !in.read_i64(value)
+    if (!in.read_u32(version) || version < oldest_ability_setup || version > ability_setup_version || !in.read_i64(value)
         || !in.read_u32(count) || count > galactic_max_objects || count > in.remaining() / 32) return {};
     result.default_hero_absence = math::Fixed::from_raw(value); TypeId previous{};
     for (std::uint32_t i = 0; i < count; ++i) {
@@ -339,6 +353,11 @@ std::optional<GalacticAbilitySetup> decode_ability_setup(std::span<const std::ui
             auto& s = p.sabotage.emplace(); std::uint8_t flag{}; std::int64_t factor{};
             if (!text_value(in, s.name) || s.name.empty() || !in.read_u8(flag) || flag > 1 || !in.read_i64(factor)) return {};
             s.initially_enabled = flag != 0; s.cost_factor = math::Fixed::from_raw(factor);
+            if (version >= sabotage_absence_setup) {
+                std::int64_t absence_low{}, absence_high{};
+                if (!in.read_i64(absence_low) || !in.read_i64(absence_high) || absence_low > absence_high) return {};
+                s.respawn_minimum = math::Fixed::from_raw(absence_low); s.respawn_maximum = math::Fixed::from_raw(absence_high);
+            }
         }
         if (!in.read_u8(has_neutralize) || has_neutralize > 1
             || (!market && !has_theft && !corruption && !lifecycle && !has_hack && !has_destruction && !has_sabotage && !has_neutralize && !has_spy && !has_removal && !has_siphon && p.auto_spies.empty())) return {};
@@ -442,6 +461,17 @@ std::optional<GalacticAbilitySetup> decode_ability_setup(std::span<const std::ui
         TypeId type{};
         if (!in.read_u64(type) || !type || (!result.generic_hero_types.empty() && type <= result.generic_hero_types.back())) return {};
         result.generic_hero_types.push_back(type);
+    }
+    if (version == sabotage_absence_setup && !sabotage_absence(result)) return {}; // it would have been written as 15
+    if (version > sabotage_absence_setup) {
+        // An empty list would have been written as 15 or 16.
+        if (!in.read_u32(count) || !count || count > galactic_max_objects || count > in.remaining() / 8) return {};
+        for (std::uint32_t i = 0; i < count; ++i) {
+            TypeId type{};
+            if (!in.read_u64(type) || !type
+                || (!result.siphon_preventing_types.empty() && type <= result.siphon_preventing_types.back())) return {};
+            result.siphon_preventing_types.push_back(type);
+        }
     }
     return in.remaining() ? std::nullopt : std::optional(std::move(result));
 }

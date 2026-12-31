@@ -13,7 +13,7 @@ namespace eawr::presentation::godot_backend {
 class LiveSessionView;
 
 // The console's `collision` overlay (#12420): the simulation's own collision shapes as lines, in space and on land. Colours:
-// hull green, one hardpoint's mesh box pink, route shape blue, parking circle violet; a structure's hull yellow and its route
+// hull green, one hardpoint's mesh box pink, route shape blue, parking outline violet; a structure's hull yellow and its route
 // shape and closed cells orange. A half-extent box and a craft's grown box are the dimmed colour of the shape they belong to.
 class CollisionOverlayView final {
 public:

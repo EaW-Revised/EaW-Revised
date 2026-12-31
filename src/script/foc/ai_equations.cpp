@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 
@@ -387,6 +388,18 @@ std::vector<std::size_t> plan_walk_order(const std::vector<std::string>& names) 
         [&](std::size_t a, std::size_t b) { return crcs[a] < crcs[b]; });
 }
 
+std::vector<std::size_t> loaded_plan_walk(const std::vector<std::string>& registered, const std::vector<std::string>& loaded) {
+    std::map<std::string_view, std::size_t> indices;
+    for (std::size_t i = 0; i < loaded.size(); ++i) indices.emplace(loaded[i], i);
+    std::vector<std::size_t> walk;
+    walk.reserve(loaded.size());
+    for (const auto index : plan_walk_order(registered)) {
+        const auto found = indices.find(registered[index]);
+        if (found != indices.end()) walk.push_back(found->second);
+    }
+    return walk;
+}
+
 // PL-01: the first entry whose running total reaches the draw (a draw of zero picks the first; none: the last).
 std::size_t weighted_choice(const std::vector<Real>& cumulative, Real draw) noexcept {
     for (std::size_t index = 0; index < cumulative.size(); ++index) if (!(cumulative[index] < draw)) return index;
@@ -436,21 +449,26 @@ std::shared_ptr<const PerceptionToken> compile_perception_token(const std::vecto
 }
 
 core::Result<EquationSet> EquationSet::parse(
-    const std::vector<std::pair<std::string, std::string>>& files, const ConverterFunction& converters) {
-    return parse_new(files, converters, nullptr);
+    const std::vector<std::pair<std::string, std::string>>& files, const ConverterFunction& converters,
+    std::vector<std::string>* rejected) {
+    return parse_new(files, converters, nullptr, rejected);
 }
 
 core::Result<void> EquationSet::append(
-    const std::vector<std::pair<std::string, std::string>>& files, const ConverterFunction& converters) {
-    auto added = parse_new(files, converters, this);
+    const std::vector<std::pair<std::string, std::string>>& files, const ConverterFunction& converters,
+    std::vector<std::string>* rejected) {
+    std::vector<std::string> lines;
+    auto added = parse_new(files, converters, this, rejected ? &lines : nullptr);
     if (!added) return core::Result<void>::failure(added.error());
+    if (rejected) rejected->insert(rejected->end(), lines.begin(), lines.end());
     equations_.merge(added.value().equations_);
     warnings_.insert(warnings_.end(), added.value().warnings_.begin(), added.value().warnings_.end());
     return core::Result<void>::success();
 }
 
 core::Result<EquationSet> EquationSet::parse_new(
-    const std::vector<std::pair<std::string, std::string>>& files, const ConverterFunction& converters, const EquationSet* prior) {
+    const std::vector<std::pair<std::string, std::string>>& files, const ConverterFunction& converters, const EquationSet* prior,
+    std::vector<std::string>* rejected) {
     EquationSet set;
     for (const auto& [path, raw] : files) {
         // Comments and the declaration go; each child element of the root is one equation.
@@ -486,7 +504,13 @@ core::Result<EquationSet> EquationSet::parse_new(
             const std::string upper_key = upper(key);
             if (!set.equations_.contains(upper_key) && (!prior || !prior->equations_.contains(upper_key))) {
                 auto equation = parse_equation(key, std::string_view(text).substr(close + 1, end - close - 1), converters);
-                if (!equation) return core::Result<EquationSet>::failure(equation.error());
+                if (!equation) {
+                    if (!rejected) return core::Result<EquationSet>::failure(equation.error());
+                    // RGC-46: it is not registered, so a later file may still define the name.
+                    rejected->push_back(path + ": equation " + equation.error().message);
+                    cursor = end + end_tag.size();
+                    continue;
+                }
                 for (const auto& name : equation.value().unknown_hard_point_types) {
                     std::string warning = path + ": unknown HardPointType[" + name + "] reads 0";
                     if (std::find(set.warnings_.begin(), set.warnings_.end(), warning) == set.warnings_.end())

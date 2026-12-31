@@ -23,6 +23,7 @@
 #include <iterator>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -137,6 +138,38 @@ void test_validation() {
 [[nodiscard]] tactical::TrackedLeaf leaf(const eawr::sim::EntityId id, const Vec2 start, const Vec2 end, const Fixed x,
     const Fixed y, const std::uint8_t collision) {
     return {id, start, end, {units(1), Fixed{}}, x, y, std::max(x, y), collision};
+}
+
+// AV-03/04: compare both cell directories with independent plain scans. Include
+// negative boundaries, shared cells, a wide leaf and queries outside the indexed area.
+void test_collision_directories() {
+    for (const auto outlier : {512, 50000}) {
+        std::vector<tactical::TrackedLeaf> leaves;
+        for (int i = -6; i <= 6; ++i) {
+            const auto position = at2(i * 128, (i % 3) * 256);
+            leaves.push_back(leaf(static_cast<eawr::sim::EntityId>(i + 7), position, position,
+                units(40), units(125), i % 2 ? tactical::collision_field : tactical::collision_static));
+        }
+        leaves.push_back(leaf(14, at2(outlier, 0), at2(outlier, 0), units(8), units(8), tactical::collision_storm));
+        leaves.push_back(leaf(15, at2(0, 0), at2(0, 0), units(1152), units(1152), tactical::collision_nebula));
+        for (const int x : {-3000, -768, -513, -512, -1, 0, 256, 511, 512, outlier}) {
+            for (const int radius : {1, 160, 1100}) {
+                tactical::LinearQuery query;
+                query.start = query.end = at2(x, 0);
+                query.x_extent = query.y_extent = units(radius);
+                query.facing = at2(1, 0);
+                query.ignore = 7;
+                std::uint8_t expected = 0;
+                for (const auto& item : leaves) {
+                    const auto hit = tactical::find_static_collision({item}, query);
+                    if (hit) expected |= hit.value();
+                    else expect(false, "single-leaf reference succeeds");
+                }
+                const auto actual = tactical::find_static_collision(leaves, query);
+                expect(actual && actual.value() == expected, "indexed collisions match the plain scan");
+            }
+        }
+    }
 }
 
 // AV-03, AV-04: windows, clipping, the footprint projection and the ignored searcher.
@@ -408,7 +441,7 @@ void test_retry_ladder() {
     return close(value.x, x) && close(value.y, y);
 }
 
-// AV-19, AV-20: Get_Nearest_Open_Position against hand-computed rings. The corvette's query
+// AV-19, AV-20: the nearest-free-point search against hand-computed rings. The corvette's query
 // square is 41.822 x 1.2 = 50.1864; a pad's square is 206.25, so a point is blocked within
 // 256.4364 of a pad's centre. Ring r (0, 50, 100, ...) holds (int)(2 pi r / 50.1864) + 1
 // points, counter-clockwise from the unit's side at ((cos a + 1) / 4 + 1 / 2) r.
@@ -677,6 +710,112 @@ void test_map_edge() {
         "AV-22: without bounds the detour leaves the band between -1600 and -1400");
     expect(low_cut && !(low_cut->first < units(-1600)), "AV-22: with the low side off the map every node stays on it");
     expect(high_cut && high_cut->second < units(-1400), "AV-22: with the high side off the map every node stays on it");
+}
+
+void test_parking_reach_and_arrival() {
+    auto table = foc_table();
+    auto body = table.footprints.front();
+    body.parking_room = units(100);
+    const auto peer = [](const Vec2 point, const Fixed side) {
+        return tactical::TrackedLeaf{50, point, point, at2(1, 0), units(10), units(10), units(15),
+            tactical::collision_static, units(100), side};
+    };
+    // Synthetic hulls are 172 by 100, centred on their pivots. Project onto
+    // the line between centres, like the stock and mod spacing measurements.
+    const auto clearance = [](double x, double y, double yaw) {
+        const auto axis = std::atan2(y, x);
+        const auto extent = [](double angle) {
+            return 86 * std::abs(std::cos(angle)) + 50 * std::abs(std::sin(angle));
+        };
+        return std::hypot(x, y) - extent(axis) - extent(axis - yaw);
+    };
+    for (const bool circle : {true, false}) {
+        body.parking_side = circle ? units(100) : Fixed::from_raw(100 * one * 2 / 3);
+        tactical::TrackingLayerView layer;
+        layer.windows.resize(1);
+        auto world = empty_world();
+        world.layers[2] = &layer;
+        auto rules = *table.avoidance;
+        rules.destination_search_increment = units(12);
+        for (int x : {-200, 0, 200}) for (int y : {-200, 0, 200})
+            layer.windows.front().push_back(peer(at2(x, y), body.parking_side));
+        const auto free = tactical::nearest_open_position(rules, body, world, 1, 0, at2(-1800, 0), {});
+        expect(free && free.value() != Vec2{}, "parking reaches beyond the fine grid in a nine-ship crowd");
+        if (free) {
+            double nearest = 1000, gap = 0;
+            for (const auto& other : layer.windows.front()) {
+                const auto x = real(free.value().x) - real(other.start.x);
+                const auto y = real(free.value().y) - real(other.start.y);
+                if (std::hypot(x, y) >= nearest) continue;
+                nearest = std::hypot(x, y);
+                gap = clearance(x, y, std::atan2(real(free.value().y), real(free.value().x) + 1800));
+            }
+            std::cout << "parking crowd circle=" << circle << " x=" << real(free.value().x)
+                << " y=" << real(free.value().y) << " nearest=" << nearest << " gap=" << gap << '\n';
+        }
+        const auto start = at(-1800, 0, 0);
+        const auto goal = at(0, 0, 0);
+        body.parking_side = units(circle ? 100 : 50);
+        layer.windows.front() = {peer(at2(0, 110), body.parking_side)};
+        const auto direct = tactical::plan_space_move(table, corvette(), body, world, 1, 0, start, {}, {}, goal);
+        expect(direct && direct.value().kind == tactical::MotionKind::path
+            && (circle || direct.value().target == goal), "a straight arrival keeps its side clearance");
+        // Force a low detour. The last leg turns toward the waiting ship.
+        const std::vector<tactical::TrackedLeaf> pad{pad_leaf(60, at2(-600, 0))};
+        world.statics = &pad;
+        world.map_bounds = tactical::MoveBounds{units(-5000), units(-5000), units(5000), units(100)};
+        const auto route = tactical::plan_space_move(table, corvette(), body, world, 1, 0, start, {}, {}, goal);
+        expect(route && route.value().kind == tactical::MotionKind::path && route.value().target != goal,
+            "a turning arrival rechecks the final bearing and takes a safe place");
+        if (!route || route.value().nodes.empty()) continue;
+        const auto& last = route.value().nodes.back();
+        const auto distance = std::hypot(real(last.position.x), real(last.position.y) - 110);
+        std::cout << "parking detour circle=" << circle << " x=" << real(last.position.x)
+            << " y=" << real(last.position.y) << " yaw=" << real(last.yaw)
+            << " nearest=" << distance << " gap=" << clearance(real(last.position.x), real(last.position.y) - 110,
+                real(last.yaw) * std::acos(-1.0) / 180) << '\n';
+        expect(clearance(real(last.position.x), real(last.position.y) - 110,
+            real(last.yaw) * std::acos(-1.0) / 180) >= 0, "projected hulls clear after the turn");
+        expect(distance >= 200, "the conservative retry clears both full rooms");
+        tactical::SlicedPathSearch sliced(table, corvette(), body, world, 1, 0, start, {}, {}, goal);
+        while (!sliced.run(30)) {
+            auto restored = tactical::SlicedPathSearch::from_checkpoint(table, sliced.checkpoint(), world.map_bounds);
+            expect(static_cast<bool>(restored), "detour cursor restores across the clearance retry");
+            if (!restored) break;
+            sliced = std::move(restored).value();
+        }
+        expect(sliced.ended() && sliced.result() && sliced.result().value() == route.value(),
+            "sliced and continuous detours agree");
+        // Transit ignores the other ship, even when its destination was
+        // absent from the snapshot. Its final reservation must still count.
+        world.fleet = {1, 50};
+        layer.windows.front().clear();
+        const tactical::ParkingSlot mate{at(0, 110, 0), units(100), body.parking_side, at2(1, 0)};
+        world.reserved = std::span{&mate, 1};
+        const auto together = tactical::plan_space_move(table, corvette(), body, world, 1, 0, start, {}, {}, goal);
+        expect(together && !together.value().nodes.empty() && together.value().target != goal,
+            "a fleet reservation survives the transit exclusion and the arrival bearing check");
+        if (together && !together.value().nodes.empty()) {
+            const auto& end = together.value().nodes.back();
+            expect(clearance(real(end.position.x), real(end.position.y) - 110,
+                real(end.yaw) * std::acos(-1.0) / 180) >= 0, "the detour clears a fleet mate's hull");
+        }
+    }
+    // Both clamped goals are identical in the frozen, full-circle world on main.
+    tactical::MapBox box;
+    box.move_bounds = tactical::MoveBounds{units(-1000), units(-1000), units(1000), units(1000)};
+    auto frozen = empty_world();
+    frozen.map_bounds = box.move_bounds;
+    frozen.fleet = {1, 2};
+    body.parking_side = body.parking_room;
+    const auto edge = [&](const int x, const int id) {
+        const auto target = tactical::clamp_move_destination(at(x, 0, 0), box);
+        tactical::SlicedPathSearch search(table, corvette(), body, frozen, static_cast<eawr::sim::EntityId>(id),
+            0, at(500, id * 200, 0), units(180), {}, target);
+        while (!search.run(500)) {}
+        return search.result().value().target;
+    };
+    expect(edge(-1200, 1) == edge(-1400, 2), "frozen circle plans can already coincide at the low edge");
 }
 
 void test_session() {
@@ -1845,6 +1984,7 @@ int main(const int argc, char** argv) {
     test_nebula_service();
     test_ion_storm_service();
     test_nebula_storm_pair();
+    test_collision_directories();
     test_collision();
     test_open_space();
     test_static_layer();
@@ -1853,6 +1993,7 @@ int main(const int argc, char** argv) {
     test_retry_ladder();
     test_nearest_open();
     test_map_edge();
+    test_parking_reach_and_arrival();
     test_session();
     test_same_tick_destruction();
     test_special_submit();

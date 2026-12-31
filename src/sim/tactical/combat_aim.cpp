@@ -1,7 +1,6 @@
 #include "combat_algorithms.hpp"
 #include "../math/bounds.hpp"
 #include "eawr/sim/tactical/snapshot.hpp"
-#include "rocket_internal.hpp"
 
 namespace eawr::sim::tactical {
 using detail::combat_detail::one_raw;
@@ -211,14 +210,15 @@ bool destroyed_on(const CombatUnit& target, const TargetHardpoint& hardpoint) {
 const TargetHardpoint* nearest_hardpoint(const CombatUnit& target, const math::Vec3& reference) {
     if (target.profile == nullptr) return nullptr;
     const TargetHardpoint* nearest = nullptr;
-    math::Vec3 nearest_point{};
+    math::detail::UInt192 nearest_distance{};
     for (const auto& hardpoint : target.profile->hardpoints) {
         if (!hardpoint.targetable || destroyed_on(target, hardpoint)) continue;
         auto point = math::transform_point(target.transform, hardpoint.position);
         if (!point) continue;
-        if (nearest == nullptr || UnitCombat::closer(reference, point.value(), nearest_point)) {
+        const auto distance = UnitCombat::squared(reference, point.value(), RangeMetric::spatial);
+        if (nearest == nullptr || math::detail::compare(distance, nearest_distance) < 0) {
             nearest = &hardpoint;
-            nearest_point = point.value();
+            nearest_distance = distance;
         }
     }
     return nearest;
@@ -252,7 +252,8 @@ const TargetHardpoint* best_hardpoint(
         if (destroyed_on(target, hardpoint)) continue;
         const auto rank = hardpoint.type < set.hardpoint_ranks.size() ? set.hardpoint_ranks[hardpoint.type]
                                                                      : std::optional<math::Fixed>{set.unlisted};
-        if (!rank) continue; // Hard_Point_Exclusions
+        // A lower priority cannot win, even at zero distance. Equal ranks still use exact distance.
+        if (!rank || (best != nullptr && *rank > best_rank)) continue;
         auto point = math::transform_point(target.transform, hardpoint.position);
         if (!point) continue;
         if (best == nullptr || *rank < best_rank
@@ -286,6 +287,7 @@ bool UnitCombat::land_turret_bears(const WeaponProfile& weapon, const CombatUnit
 // LC-27/29/31-33: one active gun must pass all the tests. Preview the aligned pose
 // without consuming a turn, a muzzle, a pulse or any of the scan's random stream.
 bool UnitCombat::land_can_engage(const CombatUnit& target, const bool body_turns) {
+    domain_ = BattleDomain::land; // also for standalone turret previews before run()
     if (!target.profile || (profile_.attack_category_restrictions & categories(target)) != 0
         || !in_attack_range(target)) return false;
     // A leader with no gun can still supply its squad's armed members with a target.
@@ -295,42 +297,40 @@ bool UnitCombat::land_can_engage(const CombatUnit& target, const bool body_turns
         const auto& weapon = profile_.weapons[slot];
         if (weapon.requires_manual_target || !weapon_up(weapon) || !unit_.deployment_allows(weapon)
             || !weapon.fires_in_mode(unit_.rocket_attack) || !unit_.mode_allows(weapon)
-            || restricted(weapon, target) || (weapon.special && !weapon.shot)) continue;
+            || restricted(weapon, target)) continue;
+        const auto gun = active_weapon(slot, target.id);
+        if (!gun.available) continue;
 
         const bool body = weapon.hardpoint == object_weapon;
-        const auto reach = take(math::add(fire_reach(weapon), target_soft_radius(world_.motion, target)));
+        const auto reach = take(math::add(gun.range, target_soft_radius(world_.motion, target)));
         if (body) {
             WeaponState::TurretState pose;
             if (weapon.object_turret_required) {
                 if (strictly_within_range(unit_.position, target.position, profile_.min_attack_distance, RangeMetric::planar)) continue;
-                if (!point_object_turret(slot, weapon, pose, target)) {
+                // LC-32: solve the first lob from the current barrel, then align only the preview.
+                if (slot < state_.weapons.size() && state_.weapons[slot].turret)
+                    pose = *state_.weapons[slot].turret;
+                if (!point_object_turret(gun, pose, target)) {
                     // LC-31: out of the turret's arc only, and the body can turn for it.
                     if (!body_turns || !target.profile->turns_limited_turrets || !weapon.object_turret) continue;
                     const auto aim = take(object_turret_pose(*weapon.object_turret, unit_.transform, target));
-                    if (!aim.yaw_admitted && (aim.pitch_admitted || is_grenade(weapon))
-                        && (!world_.squad_reach || in_squad_reach(target, fire_reach(weapon), &weapon))) return true;
+                    if (!aim.yaw_admitted && (aim.pitch_admitted || gun.is_grenade())
+                        && (!world_.squad_reach || in_squad_reach(target, gun.range, gun))) return true;
                     continue;
                 }
                 pose.yaw = pose.desired_yaw;
                 pose.pitch = pose.desired_pitch;
             }
             const auto middle = unit_.fires_from_garrison ? unit_.position : world_point(unit_, local_midpoint(weapon));
-            auto origin = middle;
-            const auto* bones = posed_bones(slot);
-            const auto& muzzles = bones ? bones->muzzles : weapon.muzzles;
-            if (!unit_.fires_from_garrison && !muzzles.empty()) {
-                const auto next = slot < state_.weapons.size() ? state_.weapons[slot].next_muzzle : 0U;
-                const auto muzzle = muzzles[next % muzzles.size()];
-                origin = world_point(unit_, object_turret_muzzle(weapon, pose, muzzle));
-            }
+            const auto origin = object_origin(gun, pose);
             // WPJ-43: a grenade that no arc carries from its muzzle to the target is not fired.
-            if (is_grenade(weapon) && !grenade_lob(*weapon.shot->flight, weapon.shot->speed, origin, adjusted_target(target))) continue;
+            if (gun.is_grenade() && !gun.lob(origin, adjusted_target(target))) continue;
             // LC-29: the squad's reach, not this body's, as at the shot. A grenade needs an arc from there as well.
-            if (world_.squad_reach && !in_squad_reach(target, fire_reach(weapon), &weapon)) continue;
+            if (world_.squad_reach && !in_squad_reach(target, gun.range, gun)) continue;
             if (body_turns && weapon.fixed_to_body()) return true; // LC-31: the body turns until the gun bears
             const auto accepts = [&](const math::Vec3& point) {
                 return (world_.squad_reach || within_range(middle, point, reach, RangeMetric::planar))
-                    && pointable(weapon, origin, point);
+                    && object_cone(gun, origin, point);
             };
             // WWP-50: use the same selected part as the shot. Without a part, any
             // reachable bone suffices. Actual selection, lead and scatter stay in attempt().
@@ -351,18 +351,17 @@ bool UnitCombat::land_can_engage(const CombatUnit& target, const bool body_turns
             continue;
         }
 
-        auto local = local_midpoint(weapon);
+        ManualWeaponState pose;
         if (weapon.manual_turret_required) {
             if (!pointable(weapon, {}, target.position)) continue;
-            ManualWeaponState pose;
             pose.target = target.id;
             manual_turret(weapon, pose);
             pose.yaw = pose.desired_yaw;
             pose.pitch = pose.desired_pitch;
             if (!hardpoint_turret_fire(weapon, pose, target)) continue;
-            local = hardpoint_turret_position(weapon, pose, local);
         }
-        const auto middle = world_point(unit_, local);
+        const auto points = fire_points(weapon, gun.bones, weapon.manual_turret_required ? &pose : nullptr);
+        const auto middle = world_point(unit_, points.middle);
         std::optional<Aim> aim;
         if (!target.profile->hardpoints.empty()) {
             auto reference = unit_.position;
@@ -381,31 +380,23 @@ bool UnitCombat::land_can_engage(const CombatUnit& target, const bool body_turns
     return false;
 }
 
-bool UnitCombat::is_grenade(const WeaponProfile& weapon) noexcept {
-    return weapon.shot && weapon.shot->flight && weapon.shot->flight->kind == FlightKind::grenade;
-}
-
 math::Vec3 UnitCombat::adjusted_target(const CombatUnit& target) {
     auto point = target.position;
     if (target.profile) point.z = take(math::add(point.z, target.profile->ranged_target_z_adjust));
     return point;
 }
 
-bool UnitCombat::point_object_turret(const std::uint32_t slot, const WeaponProfile& weapon, WeaponState::TurretState& state,
+bool UnitCombat::point_object_turret(const ActiveWeapon& gun, WeaponState::TurretState& state,
     const CombatUnit& target) {
+    const auto& weapon = *gun.weapon;
     state.target = target.id;
     state.ready = false;
     if (!weapon.object_turret) return false;
     const auto& turret = object_turret(weapon);
     auto pose = take(object_turret_pose(turret, unit_.transform, target));
-    if (is_grenade(weapon)) {
+    if (gun.is_grenade()) {
         // LC-32: the barrel rises to the lob's angle from the muzzle that fires next, as it stands now.
-        const auto* bones = posed_bones(slot);
-        const auto& muzzles = bones ? bones->muzzles : weapon.muzzles;
-        const auto next = slot < state_.weapons.size() ? state_.weapons[slot].next_muzzle : 0U;
-        const auto muzzle = muzzles.empty() ? unit_.position
-            : world_point(unit_, object_turret_muzzle(weapon, state, muzzles[next % muzzles.size()]));
-        const auto lob = grenade_lob(*weapon.shot->flight, weapon.shot->speed, muzzle, adjusted_target(target));
+        const auto lob = gun.lob(object_origin(gun, state), adjusted_target(target));
         if (!lob) return false;
         if (!turret.xy_only) {
             pose.pitch = math::Fixed::from_raw(-take(math::atan2_turn(lob->sine, lob->cosine)).raw() * 360);
@@ -486,8 +477,11 @@ math::Vec3 UnitCombat::object_turret_muzzle(const WeaponProfile& weapon, const W
     return manual_rotate(muzzle, turret.pivot, turret.axes, state.yaw, false, direction);
 }
 
-math::Vec3 UnitCombat::manual_angles(const ManualTurretProfile& turret, const math::Vec3& point) {
-    const auto origin = world_point(unit_, turret.coordinate_pivot);
+math::Vec3 UnitCombat::manual_angles(const WeaponProfile& weapon, const math::Vec3& point) {
+    const auto& turret = *weapon.manual_turret;
+    // HPT-02: measure the target in the current socket. The parent may
+    // already have turned toward it before this child's mechanical step.
+    const auto origin = world_point(unit_, land_attachment_point(weapon, turret.coordinate_pivot));
     const math::Vec3 delta{take(math::subtract(point.x, origin.x)), take(math::subtract(point.y, origin.y)),
         take(math::subtract(point.z, origin.z))};
     const auto& m = unit_.transform.rows;
@@ -495,9 +489,12 @@ math::Vec3 UnitCombat::manual_angles(const ManualTurretProfile& turret, const ma
         return take(math::dot(math::Vec3{m[0][column], m[1][column], m[2][column]}, delta));
     };
     const math::Vec3 local{axis(0), axis(1), axis(2)};
-    const auto x = take(math::dot(turret.coordinate_axes[0], local));
-    const auto y = take(math::dot(turret.coordinate_axes[1], local));
-    const auto z = take(math::dot(turret.coordinate_axes[2], local));
+    const auto project = [&](std::size_t column) {
+        return take(math::dot(land_attachment_point(weapon, turret.coordinate_axes[column], true), local));
+    };
+    const auto x = project(0);
+    const auto y = project(1);
+    const auto z = project(2);
     const auto yaw = x.raw() == 0 && y.raw() == 0 ? math::Fixed{} : take(math::atan2_turn(y, x));
     const auto planar = take(math::length(math::Vec2{x, y}));
     const auto pitch = planar.raw() == 0 && z.raw() == 0 ? math::Fixed{} : take(math::atan2_turn(z, planar));
@@ -522,18 +519,20 @@ core::Result<bool> UnitCombat::admit_manual(const CombatUnit& target, const std:
         || target.profile == nullptr || !hostile(target) || !visible_to_me(target) || restricted(*slot, target)) {
         return core::Result<bool>::success(false);
     }
-    const auto posed = manual_pose(*slot, *state_.weapons[index].manual);
-    const auto midpoint = world_point(unit_, local_midpoint(posed));
+    const auto& pose = *state_.weapons[index].manual;
+    const auto posed = manual_pose(*slot, pose);
+    const auto gun = active_weapon(static_cast<std::uint32_t>(index), target.id);
+    const auto midpoint = world_point(unit_, fire_points(posed, unit_.weapon_clock ? gun.bones : nullptr, &pose).middle);
     bool points = true;
     if (slot->manual_turret) {
         // WAD-39: turret admission tests yaw extent only, not current fire cone or pitch.
-        points = std::llabs(manual_angles(*slot->manual_turret, target.position).z.raw())
+        points = std::llabs(manual_angles(*slot, target.position).z.raw())
             <= slot->manual_turret->yaw_extent.raw();
     } else points = pointable(posed, midpoint, target.position);
     const auto distance = squared(midpoint, target.position, RangeMetric::planar);
     const bool minimum_ok = slot->min_range.raw() <= 0
         || math::detail::compare(distance, squared({}, {slot->min_range, {}, {}}, RangeMetric::planar)) >= 0;
-    const auto reach = take(math::add(this->fire_reach(*slot), soft_radius.value_or(target_soft_radius(world_.motion, target))));
+    const auto reach = take(math::add(gun.range, soft_radius.value_or(target_soft_radius(world_.motion, target))));
     const bool accepted = points && within_range(midpoint, target.position, reach, RangeMetric::planar)
         && minimum_ok;
     if (error_) return core::Result<bool>::failure(*error_);
@@ -592,7 +591,7 @@ void UnitCombat::manual_turret(const WeaponProfile& weapon, ManualWeaponState& s
         return value;
     };
     if (const auto* target = world_.find(state.target)) {
-        auto desired = manual_angles(turret, target->position);
+        auto desired = manual_angles(weapon, target->position);
         const auto clamp = [&](const math::Fixed angle, const math::Fixed extent, const math::Fixed offset) {
             auto value = wrap(angle.raw());
             if (extent.raw() > 0 && extent.raw() < 180 * one_raw) {
@@ -632,14 +631,14 @@ bool UnitCombat::hardpoint_turret_fire(const WeaponProfile& weapon, const Manual
     // HPT-03: the full authored cone is a spatial dot gate around the yaw bone's X axis.
     // Pitch belongs only to the optional barrel and cannot change this readiness test.
     const auto& turret = *weapon.manual_turret;
-    const auto origin = world_point(unit_, turret.pivot);
+    const auto origin = world_point(unit_, land_attachment_point(weapon, turret.pivot));
     const math::Vec3 delta{take(math::subtract(target.position.x, origin.x)),
         take(math::subtract(target.position.y, origin.y)), take(math::subtract(target.position.z, origin.z))};
     const auto length = take(math::length(delta));
     if (length.raw() == 0) return false;
     const auto direction = take(math::normalize(delta));
     const auto forward = manual_rotate(turret.axes[0], {}, turret.axes, state.yaw, false, true);
-    const auto axis = take(math::transform_vector(unit_.transform, forward));
+    const auto axis = take(math::transform_vector(unit_.transform, land_attachment_point(weapon, forward, true)));
     const auto cosine = math::sin_cos_turn(math::Fixed::from_raw(weapon.cone_width.raw() / 360)).cosine;
     return take(math::dot(direction, axis)) >= cosine;
 }
@@ -671,7 +670,7 @@ void UnitCombat::hardpoint_turret(const std::uint32_t slot) {
 [[nodiscard]] bool UnitCombat::pointable(const WeaponProfile& weapon, const math::Vec3& midpoint, const math::Vec3& point) {
         if (!weapon.requires_manual_target && weapon.manual_turret_required) {
             // HPT-02: candidate admission tests wrapped yaw, independently of current pose and pitch.
-            return weapon.manual_turret && std::llabs(manual_angles(*weapon.manual_turret, point).z.raw())
+            return weapon.manual_turret && std::llabs(manual_angles(weapon, point).z.raw())
                 <= weapon.manual_turret->yaw_extent.raw();
         }
         const bool turret = weapon.hardpoint == object_weapon;
@@ -714,8 +713,8 @@ void UnitCombat::hardpoint_turret(const std::uint32_t slot) {
 
 UnitCombat::AimScan UnitCombat::aim_scan(const WeaponProfile& weapon, const math::Vec3& midpoint) {
     AimScan scan{midpoint, this->fire_reach(weapon)};
-    scan.parent_projectile = std::any_of(profile_.weapons.begin(), profile_.weapons.end(),
-        [](const WeaponProfile& entry) { return entry.hardpoint == object_weapon && entry.shot.has_value(); });
+    if (!parent_projectile_) parent_projectile_ = body_weapon(&profile_, unit_.alternate_projectile).shot != nullptr;
+    scan.parent_projectile = *parent_projectile_;
     if (weapon.hardpoint == object_weapon || (!weapon.requires_manual_target && weapon.manual_turret_required)) return scan;
     // pointable() admits |yaw| <= cone / 720 turns. Its angle and the sine below are each good to a few raw units of a
     // turn: eight more keep every admitted point inside the planes.
@@ -798,8 +797,8 @@ bool UnitCombat::parts_out_of_aim(const AimScan& scan, const CombatUnit& target,
         const auto radius = target_soft_radius(world_.motion, target);
         // R-11: bone/hardpoint aim adds radius only for a parent with an object projectile;
         // fallback centre aim always adds it. Keep the weapon's exact cone unchanged.
-        const bool parent_projectile = scan != nullptr ? scan->parent_projectile : std::any_of(profile_.weapons.begin(), profile_.weapons.end(),
-            [](const WeaponProfile& entry) { return entry.hardpoint == object_weapon && entry.shot.has_value(); });
+        const bool parent_projectile = scan != nullptr ? scan->parent_projectile
+            : body_weapon(&profile_, unit_.alternate_projectile).shot != nullptr;
         const auto acceptable = [&](const math::Vec3& point, const bool fallback = false) {
             const auto reach = parent_projectile || fallback ? take(math::add(this->fire_reach(weapon), radius)) : this->fire_reach(weapon);
             return within_range(midpoint, point, reach, metric) && pointable(weapon, midpoint, point);
@@ -838,22 +837,21 @@ bool UnitCombat::parts_out_of_aim(const AimScan& scan, const CombatUnit& target,
     }
 
 [[nodiscard]] std::optional<math::Vec3> UnitCombat::lead(
-        const WeaponProfile& weapon, const CombatUnit& target, const math::Vec3& aim, const math::Vec3& muzzle) {
-        if (!weapon.shot || weapon.shot->speed.raw() <= 0) return aim;
+        const ActiveWeapon& gun, const CombatUnit& target, const math::Vec3& aim, const math::Vec3& muzzle) {
+        if (!gun.shot || gun.shot->speed.raw() <= 0) return aim;
         if (target.before_previous_position) return lead_history(target.position, target.previous_position,
-            *target.before_previous_position, aim, muzzle, weapon.shot->speed);
+            *target.before_previous_position, aim, muzzle, gun.shot->speed);
         const math::Vec3 velocity{take(math::subtract(target.position.x, target.previous_position.x)),
             take(math::subtract(target.position.y, target.previous_position.y)),
             take(math::subtract(target.position.z, target.previous_position.z))};
-        return lead_point(aim, muzzle, velocity, weapon.shot->speed);
+        return lead_point(aim, muzzle, velocity, gun.shot->speed);
     }
 
-[[nodiscard]] math::Vec3 UnitCombat::scatter(const WeaponProfile& weapon, const math::Fixed distance, const CombatUnit& target,
+[[nodiscard]] math::Vec3 UnitCombat::scatter(const ActiveWeapon& gun, const math::Fixed distance, const CombatUnit& target,
         const math::Vec3& point, CombatRandom& random) {
         // WFR-01: a hardpoint's spread is over its bonus-scaled fire range; the object weapon's over its bare distance.
-        const auto range = weapon.hardpoint == object_weapon ? unit_.ability_attack_range.value_or(weapon.range)
-            : this->fire_reach(weapon);
-        if (!weapon.shot || range.raw() <= 0) {
+        const auto range = gun.scatter_range;
+        if (!gun.shot || range.raw() <= 0) {
             return point;
         }
         const auto draw = [&](std::int64_t radius) {
@@ -870,7 +868,7 @@ bool UnitCombat::parts_out_of_aim(const AimScan& scan, const CombatUnit& target,
         const auto weathered = [&](const math::Fixed radius) {
             if (!world_.weather_scatter || std::find(world_.weather_immune.begin(), world_.weather_immune.end(), unit_.owner)
                     != world_.weather_immune.end()) return radius;
-            return take(math::multiply(radius, (*world_.weather_scatter)[static_cast<std::size_t>(weapon.shot->category)]));
+            return take(math::multiply(radius, (*world_.weather_scatter)[static_cast<std::size_t>(gun.shot->category)]));
         };
         // DG-24, WLEN-19: the type's fixed radius replaces the rows for every weapon; both are doubled in space and used as
         // authored on land, before the weather. An ability's override (above) is never doubled, and a corruption entry with
@@ -878,9 +876,9 @@ bool UnitCombat::parts_out_of_aim(const AimScan& scan, const CombatUnit& target,
         const auto scale = world_.squad_reach ? 1 : 2;
         if (!unit_.corrupt_inaccuracy && profile_.fire_inaccuracy_fixed_radius.raw() > 0)
             return draw(weathered(math::Fixed::from_raw(profile_.fire_inaccuracy_fixed_radius.raw() * scale)).raw());
-        const auto row = std::find_if(weapon.shot->inaccuracy.begin(), weapon.shot->inaccuracy.end(),
+        const auto row = std::find_if(gun.shot->inaccuracy.begin(), gun.shot->inaccuracy.end(),
             [&](const InaccuracyRow& entry) { return (entry.category_bits & categories(target)) != 0U; });
-        if (row == weapon.shot->inaccuracy.end() || row->distance.raw() <= 0) {
+        if (row == gun.shot->inaccuracy.end() || row->distance.raw() <= 0) {
             return point;
         }
         const auto spread = math::Fixed::from_raw(row->distance.raw() * scale);
@@ -931,7 +929,7 @@ bool UnitCombat::parts_out_of_aim(const AimScan& scan, const CombatUnit& target,
 void UnitCombat::face_target() {
         if (!unit_.can_turn) return;
         const bool destination_turn = unit_.facing_destination.has_value();
-        const auto* target = world_.resolve_target(world_.find(state_.attack_target), unit_.position);
+        const auto* target = resolved_from_hull(state_.attack_target);
         // A-05: a scanned (not player-ordered) target turns a unit with hardpoints only when
         // Auto_Rotate_For_Space_Targeting is set; FoC ships it false.
         const bool scan_turn_allowed = world_.table != nullptr && world_.table->auto_rotate_for_targeting;
@@ -1002,21 +1000,22 @@ RejectReason planetary_special_fire_target_admission(
     const auto* target = find(target_id);
     if (!source) return RejectReason::unit_not_live;
     if (!target) return RejectReason::target_not_live;
-    return planetary_special_fire_target_admission(snapshot.players(), *source, *target);
+    return planetary_special_fire_target_admission(snapshot.players(), *source, *target, snapshot.stances_.get());
 }
 
 RejectReason planetary_special_fire_target_admission(const std::span<const SnapshotPlayer> players,
-    const TacticalInstance& source, const TacticalInstance& target) noexcept {
+    const TacticalInstance& source, const TacticalInstance& target, const CombatTable* content) noexcept {
     if (!source.planetary_weapon) return RejectReason::ability_unavailable;
     if (target.durability && target.durability->hull.raw() <= 0) return RejectReason::target_not_live;
-    if (players_allied(players, source.owner, target.owner)) return RejectReason::target_not_hostile;
+    if (players_allied(players, source.owner, target.owner, content)) return RejectReason::target_not_hostile;
     if (source.entity_id == target.entity_id || !(target.category_bits & source.planetary_weapon->valid_targets))
         return RejectReason::ability_unavailable;
     return RejectReason::none;
 }
 
 core::Result<std::optional<std::uint32_t>> manual_special_fire_admission(
-    const TacticalSnapshot& snapshot, const EntityId source_id, const EntityId target_id, const bool require_gun_ready) {
+    const TacticalSnapshot& snapshot, const EntityId source_id, const EntityId target_id, const bool require_gun_ready,
+    const CombatTable* content) {
     using Result = core::Result<std::optional<std::uint32_t>>;
     const auto instances = snapshot.instances();
     const auto find = [&](const EntityId id) -> const TacticalInstance* {
@@ -1027,17 +1026,19 @@ core::Result<std::optional<std::uint32_t>> manual_special_fire_admission(
     const auto* source = find(source_id);
     const auto* target = find(target_id);
     if (!source || !target) return Result::success(std::nullopt);
-    return manual_special_fire_admission(snapshot.players(), *source, *target, require_gun_ready);
+    return manual_special_fire_admission(snapshot.players(), *source, *target, require_gun_ready, std::nullopt,
+        snapshot.stances_ ? snapshot.stances_.get() : content);
 }
 
 core::Result<std::optional<std::uint32_t>> manual_special_fire_admission(
     const std::span<const SnapshotPlayer> players, const TacticalInstance& source_view,
-    const TacticalInstance& target_view, const bool require_gun_ready, const std::optional<std::uint32_t> hardpoint) {
+    const TacticalInstance& target_view, const bool require_gun_ready, const std::optional<std::uint32_t> hardpoint,
+    const CombatTable* content) {
     using Result = core::Result<std::optional<std::uint32_t>>;
     const auto* source = &source_view;
     const auto* target = &target_view;
     if (source->planetary_weapon) {
-        const auto admitted = planetary_special_fire_target_admission(players, *source, *target);
+        const auto admitted = planetary_special_fire_target_admission(players, *source, *target, content);
         return Result::success(admitted == RejectReason::none ? std::optional(attack_hull) : std::nullopt);
     }
     if (source->manual_weapons.empty() || source->arrival
@@ -1061,6 +1062,7 @@ core::Result<std::optional<std::uint32_t>> manual_special_fire_admission(
     state.weapons.front().manual = assignment;
     detail::CombatWorld world;
     world.relationships = players;
+    world.table = content;
     detail::CombatUnit own, enemy;
     own.id = source->entity_id; own.type_id = source->type_id; own.owner = source->owner; own.team = source->team;
     own.transform = source->fixed_transform;

@@ -467,8 +467,7 @@ public:
     std::vector<Target> new_targets(const Engine& engine) const override {
         std::vector<Target> result;
         for (const auto& unit : host_.view->units) {
-            const auto* type = host_.type(unit.type);
-            if (unit.planetary_weapon || type == nullptr || !type->space_evaluator || engine.target_of_object(unit.id) != nullptr) continue;
+            if (!object_target(unit) || engine.target_of_object(unit.id) != nullptr) continue;
             Target target; target.object = unit.id; target.name = "OBJECT_" + std::to_string(unit.id);
             result.push_back(std::move(target));
         }
@@ -537,6 +536,15 @@ private:
     static Real clamp_to(Real value, Real low, Real high) {
         return value < low ? low : (high < value ? high : value);
     }
+    // GS-10 / WLAI-04: an object is a goal target of its mode when its type has that mode's evaluator flag. On land the
+    // flag comes from every table the land start binds, not only the AI's type registry.
+    [[nodiscard]] bool object_target(const ViewUnit& unit) const {
+        if (unit.planetary_weapon) return false;
+        if (host_.setup.domain == tactical::BattleDomain::land)
+            return std::binary_search(host_.setup.land_evaluator_types.begin(), host_.setup.land_evaluator_types.end(), unit.type);
+        const auto* type = host_.type(unit.type);
+        return type != nullptr && type->space_evaluator;
+    }
     const Host& host_;
 };
 
@@ -546,8 +554,9 @@ inline Context TacticalWorld::goal_context(const PlayerAi& player, const Target*
     context.target = target;
     if (player.enemy_chosen) context.enemy = player.enemy;
     for (const AiPlayer& other : host_.setup.players) {
-        if (!player.enemy_chosen && !context.enemy && !other.neutral && !host_.allied(other.player, player.player)) context.enemy = other.player;
-        if (!context.human && !host_.ai(other.player) && !other.neutral) context.human = other.player;
+        if (!player.enemy_chosen && !context.enemy && host_.enemy(player.player, other.player)) context.enemy = other.player;
+        if (!context.human && !other.neutral && (!host_.setup.perception.campaign_game || other.human)
+            && !host_.ai(other.player)) context.human = other.player;
     }
     return context;
 }
@@ -562,11 +571,14 @@ inline bool TacticalWorld::target_matches(tactical::PlayerId player, const std::
     if (!(type != nullptr && (type->initial_state_visible_under_fow || type->last_state_visible_under_fow)) &&
         detail::object_fogged(*host_.view, *unit, player, never_fogged(type))) return false;
     const bool allied = unit->owner != 0 && host_.players.contains(unit->owner) && !host_.neutral(unit->owner) &&
-        host_.allied(unit->owner, player);
+        host_.allied(player, unit->owner);
     // GS-11: an object with a locomotor is a unit; any other object (a star base has none) is a build pad when it is
     // one (capture ownership alone does not make one) and otherwise a structure.
     const bool still = type != nullptr && (type->star_base || (!type->locomotor && !type->moves));
     if (still && type->build_pad) return flags.contains(allied ? "FRIENDLY_BUILD_PAD" : "ENEMY_BUILD_PAD");
+    // GS-11a: then an object with a positive reinforcement enabling radius is a reinforcement point.
+    if (still && type->reinforcement_point)
+        return flags.contains(allied ? "FRIENDLY_REINFORCEMENT_POINT" : "ENEMY_REINFORCEMENT_POINT");
     const bool structure = still;
     const std::string flag = std::string(allied ? "FRIENDLY_" : "ENEMY_") + (structure ? "STRUCTURE" : "UNIT");
     return flags.contains(flag);
@@ -576,12 +588,27 @@ inline std::vector<Target> TacticalWorld::targets(const Engine& engine, const Pl
     static_cast<void>(player);
     std::vector<Target> result;
     for (const ViewUnit& unit : host_.view->units) {
-        const AiType* type = host_.type(unit.type);
-        if (unit.planetary_weapon || type == nullptr || !type->space_evaluator) continue;
+        if (!object_target(unit)) continue;
         Target target;
         target.object = unit.id;
         target.name = "OBJECT_" + std::to_string(unit.id);
         result.push_back(std::move(target));
+    }
+    // WLAI-05: a land battle's regions are the map's hint zones in map order, not squares of the space grid; a map
+    // without zones has no region target.
+    if (host_.setup.domain == tactical::BattleDomain::land) {
+        const auto* zones = land_zones(host_);
+        for (std::size_t index = 0; zones != nullptr && index < zones->zones.size(); ++index) {
+            const AiZone& zone = zones->zones[index];
+            Target target;
+            target.cell_x = static_cast<std::int32_t>(index);
+            target.x = zone.x;
+            target.y = zone.y;
+            target.region = zone_rect(*zones, zone);
+            target.name = zone.name;
+            result.push_back(std::move(target));
+        }
+        return result;
     }
     if (!host_.setup.bounds) return result;
     const AiBounds& bounds = host_.setup.cell_bounds ? *host_.setup.cell_bounds : *host_.setup.bounds;

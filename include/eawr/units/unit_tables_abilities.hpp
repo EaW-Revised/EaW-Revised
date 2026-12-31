@@ -132,6 +132,7 @@ struct BattlefieldBonus final {
     bool spares_landed_squads{}; // LR5-23: Disable_Reinforcement_Vulnerability (held land upgrades)
     bool base_shield_upgrade{}; // LBS-01: Base_Shield_Upgrade of a held land upgrade
     bool planetary_bombardment{}; // LC-68: Enable_Planetary_Bombardment (held land upgrades)
+    bool bombing_runs{};          // LC-61: Enable_Bombing_Runs (held land upgrades)
     bool operator==(const BattlefieldBonus&) const = default;
 };
 

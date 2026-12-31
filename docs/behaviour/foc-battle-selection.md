@@ -6,8 +6,8 @@
 
 The Forces of Corruption tactical battle UI on the pinned FoC build: how a player picks, selects
 and orders units with the mouse and keyboard, the control groups, and the camera's tactical
-overview past `Distance_Max`. Every rule below was read in the FoC debug build (GamePlayUI,
-GameObjectManager, Player, KeyboardMapping and TacticalCameraController classes) unless it is
+overview past `Distance_Max`. Every rule below was read in the FoC debug build (FoC's in-battle UI,
+its object and player handling, the default keys and the tactical camera) unless it is
 marked as project policy; numbers are from the FoC `GameConstants.xml` and `tacticalcameras.xml`.
 Evidence IDs SEL-1 to SEL-10, GRP-1 to GRP-4 and CAM-1 to CAM-8 map to the research notes kept
 outside the repository. No rig recording was made; runtime checks still open are listed under
@@ -46,12 +46,24 @@ orders, as next-tick commands.
   (fighter double-click picking): the per-frame mouse-over check runs this pick at the cursor and hands its object to the
   bars' unit under the pointer (walk WSU-50) and to the hardpoint reticles; a left click computes
   its action, a targeted ability's included, on the object this pick returns. Click and hover
-  run the same pick. A type with no collision mesh falls back to
-  the box around its drawn pieces (project policy). Ties keep the lower ID, standing in for FoC's
-  first collected. Unverified: the debug build's "model's own collision box" case (no M2 model is
-  known to have one), the collision mask match, meshes the animation hides (all meshes are
-  tested in the bind pose), and whether the sphere's centre (the targeting point at its layer
-  height) differs from the unit's position.
+  run the same pick. Ties keep the lower ID, standing in for FoC's first collected.
+  The viewer still uses the drawn box for a space type without collision geometry.
+  Whether the sphere's centre (the targeting point at its layer height) differs from the
+  unit's position remains unverified.
+- P-1a (land, debug build, object under cursor and model collision dispatch). An authored
+  `COLLISIONBOX` takes precedence over triangles ([FD-10](space-fighters.md)).
+  Otherwise the pointer tests collision-enabled meshes that share the ordinary mask
+  (value 1). Shield surfaces use a different mask (FD-10).
+  Animation-hidden meshes are skipped. A hidden collision proxy can still take a click.
+  The bounds test only rejects misses. The pointer never forces a test of all surfaces,
+  even on a model with no eligible triangles. Only the optional sphere can then give a hit.
+  Shader, opacity and mesh name do not decide whether a light or hologram takes clicks.
+  Particles supply no contact. On the stock command post only the low pedestal has a
+  collision mesh. A click through the beam can select a unit behind it. This applies to
+  standalone points as well as units, structures, turrets and their attachments.
+  The viewer uses reference-pose visibility and placement for collision meshes. Later
+  animation changes to those meshes remain unverified. GPU case
+  `test_land_click_through_command_post_beam`.
 - P-2. Only units the local player sees are picked (the fogged units are not drawn and not
   offered).
 - P-3 (SEL-8, SEL-1). The order point in space is where the cursor ray meets the battle plane
@@ -167,7 +179,7 @@ orders, as next-tick commands.
   implemented: land final facing, the land arrow and preview
   blobs and the "any unit without a legal slot drops the facing" rule, the classic (left-button)
   scheme's compass, and the player-profile option that turns the right-button compass off.
-- O-3 (GRP-1, KeyboardMapping defaults). S stops the selection. A and M toggle the attack and move
+- O-3 (GRP-1, default keys). S stops the selection. A and M toggle the attack and move
   modes. In attack mode a right click on an enemy attacks and any other right click disarms the
   mode; in move mode a right click always moves. A click that gives an order disarms the mode.
 - O-4 (debug build). FoC has no stand-alone face order key. Facing comes from a right drag whose PRESS
@@ -213,7 +225,7 @@ orders, as next-tick commands.
 
 ## Control groups
 
-- G-1 (GRP-1, KeyboardMapping defaults). Keys 1 to 9 and 0 are groups 1 to 9 and 0. The key alone
+- G-1 (GRP-1, default keys). Keys 1 to 9 and 0 are groups 1 to 9 and 0. The key alone
   selects the group, Ctrl stores the selection as the group, Shift adds the group to the
   selection, Alt adds the selection to the group and then selects the group.
 - G-2 (GRP-4). A unit belongs to one group at most; storing it in a group takes it out of any

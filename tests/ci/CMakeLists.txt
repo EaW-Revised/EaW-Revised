@@ -180,6 +180,7 @@ eawr_add_python_contract(python_presentation_renderer_viewer_galactic_pause_bann
 eawr_add_python_contract(python_presentation_renderer_viewer_galactic_paused_reveal_runtime tests.presentation.renderer.test_viewer_galactic_paused_reveal_runtime)
 eawr_add_python_contract(python_presentation_renderer_viewer_galactic_pan_runtime tests.presentation.renderer.test_viewer_galactic_pan_runtime)
 eawr_add_python_contract(python_presentation_renderer_viewer_galactic_right_click_order_runtime tests.presentation.renderer.test_viewer_galactic_right_click_order_runtime)
+eawr_add_python_contract(python_presentation_renderer_viewer_galactic_lan_door_runtime tests.presentation.renderer.test_viewer_galactic_lan_door_runtime)
 eawr_add_python_contract(python_presentation_renderer_viewer_galactic_lan_roster_runtime tests.presentation.renderer.test_viewer_galactic_lan_roster_runtime)
 eawr_add_python_contract(python_presentation_renderer_viewer_galactic_tour_runtime tests.presentation.renderer.test_viewer_galactic_tour_runtime)
 
@@ -193,6 +194,7 @@ add_test(NAME ci_kit_engine COMMAND "${Python3_EXECUTABLE}"
          "${CMAKE_CURRENT_SOURCE_DIR}/test_kit_engine.py")
 add_test(NAME ci_engine_signature_pins COMMAND "${Python3_EXECUTABLE}"
          "${CMAKE_CURRENT_SOURCE_DIR}/test_engine_signature_pins.py")
+
 
 
 

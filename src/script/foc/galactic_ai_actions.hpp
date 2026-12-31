@@ -77,7 +77,7 @@ public:
     // Called on the sim side at the cut, before any body service can query the game owner.
     void capture_conflict_inputs() {
         cut_admission_ = admission_pending_ && admission_pending_();
-        cut_conflict_ = conflict_pending_ && conflict_pending_();
+        cut_conflict_ = (conflict_pending_ && conflict_pending_()) || read_live().has_carried_conflict();
     }
     struct LiveAccesses { std::uint64_t reads{}, writes{}, window_reads{}; };
     LiveAccesses take_body_live_accesses() noexcept {
@@ -501,7 +501,10 @@ private:
         return world_.write();
     }
     [[nodiscard]] bool admission_pending() const { return lane_session_.get() ? cut_admission_ : admission_pending_(); }
-    [[nodiscard]] bool conflict_pending() const { return lane_session_.get() ? cut_conflict_ : conflict_pending_(); }
+    [[nodiscard]] bool conflict_pending() const {
+        if (const auto* lane = lane_session_.get()) return cut_conflict_ || lane->has_carried_conflict();
+        return conflict_pending_() || read_live().has_carried_conflict();
+    }
     [[nodiscard]] const gc::PlanetGraph* graph() const { return world_reader_.get() ? read_input().graph() : read_live().graph(); }
     [[nodiscard]] const gc::GalacticSetup& setup() const { return world_reader_.get() ? read_input().setup() : read_live().setup(); }
     [[nodiscard]] std::uint64_t completed_tick() const { return world_reader_.get() ? read_input().completed_tick() : read_live().completed_tick(); }

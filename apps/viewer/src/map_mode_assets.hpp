@@ -160,6 +160,7 @@ struct ParticlePlacement final {
     std::int64_t scale_raw{};
     std::array<std::int64_t, 12> transform_raw{};
     particles::EmitterFrame frame;
+    std::optional<std::size_t> mesh_bone; // the bone of the mesh an every-vertex effect is bound to
     particles::EffectHandle handle{};
     particles::EffectFrameStats stats;
     std::array<float, 3> bounds_min{};
@@ -196,6 +197,16 @@ struct MapOwnerInput final {
     std::vector<Watched> watched;
     // Admitted attached allocation plus the owners' drain headroom.
     std::size_t live_capacity_limit{};
+};
+
+// The idle clip of a background object of a space map that carries effects (legacy #13548), played as the environment view
+// plays it: the same playback, start frame and clock. `bones` gives the bone of each admitted plan record.
+struct AttachedRide final {
+    std::shared_ptr<const animation::Player> player;
+    animation::IdlePlayback playback{};
+    std::uint32_t start_frame{};
+    sim::math::Mat3x4 placement{};
+    std::map<std::size_t, std::size_t> bones;
 };
 
 // Dry-run backend for an idle-clip owner's system at prepare time, before any
@@ -236,6 +247,11 @@ public:
     // emitters only (the space path has no idle-clip owners).
     [[nodiscard]] bool sync_attached(const particles::MapEffectPlan& before, const particles::MapEffectPlan& after,
         const scene::Scene& scene);
+    // The clips the attached effects of the plan just followed ride from now on: before each sample every such emitter goes
+    // where its bone is at that sample. `clock_offset` is the environment view's. The other effects stay where they are.
+    void ride(std::vector<AttachedRide> rides, std::uint64_t clock_offset);
+    // Ends the attached effects of these map records. Static emitters only, as above.
+    void stop_attached(std::span<const std::uint32_t> records);
     // Advances the clock to presentation tick `tick`: every sample due steps, the frame uploads once (map_owner_frame).
     [[nodiscard]] bool advance_to(std::uint32_t tick, const particles::CameraFrame& camera);
     // WLEN-44: the scene's wind disturbances of the latest game frame (particle owners read them as they step).
@@ -309,6 +325,7 @@ public:
 
 private:
     [[nodiscard]] bool advance(float delta, const particles::CameraFrame& camera, bool last);
+    void follow_rides(std::uint32_t sample);
     struct Clip final {
         std::shared_ptr<const animation::Player> player;
         std::optional<animation::Pose> pose;
@@ -346,6 +363,9 @@ private:
     std::vector<Clip> clips_;
     std::vector<Owned> owners_;
     std::vector<Watched> watches_;
+    std::vector<AttachedRide> rides_;
+    animation::Pose ride_pose_; // kept between samples, so that a steady one allocates nothing
+    std::uint64_t ride_clock_offset_{};
     std::size_t live_capacity_limit_{};
     std::uint32_t frames_{};
     bool failed_{};

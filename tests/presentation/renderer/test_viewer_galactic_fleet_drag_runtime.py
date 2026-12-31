@@ -458,8 +458,8 @@ func _process(delta):
         file.close()
     if frame == 42 + shift: mouse(target, false)
     if ctrl and frame == 44 + shift: modifier(false)
-    # Free the singleton's earlier cell, then split one member of the pair.
-    # Its untouched remainder has no explicit GUI index to hide a cache miss.
+    # GHUD-S105: free an earlier cell, then drop one ship on a different type.
+    # The pair should remain together at its existing anchor.
     if split_remainder:
         if frame == 60:
             motion(split_source, false)
@@ -679,7 +679,7 @@ func _process(delta):
         other = rows["q1_0301"]["group"]
         self.assertTrue(other is None or card["groups"][other]["representative"] != 7001)
 
-    def test_split_count_two_group_keeps_remainder_in_its_cell(self):
+    def test_blocked_drop_keeps_pair_in_its_cell(self):
         fixture = "fleet-drag-split"
         initial, _ = self.capture(fixture)
         before = next(card for card in initial["fleet_hud"]["cards"] if card["fleet"] == 601)
@@ -692,11 +692,11 @@ func _process(delta):
         self.assertNotEqual(original["rect"], first["rect"], "the pair follows a singleton that will vacate its cell")
         data = self.native_drag("split-remainder", fixture=fixture)
         card = next(card for card in data["fleet_hud"]["cards"] if card["fleet"] == 601)
-        remainder = next(index for index, group in enumerate(card["groups"]) if group["representative"] == 7002)
-        self.assertEqual(card["groups"][remainder]["count"], 1)
-        self.assertIsNone(card["groups"][remainder]["gui_index"], "the remainder relies on its group footprint cache")
+        pair = next(index for index, group in enumerate(card["groups"]) if group["representative"] == 7001)
+        self.assertEqual(card["groups"][pair]["count"], 2)
+        self.assertFalse(any(group["representative"] == 7002 for group in card["groups"]))
         current = next(row for row in data["fleet_hud"]["controls"]
-                       if row["name"].startswith("q1_") and row["visible"] and row.get("group") == remainder)
+                       if row["name"].startswith("q1_") and row["visible"] and row.get("group") == pair)
         self.assertEqual(current["rect"], original["rect"])
         self.assertEqual(data["fleet_hud"]["drag"]["cell_reorders"], 2)
         self.assertEqual(data["live_session"]["submitted_orders"], 0)

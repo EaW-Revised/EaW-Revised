@@ -11,11 +11,37 @@
 // land_plan_formations; these functions read the session's squads for it and carry its results out.
 namespace eawr::sim::tactical::session_detail {
 
+// Only for the tick accepting the order. The chase fills in a distance only for a squad that
+// actually needs to approach. A successful group uses the same retained routes as Move.
+struct LandAttackApproach {
+    std::size_t command{}, squad{};
+    math::Vec2 target{};
+    math::Fixed radius{}, distance{};
+    bool grouped{};
+    EntityId target_id{};
+};
+void begin_land_attack_formations(LandSession& land, std::map<EntityId, LandAttackApproach>& approaches);
+
+// A chase pass plans in squad order before applying any of its actions.
+struct LandAttackPlace {
+    math::Vec2 destination{}, heading{};
+};
+using LandAttackPlaces = std::map<EntityId, LandAttackPlace>;
+struct LandAttackLayout {
+    math::Fixed radius{};
+    EntityId target{};
+    const LandAttackPlaces* places{};
+};
+
+[[nodiscard]] bool land_attack_shield_between(const LandSession& land, const std::vector<LiveUnit>& live,
+    std::span<const SnapshotPlayer> players, PlayerId owner, const CombatProfile* guns, math::Fixed margin,
+    math::Vec3 from, math::Vec3 to);
+
 // The formation plan for the eligible squads of one move order, or nullopt (the caller keeps the per-squad rule).
 // `ranges` is each squad's longest attack range (zero when it has none); the rest is read from the land session.
 [[nodiscard]] std::optional<std::vector<LandFormationPlan>> plan_land_group_move(const LandSession& land,
     std::span<const EntityId> squads, math::Vec2 click, const std::map<EntityId, math::Fixed>& ranges,
-    std::uint32_t minimum_width = 0);
+    std::uint32_t minimum_width = 0, std::optional<LandAttackLayout> attack = {});
 
 // A squad leaves any pending formation order that names it (it was given another order). A lead's order is released as
 // a whole: its other members search alone for their slots.

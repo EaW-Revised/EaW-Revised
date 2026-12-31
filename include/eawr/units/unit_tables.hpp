@@ -46,6 +46,8 @@
 // gameconstants.xml) and the ALO models, and hold only Q24 values, strings and
 // indices. Nothing here reads a clock, a thread or host files; the loader is a
 // pure function of its inputs. Loading rules are in docs/unit-data.md.
+namespace eawr::sim { class PartitionExecutor; }
+
 namespace eawr::units {
 
 struct ScriptTypeNames;
@@ -111,6 +113,7 @@ struct UnitType final {
     // (Has_Space_Evaluator) and its Tech_Level. The world never reads them, so the content
     // identity leaves them out.
     bool has_space_evaluator{};
+    bool has_land_evaluator{}; // WLAI-04: Has_Land_Evaluator, a land-mode goal target; AI-only like the space flag
     std::uint32_t tech_level{};
     std::uint32_t base_level{}; // SAE-02: Base_Level on live stations
     std::vector<std::uint32_t> previous_base_levels{}; // SAE-02: resolved Prev_Level_Base chain, AI-only
@@ -159,7 +162,8 @@ struct UnitType final {
         std::vector<std::string> targets;
         std::uint64_t categories{};
         Fixed minimum{}, maximum{}, chance{}, length_fraction{}, end_speed_fraction{};
-        std::uint32_t travel{}, duration{}, drop{}, pull{};
+        Fixed travel_seconds{};
+        std::uint32_t duration{}, drop{}, pull{};
         bool cancel_on_move{};
         bool operator==(const CrowdControl&) const = default;
     };
@@ -185,6 +189,9 @@ struct UnitType final {
     std::optional<sim::tactical::LandBurnRule> burning; // LR11-38: present only for an Is_Combustible type
     std::optional<sim::tactical::LandWanderRule> wander; // WLEN-46: present only for a type with INDIGENOUS_UNIT
     std::optional<sim::tactical::LandDeathBlast> death_blast; // WLEN-48: present only when a death explosion has EXPLOSION
+    // WLAB-42: how many frames the body stays after a death by Force lightning, 0 when it leaves at once. Present only for
+    // a body that leaves before the longest lightning clip of the tables ends.
+    std::optional<std::uint32_t> lightning_body_frames;
     std::vector<sim::tactical::LandAttackProfile> land_attacks;
     // WLAB-85: the sound tags of the nested handlers the land abilities name. Kind none: the attack on structures (WLAB-47).
     // Presentation only, excluded from content identity.
@@ -286,6 +293,7 @@ struct UnitType final {
     // the model has them. Empty without an object weapon or without a _00 bone.
     std::vector<BonePoint> muzzle_bones;
     Fixed deployment_anim_rate{Fixed::from_raw(Fixed::scale)}; // UA-06: Deployment_Anim_Rate of a SPOILER_LOCK type; presentation only, WDP-03 has it in deploy_poses
+    sim::tactical::LandWeaponRig land_rig{};
     std::optional<DeployPoseData> deploy_poses{}; // WDP-01: the weapon bones' places while SPOILER_LOCK's clips play
     std::optional<ObjectTurret> object_turret{};
     std::optional<DeployedWeapon> deployed_weapon{}; // WDP-07: land DEPLOY holders only
@@ -364,6 +372,7 @@ struct UnitType final {
     std::vector<SpecialUnlock> special_unlocks{}; // WSW-10/46: space-automatic battlefield effects.
     bool consume_after_special_fire{}; // WSW-09: authored marker, independent of unlock kind.
     bool consume_after_bombard{}; // LC-68: DUMMY_DESTROY_AFTER_PLANETARY_BOMBARD
+    bool consume_after_bombing{}; // LC-61: DUMMY_DESTROY_AFTER_BOMBING_RUN
     // WLEN-15, land only; empty reads the Default modifiers. Outside this table's identity: the land start binds the
     // modifiers it resolves to.
     std::string weather_category;
@@ -379,6 +388,7 @@ struct UnitType final {
     // WSU-16: station selection metadata, separate from capture-pad simulation identity.
     bool station_community_property{};
     bool construction_blocker{true};
+    bool ground_structure{}; // PU-06: effective DUMMY_GROUND_STRUCTURE behaviour of a land body; the land AI's skirmish BaseLevel counts these too; outside the content identity
     bool child_persists{true};
     bool destroy_when_child_dies{};
     std::optional<Fixed> pad_rebuild_seconds;
@@ -399,6 +409,7 @@ struct UnitType final {
     bool named_hero{}; // WHE-01: authored identity, independent of class/category
     bool generic_hero{};
     bool special_weapon_in_space{}; // WTA-36: Is_Special_Weapon_In_Space, a hero to the AI's type query
+    bool lobbing_superweapon{}; // Only the type's own LandBehavior.
     bool team_named_hero{};
     bool team_generic_hero{};
     using CompanyMember = table_rows::CompanyMember;
@@ -596,7 +607,7 @@ struct UnitTables final {
     std::vector<EnumValue> categories; // GameObjectCategoryType.xml, file order
     std::vector<EnumValue> properties; // GameObjectPropertiesType.xml, file order
     CombatConstants constants;
-    // WLAN-03/06 presentation inputs; excluded from simulation content identity.
+    // WLAN-03/06. WDP-09 includes the constants used to time firing poses in content identity.
     std::vector<NamedConstant> land_animation_constants;
     std::vector<Unresolved> unresolved;
     std::vector<Unresolved> notes;
@@ -650,6 +661,9 @@ struct LoadInput final {
     // WRB-05: keep an upgrade's named switch when no loaded type authors its handler. For a load that holds only a seller
     // and its cards; the caller checks the names against the battle's own types.
     bool keep_unmatched_switches{};
+    // #14111, land only: keep a weapon mount whose bones cannot be placed, for a reader that loads no models and fights no
+    // battle. A session's load leaves it off: a missing muzzle there must not become a shot from the hull's origin (WWP-20).
+    bool land_mounts_without_bones{};
     // SSU-09: the scan (script_type_names) when the caller has already scanned the same mounted corpus; null = the loader
     // scans. The space-entry campaign load keeps the names for its battles (#8454). The loader loads `names`, then (#9138)
     // the `candidates` the catalog declares as game object types.
@@ -797,6 +811,15 @@ struct SpawnPolicy final {
     const UnitTables& tables, const SpawnPolicy& spawn_policy = {},
     std::vector<core::Diagnostic>* notes = nullptr, core::LoadNoteBuffer* load_notes = nullptr);
 
+// #14030: builds a `weapons_only`, skip_object table without load notes on `executor`, the unit types split by index into
+// fixed ranges, so the table and what it skips are the same for any worker count. `beside` runs in the same phase.
+struct CombatPhase {
+    const sim::PartitionExecutor& executor;
+    std::function<void()> beside;
+    DamageTypeIndex damage_names;          // out: the index the table was built with
+    std::optional<core::Diagnostic> failed; // out: the executor could not run the phase
+};
+
 // What a content error in one object does to its table (#4589, docs/unit-data.md "Content errors").
 // strict: the table is refused (our CI and data checks). skip_object: FoC's way, the object's rows
 // are left out and reported, and only a battle that places it fails.
@@ -811,9 +834,12 @@ enum class ContentErrors : std::uint8_t { strict, skip_object };
 // loader reports it in `unresolved`). Fails when two types share a type ID
 // or validate_combat rejects the table. Under skip_object a type whose rows fail is left out and
 // appended to `skipped` (its message names the type) instead.
+// `weapons_only` (#3148, a reader that fights no battle): each profile's weapons and the footprints, without the collision
+// geometry, the priority sets, the obstacles or the whole-table check. Such a table is not one a session may bind.
+// `phase` (#14030): see CombatPhase.
 [[nodiscard]] core::Result<sim::tactical::CombatTable> combat_table(const UnitTables& tables,
     ContentErrors policy = ContentErrors::strict, std::vector<core::Diagnostic>* skipped = nullptr,
-    core::LoadNoteBuffer* load_notes = nullptr);
+    core::LoadNoteBuffer* load_notes = nullptr, bool weapons_only = false, CombatPhase* phase = nullptr);
 
 // The ability table of loaded tables (#76, docs/behaviour/space-abilities.md AB-01 to AB-04): one
 // profile per station, ship and craft type that authors a modelled Unit_Ability (DEFEND, TURBO,

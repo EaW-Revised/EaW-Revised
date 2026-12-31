@@ -3,6 +3,7 @@
 #include "eawr/core/text.hpp"
 #include "story_battle.hpp"
 #include "eawr/battle/start.hpp"
+#include "eawr/campaign/auto_resolve_live.hpp"
 #include "story_tray.hpp"
 #include "game_session_diagnostic.hpp"
 #include "eawr/campaign/story_gui_request.hpp"
@@ -24,6 +25,7 @@
 #include <array>
 #include <atomic>
 #include <charconv>
+#include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <span>
@@ -32,6 +34,7 @@
 #include <set>
 #include <exception>
 #include <map>
+#include <mutex>
 #include <system_error>
 #include <tuple>
 #include <unordered_map>
@@ -198,9 +201,8 @@ std::string GameSession::Impl::with_timeline(const std::string& base, const Time
 std::optional<std::uint64_t> GameSession::Impl::replayed_reward() const {
     return story_reward_of_repeated_effect(world().repeated_native_effects());
 }
-core::Result<void> GameSession::Impl::tell_reward_notices(const std::uint64_t sequence) {
-    auto held = reward_notices.extract(sequence);
-    if (held) for (auto& row : held.mapped()) {
+core::Result<void> GameSession::Impl::tell_reward_notices(std::span<HeldStoryNotice> notices) {
+    for (auto& row : notices) {
         if (row.landing) {
             if (auto told = story_landing(*row.landing); !told) return core::Result<void>::failure(told.error());
         } else if (auto told = row.notice ? story_notice(std::move(*row.notice)) : tech_assigned(row.player, row.tech, row.tech); !told) return told;
@@ -216,7 +218,7 @@ core::Result<void> GameSession::Impl::tell_reward_notices(const std::uint64_t se
 core::Result<bool> GameSession::Impl::story_landing(const galactic::GalacticSession::LandingStoryNotice& landing) {
     namespace st = galactic::story;
     if (const auto reward = replayed_reward()) { // the recording holds the answer (operation 7); the plots hear the landing with the reward
-        reward_notices[*reward].push_back({std::nullopt, {}, {}, landing});
+        reward_notices[*reward].replayed.push_back({std::nullopt, {}, {}, landing});
         return core::Result<bool>::success(false);
     }
     if (scripts && !reconstructing_native_notices)
@@ -283,7 +285,7 @@ core::Result<void> GameSession::Impl::tell_script_landings(const bool all) {
 
 core::Result<void> GameSession::Impl::story_notice(GameStoryNotice notice) {
     if (const auto reward = replayed_reward()) {
-        reward_notices[*reward].push_back({std::move(notice), {}, {}});
+        reward_notices[*reward].replayed.push_back({std::move(notice), {}, {}});
         return core::Result<void>::success();
     }
     world().note_story_notice();
@@ -480,13 +482,16 @@ core::Result<void> GameSession::Impl::apply_story_rewards(const unsigned depth) 
                     record.outcome = applied.value().applied ? "applied" : "refused: " + applied.value().note;
                     declined = !applied.value().applied;
                 }
-                if (auto told = tell_reward_notices(record.sequence); !told) { finish_locks(); return told; }
+                auto held = reward_notices.extract(record.sequence);
+                if (held) if (auto told = tell_reward_notices(held.mapped().replayed); !told) { finish_locks(); return told; }
                 // WST-20/33/34: so are its payment and the starbases it cost. A reward that changed the world wrote a journal entry; an
                 // unlock pays nothing, and its batch publishes the world only at its end.
-                if (story_step && !lock_reward && (repeats_recording() || world().native_effects().size() != effects))
-                    if (auto told = story_step_changes(*story_step, reward_telling | record.sequence); !told) {
+                if (story_step && !lock_reward && (replaying || world().native_effects().size() != effects)) {
+                    if (auto told = story_step_changes(*story_step, reward_telling | record.sequence,
+                            held ? &held.mapped() : nullptr); !told) {
                         finish_locks(); return core::Result<void>::failure(told.error());
                     }
+                }
                 // WST-20: what the reward's notices triggered runs inside it, before the next reward.
                 if (running.engine && story_engine->triggered_sequence() != triggered && depth < max_nested_reward_drains) {
                     finish_locks();
@@ -904,11 +909,17 @@ std::function<core::Result<std::optional<GameSession::StoryBattleHooks>>(const C
 core::Result<std::optional<GameSession::StoryBattleHooks>> GameSession::Impl::story_battle_hooks(const ConflictRecord& record) {
     using R = core::Result<std::optional<StoryBattleHooks>>;
     auto& impl = *this;
+    StoryBattleHooks hooks;
+    if (impl.battle_ai_types) hooks.switched_types = impl.battle_ai_types();
+    const auto without_plot = [&] {
+        if (hooks.switched_types.empty()) return R::success(std::nullopt);
+        return R::success(std::move(hooks));
+    };
     impl.child_story.reset();
     // WGT-31: a battle the story did not launch (no LINK_TACTICAL, no corruption mission) loads the battle objectives plot.
     const bool sandbox = record.layer == BattleLayer::space && record.story_plot.empty() && !record.corruption_mission
         && !impl.world().multiplayer();
-    if ((!record.tactical.story && !sandbox) || !impl.story_engine) return R::success(std::nullopt);
+    if ((!record.tactical.story && !sandbox) || !impl.story_engine) return without_plot();
     StoryBattleRuntime::Spec spec;
     spec.config = impl.story_config;
     const auto load = [&](const std::string& file, std::optional<galactic::PlayerId> owner) {
@@ -936,7 +947,7 @@ core::Result<std::optional<GameSession::StoryBattleHooks>> GameSession::Impl::st
     const auto loaded_before_sandbox = spec.subplots.size();
     if (sandbox && impl.story_missions.contains(galactic::story::upper(sandbox_plot_file)))
         static_cast<void>(load(std::string(sandbox_plot_file), std::nullopt));
-    if (spec.subplots.empty()) return R::success(std::nullopt);
+    if (spec.subplots.empty()) return without_plot();
     spec.flags = impl.story_engine->state().flags;
     // A reward naming a faction acts on the battle's own side of that faction. The galactic table holds the lowest active player of
     // each faction, which is not a side of this battle when the campaign holds two players of the faction.
@@ -951,7 +962,7 @@ core::Result<std::optional<GameSession::StoryBattleHooks>> GameSession::Impl::st
     }
     for (const auto& seat : impl.world().snapshot()->seats())
         if (seat.kind == galactic::SeatKind::human && seat.active) { spec.owner = seat.player; break; }
-    if (!spec.owner) return R::success(std::nullopt);
+    if (!spec.owner) return without_plot();
     if (spec.subplots.size() > loaded_before_sandbox) {
         // WGT-31: the primary objective is to defend when the local player defends, else to attack; it is complete when the
         // local player's faction wins.
@@ -969,9 +980,8 @@ core::Result<std::optional<GameSession::StoryBattleHooks>> GameSession::Impl::st
     auto runtime = StoryBattleRuntime::create(std::move(spec));
     if (!runtime) return R::failure(runtime.error());
     impl.child_story = runtime.value();
-    StoryBattleHooks hooks;
     hooks.link = runtime.value()->link();
-    hooks.control_switches = runtime.value()->control_switches();
+    hooks.switches_control = runtime.value()->switches_control();
     hooks.wrap = [owned = runtime.value()](script::authoritative::ScriptedTacticalSession& session,
         std::shared_ptr<script::authoritative::ScriptEngine> inner) { return owned->wrap(session, std::move(inner)); };
     hooks.types = [owned = runtime.value()](auto types) { owned->set_types(std::move(types)); };
@@ -980,7 +990,7 @@ core::Result<std::optional<GameSession::StoryBattleHooks>> GameSession::Impl::st
 
 // WST-51/62: when a story battle ends its plot hands its flags back to the one flag table; a mission the local player did not
 // win tells the parent's plots STORY_MISSION_LOST. Its skipped battle-end screen (WGP-81) is closed by the battle's return.
-core::Result<void> GameSession::Impl::finish_story_battle(const BattleResult& result) {
+core::Result<void> GameSession::Impl::finish_story_battle(const BattleResult& result, const BattleAiTypes& controllers) {
     namespace st = galactic::story;
     auto runtime = std::exchange(child_story, nullptr);
     if (story_engine) story_engine->clear_battle_plots();
@@ -991,6 +1001,20 @@ core::Result<void> GameSession::Impl::finish_story_battle(const BattleResult& re
     // WST-41: and the ability locks it set; the original keeps them on the player (debug build: no reset between modes).
     for (const auto& row : runtime->engine().state().ability_locks) story_engine->set_ability_lock(row);
     story_engine->take_battle_switches(runtime->engine().state()); // WST-42/43: the next battles keep them
+    // Return the final controller once per side, before the parent can react to a lost mission.
+    // The native inbox owns both queued and applied profiles across campaign checkpoints.
+    for (const auto& [player, type] : controllers) {
+        std::string refusal = "no native AI is installed";
+        if (*ai_control_switch) {
+            auto handed = (*ai_control_switch)(player, type);
+            if (!handed) return core::Result<void>::failure(handed.error());
+            refusal = std::move(handed).value();
+        }
+        if (!refusal.empty()) {
+            auto note = "battle controller " + type + " for player " + std::to_string(player) + " not retained: " + refusal;
+            if (story_reported.insert(note).second) story_notes.push_back(std::move(note));
+        }
+    }
     galactic::PlayerId local{};
     for (const auto& seat : world().snapshot()->seats())
         if (seat.kind == galactic::SeatKind::human && seat.active) { local = seat.player; break; }
@@ -1301,7 +1325,7 @@ core::Result<void> GameSession::Impl::tech_assigned(galactic::PlayerId player, s
     if (!story_engine) return core::Result<void>::success();
     if (const auto reward = replayed_reward()) {
         if (!story_engine->started()) starting_tech.try_emplace(player, previous);
-        reward_notices[*reward].push_back({std::nullopt, player, level});
+        reward_notices[*reward].replayed.push_back({std::nullopt, player, level});
         return core::Result<void>::success();
     }
     world().note_story_notice();
@@ -1309,6 +1333,16 @@ core::Result<void> GameSession::Impl::tech_assigned(galactic::PlayerId player, s
     notice.kind = galactic::story::Economy::tech_level; notice.value = level; notice.object_owner = player;
     return story_engine->notify(player, notice);
 }
+
+namespace {
+std::vector<std::uint64_t> story_change_words(std::span<const std::uint8_t> payload) {
+    std::vector<std::uint64_t> words(payload.size() / 8);
+    for (std::size_t i = 0; i < words.size() * 8; ++i) words[i / 8] |= std::uint64_t{payload[i]} << (i % 8 * 8);
+    if (payload.size() % 8 || words.size() < 5 || words.size() % 2 == 0 || words[2] > (words.size() - 3) / 2)
+        return {};
+    return words;
+}
+} // namespace
 
 GameSession::Impl::StoryStepStart GameSession::Impl::story_step_start() {
     StoryStepStart start;
@@ -1321,6 +1355,15 @@ GameSession::Impl::StoryStepStart GameSession::Impl::story_step_start() {
     if (story_engine->has_event_type("STORY_DESTROY_BASE") && snapshot->control())
         for (const auto& row : snapshot->control()->planets)
             if (row.starbase.level) start.starbases.emplace(row.planet, StoryStepStart::Starbase{row.starbase.owner, row.starbase.level});
+    // Older recordings told transfer losses in round zero, after control. Leave just those
+    // planets to the journal. Control runs before the replay barrier has applied the entry.
+    if (!start.starbases.empty()) for (const auto& effect : world().pending_step_effects()) {
+        if (effect.kind != galactic::NativeEffectKind::story_changes) continue;
+        const auto words = story_change_words(effect.payload);
+        if (words.empty() || words[0] != tick || words[1] != 0) continue;
+        for (std::size_t i = 0; i < words[2]; ++i) start.starbases.erase(words[3 + 2 * i]);
+        break;
+    }
     return start;
 }
 
@@ -1374,13 +1417,38 @@ core::Result<void> GameSession::Impl::tell_story_step_changes(const StoryStepCha
 // world (reward_telling with the reward's sequence) and one after each run of the rewards for what no reward told, so nothing waits
 // over a save. A replay applies the journaled effects of a step before its story service, so it cannot find out
 // again what was new at which moment: the live step journals each telling and the replay repeats it. True when a plot was told.
-core::Result<bool> GameSession::Impl::story_step_changes(StoryStepStart& start, const std::uint64_t round) {
+core::Result<bool> GameSession::Impl::story_step_changes(StoryStepStart& start, const std::uint64_t round,
+        const RewardNotices* reward) {
+    const auto conquests = reward ? std::span(reward->conquests) : std::span<const galactic::PoliticalControlEffect>{};
     using Told = core::Result<bool>;
     auto changed = take_story_step_changes(start);
     if (repeats_recording()) {
         story_step_journal.erase(story_step_journal.begin(), story_step_journal.lower_bound({tick, 0}));
         auto recorded = story_step_journal.extract({tick, round});
         changed = recorded.empty() ? StoryStepChanges{} : std::move(recorded.mapped());
+        // The replay snapshot can already contain a later replacement when a reward tells its loss.
+        for (const auto& loss : changed.lost_starbases) start.starbases.erase(loss.first);
+    }
+    // Keep a single telling for this reward. Losses precede ownership, balances follow
+    // the count. Older recordings have no capture credit and must never infer one.
+    if (!conquests.empty()) {
+        if (auto told = tell_story_step_changes({changed.lost_starbases, {}}); !told) return Told::failure(told.error());
+        if (auto told = world().with_conquest_view(reward->at_count, [&] { return conquest_notices(conquests); }); !told)
+            return Told::failure(told.error());
+        const bool replay = repeats_recording();
+        for (const auto& effect : conquests) {
+            if (!replay) {
+                if (auto paid = pay_story_capture(world(), effect); !paid) return Told::failure(paid.error());
+            }
+            if (auto told = world().with_conquest_view(reward->at_balance, [&] {
+                    world().note_capture_reward(effect, world().snapshot()->events().size());
+                    return core::Result<void>::success();
+                }); !told) return Told::failure(told.error());
+        }
+        if (!replay) {
+            auto payments = take_story_step_changes(start);
+            changed.balances.insert(changed.balances.end(), payments.balances.begin(), payments.balances.end());
+        }
     }
     if (changed.lost_starbases.empty() && changed.balances.empty()) return Told::success(false);
     if (!repeats_recording()) {
@@ -1394,17 +1462,16 @@ core::Result<bool> GameSession::Impl::story_step_changes(StoryStepStart& start, 
         if (auto saved = world().append_native_effect(galactic::NativeEffectKind::story_changes, std::move(payload)); !saved)
             return Told::failure(saved.error());
     }
+    if (!conquests.empty()) changed.lost_starbases.clear(); // already told before conquest
     if (auto told = tell_story_step_changes(changed); !told) return Told::failure(told.error());
     return Told::success(true);
 }
 
 // The replay owner of NativeEffectKind::story_changes: keeps the telling for the step's story service.
 core::Result<void> GameSession::Impl::replay_story_step_changes(const std::span<const std::uint8_t> payload) {
-    std::vector<std::uint64_t> words(payload.size() / 8);
-    for (std::size_t i = 0; i < words.size() * 8; ++i) words[i / 8] |= std::uint64_t{payload[i]} << (i % 8 * 8);
+    const auto words = story_change_words(payload);
+    if (words.empty()) return fail<void>("invalid story changes journal");
     const auto id = [](const std::uint64_t word) { return word <= std::numeric_limits<galactic::PlayerId>::max(); };
-    if (payload.size() % 8 || words.size() < 5 || words.size() % 2 == 0 || words[2] > (words.size() - 3) / 2)
-        return fail<void>("invalid story changes journal");
     StoryStepChanges changed;
     for (std::size_t i = 3; i < words.size(); i += 2) {
         const bool base = (i - 3) / 2 < words[2];
@@ -1422,11 +1489,6 @@ core::Result<void> GameSession::Impl::replay_story_step_changes(const std::span<
 // the plots first (WGS-140: plots load before the authored forces, credits and tech).
 core::Result<void> GameSession::Impl::service_story(StoryStepStart& start) {
     if (!story_engine) return core::Result<void>::success();
-    const struct StepScope {
-        StoryStepStart*& step;
-        StepScope(StoryStepStart*& slot, StoryStepStart& value) : step(slot) { step = &value; }
-        ~StepScope() { step = nullptr; }
-    } step_scope{story_step, start};
     auto begun = world().begin_native_output_phase();
     if (!begun) return core::Result<void>::failure(begun.error());
     auto output = std::move(begun).value();
@@ -1435,6 +1497,7 @@ core::Result<void> GameSession::Impl::service_story(StoryStepStart& start) {
         int exceptions{std::uncaught_exceptions()};
         ~PublishedException() { if (std::uncaught_exceptions() > exceptions) output.record_fault(); }
     } exceptional{*output};
+    const galactic::GalacticSession::NativeAuthorScope author(world(), {galactic::NativeWriter::story, 0}); // #13296
     const auto run = [&]() -> core::Result<void> {
         if (!story_engine->started()) {
             // WGS-140, WST-31/33: the plots are loaded when the starting forces are placed: each placed fleet links to its orbit and
@@ -1483,9 +1546,19 @@ std::string GameSession::Impl::with_story(const std::string& base, const std::st
     put_digest(bytes, base); put_digest(bytes, story); return core::sha256_hex(bytes);
 }
 
-core::Result<void> GameSession::Impl::control_notices(std::span<const galactic::PoliticalControlEffect> effects,
-        std::span<const galactic::Planet> planets) {
+core::Result<void> GameSession::Impl::conquest_notices(std::span<const galactic::PoliticalControlEffect> effects) {
     for (const auto& effect : effects) if (effect.owner_changed) {
+        // The control service runs before the step comparison, in a replay too. Consume only this
+        // planet's loss so a listener activated by conquest cannot hear it later in the step.
+        if (story_step) {
+            auto& bases = story_step->starbases;
+            const auto base = bases.find(effect.planet);
+            if (base != bases.end() && !world().has_starbase(effect.planet, base->second.owner)) {
+                const auto owner = base->second.owner;
+                bases.erase(base);
+                if (auto told = tell_story_step_changes({{{effect.planet, owner}}, {}}); !told) return told;
+            }
+        }
         const auto at = story_planets.find(effect.planet);
         const auto name = at == story_planets.end() ? std::string{} : at->second;
         // WGM-192: both broadcasts follow caps, before the ordinary reward.
@@ -1494,6 +1567,12 @@ core::Result<void> GameSession::Impl::control_notices(std::span<const galactic::
         if (auto delivered = story_notice({{}, galactic::story::ConquestCountNotice{
             name, effect.planet}, effect.old_owner, effect.new_owner}); !delivered) return delivered;
     }
+    return core::Result<void>::success();
+}
+
+core::Result<void> GameSession::Impl::control_notices(std::span<const galactic::PoliticalControlEffect> effects,
+        std::span<const galactic::Planet> planets) {
+    if (auto told = conquest_notices(effects); !told) return told;
     if (control_observer) {
         world().note_native_output_published();
         return control_observer(effects, planets);
@@ -1529,6 +1608,18 @@ core::Result<void> GameSession::Impl::battle_notice(GalacticAiBattleKind kind, c
     // Borrowed for the call only: the AI runtime copies the facts it needs, and its own inbox decides when the AI applies them
     // (at once on the reference schedule, at the next window start on the async one).
     return native_ai.battle(GalacticAiBattleNotice{kind, tick, conflict, *snapshot, result, automatic});
+}
+
+core::Result<void> GameSession::Impl::bind_battle_galaxy() {
+    if (!child || !native_ai.bind_battle_galaxy) return core::Result<void>::success();
+    // An AI window's body that still runs reads and writes the same world: it finishes first, as before a save.
+    if (scripts) if (auto settled = scripts->settle_ai(); !settled) return settled;
+    if (auto bound = native_ai.bind_battle_galaxy(); !bound) return bound;
+    // The parent's galaxy hash covers the AI's synchronization digest, which the bind can move.
+    auto hash = galaxy_hash();
+    if (!hash) return core::Result<void>::failure(hash.error());
+    child->galaxy_hash = std::move(hash).value();
+    return core::Result<void>::success();
 }
 
 core::Result<std::string> GameSession::Impl::native_hash() const {
@@ -1704,6 +1795,33 @@ bool GameSession::Impl::human_side(const galactic::PlayerId owner) const {
     });
 }
 
+bool GameSession::Impl::room_auto_resolves() const {
+    return world().multiplayer() && world().setup().auto_resolve_always && admission && !admission->arbitration.forced_tactical;
+}
+
+galactic::AutoResolveSelection GameSession::Impl::auto_resolve_rule(const sim::EntityId conflict) const {
+    const auto pinned = pinned_rules.find(conflict);
+    return pinned != pinned_rules.end() ? pinned->second : solver_override.value_or(world().setup().auto_resolve_selection);
+}
+
+bool GameSession::Impl::land_prompt(const ConflictRecord& conflict) const {
+    if (conflict.layer != BattleLayer::land || layer(BattleLayer::land).services.tactical_refusal.empty()
+        || conflict.corruption_mission || !conflict.story_plot.empty() || !conflict.linked_mission_options.empty()
+        || auto_resolve_rule(conflict.id).solver != galactic::AutoResolveSolverId::modern) return false;
+    // "Always", of the campaign or of the room. The admission, the vote recompute, the choices and the view all read this answer.
+    if (layer(BattleLayer::land).services.auto_resolve_always
+        || (world().multiplayer() && world().setup().auto_resolve_always)) return false;
+    return human_side(conflict.invader) || human_side(conflict.defender);
+}
+
+void GameSession::Impl::settle_land_route(const ConflictRecord& conflict, Arbitration& arbitration) const {
+    const auto waits = std::exchange(arbitration.land_prompt, std::nullopt);
+    if (!waits || !land_prompt(conflict)) return;
+    if (*waits) arbitration.route = ConflictRoute::pending_tactical;
+    else if (arbitration.route == ConflictRoute::pending_tactical || arbitration.route == ConflictRoute::vote)
+        arbitration.route = ConflictRoute::instant_auto;
+}
+
 bool GameSession::Impl::pending_retreat_room_off() const {
     return world().multiplayer() && !world().setup().pending_retreat_allowed;
 }
@@ -1713,7 +1831,9 @@ PendingRetreatOffer GameSession::Impl::pending_retreat_offer(const galactic::Sea
     using Refusal = PendingRetreatRefusal;
     // DEV-43: a multiplayer room offers Retreat at the prompt only when its agreed rule says so (a solo prompt follows the local tweak,
     // which the viewer applies; the session stays as it was). Decided first, from the setup every peer agreed on.
-    if (pending_retreat_room_off()) return {false, Refusal::room_off, 0};
+    // Calling off a landing (#14112) is no such retreat: it belongs to every land prompt of the modern rules.
+    const bool landing = admission && land_prompt(admission->conflict);
+    if (!landing && pending_retreat_room_off()) return {false, Refusal::room_off, 0};
     // Decided only from the agreed session state (the open prompt, the seat table, the recorded votes) and the frozen conflict,
     // so every peer reaches the same answer at the same tick. A fought battle (route tactical) can no longer be left this way.
     if (!admission || !conflict_pause || child || staged) return {false, Refusal::not_pending, 0};
@@ -1723,8 +1843,11 @@ PendingRetreatOffer GameSession::Impl::pending_retreat_offer(const galactic::Sea
     if (!issuer || !issuer->active || issuer->kind != galactic::SeatKind::human
         || (issuer->player != conflict.invader && issuer->player != conflict.defender)) return {false, Refusal::not_a_side, 0};
     if (votes.contains(issuer->player)) return {false, Refusal::already_chose, 0};
+    if (landing) return issuer->player == conflict.invader ? PendingRetreatOffer{true, Refusal::none, 0}
+        : PendingRetreatOffer{false, Refusal::unavailable, 0};
     // A corruption mission and a story-linked battle must be fought: their plots settle the result, not a withdrawal.
-    if (conflict.corruption_mission || !conflict.story_plot.empty()) return {false, Refusal::unavailable, 0};
+    if (conflict.corruption_mission || !conflict.story_plot.empty()
+        || (!world().multiplayer() && !conflict.linked_mission_options.empty())) return {false, Refusal::unavailable, 0};
     const auto& planner = layer(conflict.layer).services.pending_retreat;
     if (!planner) return {false, Refusal::unavailable, 0};
     auto rules = planner(conflict);
@@ -1915,6 +2038,23 @@ core::Result<std::string> GameSession::Impl::hash() {
     const auto native_hashed = with_native(base.value(), native.value());
     const auto story = story_engine ? with_story(native_hashed, story_engine->digest()) : native_hashed;
     auto digest = with_timeline(with_summary(story, interactive_seat, summary_conflict), *timelines, bool(native_ai.state));
+    if (solver_override) {
+        constexpr std::string_view domain = "eawr-solo-auto-resolve-v1";
+        std::vector<std::uint8_t> bytes(domain.begin(), domain.end());
+        put_digest(bytes, digest);
+        const auto put_rule = [&](const auto& rule) {
+            put(bytes, static_cast<std::uint8_t>(rule.solver), 1); put(bytes, rule.version, 4);
+            put(bytes, rule.fingerprint, 8); put(bytes, rule.difficulty_modifiers, 1);
+        };
+        put_rule(*solver_override);
+        for (const auto& [id, rule] : pinned_rules) {
+            put(bytes, id, 8);
+            put_rule(rule);
+        }
+        const bool ai_sync = digest.rfind("ea470101", 0) == 0;
+        digest = core::sha256_hex(bytes);
+        if (ai_sync) digest.replace(0, 8, "ea470101");
+    }
     if (debug_used.used()) {
         // A clean game never reaches here: its hash bytes stay exactly as before.
         constexpr std::string_view domain = "eawr-debug-used-v1";
@@ -2109,6 +2249,12 @@ GameSession::GameSession(galactic::GalacticSession galaxy) : impl_(std::make_uni
         return defeat.takes_emptied_transport ? owner->world().apply_battle_return_losses(removed, blows)
             : owner->world().apply_battle_losses(removed, blows);
     };
+    impl_->world().set_free_creation_handler([owner = impl_.get()](galactic::TypeId type) {
+        auto& returns = owner->return_state.heroes;
+        // WGA-158: a plan cancels every pending return of this type across players and planets.
+        const auto cancelled = std::erase_if(returns, [&](const auto& record) { return record.type == type; });
+        if (cancelled) owner->world().sync_victory_hero_returns(returns);
+    });
     impl_->world().set_ability_consumption_handler([owner = impl_.get(), consume_hero](const galactic::HeroDefeat& defeat) {
         return consume_hero(owner, defeat, nullptr);
     });
@@ -2241,6 +2387,38 @@ GameSession::GameSession(galactic::GalacticSession galaxy) : impl_(std::make_uni
     impl_->world().set_control_effects_handler([owner = impl_.get()](const auto effects, const auto planets) {
         return owner->control_notices(effects, planets);
     });
+    impl_->world().set_script_conquest_handler([owner = impl_.get()](const auto& transfer, bool replay) -> core::Result<void> {
+        const auto& effect = transfer.effect;
+        if (transfer.lost_base && owner->story_engine) {
+            if (owner->story_step) owner->story_step->starbases.erase(effect.planet);
+            if (auto told = owner->tell_story_step_changes({{{effect.planet, transfer.lost_base}}, {}}); !told) return told;
+        }
+        if (!effect.owner_changed) return core::Result<void>::success(); // loss before departure
+        auto& world = owner->world();
+        if (auto told = world.with_conquest_view(transfer.at_count, [&] {
+                return owner->conquest_notices(std::span(&effect, 1));
+            }); !told) return told;
+        if (!effect.first_capture) return core::Result<void>::success();
+        auto balance = transfer.balance;
+        if (!replay) {
+            if (auto paid = pay_story_capture(world, effect, true); !paid) return paid;
+            const auto snapshot = world.snapshot();
+            for (const auto& account : snapshot->player_economy()->players)
+                if (account.player == effect.new_owner) balance = account.credits;
+        }
+        if (!balance) return fail<void>("script capture has no balance");
+        return world.with_conquest_view(transfer.at_balance, [&] {
+            world.note_capture_reward(effect, world.snapshot()->events().size());
+            // Compare subsequent changes against the balance just told, even at the cap.
+            world.consume_story_credit(effect.new_owner);
+            if (owner->story_step) {
+                auto& credits = owner->story_step->credits;
+                if (credits.contains(effect.new_owner)) credits.at(effect.new_owner) = *balance;
+            }
+            if (!owner->story_engine) return core::Result<void>::success();
+            return owner->tell_story_step_changes({{}, {{effect.new_owner, balance->raw() / sim::math::Fixed::scale}}});
+        });
+    });
 }
 GameSession::GameSession(GameSession&&) noexcept = default;
 GameSession& GameSession::operator=(GameSession&&) noexcept = default;
@@ -2261,13 +2439,34 @@ core::Result<GameSession> GameSession::create(const galactic::GalacticSetup& set
     if (!galaxy) return core::Result<GameSession>::failure(galaxy.error());
     return core::Result<GameSession>::success(GameSession(std::move(galaxy).value()));
 }
-core::Result<GameSession> GameSession::from_replay(const galactic::GalacticReplay& replay) {
+core::Result<void> GameSession::check_replay_rules(const galactic::GalacticReplay& replay,
+    std::uint64_t local_auto_resolve_fingerprint) const {
+    const auto differs = [&](const galactic::AutoResolveSelection& rule) {
+        return rule.solver == galactic::AutoResolveSolverId::modern && rule.fingerprint != local_auto_resolve_fingerprint;
+    };
+    // The room agrees its rules once, in the setup. A recorded change has no effect there (its execution refuses it), so only the
+    // setup decides.
+    if (galaxy().multiplayer())
+        return differs(replay.setup.auto_resolve_selection)
+            ? fail<void>("RevisedAutoResolve.xml differs from the multiplayer replay") : core::Result<void>::success();
+    if (differs(replay.setup.auto_resolve_selection) ||
+        std::any_of(replay.commands.begin(), replay.commands.end(), [&](const auto& command) {
+            const auto* change = std::get_if<galactic::SetAutoResolve>(&command.payload);
+            return change && differs(change->selection);
+        }))
+        return fail<void>("RevisedAutoResolve.xml differs from the solo replay");
+    return core::Result<void>::success();
+}
+core::Result<GameSession> GameSession::from_replay(const galactic::GalacticReplay& replay, std::uint64_t local_auto_resolve_fingerprint) {
     if (auto valid = galactic::validate_replay(replay); !valid) return core::Result<GameSession>::failure(valid.error());
     auto created = create(replay.setup);
     if (!created) return created;
+    if (auto checked = created.value().check_replay_rules(replay, local_auto_resolve_fingerprint); !checked)
+        return core::Result<GameSession>::failure(checked.error());
     for (const auto& command : replay.commands)
         if (auto submitted = created.value().submit(command); !submitted) return core::Result<GameSession>::failure(submitted.error());
-    if (auto staged = created.value().impl_->world().stage_native_replay(replay.native_effects, replay.final_tick_count); !staged)
+    if (auto staged = created.value().impl_->world().stage_native_replay(replay.native_effects, replay.final_tick_count, 0,
+            replay.native_authors); !staged)
         return core::Result<GameSession>::failure(staged.error());
     return created;
 }
@@ -2345,6 +2544,8 @@ core::Result<void> GameSession::restore_galactic_ai(const GalacticAiSave& save) 
     // The parent's galaxy hash covers the AI's synchronization digest, which the restore above just replaced: a child kept the
     // value from before it, so re-read it (the other restore steps that move the parent do the same).
     if (restored && impl_->child) impl_->child->galaxy_hash = impl_->galaxy_hash().value();
+    // A save from inside a battle: its battle asks about the galaxy the machines that ran on bound when they made that save.
+    if (restored) if (auto bound = impl_->bind_battle_galaxy(); !bound) return bound;
     return restored;
 }
 std::map<std::string, std::vector<std::uint8_t>> GameSession::restored_galactic_ai_components() const {
@@ -2477,8 +2678,30 @@ core::Result<galactic::HeroSchedule> GameSession::schedule_hero_defeat(const gal
 void GameSession::set_hero_placement(galactic::HeroPlacement placement) { impl_->hero_placement = std::move(placement); }
 void GameSession::set_live_hero_returns(LiveHeroReturns services) { impl_->live_hero_returns = std::move(services); }
 void GameSession::set_story_spawner(StorySpawner spawner) { impl_->story_spawner = std::move(spawner); }
+GameSession::RewardConquestHandler GameSession::reward_conquest_handler() {
+    return [owner = impl_.get()](std::uint64_t sequence, const galactic::PoliticalControlEffect& effect) {
+        auto& notices = owner->reward_notices[sequence];
+        notices.conquests.push_back(effect);
+        if (owner->repeats_recording()) notices.at_count = owner->world().snapshot();
+        owner->world().note_story_notice(); // the existing notice entry gives replay the reward sequence
+    };
+}
+std::function<void(std::uint64_t)> GameSession::reward_group_end_handler() {
+    return [owner = impl_.get()](std::uint64_t sequence) {
+        // A plot without a balance or base listener writes no story_changes entry.
+        // Keep the paid view before another reward can change the account or cap.
+        const auto reward = owner->reward_notices.find(sequence);
+        if (reward != owner->reward_notices.end() && reward->second.at_count)
+            reward->second.at_balance = owner->world().snapshot();
+    };
+}
 void GameSession::set_story_rewards(StoryRewardApplier applier) { impl_->story_rewards = std::move(applier); }
 void GameSession::set_debug_verbs(DebugVerbApplier applier) { impl_->debug_verbs = std::move(applier); }
+void GameSession::set_battle_ai_types(std::function<BattleAiTypes()> read) { impl_->battle_ai_types = std::move(read); }
+std::function<GameSession::BattleAiTypes()> GameSession::battle_ai_type_provider() const {
+    // Layer services can be bound before the native AI and survive moves of the session.
+    return [impl = impl_.get()] { return impl->battle_ai_types ? impl->battle_ai_types() : BattleAiTypes{}; };
+}
 std::shared_ptr<GameSession::AiControlSwitch> GameSession::ai_control_switch_slot() { return impl_->ai_control_switch; }
 const std::optional<CampaignSwitchRequest>& GameSession::pending_campaign_switch() const noexcept { return impl_->campaign_switch; }
 std::optional<CampaignSwitchRequest> GameSession::settle_campaign_switch() noexcept {
@@ -2537,7 +2760,13 @@ std::vector<AutoResolveOutcomeApplication> GameSession::auto_resolve_history() c
     }
     return records;
 }
-void GameSession::clear_auto_resolve_history() noexcept { impl_->outcome_history = {}; impl_->outcome_record_index = 0; impl_->latest_auto_outcome.reset(); }
+void GameSession::clear_auto_resolve_history(bool keep_recorded) noexcept {
+    for (auto& row : impl_->outcome_history)
+        if (!keep_recorded || !row || !row->solver_record) row.reset();
+    if (!keep_recorded) impl_->outcome_record_index = 0;
+    if (!keep_recorded || !impl_->latest_auto_outcome || !impl_->latest_auto_outcome->solver_record)
+        impl_->latest_auto_outcome.reset();
+}
 std::shared_ptr<const AutoResolveOutcomeApplication> GameSession::latest_auto_resolve_outcome() const noexcept { return impl_->latest_auto_outcome; }
 void GameSession::set_auto_resolve_withdrawal(AutoResolveWithdrawal withdraw) { impl_->auto_withdraw = std::move(withdraw); }
 void GameSession::set_auto_resolve_progress_reader(AutoResolveProgressReader reader) { impl_->auto_progress = std::move(reader); }
@@ -2575,7 +2804,7 @@ bool GameSession::has_pending_conflict_for_admission() const noexcept { return i
 GameSession::NativeConflictReaders GameSession::native_conflict_readers() const {
     return {[owner = impl_.get()] { return owner->staged || owner->admission; },
         [owner = impl_.get()] { return owner->child || owner->staged || owner->admission || !owner->queued_admissions.empty()
-            || !owner->waiting_admissions.empty() || owner->world().pending_native_invasion(); }};
+            || !owner->waiting_admissions.empty() || (owner->world().pending_native_invasion() && !landing_to_come(owner->world())); }};
 }
 void GameSession::set_pending_retreat_planner(BattleLayer layer, PendingRetreatPlanner planner) {
     impl_->layer(layer).services.pending_retreat = std::move(planner);
@@ -2634,9 +2863,144 @@ std::function<std::shared_ptr<script::foc::CampaignGlobals>()> GameSession::chil
         return late;
     };
 }
+AutoResolveForecast::Status forecast_status(const PendingConflictView& view, const galactic::AutoResolveSelection& rule) {
+    using Status = AutoResolveForecast::Status;
+    Status hidden = Status::ready;
+    // A side that voted and waits for its opponent keeps its card (#14121), though its button is spent.
+    const bool closed = view.alert && !view.alert->resolve_admitted
+        && (view.alert->single_button || !view.alert->waiting_for_opponent);
+    if (view.conflict.layer != BattleLayer::space && !view.land.active) hidden = Status::land; // no prompt that could show it
+    else if (closed && !view.alert->single_button && !view.arbitration.forced_tactical)
+        hidden = Status::unavailable;
+    else if (view.arbitration.forced_tactical || closed)
+        hidden = view.conflict.story_plot.empty() ? Status::forced : Status::story;
+    else if (rule.solver != galactic::AutoResolveSolverId::modern) hidden = Status::original;
+    else if (view.arbitration.overrun != OverrunLoser::none) hidden = Status::fallback;
+    return hidden;
+}
+
+void GameSession::set_forecast_service(ForecastService service) { impl_->forecast_service = std::move(service); }
+void GameSession::set_room_forecast_service(RoomForecastService service) { impl_->room_forecast_service = std::move(service); }
+void GameSession::set_room_forecast_check(std::function<void(const std::string&)> report) { impl_->room_forecast_check = std::move(report); }
+
+std::function<void(const std::string&)> GameSession::Impl::default_room_forecast_check() {
+#ifndef NDEBUG
+    return [](const std::string& message) { std::fprintf(stderr, "%s\n", message.c_str()); };
+#else
+    return {};
+#endif
+}
+GameSession::Impl::RoomPrompt::Control GameSession::Impl::room_control(const ConflictRecord& conflict,
+    const galactic::AutoResolveSelection& rule) const {
+    return {conflict.id, rule, {human_side(conflict.invader), human_side(conflict.defender)},
+        battle_ai_types ? battle_ai_types() : BattleAiTypes{}};
+}
+void GameSession::Impl::close_room_forecast() {
+    room_prompt.reset();
+    if (room_solve && room_solve->finished()) room_solve.reset();
+}
+ForecastPoll GameSession::Impl::room_forecast(const ConflictRecord& conflict, const galactic::AutoResolveSelection& rule,
+    const galactic::PlayerId player) {
+    auto control = room_control(conflict, rule);
+    // The open prompt freezes the galaxy, so the fleets should never differ. If they do, the card follows them.
+    std::vector<RoomPrompt::Fleet> fleets;
+    for (const auto& fleet : world().snapshot()->fleets())
+        if (fleet.orbit == conflict.planet && (fleet.owner == conflict.invader || fleet.owner == conflict.defender))
+            fleets.push_back({fleet.id, fleet.owner, fleet.members});
+    if (!room_prompt || room_prompt->control != control || room_prompt->forces != conflict.forces || room_prompt->fleets != fleets) {
+        room_prompt.reset();
+        room_prompt.emplace(RoomPrompt{std::move(control), conflict.forces, std::move(fleets), {}, {}});
+    }
+    if (!room_prompt->solve) {
+        // One solve runs at a time and only the newest inputs wait, however often a seat drops and returns. This is asked again
+        // on every published tick, so the waiting one starts by itself and nothing here waits.
+        if (room_solve && !room_solve->finished()) return [] { return ForecastTicket{}; };
+        room_solve = room_forecast_service(conflict, world().snapshot(), rule);
+        if (!room_solve) return {};
+        room_prompt->solve = room_solve;
+    }
+    auto& poll = room_prompt->cards[player];
+    if (!poll) {
+        struct Card { std::mutex mutex; ForecastTicket ticket; };
+        auto view = world().view_snapshot({player});
+        if (!view) view = world().snapshot(); // a game without map intelligence: the card finds no row and shows the enemy as unknown
+        poll = [solve = room_prompt->solve, view = std::move(view), player, card = std::make_shared<Card>()] {
+            if (!solve->finished()) return ForecastTicket{};
+            const std::lock_guard lock(card->mutex);
+            if (!card->ticket) card->ticket = solve->card(player, view);
+            return card->ticket;
+        };
+    }
+    return poll;
+}
+void GameSession::Impl::check_room_forecast(const ConflictRecord& conflict, const galactic::AutoResolveSelection& rule,
+    const AutoResolveOutcomeApplication& outcome) const {
+    // Never waits. A seat that left or returned in this very tick had no time to get a new card, so there is nothing to compare.
+    if (!room_forecast_check || !room_prompt || !room_prompt->solve || !room_prompt->solve->finished()
+        || room_prompt->control != room_control(conflict, rule) || room_prompt->solve->agrees(outcome)) return;
+    room_forecast_check("auto-resolve forecast: the shared result of battle " + std::to_string(conflict.id)
+        + " differs from the forecast shown on this machine");
+}
+
+bool GameSession::validate_forecast(sim::EntityId conflict, const ForecastTicket& ticket) const {
+    if (impl_->world().multiplayer()) return true; // no local ticket decides whether a networked vote counts
+    const auto view = pending_conflict_view();
+    if (!view || !view->choice_ready || view->conflict.id != conflict) return true; // normal choice refusal owns closed conflicts
+    if (!view->forecast || !ticket || view->forecast() != ticket)
+        return false;
+    const auto pinned = impl_->pinned_rules.find(conflict);
+    const auto rule = pinned == impl_->pinned_rules.end()
+        ? impl_->solver_override.value_or(impl_->world().setup().auto_resolve_selection) : pinned->second;
+    return bool(impl_->forecast_service(view->conflict, impl_->world().snapshot(), rule, view->required.front(), ticket));
+}
+
 void GameSession::set_auto_resolver(AutoResolver resolve) { impl_->auto_resolver = std::move(resolve); }
 void GameSession::set_conflict_viability(ConflictViability viability) { impl_->conflict_viability = std::move(viability); }
 bool GameSession::has_auto_resolver() const noexcept { return static_cast<bool>(impl_->auto_resolver); }
+void GameSession::set_auto_resolver_inputs(std::shared_ptr<const AutoResolverInputs> inputs) {
+    impl_->resolver_inputs = std::move(inputs);
+}
+sim::galactic::AutoResolveSelection GameSession::auto_resolve_selection() const {
+    return impl_->solver_override.value_or(impl_->world().setup().auto_resolve_selection);
+}
+const AutoResolverInputs* GameSession::auto_resolver_inputs() const {
+    return impl_->resolver_inputs.get();
+}
+bool GameSession::saved_auto_resolve_rules_differ(std::uint64_t local_fingerprint) const {
+    if (impl_->world().multiplayer()) return false;
+    const auto differs = [&](const galactic::AutoResolveSelection& rule) {
+        return rule.solver == galactic::AutoResolveSolverId::modern && rule.fingerprint != local_fingerprint;
+    };
+    return differs(impl_->solver_override.value_or(impl_->world().setup().auto_resolve_selection))
+        || std::any_of(impl_->pinned_rules.begin(), impl_->pinned_rules.end(), [&](const auto& row) { return differs(row.second); });
+}
+std::vector<core::LoadNote> GameSession::report_auto_resolver_notes(const sim::PartitionExecutor& workers) {
+    if (const auto* modern = modern_auto_resolver_inputs()) {
+        static_cast<void>(auto_resolver_land_profiles(*modern, &workers)); // both sides
+        impl_->resolver_notes_reported = true;
+        return auto_resolver_load_notes(*modern);
+    }
+    if (!impl_->resolver_inputs) return {};
+    release_auto_resolver_tables(*impl_->resolver_inputs);
+    return auto_resolver_settings_notes(*impl_->resolver_inputs);
+}
+std::vector<core::LoadNote> GameSession::take_late_auto_resolver_notes() {
+    if (!impl_->resolver_notes_wanted || impl_->resolver_notes_reported
+        || !auto_resolver_profiles_ready(*impl_->resolver_inputs)) return {};
+    impl_->resolver_notes_reported = true;
+    auto notes = auto_resolver_load_notes(*impl_->resolver_inputs);
+    for (const auto& read : auto_resolver_settings_notes(*impl_->resolver_inputs)) // the load reported these
+        if (const auto at = std::find(notes.begin(), notes.end(), read); at != notes.end()) notes.erase(at);
+    return notes;
+}
+const AutoResolverInputs* GameSession::modern_auto_resolver_inputs() const {
+    const auto modern = sim::galactic::AutoResolveSolverId::modern;
+    if (impl_->solver_override.value_or(impl_->world().setup().auto_resolve_selection).solver == modern
+        || std::any_of(impl_->pinned_rules.begin(), impl_->pinned_rules.end(),
+            [&](const auto& pin) { return pin.second.solver == modern; }))
+        return impl_->resolver_inputs.get();
+    return nullptr;
+}
 void GameSession::set_auto_resolve_checkpoint_services(AutoResolveStateWriter writer, AutoResolveStateReader reader) {
     impl_->auto_state_writer = std::move(writer); impl_->auto_state_reader = std::move(reader);
 }
@@ -2699,13 +3063,16 @@ bool GameSession::Impl::unprompted_battle_waiting() const noexcept {
 bool GameSession::battle_entry_needs_service() const noexcept { return impl_->unprompted_battle_waiting(); }
 const ConflictRecord* GameSession::pending_conflict() const noexcept { return impl_->admission ? &impl_->admission->conflict : nullptr; }
 std::optional<PendingConflictView> GameSession::pending_conflict_view(galactic::SeatId observer) const {
-    if (!impl_->admission) return std::nullopt;
+    if (!impl_->admission) { impl_->close_room_forecast(); return std::nullopt; }
     const auto route = impl_->admission->arbitration.route;
     const bool choice_ready = impl_->conflict_pause
         && (route == ConflictRoute::pending_tactical || route == ConflictRoute::vote);
     PendingConflictView view{impl_->admission->conflict, impl_->admission->arbitration, choice_ready, {}, {}, {}, {}, false, {}};
     // WAR-08: AlwaysBypassAutoResolve shows the single-button alert (a presentation fact; the recorded arbitration is untouched).
     if (impl_->bypass_auto_resolve) view.arbitration.forced_tactical = true;
+    // #14112: nothing can force a fight that has no Begin; Auto-Resolve stays its way out.
+    view.land.active = (route == ConflictRoute::pending_tactical || route == ConflictRoute::vote) && impl_->land_prompt(view.conflict);
+    if (view.land.active) view.arbitration.forced_tactical = false;
     for (const auto& [player, choice] : impl_->votes) view.votes.emplace_back(player, choice);
     for (const auto owner : {view.conflict.invader, view.conflict.defender})
         if (impl_->human_side(owner)) view.required.push_back(owner);
@@ -2713,8 +3080,17 @@ std::optional<PendingConflictView> GameSession::pending_conflict_view(galactic::
     view.zoom_wait = impl_->conflict_zoom_waiting();
     // DEV-43 (#9634): the retreat choice of the observing seat's side. An observer outside the fight sees it refused.
     view.retreat = choice_ready ? impl_->pending_retreat_offer(impl_->seat(observer))
-        : PendingRetreatOffer{false, impl_->pending_retreat_room_off() ? PendingRetreatRefusal::room_off : PendingRetreatRefusal::not_pending, 0};
-    if (impl_->pending_alert) if (const auto inputs = impl_->pending_alert(view.conflict)) {
+        : PendingRetreatOffer{false, !view.land.active && impl_->pending_retreat_room_off() ? PendingRetreatRefusal::room_off : PendingRetreatRefusal::not_pending, 0};
+    if (view.land.active && choice_ready) {
+        const auto* seat = impl_->seat(observer);
+        const bool chooses = seat && seat->active && seat->kind == galactic::SeatKind::human
+            && (seat->player == view.conflict.invader || seat->player == view.conflict.defender) && !impl_->votes.contains(seat->player);
+        view.land.auto_resolve = !observer.value || chooses;
+        view.land.call_off = view.retreat.offered;
+    }
+    if (impl_->pending_alert) if (auto inputs = impl_->pending_alert(view.conflict)) {
+        if (view.land.active) inputs->always_bypass = inputs->linked_tactical = inputs->tutorial_player
+            = inputs->tutorial_forced = inputs->story_prevented = false;
         const auto vote = impl_->votes.find(inputs->local);
         view.alert = pending_battle_alert_view(view.conflict, *inputs, choice_ready,
             vote == impl_->votes.end() ? std::optional<bool>{} : vote->second);
@@ -2741,6 +3117,33 @@ std::optional<PendingConflictView> GameSession::pending_conflict_view(galactic::
             // The canonical session service owns MP defaults. Presentation never injects a second local timeout.
             view.alert->timeout_due = false;
         }
+    }
+    if (view.land.active && view.alert) view.alert->begin_admitted = view.alert->timeout_due = false;
+    const auto* viewer = impl_->seat(observer);
+    const bool playing = viewer && viewer->active && viewer->kind == galactic::SeatKind::human;
+    // #14121: in a networked game every seat of a fighting side has its side's card. Everybody else has none.
+    const bool room = impl_->world().multiplayer();
+    const bool offered = room ? impl_->room_forecast_service && playing
+            && std::find(view.required.begin(), view.required.end(), viewer->player) != view.required.end()
+        : view.required.size() == 1 && impl_->forecast_service
+            && (!observer.value || (playing && viewer->player == view.required.front()));
+    if (choice_ready && offered) {
+        const auto pinned = impl_->pinned_rules.find(view.conflict.id);
+        const auto rule = pinned == impl_->pinned_rules.end()
+            ? impl_->solver_override.value_or(impl_->world().setup().auto_resolve_selection) : pinned->second;
+        using Status = AutoResolveForecast::Status;
+        const auto hidden = forecast_status(view, rule);
+        if (hidden != Status::ready) {
+            auto result = std::make_shared<AutoResolveForecast>();
+            result->status = hidden;
+            view.forecast = [result] { return result; };
+        } else if (room) {
+            // The AI still acts in the tick that opens the vote (GFS-37), so the solve reads the state of the tick after it.
+            // `vote_started` is that tick's number before it completed, `tick` counts the completed ones.
+            if (impl_->vote_started && impl_->tick > *impl_->vote_started + 1)
+                view.forecast = impl_->room_forecast(view.conflict, rule, viewer->player);
+            else view.forecast = [] { return ForecastTicket{}; };
+        } else view.forecast = impl_->forecast_service(view.conflict, impl_->world().snapshot(), rule, view.required.front(), {});
     }
     return view;
 }
@@ -3173,6 +3576,18 @@ core::Result<void> GameSession::connect_story_link(const std::shared_ptr<Galacti
                         galactic::story::Consumer::text, std::string(galactic::story::game_message_request), {*key}}});
             }
         }
+        // WGUI-104: a script's advisor hint switch, for the HUD of the player it names. Presentation only.
+        if (!impl->repeats_recording()) {
+            for (const auto& command : report.presentation) {
+                if (command.verb != verb_advisor_hints || command.arguments.size() != 3) continue;
+                const auto* player = std::get_if<script::authoritative::Handle>(&command.arguments[0].data);
+                const auto* mode = std::get_if<std::string>(&command.arguments[1].data);
+                const auto* enabled = std::get_if<bool>(&command.arguments[2].data);
+                if (!player || !mode || !enabled) continue;
+                impl->story_presentation.push_back({static_cast<galactic::story::Player>(player->id), galactic::story::ConsumerRequest{
+                    galactic::story::Consumer::control, std::string(galactic::story::advisor_hints_request), {*mode, *enabled ? "1" : "0"}}});
+            }
+        }
         // GOL-21: script particle objects, for every player to see. Presentation only.
         if (!impl->repeats_recording()) {
             std::optional<std::uint64_t> frame;
@@ -3193,13 +3608,14 @@ core::Result<void> GameSession::connect_story_link(const std::shared_ptr<Galacti
         // leave the report here, in command order, so the plot verbs below are unaffected.
         std::erase_if(report.commands, [&](const script::authoritative::ScriptCommand& command) {
             if (command.verb == verb_story_effect) {
-                // #7132: Set_Tech_Level / Lock_Tech / Unlock_Tech, applied by the reward provider (SET_TECH_LEVEL as that story reward, the
-                // other two as list moves of their own). A replay carries them in the native journal, so a replayed script applies nothing.
+                // #7132: Set_Tech_Level / Lock_Tech / Unlock_Tech, applied by the reward provider (SET_TECH_LEVEL as that story reward, but
+                // held at the player's maximum, the other two as list moves of their own). A replay carries them in the native journal, so a
+                // replayed script applies nothing.
                 const auto& args = command.arguments;
                 const auto text = [&](std::size_t at) { const auto* value = at < args.size() ? std::get_if<std::string>(&args[at].data) : nullptr; return value ? *value : std::string{}; };
                 if (args.size() != 4) return true;
                 galactic::story::Triggered record;
-                record.event = "SCRIPT_" + text(0);
+                record.event = std::string(script_effect_event) + text(0);
                 record.reward_type = text(0);
                 record.owner = static_cast<galactic::story::Player>(std::strtoull(text(1).c_str(), nullptr, 10));
                 for (std::size_t slot = 0; slot < 2; ++slot) if (!text(2 + slot).empty()) record.reward_params[slot] = {text(2 + slot)};
@@ -3290,7 +3706,7 @@ galactic::GalacticReplay GameSession::record() const {
     for (const auto& command : commands)
         if (const auto* order = std::get_if<galactic::TacticalLayerCommand>(&command.payload); order && order->paused)
             final_tick = std::max(final_tick, command.key.tick + 1);
-    return {std::move(setup), final_tick, std::move(commands), std::move(window)};
+    return {std::move(setup), final_tick, std::move(commands), std::move(window), impl_->world().native_authors()};
 }
 GameRecording GameSession::recording() const {
     return {record(), impl_->conflicts, impl_->load_fixups, impl_->admissions, impl_->conflict_services, impl_->history,

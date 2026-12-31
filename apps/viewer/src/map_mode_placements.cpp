@@ -704,6 +704,7 @@ void MapMode::State::compose_placement_instances(scene::VfsAssetCache& cache, Pl
             if (upload == nullptr || (upload->shadow_only && !any_seen)) continue;
             const sim::EntityId entity = next_entity++;
             instances.push_back({entity, upload->renderer_asset, matrix});
+            renderer->set_object_type(entity, placement.object_id);
             if (upload->shadow_only) { // in no count and no bounds of what is drawn
                 bounds.shadow_pieces.push_back(entity);
                 if (whole_low[0] <= whole_high[0]) { // from the axes of the file to those of the renderer

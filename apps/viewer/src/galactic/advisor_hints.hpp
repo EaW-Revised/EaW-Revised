@@ -75,6 +75,16 @@ inline void set_all_hints(HintEntries& entries, bool enabled) {
     for (auto& entry : entries) entry.enabled = enabled;
 }
 
+// WGUI-104: a story script's switch for one mode, by the name Get_Game_Mode gives it. It changes that mode's flag alone.
+// False for a name that is no mode; nothing changes then.
+inline bool set_mode_hints(HintEntries& entries, std::string_view mode, bool enabled) {
+    const auto entry = mode == "Galactic" ? std::optional{HintMode::galactic} : mode == "Land" ? std::optional{HintMode::land}
+        : mode == "Space" ? std::optional{HintMode::space} : std::nullopt;
+    if (!entry) return false;
+    entries[static_cast<std::size_t>(*entry)].enabled = enabled;
+    return true;
+}
+
 // Unverified (GFSC-25 not captured): the first frame a campaign timeline is seen past the fresh deadline (a restored
 // save) waits the fresh 90-frame delay from that frame instead of firing at once.
 inline void first_hint_frame(HintEntry& entry, std::uint64_t frame) {

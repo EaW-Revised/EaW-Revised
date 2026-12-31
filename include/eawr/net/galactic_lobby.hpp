@@ -34,9 +34,13 @@ inline constexpr std::string_view galactic_lobby_options_tag = "gc";
 // Added once, to the host's first preparation line in chat: the room refuses changes until preparation ends.
 inline constexpr std::string_view galactic_prepare_locked_note = "Room locked while preparing.";
 // gc3 added the host's cheats flag (DC-7 #8374); gc4 adds the room's retreat rule after it (DEV-43 #9634). One format per build: the
-// rule is a field of every text (off = 0). gc5 adds the story-event rule after the retreat rule (WST-D1) and only gc5 decodes.
-inline constexpr unsigned galactic_lobby_options_version = 6;
-// Stock MP_Default_Allow_Auto_Resolve (WAR-01): 0 always, 1 never, 2 ask, 3 overwhelming odds.
+// rule is a field of every text (off = 0). gc5 adds the story-event rule after the retreat rule (WST-D1), gc6 the fleet grouping rule
+// and gc7 the auto-resolve rules (#3148) after it; only the current version decodes.
+inline constexpr unsigned galactic_lobby_options_version = 7;
+// The auto-resolve option (WAR-01: 0 always, 1 never, 2 ask, 3 overwhelming odds). A campaign room offers Always and Ask only, and any
+// value but 0 is Ask (WGP-71). A new room and the dialog's Defaults start at Ask (WGP-70); whether the original's room starts at the
+// data's MP_Default_Allow_Auto_Resolve instead is not established (#11872).
+inline constexpr std::uint32_t galactic_lobby_auto_resolve_always = 0;
 inline constexpr std::uint32_t galactic_lobby_default_auto_resolve = 2;
 inline constexpr std::uint32_t galactic_lobby_max_auto_resolve = 3;
 // Battle-vote timeout, a host setting (#6156, owner D9): seconds a battle vote waits between different human sides. A room's
@@ -128,8 +132,8 @@ struct GalacticLobbyOptions {
     bool custom{};
     std::int64_t credits{}, starting_tech{}, maximum_tech{};
     bool allow_heroes{true};
-    // MP_Default_Allow_Auto_Resolve seed (WAR-01). The setup offer does not carry it yet: it is agreed here and
-    // applied by the arbitration slice (GCMP-06).
+    // WAR-01 / WGP-71: 0 resolves every battle of the campaign at once, without a prompt; any other value asks. The roster and the
+    // setup offer carry it to every peer (MpRoster::auto_resolve_always).
     std::uint32_t auto_resolve{galactic_lobby_default_auto_resolve};
     // Seconds a battle vote waits between different human sides (#6156). The host sets it, every peer arms the same tick
     // count from it. A new room starts at the campaign data's vote-dialog tag AutoResolveVoteDefaultTimeOut (owner decision
@@ -147,21 +151,36 @@ struct GalacticLobbyOptions {
     // WST-D1: story events without the `Multiplayer` flag run in this room. No lobby control: the host's RevisedFeatures.xml value.
     bool untagged_story_events{};
     bool space_fleet_grouping{};
+    // #3148: the host's auto-resolve rules; the host's value counts, on the same path as the retreat rule.
+    sim::galactic::AutoResolveSelection auto_resolve_selection{};
     std::vector<GalacticLobbyRow> rows;
     friend bool operator==(const GalacticLobbyOptions&, const GalacticLobbyOptions&) = default;
 };
+
+// #14110: the auto-resolve rules a host picks for a room. The original has no difficulty switch, so its value is always the default one
+// and an Original room stays byte-equal to a room from before the choice. The fingerprint is stamped from the mounted file at Start.
+[[nodiscard]] inline sim::galactic::AutoResolveSelection galactic_lobby_auto_resolve_rules(const bool modern, const bool difficulty) noexcept {
+    sim::galactic::AutoResolveSelection rules;
+    if (!modern) return rules;
+    rules.solver = sim::galactic::AutoResolveSolverId::modern;
+    rules.version = sim::galactic::auto_resolve_modern_version;
+    rules.difficulty_modifiers = difficulty;
+    return rules;
+}
 
 // The retreat rule of a NEW room: the project's one default (campaign::pending_retreat_default_on). Called by the host's lobby when it
 // opens a room; the options factory below and every decoder keep a missing value off, so a saved game, an old text or an old offer is
 // never changed by the default.
 // The viewer passes its feature file's values instead (RF-07).
 inline void apply_new_room_defaults(GalacticLobbyOptions& options, const bool pending_retreat = eawr::campaign::pending_retreat_default_on,
-    const bool untagged_story_events = false) noexcept {
+    const bool untagged_story_events = false, const sim::galactic::AutoResolveSelection& auto_resolve_rules = {}) noexcept {
     options.pending_retreat = pending_retreat;
     options.untagged_story_events = untagged_story_events;
+    options.auto_resolve_selection = auto_resolve_rules;
 }
 
-// Canonical text, same style as the skirmish v1 codec (`<pending retreat>` and `<story events>` follow `<cheats>`): `gc5 <delay> <seed> <auto resolve> <vote timeout> <cheats> <pending retreat> <story events> <custom> <credits>
+// Canonical text, same style as the skirmish v1 codec (the room rules follow `<cheats>`): `gc7 <delay> <seed> <auto resolve> <vote timeout> <cheats> <pending retreat> <story events> <grouping> <solver>
+// <solver version> <fingerprint> <difficulty modifiers> <custom> <credits>
 // <start tech> <max tech> <heroes> "<difficulty>" <row count>` then per row `<player> <faction id> <flags>
 // "<faction>" <human> <dropout>`. Decode accepts only bytes that re-encode to themselves; an unknown version is
 // refused by name.

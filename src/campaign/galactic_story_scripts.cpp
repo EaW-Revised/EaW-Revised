@@ -24,6 +24,7 @@
 #include "eawr/script/numeric/q24_boundary.hpp"
 #include "eawr/script/script_text.hpp"
 #include "eawr/sim/world.hpp"
+#include "../script/foc/fleet_assembly.hpp"
 #include "../script/foc/story_plot_bindings.hpp"
 #include "../script/foc/mode_time.hpp"
 
@@ -281,17 +282,29 @@ auth::Binding make_player_lookup(const GalacticStoryPlayers& players, bool multi
     };
 }
 
-// #7102/#7964: Player.Is_Human for a registered player (its seat is human-controlled in the setup, fixed for the session);
-// anything else is a named fault. One rule for the story host and the object-script host.
-core::Result<void> register_player_is_human(auth::ScriptScheduler& scheduler, const GalacticStoryPlayers& players) {
+// #7102/#7964: Player.Is_Human for a registered player; anything else is a named fault. One rule for the story host and the
+// object-script host: whether a human controls the faction in the completed world (WGS-P10), so a faction a person takes over is
+// human from that tick on, and not once its last person has left. A campaign without the seat-control policy answers its setup's
+// seats. The story host reads the world through `reader`; the object host has none and asks its world host.
+core::Result<void> register_player_is_human(auth::ScriptScheduler& scheduler, const GalacticStoryPlayers& players,
+    const auth::GalacticSnapshotReader& reader) {
     std::map<std::uint64_t, bool> humans;
     for (const auto& player : players.players) humans.emplace(player.id, player.human);
     return scheduler.register_method(script::foc::handle_player, "Is_Human",
-        [humans = std::move(humans)](auth::BindingContext&, const auth::ValueList& arguments) {
+        [humans = std::move(humans), reader](auth::BindingContext& context, const auth::ValueList& arguments) {
             using HumanResult = core::Result<auth::ValueList>;
             const auto* self = arguments.empty() ? nullptr : std::get_if<auth::Handle>(&arguments.front().data);
             if (!self || self->kind != script::foc::handle_player || arguments.size() != 1 || !humans.contains(self->id))
                 return HumanResult::failure(problem("Is_Human requires a registered player"));
+            if (reader) {
+                const auto snapshot = reader();
+                const auto human = snapshot ? sim::galactic::human_controls(*snapshot, static_cast<sim::galactic::PlayerId>(self->id)) : std::nullopt;
+                if (human) return HumanResult::success({auth::Value{*human}});
+            } else {
+                auto answer = context.query_immediate("galactic.human_controls", {arguments.front()});
+                if (answer && !answer.value().empty()) return answer;
+                if (!answer && answer.error().code != auth::codes::missing_api) return answer;
+            }
             return HumanResult::success({auth::Value{humans.at(self->id)}});
         });
 }
@@ -996,7 +1009,8 @@ void add_galactic_despawn_rule(GalacticWorldImmediateRules& rules) {
             const auto* row = actor(id);
             if (!row)
                 if (const auto born = births.find(id); born != births.end()) row = born->second;
-            return row && !row->dead && !row->delete_pending && row->current_type == type->id;
+            // A fleet that this batch of a replay has merged away is in the found world still; the live batch has lost it.
+            return row && !row->dead && !row->delete_pending && row->current_type == type->id && (!own || batch.object(id));
         };
         sim::EntityId newest{};
         const auto born = [&](sim::EntityId id) { if (id > newest && births.contains(id) && matches(id)) newest = id; };
@@ -1105,6 +1119,12 @@ void add_galactic_owner_rule(GalacticWorldImmediateRules& rules) {
             return Values::failure(staged.error());
         return Values::success({});
     });
+    rules.queries.emplace("galactic.story_starbase_level", [](const GalacticWorldBatch& batch, const auth::ValueList& args) -> Values {
+        const auto* planet = args.size() == 1 ? std::get_if<auth::Handle>(&args[0].data) : nullptr;
+        const auto level = planet ? batch.shadow().script_starbase_level(planet->id) : std::nullopt;
+        if (!level) return Values::success({});
+        return Values::success({auth::Value::number(script::numeric::LuaNumber(static_cast<int>(*level)))});
+    });
     rules.queries.emplace("galactic.story_planet_owner", [](const GalacticWorldBatch& batch, const auth::ValueList& args) -> Values {
         const auto* planet = args.size() == 1 ? std::get_if<auth::Handle>(&args[0].data) : nullptr;
         const auto owner = planet ? batch.shadow().script_planet_owner(planet->id) : std::nullopt;
@@ -1113,77 +1133,31 @@ void add_galactic_owner_rule(GalacticWorldImmediateRules& rules) {
     });
 }
 
-// WST-98 (legacy #6826): Assemble_Fleet over the story batch's own view, so a unit spawned earlier in the same step is live. Each
-// element is placed by its container, in list order: a unit of a fleet puts that fleet in play, a fleet is in play itself, a planet
-// takes no part, and a landed unit is lifted into orbit, into the fleet in play or else a new one. Merging two fleets is still a
-// named fault, never a half assembly: a refused call leaves the batch as it was.
+// WST-98 (legacy #6826): Assemble_Fleet over the story batch's own view, so a unit spawned earlier in the same step is live. The rule
+// itself is foc::assemble_fleet, shared with the AI's scripts. A refused call leaves the batch as it was.
 void add_galactic_assemble_rule(GalacticWorldImmediateRules& rules) {
     using Values = core::Result<auth::ValueList>;
-    rules.verbs.emplace("galactic.assemble_fleet", [](GalacticWorldBatch& batch, const auth::ValueList& args) -> Values {
-        const auto* list = args.size() == 1 ? std::get_if<std::vector<auth::Value>>(&args[0].data) : nullptr;
-        if (!list || list->empty()) return Values::failure(problem("Assemble_Fleet requires a table of units"));
-        auto& shadow = batch.shadow();
-        const auto before = shadow;
-        const auto refuse = [&](core::Diagnostic error) { shadow = before; return Values::failure(std::move(error)); };
-        std::optional<sim::galactic::FleetId> assembled;
-        sim::galactic::PlanetId at{};
-        for (const auto& item : *list) {
-            const auto* object = std::get_if<auth::Handle>(&item.data);
-            if (!object || object->kind != script::foc::handle_game_object)
-                return refuse(problem("Assemble_Fleet -- unexpected type found in table of units to assemble. These should all be game objects"));
-            // The batch's rows: the completed world's, with this step's creations and lifts.
-            const auto into = assembled.value_or(0);
-            const auto live = [&](sim::EntityId id) -> const sim::galactic::CensusObject* {
-                const auto* row = batch.object(id, into);
-                return row && !row->dead && !row->delete_pending ? row : nullptr;
-            };
-            const auto* actor = live(object->id);
-            const sim::galactic::Fleet* fleet = batch.fleet(object->id, into);
-            const bool member = !fleet && actor && actor->container != object->id && batch.fleet(actor->container, into);
-            if (member) fleet = batch.fleet(actor->container, into);
-            if (!fleet) {
-                if (shadow.planet(object->id)) continue;
-                if (!actor) return refuse(problem("Assemble_Fleet -- dead object found in table of units to assemble."));
-                if (assembled && actor->planet != at)
-                    return refuse(problem("Assemble_Fleet -- failed because not all units are at the same planet"));
-                // The unit on the surface is the unit or the transport it rides in: the one whose container is the planet.
-                sim::EntityId lifted_unit = object->id;
-                std::size_t depth = 0;
-                for (const auto* row = actor; row && row->container != actor->planet; ++depth) {
-                    lifted_unit = row->container != lifted_unit ? row->container : 0;
-                    row = lifted_unit ? live(lifted_unit) : nullptr;
-                    if (!row || depth > sim::galactic::galactic_max_objects) { lifted_unit = 0; break; }
-                }
-                if (!lifted_unit) return refuse(problem("Assemble_Fleet: the unit is neither in a fleet nor landed on a planet"));
-                auto lifted = batch.lift(actor->owner, lifted_unit, into);
-                if (!lifted) return refuse(lifted.error());
-                if (!lifted.value().admitted || !lifted.value().object)
-                    return refuse(problem("Assemble_Fleet: the unit could not be lifted into orbit"));
-                if (!assembled) {
-                    assembled = lifted.value().object;
-                    at = actor->planet;
-                }
-                continue;
-            }
-            if (fleet->motion.transit) {
-                if (member) return refuse(problem("Assemble_Fleet -- a unit is in a fleet that is in transit."));
-                continue; // a fleet in transit has no planet as its container
-            }
-            if (!assembled) {
-                assembled = fleet->id;
-                at = fleet->orbit;
-                continue;
-            }
-            if (fleet->orbit != at) return refuse(problem("Assemble_Fleet -- failed because not all units are at the same planet"));
-            if (fleet->id != *assembled) {
-                // RGC-177: the fleet merges into the assembled one under the unit's owner; a merge the fleet rules refuse
-                // is passed over, as the original ignores its fleet event's result.
-                auto merged = batch.order_fleet(actor ? actor->owner : fleet->owner, sim::galactic::MergeFleets{fleet->id, *assembled});
-                if (!merged) return refuse(merged.error());
-            }
+    struct World final : script::foc::FleetAssemblyWorld {
+        GalacticWorldBatch& batch;
+        explicit World(GalacticWorldBatch& owner) : batch(owner) {}
+        // The batch's rows: the completed world's, with this step's creations and lifts.
+        const sim::galactic::CensusObject* object(sim::EntityId id, sim::galactic::FleetId into) const override { return batch.object(id, into); }
+        const sim::galactic::Fleet* fleet(sim::galactic::FleetId id, sim::galactic::FleetId into) const override { return batch.fleet(id, into); }
+        bool planet(sim::EntityId id) const override { return batch.shadow().planet(id) != nullptr; }
+        core::Result<Receipt> lift(sim::galactic::PlayerId player, sim::EntityId unit, sim::galactic::FleetId into) override {
+            return batch.lift(player, unit, into);
         }
-        if (!assembled) return Values::success({});
-        return Values::success({auth::Value{auth::Handle{script::foc::handle_game_object, *assembled}}});
+        core::Result<Receipt> merge(sim::galactic::PlayerId player, const sim::galactic::MergeFleets& order) override {
+            return batch.order_fleet(player, order);
+        }
+    };
+    rules.verbs.emplace("galactic.assemble_fleet", [](GalacticWorldBatch& batch, const auth::ValueList& args) -> Values {
+        const auto before = batch.shadow();
+        World world(batch);
+        const auto assembled = script::foc::assemble_fleet(world, args);
+        if (!assembled) { batch.shadow() = before; return Values::failure(assembled.error()); }
+        if (!assembled.value()) return Values::success({});
+        return Values::success({auth::Value{auth::Handle{script::foc::handle_game_object, *assembled.value()}}});
     });
 }
 
@@ -1218,20 +1192,28 @@ bool players_allied(const gc::GalacticSnapshot& snapshot, gc::PlayerId player, g
 // A block that ends with its fleet in orbit re-enters the orbit: the journaled orbit test an arriving fleet runs, which raises the
 // space battle when the owner has an enemy there, puts the fleet at the end of the orbit list and tells the story of the link
 // (WST-31).
-void reenter_orbit(GalacticWorldBatch& batch, const gc::GalacticSnapshot& snapshot, const gc::Fleet& fleet) {
+core::Result<FleetMoveStep> reenter_orbit(GalacticWorldBatch& batch, const gc::GalacticSnapshot& snapshot,
+    const gc::Fleet& fleet, FleetMoveStep finished) {
+    using Result = core::Result<FleetMoveStep>;
     const auto* movement = snapshot.movement();
-    if (!movement) return;
+    if (!movement) return Result::success(finished);
     const auto row = std::find_if(movement->access.begin(), movement->access.end(),
         [&](const auto& at) { return at.player == fleet.owner && at.planet == fleet.orbit; });
-    if (row == movement->access.end() || !row->accessible) return;
+    if (row == movement->access.end() || !row->accessible) return Result::success(finished);
+    auto conflict = batch.world().story_orbit_conflict(snapshot, fleet);
+    if (!conflict) return Result::failure(conflict.error());
+    if (conflict.value()) batch.hold_movement();
     batch.on_publish([owner = fleet.owner, id = fleet.id, orbit = fleet.orbit](gc::GalacticSession& world) {
         const auto fleets = world.snapshot()->fleets();
         const auto live = std::find_if(fleets.begin(), fleets.end(), [&](const auto& at) { return at.id == id; });
         if (live == fleets.end() || live->owner != owner || live->orbit != orbit || live->motion.transit) return core::Result<void>::success();
-        return world.recheck_native_orbit(owner, id);
+        // The step's conflict tail is over when the story scripts run, so the next one starts the battle (#11580).
+        const sim::InlineExecutor executor; // the access rows do not depend on it
+        return world.recheck_native_orbit_for_next_step(owner, id, executor);
     }, 1, [id = fleet.id](const gc::NativeEffect& effect) {
         return effect.kind == gc::NativeEffectKind::orbit_recheck && journal_field(effect, 4, 8) == id;
     });
+    return Result::success(finished);
 }
 // WST-57: one service of a story movement block, read from the batch's view of the world: a gone fleet, a fleet at its destination,
 // no path or a refused hop finish it; a fleet in transit, or any battle pending, holds it; otherwise the next hop is ordered as a
@@ -1248,11 +1230,11 @@ core::Result<FleetMoveStep> step_fleet_move(GalacticWorldBatch& batch, gc::Fleet
     // #12995: a replay has made the hop, or the orbit test of a block that ends, already; no battle held the block then, though the
     // orbit test may have raised one.
     const auto recorded = batch.repeated_hop(id);
-    if (!recorded && conflict_pending && conflict_pending()) return Result::success({false});
+    if (!recorded && (batch.movement_conflict_pending() || (conflict_pending && conflict_pending()))) return Result::success({false});
     if (fleet->motion.transit || !fleet->orbit) return Result::success({true, "not_at_planet", fleet->orbit, destination});
     const auto snapshot = batch.found_world();
     if (!snapshot) return Result::failure(problem("Move_To: the galaxy is not available"));
-    if (fleet->orbit == destination) { reenter_orbit(batch, *snapshot, *fleet); return Result::success({true}); }
+    if (fleet->orbit == destination) return reenter_orbit(batch, *snapshot, *fleet, {true});
     const auto* graph = batch.world().graph();
     if (!graph) return Result::failure(problem("Move_To: the galaxy has no planet graph"));
     const auto owner = fleet->owner;
@@ -1286,11 +1268,10 @@ core::Result<FleetMoveStep> step_fleet_move(GalacticWorldBatch& batch, gc::Fleet
     auto path = gc::find_planet_path(*graph, fleet->orbit, destination, access, options);
     if (!path) return Result::failure(path.error());
     const auto& planets = path.value().planets;
-    // #12995: the replay's galaxy has the access and the owners of later entries. A recorded hop that ends at the block's destination is
-    // this block's, whatever path is known now; any other one has to be the hop that the block would order, and says nothing for a
-    // block without a path.
+    // #12995: a recorded hop straight to the block's destination is this block's, whatever path is known now; any other one has to be
+    // the hop that the block would order, planet by planet (#13600), and says nothing for a block without a path.
     const bool repeated = recorded && *recorded == destination;
-    if (planets.size() < 2 && !repeated) { reenter_orbit(batch, *snapshot, *fleet); return Result::success({true, "no_path", fleet->orbit, destination}); }
+    if (planets.size() < 2 && !repeated) return reenter_orbit(batch, *snapshot, *fleet, {true, "no_path", fleet->orbit, destination});
     const auto occupant = [&](gc::PlanetId planet) -> gc::PlayerId {
         if (const auto* control = snapshot->control())
             for (const auto& row : control->state) if (row.planet == planet) return row.orbital_player;
@@ -1380,6 +1361,16 @@ void add_galactic_fleet_move_rules(GalacticWorldImmediateRules& rules, std::func
         if (!fleet_live(fleet) || retreated_since(*fleet, block->aux)) return Values::success({});
         return Values::success({auth::Value{auth::Handle{script::foc::handle_game_object, block->id}}});
     });
+    // GA-26: a fleet created earlier in this step is still absent from the published snapshot.
+    rules.queries.emplace("galactic.story_fleet_position", [object_of](const GalacticWorldBatch& batch, const auth::ValueList& args) -> Values {
+        const auto id = args.size() == 1 ? object_of(args.front()) : std::nullopt;
+        if (!id) return Values::failure(problem("fleet position requires an object"));
+        const auto* fleet = batch.fleet(*id);
+        if (!fleet_live(fleet) || batch.shadow().script_removed(*id)) return Values::success({});
+        const auto& p = fleet->motion.position;
+        return Values::success({auth::Value::number(script::numeric::from_fixed(p.x)),
+            auth::Value::number(script::numeric::from_fixed(p.y)), auth::Value::number(script::numeric::from_fixed(p.z))});
+    });
     // GA-06: where an object of this step is: nothing for a dead or unknown one, else true and the planet it is at, if any.
     rules.queries.emplace("galactic.story_object_planet", [object_of, live_object](const GalacticWorldBatch& batch, const auth::ValueList& args) -> Values {
         const auto self = args.size() == 1 ? object_of(args[0]) : std::nullopt;
@@ -1457,7 +1448,7 @@ void add_galactic_object_world_rules(GalacticWorldImmediateRules& rules, std::sh
             std::string why;
             std::uint64_t visited = 0;
             std::optional<GalacticScriptView> general;
-            if (script_world) general.emplace(*script_world, snapshot, nullptr);
+            if (script_world) general.emplace(*script_world, snapshot);
             const auto value = perception->evaluate(*name, static_cast<sim::galactic::PlayerId>(player->id), target, *snapshot,
                 batch.world().setup().seed, why, visited, nullptr, &shared_catalog->names, logical_fps, &planet_types,
                 general ? &*general : nullptr);
@@ -2027,7 +2018,7 @@ core::Result<void> register_galactic_object_bindings(auth::ScriptScheduler& sche
         return Values::success({auth::Value::text(found->second)});
     }); !added) return added;
     // #7964: the planet-upgrade structure scripts ask the owner's seat before they message it.
-    if (auto added = register_player_is_human(scheduler, players); !added) return added;
+    if (auto added = register_player_is_human(scheduler, players, {}); !added) return added;
     if (auto added = register_player_name(scheduler, players); !added) return added;
     if (auto added = register_player_stances(scheduler, {}); !added) return added;
     if (auto added = register_type_reach(scheduler, players); !added) return added;
@@ -2530,6 +2521,20 @@ static std::optional<ScoringCallFact> scoring_call_fact(const auth::BindingConte
     return std::nullopt;
 }
 
+// GOL-24: consult the ordered batch only for a current-level read. Without a batch or a staged site,
+// the script uses the completed world, including in hosts without immediate effects.
+static core::Result<std::optional<script::numeric::LuaNumber>> staged_starbase_level(
+    const auth::BindingContext& context, sim::galactic::PlanetId planet) {
+    using Answer = core::Result<std::optional<script::numeric::LuaNumber>>;
+    const auto result = context.query_immediate("galactic.story_starbase_level",
+        {auth::Value{auth::Handle{script::foc::handle_game_object, planet}}});
+    if (!result && result.error().code != auth::codes::missing_api) return Answer::failure(result.error());
+    if (!result || result.value().empty()) return Answer::success(std::nullopt);
+    const auto* level = std::get_if<script::numeric::LuaNumber>(&result.value().front().data);
+    if (!level) return Answer::failure(problem("invalid staged starbase level"));
+    return Answer::success(*level);
+}
+
 static core::Result<void> register_story_world_reads(auth::ScriptScheduler& scheduler, const GalacticStoryPlayers& players,
     const auth::GalacticSnapshotReader& reader) {
     using Values = core::Result<auth::ValueList>;
@@ -2709,7 +2714,21 @@ static core::Result<void> register_story_world_reads(auth::ScriptScheduler& sche
                     return At::success(actor.dead || actor.delete_pending ? std::nullopt : planet(actor.planet));
             const auto place = place_in_step(context, handle->id);
             if (!place) return At::failure(place.error());
-            return At::success(place.value().live ? planet(place.value().planet) : std::nullopt);
+            if (!place.value().live) return At::success(std::nullopt);
+            const auto staged = context.query_immediate("galactic.story_fleet_position", {value});
+            if (!staged && staged.error().code != auth::codes::missing_api) return At::failure(staged.error());
+            if (!staged || staged.value().empty()) return At::success(planet(place.value().planet));
+            sim::math::Vec3 point;
+            if (staged.value().size() != 3) return At::failure(problem("invalid staged fleet position"));
+            std::size_t index{};
+            for (auto* component : {&point.x, &point.y, &point.z}) {
+                const auto* number = std::get_if<script::numeric::LuaNumber>(&staged.value()[index++].data);
+                if (!number) return At::failure(problem("invalid staged fleet coordinate"));
+                const auto fixed = script::numeric::to_fixed(*number);
+                if (!fixed) return At::failure(fixed.error());
+                *component = fixed.value();
+            }
+            return At::success(point);
         };
         if (args.empty()) return Values::success({});
         const auto self = position(args[0]);
@@ -2726,21 +2745,19 @@ static core::Result<void> register_story_world_reads(auth::ScriptScheduler& sche
         return Values::success({auth::Value::number(story_distance(*self.value(), other.value().value_or(story_origin())))});
     }); !added) return added;
     // GA-27: planet Get_Starbase_Level and type Get_Base_Level (SSU-01).
-    const auto planet_production = [reader](const auth::ValueList& args) -> std::optional<sim::galactic::PlanetProduction> {
-        const auto* planet = args.size() >= 1 ? std::get_if<auth::Handle>(&args[0].data) : nullptr;
-        const auto snapshot = reader ? reader() : nullptr;
-        if (!planet || !snapshot || !snapshot->production()) return std::nullopt;
-        for (const auto& row : snapshot->production()->planets) if (row.planet == planet->id) return row;
-        return std::nullopt;
-    };
     if (auto added = scheduler.register_method(script::foc::handle_game_object, "Get_Starbase_Level",
-            [planet_production](auth::BindingContext& context, const auth::ValueList& args) -> Values {
-        const auto row = planet_production(args);
-        if (!row) {
-            context.report(auth::codes::script_warning, "Get_Starbase_Level -- This object is not a planet.");
-            return Values::success({});
+            [reader, handle_at](auth::BindingContext& context, const auth::ValueList& args) -> Values {
+        const auto* planet = handle_at(args, 0, script::foc::handle_game_object);
+        const auto snapshot = reader ? reader() : nullptr;
+        if (planet && snapshot && snapshot->production()) {
+            const auto level = staged_starbase_level(context, planet->id);
+            if (!level) return Values::failure(level.error());
+            if (level.value()) return Values::success({auth::Value::number(*level.value())});
+            for (const auto& row : snapshot->production()->planets) if (row.planet == planet->id)
+                return Values::success({auth::Value::number(script::numeric::LuaNumber(static_cast<int>(row.space_level)))});
         }
-        return Values::success({auth::Value::number(script::numeric::LuaNumber(static_cast<int>(row->space_level)))});
+        context.report(auth::codes::script_warning, "Get_Starbase_Level -- This object is not a planet.");
+        return Values::success({});
     }); !added) return added;
     if (auto added = scheduler.register_method(script::foc::handle_type, "Get_Base_Level",
             [bases = players.type_base_levels, handle_at](auth::BindingContext&, const auth::ValueList& args) -> Values {
@@ -3010,10 +3027,7 @@ static core::Result<void> register_story_world_reads(auth::ScriptScheduler& sche
     // WST-98 (legacy #6826): Assemble_Fleet(list), checked here and assembled by the story batch (galactic.assemble_fleet), which
     // sees the units spawned earlier in the same step and stages a lift in call order.
     if (auto added = scheduler.register_binding("Assemble_Fleet", [](auth::BindingContext& context, const auth::ValueList& args) -> Values {
-        if (args.size() != 1) return script_error_exit(context, "Assemble_Fleet -- invalid number of parameters. Expected 1, got " + std::to_string(args.size()) + ".");
-        const auto* list = std::get_if<std::vector<auth::Value>>(&args[0].data);
-        if (!list) return script_error_exit(context, "Assemble_Fleet -- invalid type for parameter 1. Expected lua table of units.");
-        if (list->empty()) return script_error_exit(context, "Assemble_Fleet -- table of units to assemble is empty.");
+        if (auto wrong = script::foc::fleet_assembly_argument_error(args)) return script_error_exit(context, std::move(*wrong));
         return context.apply_immediate("galactic.assemble_fleet", args);
     }); !added) return added;
     // GA-25: planet Change_Owner(player): the argument count is checked first (TL-12); the batch does the rest.
@@ -3070,7 +3084,7 @@ static core::Result<void> register_story_world_reads(auth::ScriptScheduler& sche
             if (const auto* text = std::get_if<std::string>(&result.value().front().data)) context.report(auth::codes::script_warning, *text);
         return Values::success({});
     }); !added) return added;
-    // GA-13: EvaluatePerception(name, player[, object]) as for object scripts (GOL-17), over the completed world. A planet
+    // GA-13: EvaluatePerception(name, player[, object]) uses the completed world plus staged story reads (GOL-24). A planet
     // is itself; another object stands for the planet it is on. A wrong argument or a name no equation defines is a script error
     // of the original (WGA-422, L-61): no value, the thread runs on, then the script ends. A lookup this host cannot answer ends
     // the asking thread only, since the original would have answered it.
@@ -3155,14 +3169,17 @@ static core::Result<void> register_story_world_reads(auth::ScriptScheduler& sche
         struct Staged final : GalacticScriptStaged {
             auth::BindingContext& context;
             explicit Staged(auth::BindingContext& caller) : context(caller) {}
-            std::optional<std::optional<auth::Value>> staged(const std::string& key) const override {
+            std::optional<std::optional<auth::Value>> global_value(const std::string& key) const override {
                 return context.staged_global_value(key);
+            }
+            core::Result<std::optional<script::numeric::LuaNumber>> starbase_level(sim::galactic::PlanetId planet) const override {
+                return staged_starbase_level(context, planet);
             }
         };
         const Staged own(context);
-        if (script_world) general.emplace(*script_world, snapshot, &own);
+        if (script_world) general.emplace(*script_world, snapshot);
         const auto value = perception->evaluate(*name, static_cast<sim::galactic::PlayerId>(player->id), target, *snapshot,
-            seed, why, visited, &incomes, &type_ids, logical_fps, &planet_types, general ? &*general : nullptr);
+            seed, why, visited, &incomes, &type_ids, logical_fps, &planet_types, general ? &*general : nullptr, &own);
         if (!value) {
             auto error = problem("EvaluatePerception(" + *name + "): " + why);
             error.code = std::string(auth::codes::unsupported_api);
@@ -3279,7 +3296,7 @@ static core::Result<auth::ScriptScheduler> build_story_scheduler(const GalacticS
         return core::Result<auth::ValueList>::success({auth::Value::text("Galactic")});
     }); !added) return Result::failure(added.error());
 
-    if (auto added = register_player_is_human(scheduler.value(), players); !added) return Result::failure(added.error());
+    if (auto added = register_player_is_human(scheduler.value(), players, reader); !added) return Result::failure(added.error());
     if (auto added = register_player_name(scheduler.value(), players); !added) return Result::failure(added.error());
     if (auto added = register_type_reach(scheduler.value(), players); !added) return Result::failure(added.error());
     if (auto added = register_type_tech_level(scheduler.value(), players); !added) return Result::failure(added.error());
@@ -3289,8 +3306,8 @@ static core::Result<auth::ScriptScheduler> build_story_scheduler(const GalacticS
             [](auth::BindingContext&, const auth::ValueList&) {
         return core::Result<auth::ValueList>::success({auth::Value{false}});
     }); !added) return Result::failure(added.error());
-    // #7132: the player reads and effects the mods' story scripts make. Reads answer the published snapshot; effects are staged as a story
-    // reward the session applies in its ordered commit (verb_story_effect), never written from Lua.
+    // #7132: the player reads and effects the mods' story scripts make. Reads answer the published snapshot with what this service has set and
+    // paid (#13530); effects are staged as a story reward the session applies in its ordered commit (verb_story_effect), never written from Lua.
     {
         std::map<std::uint64_t, std::string> factions_by_player;
         for (const auto& player : players.players) factions_by_player.emplace(player.id, player.faction);
@@ -3305,7 +3322,7 @@ static core::Result<auth::ScriptScheduler> build_story_scheduler(const GalacticS
         };
         for (const auto& [method, credits] : std::array<std::pair<std::string_view, bool>, 2>{{{"Get_Credits", true}, {"Get_Tech_Level", false}}}) {
             if (auto added = scheduler.value().register_method(script::foc::handle_player, std::string(method),
-                [registered_player, snapshot_reader = reader, credits, method](auth::BindingContext&, const auth::ValueList& arguments) {
+                [registered_player, snapshot_reader = reader, credits, method](auth::BindingContext& context, const auth::ValueList& arguments) {
                     using ReadResult = core::Result<auth::ValueList>;
                     const auto player = registered_player(arguments, method);
                     if (!player) return ReadResult::failure(player.error());
@@ -3314,6 +3331,9 @@ static core::Result<auth::ScriptScheduler> build_story_scheduler(const GalacticS
                     if (!economy) return ReadResult::failure(problem(std::string(method) + ": the galactic economy is not available"));
                     for (const auto& row : economy->players) {
                         if (row.player != player.value()) continue;
+                        // The balance and the level as the calls of this service have left them. A scheduler without an ordered world host has none.
+                        auto now = context.query_immediate(credits ? "galactic.credits" : "galactic.tech_level", {arguments.front()});
+                        if (now || now.error().code != auth::codes::missing_api) return now;
                         if (credits) return ReadResult::success({auth::Value::number(script::numeric::from_fixed(row.credits))});
                         return ReadResult::success({auth::Value::number(script::numeric::LuaNumber(static_cast<int>(row.current_tech)))});
                     }
@@ -3419,10 +3439,13 @@ static core::Result<auth::ScriptScheduler> build_story_scheduler(const GalacticS
                 || !advisor_players.contains(self->id) || !std::get_if<std::string>(&arguments[1].data)
                 || !std::get_if<bool>(&arguments[2].data))
                 return HintsResult::failure(problem("Enable_Advisor_Hints requires a registered player, mode string and boolean"));
-            // Retail changes a per-player advisor presentation preference and
-            // returns nothing. The advisor presentation consumer is not hosted.
-            context.report(auth::codes::unsupported_api,
-                "Enable_Advisor_Hints presentation preference is unavailable; story script continues");
+            // WGUI-104: the player's enabled flag of that mode alone; no deadline or index moves. Presentation only, so it is
+            // published for that player's HUD. The modes are those Get_Game_Mode names (L-51); what the original does with
+            // another name is not read, so it is reported and changes nothing.
+            const auto& mode = std::get<std::string>(arguments[1].data);
+            if (mode != "Galactic" && mode != "Land" && mode != "Space")
+                context.report(auth::codes::unsupported_api, "Enable_Advisor_Hints: unknown game mode " + mode + "; story script continues");
+            else context.issue_presentation(std::string(verb_advisor_hints), {arguments[0], arguments[1], arguments[2]});
             return HintsResult::success({});
         }); !added) return Result::failure(added.error());
     // WST-130: retail stores the boolean as the player's black-market or sabotage tutorial flag and returns nothing. The

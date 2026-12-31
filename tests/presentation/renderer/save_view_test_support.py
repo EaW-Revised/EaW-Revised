@@ -43,7 +43,6 @@ class Reader:
             members = list(self.take("%dQ" % self.take("I")[0]))
             if members:
                 groups[key] = members
-        assert self.at == len(self.data), "bytes after the control groups"
         return groups
 
 
@@ -55,20 +54,34 @@ def skirmish_view(data):
     camera = reader.camera() if reader.take("I")[0] & 1 else None
     reader.skip_counted()  # the map's name
     reader.skip_counted()  # the scoring state
-    return camera, reader.groups()
+    groups = reader.groups()
+    assert reader.at == len(hints), "bytes after the control groups"
+    return camera, groups
 
 
 def campaign_view(data):
     """(conflict, seat, camera or None, groups) of a campaign save, or None when it shows no battle."""
     hints = section(data, PRESENTATION_HINTS)
-    assert hints[:8] == b"EAWRUIS\x06", hints[:8]
+    assert hints[:8] == b"EAWRUIS\x08", hints[:8]
     reader = Reader(hints, 41)
     reader.skip_counted(16)  # fleet positions
     reader.skip_counted()  # the automatic summary
-    if not reader.take("B")[0]:
-        return None
-    conflict, seat, has_camera = reader.take("QIB")
-    return conflict, seat, reader.camera() if has_camera else None, reader.groups()
+    battle = None
+    if reader.take("B")[0]:
+        conflict, seat, has_camera = reader.take("QIB")
+        battle = conflict, seat, reader.camera() if has_camera else None, reader.groups()
+    tab_seat, space = reader.take("IB")
+    assert space in (0, 1)
+    if battle:
+        assert tab_seat == battle[1]
+    for _ in range(reader.take("I")[0]):  # story GUI calls
+        reader.skip_counted()
+        for _ in range(reader.take("I")[0]):
+            reader.skip_counted()
+    for _ in range(reader.take("I")[0]):  # selected buttons
+        reader.skip_counted()
+    assert reader.at == len(hints), "unexpected campaign hint length"
+    return battle
 
 
 def camera_differences(first, second, tolerance=1e-3):

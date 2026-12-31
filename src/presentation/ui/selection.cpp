@@ -256,8 +256,10 @@ void add_nodes(PickMesh& mesh, const std::uint32_t first, const std::uint32_t en
     mesh.nodes[at] = node;
 }
 
-// The nearest hit on the mesh's triangles, or nothing. The smallest ray parameter wins, whatever the order they are tested in.
+// P-1a. Only an authored collision box makes the bounds themselves a hit.
 [[nodiscard]] std::optional<double> mesh_entry(const ModelRay& ray, const PickMesh& mesh, PickWork& work) noexcept {
+    const auto bounds = box_entry(ray, mesh.low, mesh.high);
+    if (!bounds || mesh.authored_box) return bounds;
     std::optional<double> hit;
     const auto test = [&](const std::size_t first, const std::size_t end) {
         work.triangles += end - first;
@@ -387,7 +389,7 @@ void index_pick_mesh(PickMesh& mesh) {
 std::optional<double> mesh_contact(const PickRay& ray, const std::array<float, 12>& model_to_world,
                                    const PickMesh& mesh) noexcept {
     const auto local = model_ray(ray, model_to_world);
-    if (!local || !box_entry(*local, mesh.low, mesh.high)) return std::nullopt;
+    if (!local) return std::nullopt;
     PickWork unread;
     return mesh_entry(*local, mesh, unread);
 }
@@ -402,8 +404,6 @@ std::optional<Vec3f> ray_box_contact(const PickRay& ray, const UnitBox& box) noe
 
 namespace {
 
-[[nodiscard]] bool has_mesh(const BattleUnit& unit) noexcept { return unit.mesh != nullptr && !unit.mesh->triangles.empty(); }
-
 // `missed`: the caller knows that the ray passes the unit's mesh or box.
 [[nodiscard]] std::optional<Vec3f> contact_of(const PickRay& ray, const BattleUnit& unit, const bool missed,
                                               PickWork& work) noexcept {
@@ -412,11 +412,8 @@ namespace {
         ++work.volumes;
         const auto local = model_ray(ray, unit.box.model_to_world);
         // WSU-11: the collidable meshes, triangle by triangle after a bounds check.
-        if (local && has_mesh(unit)) {
-            if (box_entry(*local, unit.mesh->low, unit.mesh->high)) hit = mesh_entry(*local, *unit.mesh, work);
-        } else if (local) {
-            hit = box_entry(*local, unit.box.low, unit.box.high);
-        }
+        if (local) hit = unit.mesh ? mesh_entry(*local, *unit.mesh, work)
+                                  : box_entry(*local, unit.box.low, unit.box.high);
     }
     // WSU-10, WSU-12: the override sphere only where the collision geometry is missed.
     if (!hit && unit.sphere_radius > 0.0F && finite(ray.origin) && finite(ray.direction) && finite(unit.position)) {
@@ -444,9 +441,10 @@ std::optional<std::size_t> pick_index(const PickRay& ray, const std::span<const 
     for (std::size_t index = 0; index < units.size(); ++index) {
         const BattleUnit& unit = units[index];
         if (unit.entity == sim::invalid_entity_id || !unit.mouse_sensitive) continue;
-        const bool mesh = has_mesh(unit);
-        const Reach most = reach(world, unit.box.model_to_world, mesh ? unit.mesh->low : unit.box.low,
-                                 mesh ? unit.mesh->high : unit.box.high);
+        const auto* mesh = unit.mesh;
+        const bool empty = mesh && !mesh->authored_box && mesh->triangles.empty();
+        const Reach most = empty ? Reach{true, 0.0, 0.0}
+            : reach(world, unit.box.model_to_world, mesh ? mesh->low : unit.box.low, mesh ? mesh->high : unit.box.high);
         const bool sphere = unit.sphere_radius > 0.0F;
         if (most.missed && !sphere) continue;
         // Nothing of this unit reaches the best contact so far. A sphere counts too: it answers where the mesh is missed.

@@ -150,6 +150,84 @@ struct Formation {
     bool infantry_bike{}, giant{}, team{};
 };
 
+// LC-29: the approach to a shared target is a set of concentric arcs. Each arc takes the longest
+// prefix that fits, in order along the approach. Across an arc preserve the lateral order.
+bool attack_arcs(Calc& c, const std::vector<Formation>& groups, std::vector<std::size_t>& order,
+    const Vec2 heading, const Fixed approach, const Fixed target_radius, Fixed coefficient, const auto& admit) {
+    if (approach <= target_radius || coefficient > one) return false;
+    std::vector<Fixed> along(groups.size()), across(groups.size());
+    for (const auto i : order) {
+        along[i] = c.dot(groups[i].seed, heading);
+        across[i] = c.dot(groups[i].seed, side_of(heading));
+    }
+    if (!c.ok) return false;
+    std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) { return along[a] < along[b]; });
+    const auto step = Fixed::from_ratio(5, 360).value();
+    const auto map_row = [&](std::vector<std::size_t> row, Fixed radius, Fixed limit, bool commit) {
+        std::stable_sort(row.begin(), row.end(), [&](auto a, auto b) { return across[a] > across[b]; });
+        const auto middle = row.size() / 2;
+        // The chord between adjacent centres spans the two half widths. Start an even row
+        // half a place to the side, and try the other side first when the centre is blocked.
+        const auto half_angle = [&](Fixed chord) {
+            const auto half = Fixed::from_raw(chord.raw() / 2);
+            Fixed adjacent;
+            if (half > radius || !math::try_sqrt(c.sub(c.mul(radius, radius), c.mul(half, half)), adjacent)) return one;
+            const auto angle = math::atan2_turn(half, adjacent);
+            return angle ? angle.value() : one;
+        };
+        const auto place = [&](std::size_t j, Fixed angle) {
+            const auto turn = math::sin_cos_turn(angle);
+            return admit(row[j], to_world(c, heading, {turn.cosine, turn.sine}), radius, commit);
+        };
+        const auto width = [&](std::size_t j) { return groups[row[j]].half_side; };
+        Fixed centre;
+        if (row.size() % 2 == 0) centre = c.mul(c.integer(2), half_angle(width(middle)));
+        while (c.ok && c.absolute(centre) <= limit && !place(middle, centre))
+            centre = centre > Fixed{} ? c.sub(Fixed{}, centre) : c.sub(step, centre);
+        if (!c.ok || c.absolute(centre) > limit) return false;
+        for (const bool left : {true, false}) {
+            auto angle = centre;
+            for (auto j = middle; left ? j > 0 : j + 1 < row.size();) {
+                const auto next = left ? j - 1 : j + 1;
+                auto gap = half_angle(c.add(width(j), width(next)));
+                if (j == middle) gap = c.add(gap, gap);
+                angle = left ? c.sub(angle, gap) : c.add(angle, gap);
+                while (c.ok && c.absolute(angle) <= limit && !place(next, angle))
+                    angle = left ? c.sub(angle, step) : c.add(angle, step);
+                if (!c.ok || c.absolute(angle) > limit) return false;
+                j = next;
+            }
+        }
+        return true;
+    };
+    const auto widen = Fixed::from_ratio(1, 5).value();
+    for (; c.ok && coefficient > Fixed::from_raw(-Fixed::scale); coefficient = c.sub(coefficient, widen)) {
+        const auto limit = c.div(c.sub(one, coefficient), c.integer(4));
+        const auto inner = std::max(target_radius, c.mul(approach, coefficient));
+        auto outer = approach;
+        std::size_t first = 0;
+        while (c.ok && first < order.size() && outer >= inner) {
+            Fixed depth{}, radius{};
+            std::vector<std::size_t> row;
+            for (auto i = first; i < order.size(); ++i) {
+                depth = std::max(depth, groups[order[i]].half_forward);
+                const auto trial = c.sub(outer, depth);
+                if (trial <= Fixed{} || c.sub(trial, depth) < target_radius) break;
+                row.push_back(order[i]);
+                if (!map_row(row, trial, limit, false)) { row.pop_back(); break; }
+                radius = trial;
+            }
+            if (row.empty() || !map_row(row, radius, limit, true)) break;
+            first += row.size();
+            // The committed centres keep the last successful radius, but even
+            // a rejected addition counts towards the depth used by this arc.
+            outer = c.sub(c.sub(outer, depth), depth);
+        }
+        if (c.ok && first == order.size()) return true;
+    }
+    return false;
+}
+
 } // namespace
 
 std::optional<Fixed> land_formation_deviance(const std::span<const LandFormationObservation> observations) {
@@ -256,8 +334,10 @@ std::optional<Vec2> land_formation_slot_position(const Vec2 destination, const V
 
 std::optional<std::vector<LandFormationPlan>> land_plan_formations(const LandOccupancy& occupancy,
     const LandFormationSettings& settings, const std::span<const LandFormationObject> objects,
-    const std::span<const LandFormationObstacle> obstacles, const Vec2 click, LandFormationWork* const work) {
+    const std::span<const LandFormationObstacle> obstacles, const Vec2 click, LandFormationWork* const work,
+    const std::optional<Fixed> target_radius) {
     if (objects.empty() || !settings.authored) return std::nullopt;
+    if (target_radius && !settings.attack_authored) return std::nullopt;
     Calc c;
     const auto count = objects.size();
     std::vector<std::size_t> order(count);
@@ -274,6 +354,22 @@ std::optional<std::vector<LandFormationPlan>> land_plan_formations(const LandOcc
     const Vec2 heading = c.unit(c.sub(click, group_centre), Vec2{one, {}});
     if (!c.ok) return std::nullopt;
     Zones zones{occupancy, {}};
+
+    // LC-29: close attackers take individual places. A seed a little farther out can still
+    // recruit, but only its own type. Both decisions precede the usual movement-class tests.
+    std::vector<bool> solo(count), same_type(count);
+    auto approach = objects.front().range;
+    for (const auto i : order) {
+        const auto& object = objects[i];
+        solo[i] = object.grouping == units::LandFormationGrouping::solo;
+        if (!target_radius) continue;
+        approach = std::min(approach, object.range);
+        const auto gap = c.length(c.sub(click, object.position));
+        const auto hard = c.length({object.half_forward, object.half_side});
+        if (gap < c.add(c.add(object.range, settings.solo_range), hard)) solo[i] = true;
+        same_type[i] = gap < c.mul(object.range, settings.short_range_coefficient);
+    }
+    if (!c.ok) return std::nullopt;
 
     // LMF-02: very large groups are cut into area clusters first.
     Fixed area_sum;
@@ -329,7 +425,7 @@ std::optional<std::vector<LandFormationPlan>> land_plan_formations(const LandOcc
             remaining.erase(remaining.begin() + static_cast<std::ptrdiff_t>(seed_at));
             formation.members.push_back(seed);
             formation.mask = objects[seed].mask;
-            formation.solo = objects[seed].grouping == units::LandFormationGrouping::solo;
+            formation.solo = solo[seed];
             // LMF-02: a team container is one object like a vehicle. The split constant only separates soldiers that were
             // inserted without their container, and a squad is never inserted that way.
             if (!formation.solo) {
@@ -337,7 +433,8 @@ std::optional<std::vector<LandFormationPlan>> land_plan_formations(const LandOcc
                     joined = false;
                     for (std::size_t r = 0; r < remaining.size(); ++r) {
                         const auto& candidate = objects[remaining[r]];
-                        if (candidate.grouping == units::LandFormationGrouping::solo || candidate.speed <= Fixed{}) continue;
+                        if (solo[remaining[r]] || candidate.speed <= Fixed{}) continue;
+                        if (same_type[seed] && candidate.type != objects[seed].type) continue;
                         const auto common = formation.mask & candidate.mask;
                         if (!land_is_authored_class(occupancy.terrain(), common)) continue;
                         // The same zone of the common class as the seed, and the click reachable from it.
@@ -537,7 +634,12 @@ std::optional<std::vector<LandFormationPlan>> land_plan_formations(const LandOcc
     // Only the obstacles a try can reach matter: the click, the farthest try, the box and its widening, and the obstacle's own box.
     Fixed biggest_box;
     for (const auto& formation : formations) biggest_box = std::max(biggest_box, c.add(formation.half_forward, formation.half_side));
-    const auto reach = c.add(c.add(c.integer(placement_travel), biggest_box), c.add(settings.between_spacing, settings.query_extension));
+    // Target placement widens both participants before testing their boxes (LC-29).
+    // Ordinary Move widens only the formation's query box.
+    const auto padding = settings.between_spacing;
+    const auto member_padding = target_radius ? padding : Fixed{};
+    const auto reach = c.add(c.add(target_radius ? approach : c.integer(placement_travel), biggest_box),
+        c.add(c.add(padding, member_padding), settings.query_extension));
     std::vector<LandFormationObstacle> near_obstacles;
     for (const auto& obstacle : obstacles) {
         const auto distance = c.length(c.sub(obstacle.position, click));
@@ -549,14 +651,48 @@ std::optional<std::vector<LandFormationPlan>> land_plan_formations(const LandOcc
     std::vector<Box> placed; // the placed boxes; deliberately not cleared between anchor tries (R-22)
     std::vector<LandFormationPlan> plans(formations.size());
     const Vec2 cardinal[4] = {{one, {}}, {{}, one}, {Fixed::from_raw(-Fixed::scale), {}}, {{}, Fixed::from_raw(-Fixed::scale)}};
-    const auto padding = settings.between_spacing;
     const auto query_box = [&](const Formation& formation, Vec2 origin) {
         Box box; box.origin = origin; box.axis = heading;
         box.hx = c.add(formation.half_forward, padding); box.hy = c.add(formation.half_side, padding);
         return box;
     };
 
-    // Place_Formation: 40 tries of the sequence; true when a try passed (or the placement is forced).
+    const auto clear_of_objects = [&](const Formation& formation, const Box& box) {
+        // LMF-05: objects outside the order whose box meets a member's slot box, within the query extension.
+        Box extended = box;
+        extended.hx = c.add(extended.hx, settings.query_extension); extended.hy = c.add(extended.hy, settings.query_extension);
+        bool blocked = false;
+        Fixed hit_area;
+        for (const auto& obstacle : near_obstacles) {
+            if (!formation.team && (formation.infantry_bike || formation.giant) && obstacle.infantry_class && !obstacle.formation_team) continue;
+            if (work) ++work->obstacle_tests;
+            Box obstacle_box; obstacle_box.origin = obstacle.position; obstacle_box.axis = obstacle.axis;
+            obstacle_box.hx = c.add(obstacle.half_forward, member_padding);
+            obstacle_box.hy = c.add(obstacle.half_side, member_padding);
+            if (!intersects(c, extended, obstacle_box)) continue;
+            bool hit = false;
+            for (std::size_t m = 0; m < formation.members.size() && !hit; ++m) {
+                Box member_box; member_box.origin = c.add(box.origin, to_world(c, box.axis, formation.offsets[m]));
+                member_box.axis = box.axis;
+                member_box.hx = c.add(objects[formation.members[m]].half_forward, member_padding);
+                member_box.hy = c.add(objects[formation.members[m]].half_side, member_padding);
+                hit = intersects(c, member_box, obstacle_box);
+            }
+            if (!hit) continue;
+            blocked = true;
+            hit_area = c.add(hit_area, area_of(c, obstacle_box));
+        }
+        if (!blocked) return c.ok;
+        auto footprint = box;
+        if (target_radius) {
+            footprint.hx = formation.half_forward;
+            footprint.hy = formation.half_side;
+        }
+        const auto limit = c.div(c.mul(area_of(c, footprint), c.integer(overlap_percent)), c.integer(100));
+        return c.ok && (target_radius ? hit_area < limit : hit_area <= limit);
+    };
+
+    // Formation placement: 40 tries of the sequence; true when a try passed (or the placement is forced).
     const auto place = [&](const std::size_t index, const Vec2 anchor, const Vec2 push, const bool nearest, const bool force) {
         const auto& formation = formations[index];
         auto& plan = plans[index];
@@ -600,30 +736,7 @@ std::optional<std::vector<LandFormationPlan>> land_plan_formations(const LandOcc
                 if (!line_clear(c, occupancy, formation.mask, member.radius, anchor, at, member.occupation_width)) continue;
             }
             saved = box;
-            // LMF-05: objects outside the order whose box meets a member's slot box, within the query extension.
-            Box extended = box;
-            extended.hx = c.add(extended.hx, settings.query_extension); extended.hy = c.add(extended.hy, settings.query_extension);
-            bool blocked = false;
-            Fixed hit_area;
-            for (const auto& obstacle : near_obstacles) {
-                if (!formation.team && (formation.infantry_bike || formation.giant) && obstacle.infantry_class && !obstacle.formation_team) continue;
-                if (work) ++work->obstacle_tests;
-                Box obstacle_box; obstacle_box.origin = obstacle.position; obstacle_box.axis = obstacle.axis;
-                obstacle_box.hx = obstacle.half_forward; obstacle_box.hy = obstacle.half_side;
-                if (!intersects(c, extended, obstacle_box)) continue;
-                bool hit = false;
-                for (std::size_t m = 0; m < formation.members.size() && !hit; ++m) {
-                    Box member_box; member_box.origin = c.add(at, to_world(c, heading, formation.offsets[m]));
-                    member_box.axis = heading;
-                    member_box.hx = objects[formation.members[m]].half_forward; member_box.hy = objects[formation.members[m]].half_side;
-                    hit = intersects(c, member_box, obstacle_box);
-                }
-                if (!hit) continue;
-                blocked = true;
-                hit_area = c.add(hit_area, area_of(c, obstacle_box));
-            }
-            if (!c.ok) break;
-            if (!blocked || hit_area <= c.div(c.mul(area_of(c, box), c.integer(overlap_percent)), c.integer(100))) { success = true; break; }
+            if (clear_of_objects(formation, box)) { success = true; break; }
         }
         if (!c.ok) return false;
         if (!success && !force) return false;
@@ -635,13 +748,32 @@ std::optional<std::vector<LandFormationPlan>> land_plan_formations(const LandOcc
         return c.ok;
     };
 
-    // Adjust_Destinations_Position: the anchor tries.
+    // Moving a blocked destination: the anchor tries.
     const auto first_formation = place_order.front();
     const auto anchor_mask = formations[first_formation].mask;
     const auto anchor_radius = Fixed{};
     bool placed_all = false;
     Vec2 anchor = click;
-    for (int attempt = 0; attempt <= anchor_tries + 1 && c.ok; ++attempt) {
+    if (target_radius) {
+        const auto admit = [&](std::size_t i, Vec2 axis, Fixed radius, bool commit) {
+            const auto& group = formations[i];
+            const auto at = c.sub(click, c.scale(axis, radius));
+            const auto& member = objects[group.members.front()];
+            if (!point_admitted(occupancy, group.mask, member.radius, at, member.occupation_width)
+                || !zones.same(group.mask, group.seed, at)
+                || !line_clear(c, occupancy, group.mask, Fixed{}, at, click)) return false;
+            auto box = query_box(group, at);
+            box.axis = axis;
+            if (!clear_of_objects(group, box)) return false;
+            if (commit) {
+                plans[i].destination = at;
+                plans[i].heading = axis;
+            }
+            return true;
+        };
+        placed_all = attack_arcs(c, formations, place_order, heading, approach, *target_radius, settings.arc_coefficient, admit);
+    }
+    for (int attempt = 0; !target_radius && attempt <= anchor_tries + 1 && c.ok; ++attempt) {
         const bool force = attempt > anchor_tries;
         if (force) anchor = click;
         else if (attempt == 0) anchor = click;
@@ -673,7 +805,7 @@ std::optional<std::vector<LandFormationPlan>> land_plan_formations(const LandOcc
         plan.lead = objects[formation.seed_index].id;
         for (std::size_t m = 0; m < formation.members.size(); ++m) plan.slots.push_back({objects[formation.members[m]].id, formation.offsets[m]});
         plan.start = formation.start;
-        plan.heading = heading;
+        if (!target_radius) plan.heading = heading;
         plan.mask = formation.mask;
         plan.radius = formation.radius;
         plan.width = c.mul(formation.half_side, c.integer(2));

@@ -301,7 +301,7 @@ core::Result<RejectReason> session_detail::Tick::apply_object_turn_use(const Obj
         auto& team = team_minds.at(container.state.entity_id);
         const auto* escort = live_unit(moving, team.escorted);
         const bool preserve_escort = team.mode == SquadronMode::escort && escort != nullptr
-            && !players_hostile(impl_->snapshot_players, container.state.owner, escort->state.owner);
+            && !impl_->is_hostile_to(container.state.owner, escort->state.owner);
         if (!preserve_escort && (team.target != invalid_entity_id || team.escorted != invalid_entity_id
             || (team.formation && team.formation->attack_target != invalid_entity_id))) {
             auto destination = container.state.position;
@@ -382,7 +382,7 @@ core::Result<RejectReason> session_detail::Tick::apply_object_turn_use(const Obj
     if (!index || !object_turn_supports(use.ability)) return Result::success(RejectReason::ability_unavailable);
     const auto& ability = profile->abilities[*index];
     auto& slot = unit->abilities->slots[*index];
-    // Is_Unit_Ability_Enabled checks CORRUPT_SYSTEMS even when switching off;
+    // The ability-enabled check reads CORRUPT_SYSTEMS even when switching off;
     // an already active mode stays on until that status has ended.
     if (use.action == AbilityAction::deactivate && unit->corrupt)
         return Result::success(RejectReason::none);

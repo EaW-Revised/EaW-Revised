@@ -377,28 +377,46 @@ core::Result<void> validate_control_setup(const GalacticSetup& setup) {
     return core::Result<void>::success();
 }
 
+core::Result<PlayerId> surface_retreat_orbit_holder(const PoliticalControlSetup* const control, const PlanetId source,
+    const PlayerId owner, const std::span<const Fleet> fleets, const MovementSetup* const movement,
+    const std::span<const CensusObject> actors) {
+    std::vector<Fleet> orbit;
+    for (const auto& fleet : fleets) if (fleet.orbit == source) orbit.push_back(fleet);
+    Fleet lifted; lifted.owner = owner; lifted.orbit = source; lifted.motion.orbit_entry = std::numeric_limits<std::uint64_t>::max();
+    if (control) if (const auto* row = find_row(control->planets, source, [](const auto& p) { return p.planet; }))
+        for (const auto& force : row->landed) if (force.owner == owner) lifted.members.push_back({force.id, force.type});
+    if (!lifted.members.empty()) orbit.push_back(std::move(lifted));
+    return orbital_occupation(control, source, orbit, movement, actors);
+}
 core::Result<PlanetId> select_retreat_destination(const std::span<const Planet> planets,
     const PoliticalControlSetup* const control, const std::span<const Fleet> fleets, const MovementSetup* const movement,
-    const std::span<const CensusObject> actors, const PlanetId source, const PlayerId owner, const bool surface) {
+    const std::span<const CensusObject> actors, const PlanetId source, const PlayerId owner, const bool surface,
+    const std::optional<PlayerId> source_orbit, const bool base_first) {
     const auto src = std::find_if(planets.begin(), planets.end(), [&](const auto& row) { return row.id == source; });
     if (src == planets.end()) {
         return core::Result<PlanetId>::failure(detail::diagnostic(diagnostic_codes::invalid_setup, "retreat source is absent"));
     }
+    // WGM-63 (#7983): a base that does not exist has no owner.
+    const auto owned = [&](const ControlBase& row) { return row.level && row.owner == owner; };
     const auto base = [&](const auto id) { return control && std::any_of(control->planets.begin(), control->planets.end(),
-        [&](const auto& row) { return row.planet == id && (row.starbase.owner == owner || row.ground_base.owner == owner); }); };
+        [&](const auto& row) { return row.planet == id && (owned(row.starbase) || owned(row.ground_base)); }); };
     const auto neutral = [&](const auto player) { return control && std::any_of(control->players.begin(), control->players.end(),
         [&](const auto& row) { return row.player == player && row.neutral; }); };
+    const unsigned orbit_tier = surface && base_first ? 1 : 0, base_tier = 1 - orbit_tier;
     for (unsigned tier = 0; tier < 4; ++tier) {
         std::optional<math::Vec3> nearest; PlanetId selected{};
         // WGM-212 / WGS-184: planets have increasing creation IDs; live objects are front-inserted.
         for (auto at = planets.rbegin(); at != planets.rend(); ++at) {
             const auto& planet = *at;
-            if (planet.id == source) continue;
-            if (tier == (surface ? 1U : 0U)) {
-                const auto occupant = orbital_occupation(control, planet.id, fleets, movement, actors);
+            // #7983: a surface retreat leaves the battle's planet out of the last tier only.
+            if (planet.id == source && (!surface || tier == 3)) continue;
+            if (tier == orbit_tier) {
+                const auto occupant = planet.id == source && source_orbit ? core::Result<PlayerId>::success(*source_orbit)
+                    : planet.id == source ? surface_retreat_orbit_holder(control, source, owner, fleets, movement, actors)
+                    : orbital_occupation(control, planet.id, fleets, movement, actors);
                 if (!occupant) return core::Result<PlanetId>::failure(occupant.error());
                 if (occupant.value() != owner) continue;
-            } else if ((tier == (surface ? 0U : 1U) && !base(planet.id)) || (tier == 2 && !neutral(planet.owner))) continue;
+            } else if ((tier == base_tier && !base(planet.id)) || (tier == 2 && !neutral(planet.owner))) continue;
             const auto x = math::subtract(planet.position.x, src->position.x);
             const auto y = math::subtract(planet.position.y, src->position.y);
             const auto z = math::subtract(planet.position.z, src->position.z);
@@ -789,6 +807,29 @@ const std::map<PlanetId, std::vector<Route>>& GalacticSession::Impl::incident_ro
     return *incident_route_cache;
 }
 
+void GalacticSession::Impl::record_capture(const ControlPlanet& p, PoliticalControlEffect& effect) {
+    const auto* player = find_row(control->players, effect.new_owner, [](const auto& row) { return row.player; });
+    if (p.destroyed || !player || !player->playable) return;
+    const auto key = std::pair{effect.new_owner, p.type};
+    auto& history = control->captured_types;
+    const auto captured = std::lower_bound(history.begin(), history.end(), key,
+        [](const auto& row, const auto k) { return std::pair{row.player, row.type} < k; });
+    if (captured != history.end() && std::pair{captured->player, captured->type} == key) return;
+    // WGM-76: record before reward delivery, including a zero or capped award.
+    history.insert(captured, {effect.new_owner, p.type});
+    effect.first_capture = true;
+    effect.capture_reward = p.capture_reward;
+    dirty[static_cast<std::size_t>(StateSection::control)] = true;
+}
+
+void GalacticSession::record_story_capture(PoliticalControlEffect& effect) {
+    if (!effect.owner_changed || !impl_->control || !impl_->economy
+        || !find_row(impl_->economy->players, effect.new_owner, [](const auto& row) { return row.player; })) return;
+    const auto* site = find_row(impl_->control->planets, effect.planet, [](const auto& row) { return row.planet; });
+    if (site) impl_->record_capture(*site, effect);
+    if (effect.first_capture) impl_->refresh_snapshot();
+}
+
 core::Result<void> GalacticSession::Impl::service_control(const PartitionExecutor& executor,
     const std::uint64_t tick, std::vector<GalacticEvent>& events, GalacticTick::Work& work) {
     if (!control) return core::Result<void>::success();
@@ -901,16 +942,7 @@ core::Result<void> GalacticSession::Impl::service_control(const PartitionExecuto
             refresh_credit_caps(); // GFD-05: clamp before conquest listeners and fiscal.
             events.push_back({tick, GalacticEventKind::planet_owner_changed, {}, p.planet, 0, planet.owner, GalacticRejectReason::none});
             announce_owner_change(events.back());
-            const auto* player = find_row(control->players, planet.owner, [](const auto& row) { return row.player; });
-            const auto key = std::pair{planet.owner, p.type};
-            const auto captured = std::lower_bound(control->captured_types.begin(), control->captured_types.end(), key,
-                [](const auto& row, const auto k) { return std::pair{row.player, row.type} < k; });
-            if (!p.destroyed && player && player->playable
-                && (captured == control->captured_types.end() || std::pair{captured->player, captured->type} != key)) {
-                // WGM-76: record BEFORE reward delivery; never reward a recapture twice.
-                control->captured_types.insert(captured, {planet.owner, p.type});
-                effect.first_capture = true; effect.capture_reward = p.capture_reward; dirty[9] = true;
-            }
+            record_capture(p, effect);
         }
         sync_observer_control(i);
         if (effect.owner_changed) transfer_planet_spies(p.planet, effect.old_owner, effect.new_owner);
@@ -1300,7 +1332,7 @@ void GalacticSession::Impl::execute_landing(const GameCommand& command, const st
     dirty[9] = true;
     population_stale = true;
 }
-void GalacticSession::set_control_effects_handler(ControlEffectsHandler handler) { impl_->control_handler = std::move(handler); }
+void GalacticSession::set_control_effects_handler(ControlEffectsHandler handler) { impl_->control_handler.ordinary = std::move(handler); }
 
 namespace {
 std::vector<std::uint8_t> invasion_words(std::initializer_list<std::uint64_t> words) {
@@ -1437,9 +1469,9 @@ core::Result<void> GalacticSession::dispatch_native_invasion(std::uint64_t numbe
             }
         }
         impl.native_invasion_transport_count -= request->transports.size(); request->transports.clear();
-        if (impl.control_handler && impl.control_effects.size() != effects_before) {
+        if (impl.control_handler.ordinary && impl.control_effects.size() != effects_before) {
             const auto planets = impl.sorted_planets();
-            if (auto delivered = impl.control_handler(std::span(impl.control_effects).subspan(effects_before), planets); !delivered) return delivered;
+            if (auto delivered = impl.control_handler.ordinary(std::span(impl.control_effects).subspan(effects_before), planets); !delivered) return delivered;
         }
         impl.native_invasion_queue.erase(impl.native_invasion_queue.begin());
         impl.snapshot = impl.make_snapshot(std::move(events));
@@ -1514,6 +1546,57 @@ core::Result<void> GalacticSession::finish_native_invasion(EntityId conflict, Pl
     impl.refresh_snapshot();
     // The trusted world outcome/child journal already records this actual winner.
     return core::Result<void>::success();
+}
+core::Result<void> GalacticSession::call_off_invasion(const EntityId conflict, const PlanetId planet, const PlayerId invader,
+    const std::span<const CalledOffForce> returning) {
+    auto& impl = *impl_;
+    if (impl.failed || native_shadow() || !conflict) return invalid<void>("calling off an invasion needs its pending conflict");
+    std::vector<GalacticEvent> events(impl.snapshot->events().begin(), impl.snapshot->events().end());
+    if (const auto* front = pending_native_invasion(); front && front->state == NativeInvasion::State::conflict && front->conflict == conflict) {
+        const auto fleet = front->fleet;
+        if (auto ended = impl.end_ai_invasion(front->request, impl.completed_tick, events); !ended) return ended;
+        // A person's raid carries the same marker as the AI's; without one this does nothing.
+        if (auto ended = impl.end_waiting_raid(fleet, planet, impl.completed_tick, events); !ended) return ended;
+    }
+    const auto emit = [&](const GalacticEventKind kind, const EntityId subject, const std::uint64_t value) {
+        events.push_back({impl.completed_tick, kind, {}, subject, 0, value, GalacticRejectReason::none});
+    };
+    const auto in_orbit = [&](const FleetId id) -> session_detail::FleetData* {
+        const auto at = impl.fleets.find(id);
+        if (at == impl.fleets.end()) return nullptr;
+        auto& fleet = impl.registry.get<session_detail::FleetData>(at->second);
+        return fleet.owner == invader && fleet.orbit == planet && !fleet.motion.transit ? &fleet : nullptr;
+    };
+    std::set<FleetId> changed;
+    for (const auto& row : returning) {
+        auto* landing = in_orbit(row.landing);
+        auto* origin = in_orbit(row.origin);
+        if (!landing || !origin || landing == origin) continue;
+        const auto member = std::find_if(landing->members.begin(), landing->members.end(), [&](const auto& m) { return m.id == row.member; });
+        if (member == landing->members.end()) continue;
+        origin->members.push_back(*member); landing->members.erase(member);
+        impl.relocate_actor(row.member, invader, planet, row.origin);
+        emit(GalacticEventKind::member_detached, row.member, row.landing);
+        emit(GalacticEventKind::member_attached, row.member, row.origin);
+        changed.insert(row.landing); changed.insert(row.origin);
+    }
+    for (const auto id : changed) {
+        const auto at = impl.fleets.find(id);
+        if (!impl.registry.get<session_detail::FleetData>(at->second).members.empty()) { impl.refresh_fleet_combat_skip(id); continue; }
+        impl.lose_actor(id);
+        impl.registry.destroy(at->second); impl.fleets.erase(at); --impl.live_object_count;
+        emit(GalacticEventKind::fleet_destroyed, id, 0);
+    }
+    if (!changed.empty()) {
+        impl.population_stale = true;
+        impl.dirty[static_cast<std::size_t>(StateSection::fleets)] = true;
+        impl.dirty[static_cast<std::size_t>(StateSection::fleet_control)] = true;
+        if (impl.setup.movement) impl.dirty[static_cast<std::size_t>(StateSection::movement)] = true;
+        impl.invalidate_observer_projection();
+        impl.reconcile_income_source_order();
+    }
+    impl.snapshot = impl.publish_native_snapshot(std::move(events));
+    return impl.deliver_actor_changes();
 }
 core::Result<void> GalacticSession::retire_native_invasion(std::uint64_t number) {
     if (auto* shadow = native_shadow()) return stage_native_retire_invasion(*shadow, number);
@@ -1957,7 +2040,12 @@ core::Result<void> GalacticSession::apply_control_battle(const ControlBattleRetu
         if (planet.starbase.owner == returned.defender) planet.starbase = {};
         planet.special_control.clear(); planet.production_owner = {};
         impl.clear_control_structures(index);
-        for (const auto& force : planet.landed) if (force.owner != returned.invader) departed.push_back(force.id);
+        // WGM-62/140 (#13093): the living transports of a player who leaves the surface wait for that departure behind the invader's
+        // and take none of its places.
+        std::vector<SurfaceForce> leaving;
+        for (const auto& force : planet.landed) if (force.owner != returned.invader) {
+            if (force.owner == returned.surface_retreat) leaving.push_back(force); else departed.push_back(force.id);
+        }
         std::erase_if(planet.landed, [&](const auto& force) { return force.owner != returned.invader; });
         for (const auto& force : returned.surviving_invaders) {
             if (planet.landed.size() >= impl.control->max_ground_forces) break;
@@ -1965,6 +2053,7 @@ core::Result<void> GalacticSession::apply_control_battle(const ControlBattleRetu
                 planet.landed.push_back(force); arrived.push_back(force);
             }
         }
+        planet.landed.insert(planet.landed.end(), leaving.begin(), leaving.end());
     } else if (!returned.land && planet.starbase.owner == (returned.station_owner ? returned.station_owner : returned.defender)) {
         const auto fought = planet.starbase;
         planet.starbase.level = std::min(planet.starbase.level, returned.station_level);
@@ -2014,9 +2103,9 @@ core::Result<void> GalacticSession::apply_control_battle(const ControlBattleRetu
         // The callback may publish a snapshot of the committed return roster.
         impl.invalidate_income_inputs();
         impl.reconcile_income_source_order();
-        if (impl.control_handler) {
+        if (impl.control_handler.ordinary) {
             const auto current_planets = impl.sorted_planets();
-            if (auto applied = impl.control_handler(impl.control_effects, current_planets); !applied) return applied;
+            if (auto applied = impl.control_handler.ordinary(impl.control_effects, current_planets); !applied) return applied;
         }
     }
     impl.dirty[9] = true;

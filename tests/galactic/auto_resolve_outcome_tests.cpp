@@ -12,7 +12,9 @@
 #include <utility>
 #include "../support/result.hpp"
 #include "galactic_support.hpp"
+#include "eawr/campaign/auto_resolve_exchange.hpp"
 #include "eawr/campaign/auto_resolve_outcome.hpp"
+#include "eawr/campaign/auto_resolve_solver.hpp"
 #include "eawr/checkpoint/game.hpp"
 #include "eawr/platform/sim_workers.hpp"
 
@@ -150,6 +152,19 @@ void planning_and_encoding() {
         && a.record.size() == 1 && a.record.front().original_type == f.roster.objects[2].original_type,
         "WAR-54 records original victim type and owner rather than current upgrade");
     const auto bytes = take(encode_auto_resolve_outcome(a));
+    auto modern = a;
+    auto& record = modern.solver_record.emplace();
+    record.verdict = 2; record.losses = {0, 2}; record.scale_shift = 5;
+    record.starting_strength = {eawr::sim::math::Fixed::from_raw(101), eawr::sim::math::Fixed::from_raw(79)};
+    record.share = {eawr::sim::math::Fixed::from_raw(11), eawr::sim::math::Fixed::from_raw(23)};
+    record.units.push_back({a.destroyed.front(), eawr::sim::math::Fixed::from_raw(55)});
+    record.scale_shift = 64;
+    expect(!encode_auto_resolve_outcome(modern), "a shift outside the strength word is refused");
+    record.scale_shift = 5;
+    const auto extended = take(encode_auto_resolve_outcome(modern));
+    expect(take(decode_auto_resolve_outcome(extended)) == modern, "solver record survives the battle boundary");
+    for (std::size_t n = bytes.size() + 1; n < extended.size(); ++n)
+        expect(!decode_auto_resolve_outcome(std::span(extended).first(n)), "truncated solver record refused");
     expect(take(decode_auto_resolve_outcome(bytes)) == a, "outcome payload round trip retains all application facts");
     for (std::size_t i = 0; i < bytes.size(); ++i)
         expect(!decode_auto_resolve_outcome(std::span(bytes).first(i)), "every truncated outcome is refused");
@@ -264,6 +279,48 @@ void container_record_and_land() {
     f.inputs.raid_destination_entries = f.roster.invader_entries;
     a = take(plan_auto_resolve_outcome(f.conflict, f.roster, f.outcome, f.inputs));
     expect(a.land_invaders == f.roster.invader_entries, "WAR-56 raid destination keeps invasion-list landing order");
+}
+// #14131: a raid the modern rules lose. One company falls on the ground. The other has no usable profile and never came down.
+void lost_modern_raid() {
+    auto f = fixture();
+    f.conflict.layer = BattleLayer::land;
+    f.conflict.raid = true;
+    AutoResolveProfiles profiles;
+    profiles.land = true;
+    profiles.types.resize(2);
+    for (std::size_t i = 0; i < 2; ++i) {
+        profiles.types[i].hull = eawr::sim::math::Fixed::from_integer(i ? 1000 : 10).value();
+        profiles.types[i].weapons.emplace_back().dps = profiles.types[i].hull;
+    }
+    AutoResolveBattleContext battle;
+    battle.land = true;
+    battle.defender = 1;
+    battle.tables.profiles = &profiles;
+    battle.sides[0].owner = f.conflict.invader;
+    battle.sides[1].owner = f.conflict.defender;
+    std::vector<eawr::sim::EntityId> raiders;
+    for (auto& object : f.roster.objects) {
+        object.kind = AutoResolveObjectKind::transport;
+        const bool invader = object.owner == f.conflict.invader;
+        auto& side = battle.sides[invader ? 0 : 1];
+        side.capacity.reset();
+        auto& row = side.roster.emplace_back();
+        row.unit.id = object.id;
+        row.unit.type = object.original_type;
+        row.can_leave = false;
+        row.waiting = true;
+        if (!invader) row.profile = 1;
+        else if (raiders.empty()) row.profile = 0;
+        if (invader) raiders.push_back(object.id);
+    }
+    const auto solved = modern_exchange(battle);
+    expect(solved.record && solved.step.state.outcome && solved.step.state.outcome->winner == f.conflict.defender && raiders.size() == 2,
+        "the raid is lost");
+    if (!solved.record || raiders.size() != 2) return;
+    f.outcome = *solved.step.state.outcome;
+    const auto a = take(plan_auto_resolve_outcome(f.conflict, f.roster, f.outcome, f.inputs));
+    expect(a.destroyed == std::vector<eawr::sim::EntityId>{raiders[0]} && a.result.retreat_player == f.conflict.invader
+        && a.retreat_fleets.size() == 1, "the raiders left in orbit go home with their fleet");
 }
 // WAR-60/127, WGCH-166/168: every combination of the facts, against the rule written as its two paying cases.
 void strategic_bounty_rule() {
@@ -386,6 +443,20 @@ void admitted_battle_frames(bool with_ai) {
     f.conflict.tactical.first_free_entity_id = f.conflict.id + 1;
     f.conflict.tactical.content_identity = f.setup.content_identity;
     auto game = take(GameSession::create(f.setup));
+    eawr::platform::ThreadWorkerAdapter workers(1);
+    gc::SetAutoResolve change;
+    change.selection.difficulty_modifiers = false;
+    check(game.submit({{0, {1}, 1}, gc::SetAutoResolve{}}));
+    check(game.submit({{0, {1}, 2}, change}));
+    expect(take(game.step(workers)).diagnostics.empty(), "solo player changes the next battle's rule");
+    const auto replay = take(gc::parse_replay(take(gc::write_replay(game.record()))));
+    auto played = take(GameSession::from_replay(replay));
+    expect(replay.commands.size() == 2 && std::holds_alternative<gc::SetAutoResolve>(replay.commands.back().payload)
+        && take(played.step(workers)).diagnostics.empty() && played.state_sha256() == game.state_sha256(), "opcode 23 replays both changes in sequence");
+    auto restored = take(GameSession::create(f.setup));
+    check(restored.load_checkpoint_state(take(game.save_checkpoint_state())));
+    expect(restored.state_sha256() == game.state_sha256(), "the recorded change survives reload");
+    game = std::move(restored);
     unsigned notices = 0;
     GalacticAiServices listener{std::make_shared<EmptyAiState>(), [&](const GalacticAiBattleNotice& notice) {
         ++notices;
@@ -400,16 +471,33 @@ void admitted_battle_frames(bool with_ai) {
     }, [](const auto&) {
         return eawr::core::Result<eawr::sim::tactical::TacticalContent>::success({});
     }, {}, ScriptRequirement::none);
-    game.set_auto_resolver([&](const auto& record, const auto&, const auto&, const auto&) {
+    bool queued_seen = false;
+    game.set_auto_resolver([&](const auto& record, const auto&, const auto&, const auto& arbitration) {
+        if (record.id != f.conflict.id) {
+            queued_seen = true;
+            expect(arbitration.solver_rule == change.selection, "the second admitted battle keeps its rule");
+            return eawr::core::Result<std::optional<AutoResolveOutcomeApplication>>::success({});
+        }
+        expect(arbitration.solver_rule == change.selection, "the admitted battle sees the restored selection");
         return eawr::core::Result<std::optional<AutoResolveOutcomeApplication>>::success(
             take(plan_auto_resolve_outcome(record, f.roster, f.outcome, f.inputs)));
     });
     check(game.queue_conflict(f.conflict, {ConflictRoute::instant_auto}));
-    eawr::platform::ThreadWorkerAdapter workers(1);
+    if (!with_ai) {
+        auto queued = f.conflict;
+        ++queued.id;
+        queued.tactical.first_free_entity_id = queued.id + 1;
+        check(game.queue_conflict(queued, {ConflictRoute::instant_auto}));
+    }
     (void)take(game.step(workers));
+    check(game.submit({{game.completed_tick(), {1}, 3}, gc::SetAutoResolve{}}));
     const auto returned = take(game.step(workers));
     expect(returned.result && returned.result->conflict == f.conflict.id, "the admitted battle auto-resolves");
     expect_battle_frames(game, f.conflict, returned.completed_tick - 1);
+    if (!with_ai) {
+        for (int tick = 0; tick < 4 && !queued_seen; ++tick) (void)take(game.step(workers));
+        expect(queued_seen, "the queued conflict reaches the resolver");
+    }
     if (with_ai) {
         expect(notices == 1, "the admitted auto-resolve notifies the AI once");
         auto staged = take(GameSession::create(f.setup));
@@ -469,7 +557,10 @@ void session_replay_checkpoint(const std::string& corpus_path) {
         expect(replay_tick.state_sha256 == tick.state_sha256 && replay_tick.galaxy->canonical_bytes() == tick.galaxy->canonical_bytes(),
             "tag 11 outcome corpus replays full hash and snapshot facts");
         cp::Identities identities; identities.content = f.setup.content_identity; identities.campaign = f.setup.campaign_identity;
+        // The unextended writer is main's v92 layout. No rule change, profile or modern outcome is present.
         const auto checkpoint = take(cp::save_game_checkpoint(game, identities));
+        const auto header = take(cp::inspect_game_setup(take(cp::parse_checkpoint(checkpoint))));
+        expect(header.auto_resolve_selection == gc::AutoResolveSelection{}, "unextended whole save uses original");
         cp::GameLoadOptions options; options.auto_resolve_outcomes = services;
         auto restored = take(cp::load_game_checkpoint(checkpoint, identities, options, workers));
         expect_battle_frames(restored.session, f.conflict, 0);
@@ -481,6 +572,28 @@ void session_replay_checkpoint(const std::string& corpus_path) {
             if (count == 1) hashes.push_back(continued.state_sha256); else expect(hashes[i] == continued.state_sha256, "outcome fixture equals on 1/2/4/8 workers");
         }
         if (count == 1) corpus = replay; else expect(*corpus == replay, "outcome corpus input is independent of worker count");
+    }
+}
+// #14109: a networked campaign whose first battle left no solver record (a land battle, a fallback). A game loaded from a save made
+// after it writes, once the next battle is over, the same save as the game that went on.
+void ring_position_survives_a_networked_save() {
+    for (const auto solver : {gc::AutoResolveSolverId::original, gc::AutoResolveSolverId::modern}) {
+        const auto f = fixture(); auto a = take(plan_auto_resolve_outcome(f.conflict, f.roster, f.outcome, f.inputs));
+        a.destroyed.clear(); a.deaths.clear(); a.record.clear(); for (auto& force : a.result.forces) force.disposition = ForceDisposition::survived;
+        auto setup = f.setup; setup.networked_transport = true; setup.auto_resolve_selection.solver = solver;
+        eawr::platform::ThreadWorkerAdapter workers(1);
+        auto game = take(GameSession::create(setup));
+        check(game.stage_auto_resolve_outcome(a)); (void)take(game.step(workers));
+        const auto ids = cp::game_identities(setup);
+        auto loaded = take(cp::load_game_checkpoint(take(cp::save_game_checkpoint(game, ids)), ids, {}, workers)).session;
+        // A load starts a new history window at the save; the peers that stay do the same when they capture it.
+        game.schedule_history_rebase(take(game.history_frontier()));
+        a.result.conflict = 901;
+        if (solver == gc::AutoResolveSolverId::modern) a.solver_record.emplace().scale_shift = 4;
+        for (auto* one : {&game, &loaded}) { check(one->stage_auto_resolve_outcome(a)); (void)take(one->step(workers)); }
+        expect(game.state_sha256() == loaded.state_sha256(), "the loaded game plays the next battle alike");
+        expect(take(cp::save_game_checkpoint(game, ids)) == take(cp::save_game_checkpoint(loaded, ids)),
+            solver == gc::AutoResolveSolverId::modern ? "modern: both write the same save after it" : "original: both write the same save after it");
     }
 }
 void surface_retreat_before_cleanup() {
@@ -583,9 +696,19 @@ void ring_and_failed_callback() {
     const auto f = fixture(); auto a = take(plan_auto_resolve_outcome(f.conflict, f.roster, f.outcome, f.inputs));
     a.destroyed.clear(); a.deaths.clear(); a.record.clear(); for (auto& force : a.result.forces) force.disposition = ForceDisposition::survived;
     auto game = take(GameSession::create(f.setup)); eawr::platform::ThreadWorkerAdapter workers(1);
+    a.solver_record.emplace().scale_shift = 4;
     for (std::uint64_t i = 0; i < 10; ++i) { a.result.conflict = 900 + i; check(game.stage_auto_resolve_outcome(a)); (void)take(game.step(workers)); }
     const auto records = game.auto_resolve_history(); expect(records.size() == 8 && records.front().result.conflict == 902
         && records.back().result.conflict == 909, "WAR-54 eight-entry ring advances and retains chronological death records");
+    const auto ids = cp::game_identities(f.setup);
+    const auto saved = take(cp::save_game_checkpoint(game, ids));
+    auto loaded = take(cp::load_game_checkpoint(saved, ids, {}, workers)).session;
+    auto replayed = take(cp::replay_game_checkpoint_for_testing(saved, ids, {}, workers)).session;
+    expect(replayed.auto_resolve_history() == records, "reconstruction retains the modern ring");
+    auto again = take(cp::load_game_checkpoint(take(cp::save_game_checkpoint(loaded, ids)), ids, {}, workers)).session;
+    expect(again.auto_resolve_history() == records, "a second save retains the restored ring");
+    expect(loaded.auto_resolve_history() == records && loaded.latest_auto_resolve_outcome()
+        && *loaded.latest_auto_resolve_outcome() == records.back(), "modern history survives a checkpoint");
     auto failed = take(GameSession::create(f.setup)); AutoResolveOutcomeServices services;
     services.war_u04_lethal_effects = [](auto&, auto) { eawr::core::Diagnostic error; error.code = "test-lethal"; error.message = "injected lethal failure"; return eawr::core::Result<void>::failure(std::move(error)); };
     failed.set_auto_resolve_outcome_services(services); a = take(plan_auto_resolve_outcome(f.conflict, f.roster, f.outcome, f.inputs));
@@ -608,8 +731,8 @@ int case_galactic_auto_resolve_outcome_tests(int argc, char** argv) {
             return 0;
         }
         if (argc != 2) throw std::runtime_error("expected outcome corpus path");
-        space_structure_clear_rule(); structure_loss_rule(); planning_and_encoding(); vanished_force_is_despawned(); structure_losses_replay(); container_record_and_land(); strategic_bounty_rule(); strategic_bounty_payment(); bounty_service_order();
-        admitted_battle_frames(false); admitted_battle_frames(true); session_replay_checkpoint(argv[1]); ring_and_failed_callback(); surface_retreat_before_cleanup();
+        space_structure_clear_rule(); structure_loss_rule(); planning_and_encoding(); vanished_force_is_despawned(); structure_losses_replay(); container_record_and_land(); lost_modern_raid(); strategic_bounty_rule(); strategic_bounty_payment(); bounty_service_order();
+        admitted_battle_frames(false); admitted_battle_frames(true); session_replay_checkpoint(argv[1]); ring_and_failed_callback(); ring_position_survives_a_networked_save(); surface_retreat_before_cleanup();
     }
     catch (const std::exception& error) { expect(false, error.what()); }
     return galactic_test::failures ? 1 : 0;

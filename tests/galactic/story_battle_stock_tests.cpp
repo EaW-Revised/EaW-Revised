@@ -2084,6 +2084,12 @@ struct Walk {
                 const auto at = holders(type);
                 return std::none_of(at.begin(), at.end(), [](const auto& holder) { return holder.transit; });
             }, 20000, std::string(type) + " has arrived")) return false;
+        // A hero company alone in its transport can fall in an auto-resolved raid (WAR-38). A player then waits for its return.
+        if (holders(type).empty()) {
+            const auto lost = game.completed_tick();
+            if (!until([&] { return !holders(type).empty(); }, 40000, std::string(type) + " returns to the map")) return false;
+            battles.push_back(std::string(type) + " was away at tick " + std::to_string(lost) + ", back at tick " + std::to_string(game.completed_tick()));
+        }
         const auto start = holders(type);
         expect(!start.empty(), std::string(type) + " is on the map");
         if (start.empty()) return false;
@@ -2716,7 +2722,7 @@ eawr::platform::CampaignServiceConfiguration install_story_runtime(cp::CampaignR
 }
 
 // #13380 (WGA-80): a campaign whose players are all human. The overlay's campaign assigns the Underworld an AI player type and the
-// others none; the Underworld's fleet at Ryloth attacks the Hutts at Shola, and the battle's question to the galaxy gets a number
+// others none; the Underworld's fleet at Ryloth attacks another human at Shola, and the battle's question to the galaxy gets a number
 // for the Underworld and none for the others. Nothing decides for the Underworld: up to the battle the galaxy, its journal and the
 // scripts' state (their random streams among it) are those of the same campaign without an assigned type.
 void human_perception() {
@@ -2735,7 +2741,19 @@ void human_perception() {
         if (std::find(playable.begin(), playable.end(), faction) == playable.end()) continue;
         seat.kind = gc::SeatKind::human; seat.human_side_id = seat.player;
     }
+    // With several humans there is no solo observer. Multiplayer needs two human fleets for a tactical
+    // battle. Give the Empire the orbital defenders, leaving the planet itself in non-human hands.
     installed.options.solo_reference_human.reset();
+    installed.options.mode = cp::CampaignSetupMode::multiplayer;
+    const auto scenario = std::find_if(installed.data.campaigns.begin(), installed.data.campaigns.end(),
+        [&](const auto& row) { return row.name == installed.campaign; });
+    if (scenario == installed.data.campaigns.end()) throw std::runtime_error("missing sandbox campaign");
+    for (auto& force : scenario->starting_forces) if (force.location == "Shola") {
+        const auto* unit = installed.types.find(force.type);
+        if (unit && std::any_of(unit->behavior.begin(), unit->behavior.end(), [](const auto& role) {
+                return role == "DUMMY_STARSHIP" || role == "DUMMY_SPACE_FIGHTER_SQUADRON";
+            })) force.faction = "Empire";
+    }
     const auto type = [&] {
         for (const auto& faction : installed.data.factions) if (faction.name == "Underworld") return faction.basic_ai;
         return std::string();
@@ -2744,13 +2762,14 @@ void human_perception() {
 
     struct Watched { std::vector<std::string> states; eawr::sim::galactic::GalacticReplay journal; std::size_t instances{}; };
     struct Answers { std::vector<eawr::script::foc::GalacticContextAnswer> rows; std::string galaxy; std::uint64_t tick{}; };
+    // The campaign's control rows contribute to its content identity. Plan the same galaxy for both
+    // runs, then vary only the assignment read by the live services.
+    scenario->ai_player_control.clear();
+    const auto plan = installed.plan();
     const auto campaign = [&](const bool assigned) {
         Watched watched;
-        for (auto& row : installed.data.campaigns) if (row.name == installed.campaign) {
-            row.ai_player_control.clear();
-            if (assigned) row.ai_player_control.push_back({"Underworld", type});
-        }
-        const auto plan = installed.plan();
+        scenario->ai_player_control.clear();
+        if (assigned) scenario->ai_player_control.push_back({"Underworld", type});
         expect(!cp::galactic_ai_selects_any_player(installed.data, plan), "#13380: no computer player in the campaign");
         expect(must(cp::campaign_serves_human_perception(*installed.files, installed.loaded.catalog, installed.data, plan)) == assigned,
             "#13380: the campaign serves a human's perception exactly when it assigns one a type");
@@ -2789,7 +2808,9 @@ void human_perception() {
                 const auto pending = game.pending_conflict_view(human);
                 if (pending && pending->choice_ready && pending->conflict.id != answered) {
                     answered = pending->conflict.id;
-                    must(game.submit({{game.completed_tick(), human, sequence + 1}, gc::BattleChoice{answered, true}}));
+                    for (const auto& seat : installed.options.seats)
+                        if (seat.player == pending->conflict.invader || seat.player == pending->conflict.defender)
+                            must(game.submit({{game.completed_tick(), seat.seat_id, sequence + 1}, gc::BattleChoice{answered, true}}));
                 } else if (started_here && !pending && !game.battle() && game.completed_tick() % 60 == 10) { // between two publications
                     watched.states.push_back(game.galaxy().state_sha256() + must(game.galactic_scripts()->script_state_hash()));
                     watched.journal = game.galaxy().record();
@@ -2799,7 +2820,8 @@ void human_perception() {
             }
             if (started_here) watched.instances = game.galactic_scripts()->ai_scheduler().instances().size();
             const auto* conflict = game.conflict();
-            expect(game.battle() && conflict, "#13380: the Underworld's fleet starts a battle at Shola");
+            expect(game.battle() && conflict && conflict->planet == shola && conflict->invader == underworld,
+                "#13380: the Underworld's fleet starts a battle at Shola");
             if (!game.battle() || !conflict) return out;
             const auto ask = game.conflict_parent_queries(cp::BattleLayer::space)(*conflict);
             for (const auto& faction : playable) for (const auto name : {"Human_Test_Planets", "Human_Test_Target"})
@@ -2817,7 +2839,9 @@ void human_perception() {
             else expect(!planets && !target && planets.refusal == eawr::script::foc::GalacticContextAnswer::Refusal::no_profile,
                 "#13380: a human without an assigned type gets no number: " + playable[i]);
         }
-        if (!assigned || saved.empty()) return watched;
+        if (!assigned) return watched;
+        expect(!saved.empty(), "#13380: the fleet saves in transit before the battle");
+        if (saved.empty()) return watched;
         for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
             const eawr::platform::ThreadWorkerAdapter executor(workers);
             auto restored = must(eawr::checkpoint::load_game_checkpoint(saved, identities, configuration.restore, executor));
@@ -2835,6 +2859,181 @@ void human_perception() {
         "#13380: the galaxy and the scripts, with their random streams, are those of the campaign without an assigned human");
     expect(with.journal == without.journal, "#13380: no order and no effect comes from the assigned human's perception");
     expect(with.instances == 0 && without.instances == 0, "#13380: no plan or free store script starts");
+}
+
+// #13520 (WGA-80): what a battle asks about the galaxy is one answer on every machine. Rebel and Empire, both human, fight at Shola;
+// the Underworld, a third human, stays out and buys something at Ryloth meanwhile. One machine goes on, others load the agreed save
+// from inside the battle: the question about the Underworld's credits gets the same number on all of them, then and after a second
+// purchase. `computer`: a fourth faction is played by the computer; otherwise every player is human.
+void battle_galaxy(const bool computer) {
+    const std::string label = std::string("#13520 (") + (computer ? "with" : "without") + " a computer player): ";
+    const Overlay folder{std::filesystem::current_path() / ("battle-galaxy-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))};
+    auto mounts = sandbox_overlay(folder);
+    std::filesystem::create_directories(folder.directory / "xml" / "ai" / "perceptualequations");
+    write_text(folder.directory / "xml" / "ai" / "perceptualequations" / "battle_galaxy_test.xml",
+        "<?xml version=\"1.0\" ?>\n<Equations>\n\t<Battle_Galaxy_Credits>Variable_Self.CreditsUnnormalized</Battle_Galaxy_Credits>\n</Equations>\n");
+    Installed installed(mounts, "Sandbox_Equal_Footing_Empire");
+    const std::set<std::string> humans{"Rebel", "Empire", "Underworld"};
+    auto source = *installed.data.campaign(installed.campaign);
+    source.name = installed.campaign = "BattleGalaxyFixture";
+    source.locations = source.planets = {"Shola", "Kamino", "Ryloth"};
+    source.trade_routes.clear();
+    source.home_locations = {{"Rebel", "Shola"}, {"Empire", "Kamino"}, {"Underworld", "Ryloth"}};
+    source.starting_active_player = "Rebel";
+    // A planet belongs to whoever has forces there: Ryloth gets those the campaign gives the Underworld at its first planet.
+    std::string home;
+    std::vector<eawr::data::galactic::PlacedType> forces{{"Rebel", "Shola", "Corellian_Corvette"}, {"Empire", "Shola", "Tartan_Patrol_Cruiser"}};
+    for (auto row : source.starting_forces) if (row.faction == "Underworld" && (home.empty() || row.location == home)) {
+        home = row.location; row.location = "Ryloth"; forces.push_back(std::move(row));
+    }
+    expect(!home.empty(), label + "the campaign gives the Underworld forces");
+    source.starting_forces = std::move(forces);
+    source.special_case_production.clear(); source.corruption_level_overrides.clear();
+    source.ai_player_control.clear();
+    std::string type, played;
+    for (const auto& faction : installed.data.factions) {
+        if (humans.contains(faction.name)) source.ai_player_control.push_back({faction.name, faction.basic_ai});
+        if (faction.name == "Underworld") type = faction.basic_ai;
+        else if (played.empty() && !humans.contains(faction.name) && !faction.is_neutral.value_or(false)) played = faction.name;
+    }
+    expect(!type.empty() && !played.empty(), label + "the data name an AI player type and a fourth faction");
+    if (computer) source.ai_player_control.push_back({played, type});
+    installed.data.campaigns.push_back(std::move(source));
+    for (auto& faction : installed.data.factions) faction.multiplayer_campaign_heroes.clear();
+
+    installed.options.mode = cp::CampaignSetupMode::multiplayer;
+    installed.options.solo_reference_human.reset();
+    installed.options.pause_policy = gc::PausePolicy::admit_all();
+    gc::SeatControlSetup control;
+    for (auto& seat : installed.options.seats) {
+        const bool human = humans.contains(installed.options.players.at(seat.player - 1).faction);
+        seat.kind = human ? gc::SeatKind::human : gc::SeatKind::ai; seat.human_side_id = human ? seat.player : 0;
+        if (human) control.teams.push_back({seat.player, {seat.seat_id}, false});
+        gc::FactionController row; row.player = seat.player;
+        row.kind = human ? gc::FactionControl::human : gc::FactionControl::ai;
+        control.controllers.push_back(row);
+    }
+    installed.options.seat_control = std::move(control);
+
+    const auto plan = installed.plan();
+    expect(cp::galactic_ai_selects_any_player(installed.data, plan) == computer, label + "the campaign has the players of its case");
+    const auto services = must(cp::prepare_live_campaign_services(*installed.files, installed.loaded.catalog, installed.data, installed.types, plan, "Normal_Default"));
+    auto root = must(cp::CampaignRoot::create(plan, services));
+    const auto space = must(cp::prepare_stock_space_entry(*installed.files, installed.loaded.catalog, installed.data, installed.types, *root.plan()));
+    eawr::platform::CampaignServiceConfiguration configuration;
+    configuration.configure = [&](auto& game) {
+        return cp::configure_live_campaign_conflicts(game, *installed.files, installed.loaded.catalog, installed.data, installed.types, plan, space); };
+    configuration.restore.configure_session = configuration.configure;
+    configuration.restore.content = [space](const auto& conflict) { return space->content(conflict); };
+    must(configuration.configure(*root.game()));
+    configuration = install_story_runtime(root, installed, plan, services, space, std::move(configuration));
+    auto& running = *root.game();
+    const auto identities = eawr::checkpoint::game_identities(running.galaxy().setup());
+    const auto rebel = installed.player_of(plan, "Rebel"), empire = installed.player_of(plan, "Empire"), outside = installed.player_of(plan, "Underworld");
+    gc::PlanetId shola{}, ryloth{};
+    for (const auto& row : plan.locations()) if (row.planet) {
+        if (row.original_type == "Shola") shola = row.planet->id;
+        if (row.original_type == "Ryloth") ryloth = row.planet->id;
+    }
+    if (!shola || !ryloth) throw std::runtime_error("the battle galaxy fixture misses a planet");
+
+    const eawr::platform::ThreadWorkerAdapter one(1);
+    std::uint64_t sequence{};
+    const auto order = [&](cp::GameSession& game, const gc::PlayerId player, gc::CommandPayload payload) { // a seat has its player's number
+        must(game.submit({{game.completed_tick(), gc::SeatId{player}, ++sequence}, std::move(payload)}));
+    };
+    const auto credits = [&](const cp::GameSession& game) {
+        const auto snapshot = game.galaxy().snapshot();
+        for (const auto& row : snapshot->player_economy()->players) if (row.player == outside) return row.credits;
+        throw std::runtime_error("the staying player has no account");
+    };
+    const auto ask = [&](cp::GameSession& game) {
+        return game.conflict_parent_queries(cp::BattleLayer::space)(*game.conflict())("Battle_Galaxy_Credits", static_cast<tt::PlayerId>(outside));
+    };
+
+    must(running.step(one));
+    cp::ConflictRecord record;
+    record.id = running.galaxy().next_entity_id(); record.planet = shola; record.invader = rebel; record.defender = empire;
+    record.map_identity = installed.data.planet("Shola")->space_tactical_map;
+    record.tactical.content_identity = plan.galaxy().content_identity;
+    record.tactical.first_free_entity_id = record.id + 1;
+    for (const auto& seat : running.galaxy().snapshot()->seats()) if (seat.active)
+        record.seats.push_back({seat.seat_id, seat.player == rebel || seat.player == empire ? seat.player : 0});
+    for (const auto& fleet : running.galaxy().snapshot()->fleets()) if (fleet.orbit == record.planet)
+        for (const auto& member : fleet.members) record.forces.push_back({member.id, member.type, fleet.owner, fleet.id});
+    std::sort(record.forces.begin(), record.forces.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+    must(running.queue_conflict(record, {cp::ConflictRoute::vote, false}));
+    bool chosen{};
+    for (int i = 0; i < 2000 && !(running.battle() && running.battle()->completed_tick() >= 3); ++i) {
+        const auto pending = running.pending_conflict_view(gc::SeatId{rebel});
+        if (!chosen && pending && pending->choice_ready) {
+            chosen = true;
+            for (const auto player : {rebel, empire}) order(running, player, gc::BattleChoice{record.id, true});
+        }
+        must(running.step(one));
+    }
+    expect(running.battle() && running.conflict(), label + "the two humans fight");
+    if (!running.battle() || !running.conflict()) return;
+    const auto at_entry = ask(running);
+    expect(at_entry && *at_entry.value == eawr::script::numeric::from_fixed(credits(running)), label + "the battle asks about the galaxy it was entered from");
+
+    // The staying player buys the first thing its planet sells it.
+    std::optional<gc::ProductionCommand> bought;
+    const auto full = credits(running);
+    std::map<std::string, std::size_t> refused; // why, for the report of a purchase that never came
+    std::vector<gc::ProductionCommand> offers;
+    for (const auto& planet : running.galaxy().snapshot()->production()->planets) if (planet.planet == ryloth)
+        for (const auto& offer : planet.offers)
+            if (offer.price.raw() > 0 && offer.price <= full) offers.push_back({ryloth, offer.type, gc::ProductionAction::buy, offer.domain, 0});
+    for (const auto& offer : offers) {
+        order(running, outside, offer);
+        const auto tick = must(running.step(one));
+        for (const auto& note : tick.diagnostics) ++refused[note.message];
+        for (const auto& event : tick.galaxy->events()) if (event.kind == gc::GalacticEventKind::command_rejected)
+            ++refused["event reason " + std::to_string(static_cast<int>(event.reason)) + " value " + std::to_string(event.value)];
+        if (!running.battle()) break;
+        if (credits(running) < full) { bought = offer; break; }
+    }
+    std::string why;
+    for (const auto& [text, count] : refused) why += "; " + std::to_string(count) + "x " + text;
+    expect(bought.has_value() && running.battle(), label + "the staying player's purchase is paid during the battle (" + std::to_string(offers.size())
+        + " offers, battle " + (running.battle() ? "on" : "over") + why + ")");
+    if (!bought || !running.battle()) return;
+    expect(ask(running).value == at_entry.value, label + "an order outside the battle does not move the galaxy the battle asks about");
+
+    order(running, rebel, gc::SaveRequest{1, false, false, false});
+    const auto saving = must(running.step(one));
+    expect(std::any_of(saving.save_events.begin(), saving.save_events.end(), [](const auto& event) { return event.kind == gc::GalacticEventKind::save_requested; }),
+        label + "the save is agreed");
+    const auto saved = must(eawr::checkpoint::save_game_checkpoint(running, identities));
+
+    struct Row { std::optional<eawr::script::numeric::LuaNumber> answer; std::string hash; };
+    const auto next_order = sequence;
+    const auto follow = [&](cp::GameSession& game, const eawr::sim::PartitionExecutor& executor) {
+        sequence = next_order;
+        std::vector<Row> rows;
+        rows.push_back({ask(game).value, {}});
+        order(game, outside, *bought);
+        for (int i = 0; i < 8 && game.battle(); ++i) {
+            auto hash = must(game.step(executor)).state_hash.get();
+            rows.push_back({game.battle() ? ask(game).value : std::nullopt, std::move(hash)});
+        }
+        return rows;
+    };
+    const auto first = follow(running, one);
+    expect(first.size() == 9 && first.front().answer, label + "the battle goes on after the save");
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const auto where = " (" + std::to_string(workers) + " workers)";
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto loaded = must(eawr::checkpoint::load_game_checkpoint(saved, identities, configuration.restore, executor));
+        expect(must(eawr::checkpoint::save_game_checkpoint(loaded.session, identities)) == saved, label + "a load reproduces the save" + where);
+        const auto again = follow(loaded.session, executor);
+        expect(again.size() == first.size(), label + "the loaded battle goes on as long" + where);
+        for (std::size_t i = 0; i < std::min(first.size(), again.size()); ++i) {
+            expect(again[i].answer == first[i].answer, label + "the machine that loaded gets the same number, step " + std::to_string(i) + where);
+            expect(again[i].hash == first[i].hash, label + "the machine that loaded has the same state, step " + std::to_string(i) + where);
+        }
+    }
 }
 
 // The Underworld tutorial, a campaign of its own (Tutorial_Underworld), played from its start as a player plays it: once the
@@ -3072,6 +3271,7 @@ int main(int argc, char** argv) {
         if (only.empty() || only == "battle") { story_battle(true); story_battle(false); }
         if (only == "change_owner") story_change_owner();
         if (only == "sandbox") { sandbox_battle(); human_perception(); }
+        if (only == "battle_galaxy") { battle_galaxy(false); battle_galaxy(true); }
         if (only.empty() || only == "walk") story_walk(true);
         if (only == "mandalore") story_walk(false, true); // the first space battle, played to its end
         if (only == "bespin") story_walk(true, false, true); // the walk to mission 7, then the Bespin piracy story mission played

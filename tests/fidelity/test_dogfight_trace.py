@@ -211,6 +211,30 @@ def check_intercept(path: pathlib.Path, combat: bytes) -> str:
     return summary
 
 
+def check_calibration_orders(program: pathlib.Path, root: str) -> None:
+    # Use one loaded catalog for both permutations. The digest includes the
+    # actual executed command bodies (units, targets, payloads and order keys).
+    with subprocess.Popen([str(program), "--calibration", "fight", "--game-root", root, "--ticks", "600"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8") as engine:
+        catalog = json.loads(engine.stdout.readline())
+        ships = sorted((unit for unit in catalog["types"] if not unit["station"] and not unit["hero"]
+                        and unit["categories"]), key=lambda unit: (unit["cost"], unit["name"]))
+        first = ships[0]
+        other = next(unit for unit in ships if unit["categories"] != first["categories"])
+        roster = [first["name"], other["name"]]
+        for left, right in ((roster, roster), (roster[::-1], roster), (roster, roster[::-1])):
+            print(json.dumps([17, left, right], ensure_ascii=False), file=engine.stdin)
+        engine.stdin.close()
+        results = [json.loads(line) for line in engine.stdout]
+        check(engine.wait() == 0 and len(results) == 3, "calibration returned all three permutations")
+        if len(results) == 3:
+            check(results[0]["order_count"] > 0, "battle AI issued orders")
+            check(len({result["orders"] for result in results}) == 1,
+                  "swapping either roster leaves the battle AI orders unchanged")
+            check(len({result["state"] for result in results}) == 1,
+                  "swapping either roster leaves every scripted tick unchanged")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--program", type=pathlib.Path, required=True)
@@ -222,6 +246,7 @@ def main() -> int:
     if not root:
         print("SKIPPED: dogfight scenario trace (set EAWR_EAW_GAME_ROOT)")
         return 0
+    check_calibration_orders(args.program, root)
     scenario = args.scenarios / f"{SCENARIO}.json"
     with tempfile.TemporaryDirectory() as temporary:
         work = pathlib.Path(temporary)

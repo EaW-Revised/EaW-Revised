@@ -1213,6 +1213,120 @@ void test_held_reveal_upgrades() {
     }
 }
 
+void test_held_bounty_upgrades() {
+    // WGCH-65/164, WGP-189 (#10850): in a space skirmish a purchased bounty card pays its buyer, who may use an ally's
+    // station, for each hostile final blow of its team against an authored faction, until the holder dies.
+    constexpr tactical::TypeId victim = 20, card_type = 90;
+    constexpr tactical::PlayerId ally = 3;
+    std::vector<std::string> reference;
+    for (const bool all_allies : {false, true}) {
+        reference.clear();
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            auto initial = setup();
+            initial.players.push_back({ally, 0, rebel, tactical::player_flag_commandable});
+            for (const auto id : {10U, 11U, 12U}) initial.units.push_back({id, victim, ai, at(1000, 100 * id)});
+            initial.units.push_back({13, victim, human, at(0, 1000)});
+            tactical::TacticalContent content;
+            content.sensors = {{station_type, units(20000)}};
+            for (const auto type : {victim, station_type}) {
+                tactical::DurabilityProfile body; body.type_id = type; body.max_hull = units(100);
+                content.durability.profiles.push_back(body);
+            }
+            content.economy = rules();
+            content.economy.income.clear();
+            content.economy.players.push_back({ally, units(6000), 20, false, Fixed{}});
+            for (auto& menu : content.economy.menus)
+                menu.options = {{card_type, tactical::BuildKind::upgrade, tactical::BuildQueue::upgrades, units(100), 5, 5, 0, true}};
+            tactical::UpgradeProfile card; card.type = card_type;
+            card.purchase_only_bounties = true;
+            card.bounties.push_back({Fixed::from_raw(one / 4), 1, {empire}, all_allies});
+            content.economy.upgrades = {card};
+            content.economy.bounty_values = {{victim, units(50)}}; // a quarter is 12.5, paid as 13
+            auto made = tactical::TacticalSession::create(initial, content);
+            expect(static_cast<bool>(made), "WGCH-164 space: session creates");
+            if (!made) continue;
+            auto world = std::move(made).value();
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            std::vector<std::string> hashes;
+            std::vector<tactical::PlayerCommand> sealed; // the command log a restored battle is given first
+            const auto submit = [&](const tactical::PlayerCommand& command) {
+                sealed.push_back(command);
+                return static_cast<bool>(world.submit(command));
+            };
+            const auto advance = [&](const unsigned ticks) {
+                for (unsigned tick = 0; tick < ticks; ++tick) {
+                    const auto saved = world.save_checkpoint_state();
+                    auto fresh = tactical::TacticalSession::create(initial, content);
+                    bool loaded = saved && fresh;
+                    if (loaded) for (const auto& command : sealed) loaded = loaded && static_cast<bool>(fresh.value().submit(command));
+                    loaded = loaded && static_cast<bool>(fresh.value().load_checkpoint_state(saved.value()));
+                    const bool stepped = static_cast<bool>(world.step(executor));
+                    expect(loaded && stepped, "WGCH-164 space: every tick saves, loads and commits");
+                    if (!loaded || !stepped) return false;
+                    expect(static_cast<bool>(fresh.value().step(executor)) && fresh.value().state_sha256() == world.state_sha256()
+                        && ledger(fresh.value(), ally)->collected_bounty == ledger(world, ally)->collected_bounty,
+                        "WGCH-164 space: a restored battle pays like the uninterrupted one");
+                    hashes.push_back(world.state_sha256()); hashes.push_back(world.snapshot()->sha256());
+                }
+                return true;
+            };
+            std::uint64_t sequence = 0;
+            const auto kill = [&](const tactical::PlayerId killer, const sim::EntityId id) {
+                expect(submit({{world.completed_tick(), killer, sequence++}, {id},
+                    tactical::DamagePayload{units(200), tactical::no_hardpoint}}), "WGCH-65 space: lethal damage submits");
+                return advance(3);
+            };
+            const auto balances = [&](const std::int64_t mine, const std::int64_t allied, const std::int64_t hostile) {
+                return ledger(world, human)->credits == units(mine) && ledger(world, ally)->credits == units(allied)
+                    && ledger(world, ai)->credits == units(hostile);
+            };
+            // SSU-03: before space bounty sales, the same script-created upgrade had no bounty rows.
+            auto legacy = content;
+            legacy.economy.upgrades.front().bounties.clear();
+            legacy.economy.upgrades.front().purchase_only_bounties = false;
+            legacy.economy.bounty_values.clear();
+            for (auto& menu : legacy.economy.menus) menu.options.front().available = false;
+            auto old = tactical::TacticalSession::create(initial, legacy);
+            constexpr auto identity = tactical::script_creation_namespace | (7ULL << tactical::script_reference_member_bits);
+            tactical::PlayerCommand create;
+            create.key = {0, human, sequence++};
+            create.payload = tactical::ScriptCreateObjectPayload{card_type, human, at(7, 8, 9), identity};
+            const bool created = old && old.value().submit(create) && old.value().step(executor);
+            expect(created, "SSU-03: direct creation with pre-sale rules");
+            if (!created) continue;
+            const auto save = old.value().save_checkpoint_state();
+            auto resumed = tactical::TacticalSession::create(initial, content);
+            const bool restored = save && resumed && resumed.value().submit(create)
+                && resumed.value().load_checkpoint_state(save.value());
+            expect(restored, "SSU-03: load the direct holding after the station starts selling its type");
+            expect(submit(create), "SSU-03: direct creation submits alongside the sale");
+            if (!advance(1)) continue;
+            expect(restored && resumed.value().state_sha256() == world.state_sha256()
+                && ledger(world, human)->completed.size() == 1
+                && ledger(world, human)->completed.front().script_identity == identity,
+                "SSU-03: both paths keep the same direct holding");
+            if (!kill(human, 10)) continue;
+            expect(balances(6000, 6000, 6000), "WGCH-164 space: direct creation pays no bounty");
+            expect(submit(buy(world.completed_tick(), ally, sequence++, human_station, card_type)),
+                "WPR-33: the ally buys at the shared station");
+            if (!advance(10)) continue;
+            expect(balances(6000, 5900, 6000) && ledger(world, ally)->completed.size() == 1, "WPR-22: the ally holds the card");
+            if (!kill(human, 11)) continue;
+            const std::int64_t shared = all_allies ? 13 : 0;
+            expect(balances(6000 + shared, 5913, 6000) && ledger(world, ally)->collected_bounty == units(13),
+                "WGCH-164 space: the buyer is paid, and its allies only with Apply_To_All_Allies");
+            if (!kill(ai, 13)) continue;
+            expect(balances(6000 + shared, 5913, 6000), "WGCH-65 space: the enemy's kill pays nobody");
+            if (!kill(ai, human_station)) continue;
+            expect(ledger(world, ally)->completed.empty(), "PU-19: the card goes with its station");
+            if (!kill(human, 12)) continue;
+            expect(balances(6000 + shared, 5913, 6000), "WGCH-164 space: a lost card pays nothing");
+            if (reference.empty()) reference = hashes;
+            expect(hashes == reference, "WGCH-164 space: bounty payments are equal on 1/2/4/8 workers");
+        }
+    }
+}
+
 void test_neutral_reveal_content_resumes_like_uninterrupted() {
     // WBR-01 review: content with a command ledger but no nonzero player reveal row keeps no reveal cache, so a
     // battle resumed from a checkpoint and an uninterrupted one stay equal through later source events.
@@ -1515,6 +1629,7 @@ int main(const int argc, char** argv) {
     expect(!tactical::reinforcement_inside_bounds(bounds, at(11, 0)), "WR-23: outside playable bounds is refused");
     test_battlefield_reveal_sources();
     test_held_reveal_upgrades();
+    test_held_bounty_upgrades();
     test_battlefield_special_weapon_sources();
     test_reversed_battlefield_modifier();
     test_switched_battlefield_modifier();
@@ -1533,6 +1648,7 @@ int main(const int argc, char** argv) {
     test_upgrade_replacement();
     test_credit_adjustments();
     test_team_production();
+    test_losing_team_bonus();
     test_buy();
     test_free_forces_population();
     test_credit_grant();

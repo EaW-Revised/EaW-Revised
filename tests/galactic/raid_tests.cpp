@@ -362,6 +362,42 @@ void invalidated_arrival_uses_ordinary_conflict() {
         "refused raid arrival admits the ordinary hostile orbital conflict");
 }
 
+// #14112: a called off raid ends like one whose landing is refused: its fleet stays in orbit, whole and without its target.
+void called_off_raid_stays_in_orbit() {
+    namespace campaign = eawr::campaign;
+    auto setup = raid_test::setup();
+    setup.auto_resolve_selection.solver = gc::AutoResolveSolverId::modern;
+    const eawr::sim::InlineExecutor executor;
+    auto game = take(campaign::GameSession::create(setup));
+    campaign::GameSession::ConflictLayerServices land; land.tactical_refusal = "land tactical provider is unavailable";
+    land.native_admission = [&setup](const gc::GalacticSnapshot&, const gc::GalacticSession::NativeInvasion& invasion, eawr::sim::EntityId id) {
+        campaign::RecordedAdmission out; auto& record = out.conflict;
+        record.id = id; record.layer = campaign::BattleLayer::land; record.planet = invasion.planet; record.raid = true;
+        record.invader = invasion.invader; record.defender = invasion.defender;
+        record.tactical.first_free_entity_id = id + 1; record.tactical.content_identity = setup.content_identity;
+        for (const auto& member : invasion.transports) record.forces.push_back({member.id, member.type, invasion.invader, invasion.fleet});
+        out.arbitration.land_prompt = true;
+        return eawr::core::Result<std::optional<campaign::RecordedAdmission>>::success(std::move(out));
+    };
+    check(game.install_conflict_layer(campaign::BattleLayer::land, std::move(land)));
+    const auto members = game.galaxy().snapshot()->fleets().front().members;
+    const auto owner = game.galaxy().snapshot()->planets()[1].owner;
+    check(game.submit({{0, {1}, 1}, gc::MoveFleet{10, {1, 2}, {}, true}}));
+    std::optional<campaign::PendingConflictView> view;
+    for (int tick = 0; tick < 40 && !(view && view->choice_ready); ++tick) {
+        take(game.step(executor)); view = game.pending_conflict_view(gc::SeatId{1});
+    }
+    expect(view && view->choice_ready && view->land.call_off && game.galaxy().pending_native_invasion(), "a raid waits for its choice");
+    if (!view) return;
+    check(game.submit({{game.completed_tick(), {1}, 2}, gc::PendingBattleRetreat{view->conflict.id}}));
+    take(game.step(executor));
+    const auto& fleet = game.galaxy().snapshot()->fleets().front();
+    expect(!game.pending_conflict() && !game.galaxy().pending_native_invasion() && fleet.id == 10 && fleet.orbit == 2
+            && !fleet.raid_destination && !fleet.motion.transit && fleet.members == members
+            && game.galaxy().snapshot()->planets()[1].owner == owner,
+        "the called off raid keeps its fleet in orbit with every company, and the planet its owner");
+}
+
 void retained_state_and_reconstruction() {
     const auto setup = raid_test::setup();
     const auto ids = cp::game_identities(setup);
@@ -419,7 +455,7 @@ void retained_state_and_reconstruction() {
 }
 int main() {
     try { authored_policy(); qualification_and_input(); retained_state_and_reconstruction(); retained_raid_return_excludes_unrelated_forces();
-        remote_raid_target_does_not_hold_the_orbit_fleets(); invalidated_arrival_uses_ordinary_conflict(); }
+        remote_raid_target_does_not_hold_the_orbit_fleets(); invalidated_arrival_uses_ordinary_conflict(); called_off_raid_stays_in_orbit(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::checker.finish();
 }

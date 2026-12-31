@@ -1,8 +1,8 @@
 {
-  "launcher_version": "0.3.4",
+  "launcher_version": "0.3.5",
   "artifact": {
-    "file": "eawr-launcher-0.3.4.zip",
-    "sha256": "2a40228f2057786ff1476c07ce78face748f54b02185bf907cfa4bf8f1e88de0"
+    "file": "eawr-launcher-0.3.5.zip",
+    "sha256": "bd6a83c504460309e65c11f3116ebf5d7aed1ed8264dceaa0543f0584bc5fde5"
   },
   "protocol": {
     "major": 1,

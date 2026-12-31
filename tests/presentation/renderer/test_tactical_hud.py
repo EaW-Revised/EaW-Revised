@@ -298,6 +298,20 @@ class TacticalHudStructure(unittest.TestCase):
         shell = (UI / "tactical_hud_shell.cpp").read_text(encoding="utf-8")
         self.assertIn("planet_.set_draw_index(planet_draw_index);", shell)
 
+    def test_the_build_tray_items_have_a_draw_order_of_their_own(self):
+        # HCB-09a (#12970): the tray's back and frame, its riding art and its queue strip's art are one item for each mesh of a
+        # mod's bar. Each list sets its indices once it is complete; ui_build_tray_geometry_contracts holds the numbers.
+        for name, items, owner in (("galactic_build_tray.cpp", "backdrop_items_", "panel_"),
+                                   ("galactic_build_tray_replace.cpp", "riding_items_", "riding_art_"),
+                                   ("galactic_queue_strip.cpp", "items_", "art_")):
+            text = (SRC / "galactic" / name).read_text(encoding="utf-8")
+            self.assertEqual(text.count(f"canvas_item_set_parent(item, {owner}->get_canvas_item());"), 1, name)
+            self.assertEqual(len(re.findall(rf"\b{items}\.push_back\(item\);", text)), 1, name)
+            order = f"canvas_item_set_draw_index({items}[index], tray::layer_draw_index(index, {items}.size()));"
+            self.assertEqual(text.count(order), 1, name)
+        strip = (SRC / "galactic/galactic_queue_strip.cpp").read_text(encoding="utf-8")
+        self.assertRegex(strip, r"centre_up_ = draw_art\([^;]*\);\s*order_art\(\);")
+
     def test_the_hero_highlight_is_the_game_clock_driven_glow_effect(self):
         # #9412 (WHE-46/74): an automatic ability plays the hero-glow particle effect on the slot; the rollover
         # art is for the pointer only. The effect runs on the battle's game clock, so a paused game freezes it.
@@ -623,7 +637,7 @@ func _process(_delta):
         self.assertGreater(rects[2][0], rects[0][0] + rects[0][2] * 0.9)
 
     def test_mixed_ship_types_keep_separate_stacks(self):
-        # Retail FoC: Corvette and Gunboat share TURBO, but Add_Ship_To_Stack keys on type;
+        # Retail FoC: Corvette and Gunboat share TURBO, but card stacking keys on type;
         # Y-wing and B-wing squadrons are both bombers with different abilities.
         spec = ("Corellian_Corvette*30:TURBO,Corellian_Gunboat*30:TURBO,"
                 "Y-Wing_Squadron:ION_CANNON_SHOT,B-Wing_Squadron:SPOILER_LOCK")

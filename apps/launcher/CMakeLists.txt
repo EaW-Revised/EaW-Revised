@@ -6,6 +6,7 @@
 # The Steam text formats and path helpers are shared with the mod core (src/mods/steam).
 include("${PROJECT_SOURCE_DIR}/src/mods/sources.cmake")
 set(EAWR_LAUNCHER_PORTABLE_SOURCES
+    src/engine_home.cpp
     src/error_report.cpp
     src/install_discovery.cpp
     src/instance.cpp
@@ -64,8 +65,8 @@ set_target_properties(eawr_launcher_core PROPERTIES MSVC_RUNTIME_LIBRARY "${EAWR
 eawr_target_project_warnings(eawr_launcher_core)
 
 # The version resources are generated from the release version (config/release-version.json, through PROJECT_VERSION),
-# so a launcher exe never reports another version than the build it ships in; the product version carries the kit or preview
-# suffix (EAWR_LAUNCHER_VERSION), which finish_kit.py checks. The rc files include the generated
+# so a launcher exe never reports another version than the build it ships in; both version texts carry the kit or preview
+# suffix (EAWR_LAUNCHER_VERSION), which finish_kit.py checks for the product version. The rc files include the generated
 # manifest by name from their own (generated) directory.
 # The fourth Windows field is the hotfix number (0.3.14.1), 0 for a three-part version.
 set(EAWR_VERSION_HOTFIX "${PROJECT_VERSION_TWEAK}")

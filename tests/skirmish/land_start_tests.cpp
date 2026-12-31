@@ -15,6 +15,7 @@
 #include "eawr/sim/match_identity.hpp"
 #include "eawr/sim/tactical/session.hpp"
 #include "eawr/sim/tactical/land_abilities.hpp"
+#include "eawr/sim/tactical/land_path.hpp"
 #include "eawr/sim/math/trig.hpp"
 #include "eawr/sim/math/trig.hpp"
 #include "eawr/scene/scene.hpp"
@@ -155,8 +156,10 @@ std::vector<std::uint8_t> run(const skirmish::LandStart& built, std::size_t work
         for (const auto& node : squad->path.nodes) std::cout << " node=" << real(node.x) << ',' << real(node.y);
         std::cout << '\n';
         for (const auto& contact : motion->contacts()) {
-            const auto relevant = [&](sim::EntityId id) { return std::any_of(motion->members().begin(), motion->members().end(),
-                [&](const auto& member) { return member.object == id && member.squad == index; }); };
+            const auto relevant = [&](sim::EntityId id) {
+                return id == moving || std::any_of(motion->members().begin(), motion->members().end(),
+                    [&](const auto& member) { return member.object == id && member.squad == index; });
+            };
             if (relevant(contact.first) || relevant(contact.second)) std::cout << " contact=" << contact.first << ',' << contact.second
                 << " kind=" << static_cast<unsigned>(contact.kind) << " state=" << static_cast<unsigned>(contact.state) << '\n';
         }
@@ -164,7 +167,7 @@ std::vector<std::uint8_t> run(const skirmish::LandStart& built, std::size_t work
     trace();
     for (int tick = 0; tick < 300; ++tick) {
         take(session.step(reverse ? static_cast<const sim::PartitionExecutor&>(reversed) : executor));
-        if (tick == 11 || tick == 49 || tick == 109 || tick == 149 || tick == 299) trace();
+        if (tick < 12 || tick == 49 || tick == 109 || tick == 149 || tick == 299) trace();
         if (tick == 149) {
             const auto saved = take(checkpoint::save_tactical_checkpoint(session, session.pending_commands(),
                 checkpoint::default_seats(session.record().setup), checkpoint::tactical_identities(built.start.setup.content_identity)));
@@ -504,6 +507,46 @@ void weatherproof_card(skirmish::Fixture fixture, skirmish::LandStartInputs inpu
     offered(*seeds[1], false, "WLEN-21: weather that changes nothing does not sell the card");
     inputs.map.environments = {clear_day};
     offered(*seeds[1], false, "WLEN-21: a map without weather does not sell the card");
+}
+
+// PU-06 (legacy #11881): a land battle of three teams binds the losing-team bonus of its pad tables, one of two teams does not.
+void losing_team_bonus(skirmish::Fixture fixture, skirmish::LandStartInputs inputs, const skirmish::LandContentInputs& gates) {
+    auto& tables = inputs.pad_tables;
+    tables.domain = BattleDomain::land;
+    units::UnitType mine;
+    mine.id = "Bonus_Mine";
+    mine.ground_structure = true;
+    units::UnitType frame;
+    frame.id = "Bonus_Frame";
+    tables.units = {mine, frame};
+    units::LandStaticObject depot;
+    depot.id = "Bonus_Depot";
+    depot.behaviors = {"SELECTABLE", "Dummy_Ground_Structure"};
+    inputs.static_tables.land_static_objects.push_back(depot);
+    inputs.map.lobby.start_positions = std::vector<assets::Vec2f>{{0, 0}, {1, 1}, {2, 2}};
+    skirmish::MapPlacement spawn;
+    spawn.record = 90; spawn.type = "Team_02_Spawn_Point_Marker"; spawn.marker = true;
+    spawn.position = {whole(350), whole(350), {}}; spawn.orientation_degrees.emplace();
+    inputs.common.placements.push_back(spawn);
+    const auto build = [&](const std::uint32_t third_team, const Fixed bonus) {
+        auto battle = fixture;
+        const auto teammate = std::ranges::find(fixture.slots, third_team, &skirmish::LobbySlot::team);
+        battle.slots.push_back({3, teammate == fixture.slots.end() ? "Mod_Dawn" : teammate->faction, third_team, true, {}});
+        tables.constants.losing_team_bonus = bonus;
+        return take(skirmish::build_land_start(battle, inputs, gates));
+    };
+    const auto quarter = Fixed::from_ratio(1, 4).value();
+    const auto three = build(2, quarter);
+    expect(three.content.economy.losing_team_bonus == quarter, "PU-06: three land teams bind the bonus");
+    expect(!(three.start.identity == build(2, Fixed{}).start.identity), "PU-06: a land battle that pays the bonus names it in its identity");
+    const auto& structures = three.content.economy.ground_structures;
+    const auto named = [&](const char* id) { return std::binary_search(structures.begin(), structures.end(), skirmish::type_id(id)); };
+    expect(named("Bonus_Mine") && named("Bonus_Depot") && !named("Bonus_Frame"),
+        "PU-06: the types with the ground-structure role are bound, from pad and static tables");
+    const auto two = build(1, quarter);
+    expect(two.content.economy.ground_structures.empty(), "PU-06: a land battle without the bonus binds no structure types");
+    expect(two.content.economy.losing_team_bonus == Fixed{}, "PU-06: two land teams bind no bonus");
+    expect(two.start.identity == build(1, Fixed{}).start.identity, "PU-06: a land battle of two teams keeps its identity");
 }
 
 void income_research(const skirmish::Fixture& fixture, skirmish::LandStartInputs inputs,
@@ -945,6 +988,11 @@ void research_bindings(const skirmish::Fixture& fixture, skirmish::LandStartInpu
     expect(effective && effective->abilities.size() == 1 && effective->abilities.front().recharge_frames == 25
         && land_recharge_frames(effective->abilities.front(), take(Fixed::from_decimal("-0.15"))) == 22,
         "land table retains authored fractional frames for WAB-11");
+    AbilityProfile recharge_edge;
+    recharge_edge.recharge_frames = 300;
+    recharge_edge.land_recharge_seconds = whole(10);
+    expect(land_recharge_frames(recharge_edge, take(Fixed::from_decimal("-0.3"))) == 210,
+        "TC-05: the land bonus rounds scaled seconds before truncating frames");
     check(take(skirmish::build_land_start(fixture, inputs, timed)), "Recharge_I", {}); // no registered effects
     timed.land.ability_effects = make_land_ability_effects();
     const auto enabled = take(skirmish::build_land_start(fixture, inputs, timed));
@@ -1822,6 +1870,7 @@ void contracts() {
     }
     const auto authored_start = take(skirmish::build_land_start(fixture, inputs, authored_inputs));
     income_research(fixture, inputs, authored_inputs);
+    losing_team_bonus(fixture, inputs, authored_inputs);
     weatherproof_card(fixture, inputs, authored_inputs);
     {
         auto mod_tables = tables;
@@ -2140,12 +2189,14 @@ void contracts() {
         expect(take(platform::headless_tick_hashes(parsed, built.content)).size() == 1,
             "direct land playback accepts the matching mounted content");
         const auto refused = platform::headless_tick_hashes(parsed, mounted.content);
+        constexpr std::string_view reason =
+            "This land battle recording cannot be played because the current land battle data differs from the recorded data. (land-content)";
         expect(!refused && refused.error().code == sim::match_identity_mismatch_code
-            && refused.error().message.find("land-content") != std::string::npos,
-            "direct land playback refuses a different adapter before tick one and names the mismatch");
+            && refused.error().message == reason,
+            "direct land playback explains the data difference and retains the technical name");
         const auto live = platform::LiveSession::start(parsed, mounted.content, {});
         expect(!live && live.error().code == sim::match_identity_mismatch_code
-            && live.error().message.find("land-content") != std::string::npos,
+            && live.error().message == reason,
             "live playback reports the same land identity refusal");
     }
     auto chosen_inputs = inputs;
@@ -2354,18 +2405,9 @@ void contracts() {
 void live_stock_move(const vfs::Vfs&, const data::Catalog&, scene::VfsAssetCache&);
 struct TurningResult {
     std::vector<std::uint8_t> state;
-    Fixed parent_distance, member_progress;
+    Fixed parent_distance, minimum_member_progress;
     bool operator==(const TurningResult&) const = default;
 };
-
-// The authored Dantooine fixture names its member by identity. Members are numbered above the last roster root, so every
-// reinforcement point and prebuilt child the map places moves the member's identity up by one.
-sim::EntityId fixture_member(const skirmish::LandStart& built, const sim::EntityId authored) {
-    const auto& points = built.content.land.point_objects;
-    const auto shift = std::count_if(built.start.setup.units.begin(), built.start.setup.units.end(),
-        [&](const auto& unit) { return std::binary_search(points.begin(), points.end(), unit.type_id); });
-    return authored + static_cast<sim::EntityId>(shift + built.content.land.initial_pad_children.size());
-}
 
 TurningResult turning_move(const skirmish::LandStart& built, const sim::PartitionExecutor& executor,
     bool naboo, bool restore, bool trace, bool verify_replay, bool repulsion = true) {
@@ -2381,12 +2423,15 @@ TurningResult turning_move(const skirmish::LandStart& built, const sim::Partitio
     const auto selected = std::find_if(squads.begin(), squads.end(), [&](const auto& s) { return s.object == root; });
     if (selected == squads.end()) throw std::runtime_error("turning reproduction has no moving squad");
     const auto before = selected->position;
-    sim::math::Vec2 member_before;
+    // #4840 (issuecomment-6380227902) tracked 1103 in the first ordered company.
+    // Counting point objects and pad children no longer reproduces that identity.
+    // Follow every soldier of the ordered company across the checkpoint instead.
+    std::map<sim::EntityId, sim::math::Vec2> member_starts;
     if (!naboo) {
-        const auto members = session.land_movement()->members();
-        const auto member = std::find_if(members.begin(), members.end(), [&](const auto& m) { return m.object == fixture_member(built, 1103); });
-        if (member == members.end()) throw std::runtime_error("Dantooine expected-limit fixture has no member 1103 (shifted by its points)");
-        member_before = member->position;
+        const auto index = static_cast<std::size_t>(selected - squads.begin());
+        for (const auto& member : session.land_movement()->members())
+            if (member.squad == index) member_starts.emplace(member.object, member.position);
+        if (member_starts.size() != 5) throw std::runtime_error("#4840 Dantooine needs the five soldiers of the first company");
     }
     const auto target = naboo ? own[0].position : sim::math::Vec3{before.x, before.y, {}};
     const auto destination = sim::math::Vec3{Fixed::from_raw(target.x.raw() + (naboo ? 100 : 40) * Fixed::scale), target.y, {}};
@@ -2403,7 +2448,7 @@ TurningResult turning_move(const skirmish::LandStart& built, const sim::Partitio
             session = std::move(loaded.session);
             const_cast<LandMovement*>(session.land_movement())->set_straggler_repulsion(repulsion);
         }
-        if (trace && (tick == 11 || tick == 49 || tick >= 139)) {
+        if (trace && ((!naboo && tick < 11) || tick == 11 || tick == 49 || tick >= 139)) {
             const auto* motion = session.land_movement();
             const auto s = std::find_if(motion->squads().begin(), motion->squads().end(), [&](const auto& row) { return row.object == root; });
             const auto real = [](Fixed n) { return static_cast<double>(n.raw()) / Fixed::scale; };
@@ -2420,6 +2465,7 @@ TurningResult turning_move(const skirmish::LandStart& built, const sim::Partitio
                 << " maximum=" << real(member.profile.maximum_speed) << " turn=" << real(member.profile.turn_rate) << '\n';
             for (const auto& contact : motion->contacts()) {
                 const auto touches = [&](sim::EntityId id) {
+                    if (id == root) return true; // Formation contacts belong to the container.
                     return std::any_of(motion->members().begin(), motion->members().end(),
                         [&](const auto& member) { return member.object == id && member.squad == index; });
                 };
@@ -2440,20 +2486,26 @@ TurningResult turning_move(const skirmish::LandStart& built, const sim::Partitio
     Fixed distance;
     const bool measured = final != final_squads.end() && sim::math::try_length(
         {Fixed::from_raw(final->position.x.raw() - before.x.raw()), Fixed::from_raw(final->position.y.raw() - before.y.raw())}, distance);
-    Fixed member_progress;
+    std::optional<Fixed> minimum_progress;
     if (naboo) {
         expect(measured && distance > whole(10), "stock turning squad moves more than ten units within 150 ticks beside idle companies");
     } else {
-        const auto members = session.land_movement()->members();
-        const auto member = std::find_if(members.begin(), members.end(), [&](const auto& m) { return m.object == fixture_member(built, 1103); });
-        const bool member_measured = member != members.end() && sim::math::try_length(
-            {Fixed::from_raw(member->position.x.raw() - member_before.x.raw()),
-             Fixed::from_raw(member->position.y.raw() - member_before.y.raw())}, member_progress);
-        expect(member_measured, "#4840 Dantooine member progress is measurable");
-        // Strict pass: the squad turns in place, then completes the 90-degree move (same bar as Naboo).
         expect(measured && distance > whole(10), "#4840 Dantooine parent moves more than ten units within 150 ticks");
-        expect(member_measured && member_progress > whole(10), "#4840 Dantooine member 1103 moves more than ten units within 150 ticks");
+        const auto members = session.land_movement()->members();
         const auto index = static_cast<std::size_t>(final - final_squads.begin());
+        for (const auto& [id, start] : member_starts) {
+            const auto member = std::find_if(members.begin(), members.end(), [&](const auto& m) { return m.object == id; });
+            Fixed progress;
+            const bool tracked = member != members.end() && member->squad == index && sim::math::try_length(
+                {Fixed::from_raw(member->position.x.raw() - start.x.raw()),
+                 Fixed::from_raw(member->position.y.raw() - start.y.raw())}, progress);
+            expect(tracked, "#4840 Dantooine soldier remains in the ordered company with measurable progress");
+            if (!tracked) continue;
+            if (trace) std::cout << "#4840 Dantooine root=" << root << " member=" << id
+                << " progress=" << static_cast<double>(progress.raw()) / Fixed::scale << '\n';
+            expect(progress > whole(10), "#4840 each Dantooine soldier moves more than ten units within 150 ticks");
+            if (!minimum_progress || progress < *minimum_progress) minimum_progress = progress;
+        }
         for (const auto& m : members) if (m.squad == index)
             expect(m.collision_lock == 0 && !m.terrain_blocked, "#4840 Dantooine company has no collision lock or terrain block");
     }
@@ -2463,7 +2515,7 @@ TurningResult turning_move(const skirmish::LandStart& built, const sim::Partitio
         for (int tick = 0; tick < 150; ++tick) take(replay.step(executor));
         expect(replay.canonical_state_bytes() == session.canonical_state_bytes(), "stock turning move replay matches uninterrupted state");
     }
-    return {session.canonical_state_bytes(), distance, member_progress};
+    return {session.canonical_state_bytes(), distance, minimum_progress.value_or(Fixed{})};
 }
 
 void compare_turning(const skirmish::LandStart& built, bool naboo) {
@@ -2473,7 +2525,7 @@ void compare_turning(const skirmish::LandStart& built, bool naboo) {
     const auto baseline = turning_move(built, serial, naboo, false, true, true);
     if (!naboo) {
         const auto real = [](Fixed n) { return static_cast<double>(n.raw()) / Fixed::scale; };
-        std::cout << "strict #4840 Dantooine: member1103 progress=" << real(baseline.member_progress)
+        std::cout << "strict #4840 Dantooine: minimum member progress=" << real(baseline.minimum_member_progress)
             << " parent=" << real(baseline.parent_distance) << '\n';
     }
     for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
@@ -2899,6 +2951,57 @@ void stock_bombardment(const skirmish::LandStart& built, const skirmish::Fixture
             << " damage=" << row->shots.front().profile.damage.raw() / Fixed::scale
             << " damage_type=" << row->shots.front().profile.damage_type << " blob=" << row->blob_size.raw() / Fixed::scale << '\n';
     }
+}
+
+// LC-58..63: the stock factions' bombers, from Skirmish_Land_Bomber through the bomber's flight and weapon rows to its falling
+// bomb, the 120 s interval and the map's camera bounds.
+void stock_bombing(const skirmish::LandStart& built, const skirmish::LandStartInputs& inputs, const skirmish::Fixture& fixture) {
+    const auto& rules = built.content.land.bombing;
+    expect(rules.recharge_frames == 120U * 30U && rules.players.size() == fixture.slots.size()
+            && rules.box_min.x < rules.box_max.x && rules.box_min.y < rules.box_max.y,
+        "LC-58/59: every stock slot has a bombing run with the 120 s interval, inside the map's camera bounds");
+    const auto land_speed = [](const std::int64_t value) {
+        Fixed result;
+        return sim::math::try_multiply(whole(value), Fixed::from_ratio(156, 100).value(), result) ? result : Fixed{};
+    };
+    for (const auto& slot : fixture.slots) {
+        const auto* row = rules.row(slot.slot);
+        const bool rebel = slot.faction == "Rebel";
+        const bool empire = slot.faction == "Empire";
+        const auto bomber = rebel ? "Y-Wing_Bombing_Run" : empire ? "TIE_Bomber_Bombing_Run" : "Skipray_Bombing_Run";
+        expect(row && row->bomber.type == skirmish::type_id(bomber),
+            "LC-58: the stock Rebel, Empire and Underworld bombers are the Y-wing, TIE bomber and Skipray runs");
+        if (!row) continue;
+        const auto& unit = row->bomber;
+        const auto delta = [](const Fixed a, const Fixed b) { return std::abs(a.raw() - b.raw()) <= 2; };
+        expect(delta(unit.speed, land_speed(6)) && delta(unit.lift, land_speed(rebel ? 3 : 2))
+                && delta(unit.turn, land_speed(rebel ? 2 : 3)) && unit.hover == whole(100) && unit.attack_range == whole(500)
+                && unit.pulses == 1 && unit.pulse_frames == 6 && unit.recharge_frames == 6,
+            "LC-60: the stock bomber flies at Max_Speed 6, Max_Lift and Max_Rate_Of_Turn on the land speed multiplier, "
+            "Hover_Offset 100, and drops one bomb every 0.2 s within 500");
+        expect(unit.shot && unit.shot->speed == whole(4) && unit.shot->damage == whole(125) && unit.shot->flight
+                && unit.shot->flight->kind == sim::tactical::FlightKind::falling_bomb
+                && unit.shot->damage_type != sim::tactical::no_type_index,
+            "LC-69: the stock bomber's bomb is a falling BOMB whose damage type meets the armor table");
+        const auto* health = built.content.durability.find(row->bomber.type);
+        const auto* target = built.content.combat.find(row->bomber.type);
+        const auto air = std::find_if(inputs.common.tables->categories.begin(), inputs.common.tables->categories.end(),
+            [](const auto& category) { return core::iequals(category.name, "Air"); });
+        std::cout << "stock bomber " << slot.faction << " " << bomber << " health_row=" << (health != nullptr)
+            << " hull_raw=" << (health ? health->max_hull.raw() : 0) << " shields_raw=" << (health ? health->max_shields.raw() : 0)
+            << " (50 = " << whole(50).raw() << ") combat_row=" << (target != nullptr) << " air_found="
+            << (air != inputs.common.tables->categories.end()) << " air_bit=" << (air != inputs.common.tables->categories.end() ? air->value : 0)
+            << " category_bits=" << (target ? target->category_bits : 0) << '\n';
+        // Stock rows: the Y-wing has 50 health and 50 shield points; the TIE bomber and Skipray have 100 health and none.
+        expect(health && health->max_hull == whole(rebel ? 50 : 100), "LC-58: the stock bomber reaches the battle with its health");
+        expect(health && health->max_shields == whole(rebel ? 50 : 0),
+            "LC-58: the stock bomber reaches the battle with its shield points (SHIELDED with Shield_Points)");
+        expect(target && air != inputs.common.tables->categories.end() && (target->category_bits & air->value) != 0,
+            "LC-58: the stock bomber reaches the battle as an Air object");
+    }
+    std::cout << "stock bombing map=" << fixture.map << " box=" << rules.box_min.x.raw() / Fixed::scale << ','
+              << rules.box_min.y.raw() / Fixed::scale << '-' << rules.box_max.x.raw() / Fixed::scale << ','
+              << rules.box_max.y.raw() / Fixed::scale << " preventions=" << rules.preventions.size() << '\n';
 }
 
 void stock_fog(const skirmish::LandStart& built, const skirmish::LandStartInputs& inputs, const std::uint32_t players) {
@@ -3913,6 +4016,43 @@ void setup_read_memory(const vfs::Vfs& mounted, const data::Catalog& loaded) {
         }), "keeping models between maps changes no entry");
 }
 
+// WLPA-01, LP-03: exercise the installed walker's mask and size class together on raw map values.
+void stock_walker_passability(const skirmish::LandStartBindings& bindings) {
+    const auto& company = bindings.land.companies.at(0);
+    const auto& profile = company.members.at(0).locomotion;
+    LandTerrainInput input;
+    input.width = 5;
+    input.height = 3;
+    input.spacing = profile.radius; // the soft radius reaches both neighbouring rows
+    input.heights.resize(15);
+    input.surfaces.resize(15);
+    // One row across a shielded Rebel wall ends at water. Impassable cells flank the row.
+    input.passability = {256, 256, 256, 256, 256,
+                           1,   1, 8 | 64, 1, 32,
+                         256, 256, 256, 256, 256};
+    input.movement_masks = bindings.movement_masks;
+    const auto terrain = std::make_shared<const LandTerrain>(take(LandTerrain::build(std::move(input))));
+    const auto grid = take(LandOccupancy::create(terrain, bindings.land.clear_bit));
+    LandPathRequest request;
+    request.entity = 1;
+    request.mask = terrain->movement_mask(company.company.members.at(0).movement_class).value();
+    request.occupation_width = profile.occupation_width;
+    request.radius = profile.radius;
+    const auto centre = [&](std::uint32_t cell) { return land_cell_centre(cell, terrain->spacing()); };
+    request.start = {centre(1), centre(1)};
+    request.end = {centre(3), centre(1)};
+    LandPathArena arena;
+    expect(request.mask == (1U | 8U | 64U) && request.occupation_width == 1,
+        "the stock large walker uses its wall mask on a one-cell terrain grid");
+    expect(LandPathBackend::plan(grid, arena, request).status == LandPathStatus::found
+        && land_segment_admitted(grid, request.start, request.end, request.radius, request.mask, request.occupation_width),
+        "the walker can cross the wall even when its soft footprint overlaps forbidden ground");
+    request.end.x = centre(4);
+    expect(LandPathBackend::plan(grid, arena, request).status == LandPathStatus::destination_blocked
+        && !land_segment_admitted(grid, request.start, request.end, request.radius, request.mask, request.occupation_width),
+        "both search and movement refuse the water cell itself");
+}
+
 int installed(const std::filesystem::path& fixtures, std::string_view scenario = {}) {
     const auto root = testing::environment("EAWR_EAW_GAME_ROOT");
     if (!root || root->empty()) { std::cout << "SKIPPED: no game data\n"; return 77; }
@@ -3960,6 +4100,8 @@ int installed(const std::filesystem::path& fixtures, std::string_view scenario =
         && !automatic->body.mobile && automatic->body.deployed,
         "LDA-01: an automatic holder without a DEPLOY button binds both clips, shield and short gait");
     const auto all_gates = adapter_inputs(all_tables);
+    const std::array<std::string, 1> assault{"Imperial_Heavy_Assault_Company"};
+    stock_walker_passability(take(skirmish::build_land_bindings(all_tables, assault, all_gates)));
     std::size_t admitted{}, refused{};
     for (const auto& name : all_load.types) {
         const std::array<std::string, 1> selected{name};
@@ -4045,10 +4187,11 @@ int installed(const std::filesystem::path& fixtures, std::string_view scenario =
             << " bound-authored-offsets=" << bound_authored_offsets << " bound-model-fallback-offsets=" << bound_test_offsets
             << " scale-only-refused=" << scale_only_refused << " raw-passability-bits=engine\n";
         const auto authored = take(skirmish::build_land_start(fixture, inputs, gates));
-        const auto masks = authored.content.land_terrain->movement_masks();
-        expect(std::any_of(masks.begin(), masks.end(), [](const auto& mask) {
-            return mask.name == "Hover" && mask.bits == (1U | 32U | 64U);
-        }), "stock Hover admits the clear, water and shield bits in a TED cell");
+        const auto& terrain = *authored.content.land_terrain;
+        expect(terrain.movement_mask("Hover") == (1U | 32U | 64U), "stock Hover admits water");
+        expect(terrain.movement_mask("LargeWalker") == (1U | 8U | 64U), "stock LargeWalker admits Rebel walls");
+        expect(terrain.movement_mask("LargeHover") == (1U | 16U | 32U | 64U), "stock LargeHover admits Empire walls and water");
+        expect(terrain.movement_mask("Infantry") == (1U | 64U | 128U), "stock Infantry admits infantry-only ground");
         // #6144 census: the map objects the start removes (an owner that is a playable faction, or no player). The viewer's land
         // static composition draws none of them; a stock map that authors some is the real case.
         std::cout << "stock removed map=" << fixture.map << " players=" << players << " removed=" << authored.start.removed.size() << '\n';
@@ -4057,6 +4200,7 @@ int installed(const std::filesystem::path& fixtures, std::string_view scenario =
                 << " reason=" << to_string(removed.reason) << '\n';
         stock_fog(authored, inputs, players);
         stock_bombardment(authored, fixture);
+        stock_bombing(authored, inputs, fixture);
         stock_pads(authored, inputs, fixture, gates, players == 2 ? &capture_pad : nullptr);
         {
             // The live land path carries the option in the match, not in Fixture::pre_built_base: with it off, the completed
@@ -4091,6 +4235,7 @@ int installed(const std::filesystem::path& fixtures, std::string_view scenario =
         // The authored overload also binds the map's pad types: bind the same merged tables on the explicit path.
         auto bound_tables = tables;
         skirmish::merge_land_pad_types(bound_tables, inputs.pad_tables);
+        skirmish::merge_land_pad_types(bound_tables, inputs.bomber_tables);
         skirmish::merge_land_strike_types(bound_tables, inputs.strike_projectiles);
         // #6992: the land viewer merges the same pad types into its tables and draws every admitted station unit, so each is
         // pickable when it has a row with a mouse-sensitive flag (a pad's TACTICAL_BUILD_OBJECTS or a structure's SELECTABLE); the model count is
@@ -4133,6 +4278,7 @@ int installed(const std::filesystem::path& fixtures, std::string_view scenario =
         skirmish::add_offered_collision_classes(explicit_gates, inputs, offered_types);
         auto bindings = take(skirmish::build_land_bindings(bound_tables, selected_types, explicit_gates, offered_types));
         skirmish::bind_land_bombardment(fixture, inputs, bound_tables, bindings);
+        skirmish::bind_land_bombing(fixture, inputs, bound_tables, bindings);
         expect(authored.start.setup.content_identity == take(skirmish::build_land_start(fixture, inputs, bindings)).start.setup.content_identity,
             "stock L3 authored overload equals the explicit binding path");
         if (players == 2) {

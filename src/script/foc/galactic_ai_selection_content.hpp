@@ -4,6 +4,8 @@
 #include "galactic_ai_world.hpp"
 #include "eawr/units/galactic_types.hpp"
 
+#include <set>
+
 namespace eawr::script::foc::ai {
 // Immutable original-content values. Campaign owns XML/units conversion; the
 // simulation-side selector holds no scene or unit-table dependency.
@@ -18,7 +20,8 @@ struct GalacticSelectionContentType {
     std::uint64_t garrison_categories{};
     bool named_hero{}, special_weapon{}, company{}, team{}, transport{}, craft{}, ground_base{}, starbase{};
     bool hyperspace_capable{}, initially_locked{};
-    bool cinematic_only{}; // WGA-510: Cinematic_Object_Only; never a carrier proposal
+    bool space_model{}; // WGA-60: authors Space_Model_Name; free creation leaves out a named hero that has one
+    bool cinematic_only{}; // WGA-253/510: Cinematic_Object_Only; the original drops it when it reads a plan, named, by category or as a carrier
     std::vector<std::string> required_planets;
     std::vector<sim::galactic::TypeId> required_orbiting;
     std::vector<std::string> space_escorts; // WGA-443: Space_Escort_Unit_Types, authored order
@@ -32,6 +35,8 @@ struct GalacticSelectionContentPlanet {
 };
 struct GalacticSelectionContent {
     AiContent ai;
+    // Includes hero members that have no separate campaign object identity.
+    std::set<std::string> hero_names;
     std::map<sim::galactic::TypeId, GalacticSelectionContentType> types;
     std::vector<sim::galactic::TypeId> registered_types; // WGEP-149: catalog winner order
     std::map<sim::galactic::PlanetId, GalacticSelectionContentPlanet> planets;
@@ -90,6 +95,11 @@ using GalacticStageSpeedReader = std::function<core::Result<Real>(tactical::Play
 // each space escort once. This describes power, never creates actors.
 [[nodiscard]] core::Result<std::vector<GalacticSelectionGarrison>> galactic_proposal_garrisons(
     const GalacticSelectionContent&, sim::galactic::TypeId, std::uint32_t tech, sim::galactic::PlanetId target);
+// WGA-60/253: what the type itself allows free creation (a magic plan) to make, whatever the player's state.
+[[nodiscard]] bool galactic_magic_type(const GalacticSelectionContentType&) noexcept;
+// WGA-60/253, WGEP-19, WST-40: whether the player's own build lists let free creation make the type: not on the locked and not on
+// the disabled list, and an initially locked type is on the unlocked list. These are the lists the purchase admission reads.
+[[nodiscard]] bool galactic_magic_unlocked(const sim::galactic::ProductionPlayer&, const sim::galactic::TechnologyType&) noexcept;
 // WGA-510: the carrier lists of the content's registered types, from their original types' starting spawns. `identities` maps
 // upper-case type names to ids; a spawn of a name it does not hold is left out.
 [[nodiscard]] GalacticSelectionContent::CarrierLists galactic_carrier_lists(

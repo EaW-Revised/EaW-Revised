@@ -426,8 +426,11 @@ void siphon_target(const eawr::sim::PartitionExecutor& pool, std::vector<std::st
         auto config = siphoned();
         config.ability_host->neutralization_targets.back().cost = f(1000000);
         config.ability_host->profiles[0].neutralize->history_curve = {{f(0), f(1000000)}, {f(1000), f(1000000)}};
+        // The credit limit comes from the planets a player owns (WGEP-17), so the limit per planet has to allow this balance too.
+        config.fiscal->credit_cap_per_planet = f(2000000);
         config.player_economy->players[1].credits = config.player_economy->players[1].credit_cap = f(2000000);
         auto game = drop(config);
+        expect(credits(game) == f(2000000), "the hunter's owner can pay the extreme price");
         const auto& menus = game.galaxy().ability_state()->preparations;
         const bool listed = menus.size() == 1 && menus[0].target_choices.size() == 1;
         expect(listed, "an unused surcharge that is too large keeps the siphon listed");
@@ -598,7 +601,7 @@ void target_marks(const eawr::sim::PartitionExecutor& pool, std::vector<std::str
             if (bytes[at] != 17 || bytes[at + 1] != 0 || bytes[at + 6] != 15 || bytes[at + 7] || bytes[at + 8] || bytes[at + 9]) continue;
             auto older = bytes; older[at + 6] = 14;
             const auto parsed = gc::parse_replay(older);
-            named = !parsed && parsed.error().message.find("ability setup version 14 was written by an older build (this build reads 15)") != std::string::npos;
+            named = !parsed && parsed.error().message.find("ability setup version 14 was written by an older build (this build reads 15 to 17)") != std::string::npos;
         }
         expect(named, "a recording with ability set-up 14 is refused as written by an older build");
     }

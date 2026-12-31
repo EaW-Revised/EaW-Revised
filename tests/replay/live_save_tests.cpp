@@ -127,10 +127,10 @@ void test_paused_load_polls_the_scheduler(const Bytes& bytes, const tactical::Ta
     options.command_source = [scheduler](const std::uint64_t next_tick) { return scheduler->take(next_tick); };
     options.paused_command_source = [scheduler, polls](const std::uint64_t completed_tick) {
         ++*polls;
-        return scheduler->take_reinforcements(completed_tick);
+        return scheduler->take_paused_economy(completed_tick);
     };
-    options.paused_command_done = [scheduler](std::vector<tactical::PlayerCommand> ran, std::vector<tactical::PlayerCommand> declined) {
-        scheduler->settle_reinforcements(ran, std::move(declined));
+    options.paused_command_done = [scheduler](eawr::platform::PausedCommandResult result) {
+        scheduler->settle_paused_economy(result.ran, std::move(result.declined), result.refused, result.next_sequence[scheduler->player()]);
     };
     auto loaded = LiveSession::start(bytes, replay.setup, tactical::TacticalContent{}, options);
     expect(static_cast<bool>(loaded), "TP-03a: a paused battle loads");
@@ -163,6 +163,33 @@ void run(const tactical::TacticalReplay& replay) {
     const std::uint64_t saved_tick = replay.final_tick_count + 2U;
     const std::uint64_t end = saved_tick + 12U;
     if (replay.commands.empty()) { expect(false, "the fixture supplies an order to repeat after saving"); return; }
+    {
+        namespace ui = eawr::presentation::ui;
+        auto initial = replay.setup;
+        initial.queue_identities = false;
+        const auto producer = std::make_shared<ui::CommandScheduler>(replay.commands.front().key.player_id);
+        producer->present_snapshot(0);
+        ui::TacticalIntent cancel;
+        cancel.verb = ui::TacticalVerb::cancel;
+        cancel.queue_entry_id = 7;
+        expect(producer->issue(cancel) && producer->reservations().size() == 1, "identity cancel reserves a refund");
+        auto options = options_for(1, nullptr);
+        options.initially_paused = true;
+        options.paused_command_source = [producer](const auto tick) { return producer->take_paused_economy(tick); };
+        options.paused_command_done = [producer](eawr::platform::PausedCommandResult result) {
+            producer->settle_paused_economy(result.ran, std::move(result.declined), result.refused);
+        };
+        auto started = LiveSession::start(initial, content, options);
+        expect(bool(started), "legacy queue fixture starts");
+        if (!started) return;
+        auto& live = *started.value();
+        for (int attempt = 0; attempt < 500 && live.rejected_orders().empty(); ++attempt)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        live.stop();
+        expect(live.rejected_orders().size() == 1 && producer->reservations().empty()
+                && producer->pending() == 0 && live.record().commands.empty(),
+            "a refused identity cancel without QIDS releases its reservation without retry");
+    }
     const auto submit_later = [&](LiveSession& session) {
         const auto& command = replay.commands.front();
         static_cast<void>(session.submit({command.key.player_id, command.units, command.payload, saved_tick + 2U}));

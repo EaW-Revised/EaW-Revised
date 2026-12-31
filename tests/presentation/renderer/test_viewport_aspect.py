@@ -11,7 +11,9 @@ the viewport's current size. That holds because
 3. the renderer's only camera projection is a vertical-FOV perspective
    (RenderingServer camera_set_perspective), for which Godot takes the aspect
    from the viewport every frame. Nothing sets a frustum, orthogonal or
-   keep-width projection, and there is no Camera3D node;
+   keep-width projection for it, and there is no Camera3D node. The mirror
+   picture of a land map's water has a camera and a square picture of its own;
+   the water reads it by its place in the world, not on the screen;
 4. the main scene is the host alone, so the 3D view is the root viewport and
    not a fixed-size SubViewport, and no shader takes its own aspect uniform.
 
@@ -74,6 +76,13 @@ class ViewportAspect(unittest.TestCase):
         perspective = []
         for name, text in source_texts().items():
             for token in forbidden:
+                if token == "camera_set_frustum" and name == "src/presentation/godot/renderer_materials.cpp":
+                    # The mirror picture of the water (docs/behaviour/land-water-draw.md): its own camera, for its own square viewport.
+                    self.assertEqual(text.count(token), 1, f"{name}: the mirror camera only")
+                    self.assertIn("rendering->camera_set_frustum(mirror_camera_,", text)
+                    self.assertIn("mirror_camera_ = rendering->camera_create()", text)
+                    self.assertIn("mirror_viewport_ = rendering->viewport_create()", text)
+                    continue
                 if token == "camera_set_orthogonal" and name in trials:
                     prefix, server = trials[name]
                     camera, viewport = prefix + "camera", prefix + "viewport"
@@ -97,6 +106,13 @@ class ViewportAspect(unittest.TestCase):
             if "camera_set_perspective(" in text:
                 perspective.append(name)
         self.assertEqual(perspective, ["src/presentation/godot/renderer.cpp"])
+        # In every source: the mirror camera is attached once, to its own picture, and that picture only ever is a square.
+        def calls(function, about):
+            found = (re.sub(r"\s+", "", arguments) for text in source_texts().values()
+                     for arguments in re.findall(function + r"\s*\(([^;]*)\)\s*;", text))
+            return [arguments for arguments in found if re.search(rf"\b{about}\b", arguments)]
+        self.assertEqual(calls("viewport_attach_camera", "mirror_camera_"), ["mirror_viewport_,mirror_camera_"])
+        self.assertEqual(calls("viewport_set_size", "mirror_viewport_"), ["mirror_viewport_,edge,edge"])
         renderer = (ROOT / "src/presentation/godot/renderer.cpp").read_text(encoding="utf-8")
         self.assertRegex(renderer, r"camera_set_perspective\(\s*camera_,\s*camera\.vertical_fov_degrees,",
                          "the renderer projects with the frame's vertical FOV")

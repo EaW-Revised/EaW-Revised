@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "map_camera.hpp"
+#include "space_camera_fade.hpp"
 
 #include "eawr/assets/map.hpp"
 #include "eawr/core/result.hpp"
@@ -80,6 +81,7 @@ struct SpacePopulateResult final {
     // this source and observes its admitted frames during `live`, before effects.
     const RenderClock* render_clock{};
     std::function<std::vector<sim::RenderInstance>()> ready_instances{};
+    std::function<void(GodotRenderer&, const viewer::SpaceCameraFade&)> camera_fade{};
 };
 using SpacePopulateHook = std::function<core::Result<SpacePopulateResult>(const SpacePopulateContext& context)>;
 

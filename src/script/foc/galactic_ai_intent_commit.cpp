@@ -52,16 +52,16 @@ bool stale_identities(const sim::galactic::GalacticSession& session, const Inten
 
 // The journal row a creation or cash intent left behind it in its player's stream: the next one for a production, after the
 // batch's other intents for a script batch's magic force or payment. Matched by content, so a row always belongs to its own
-// intent. A force's row also says whether the creation reports to the story (`announces`, RGC-91), which the force request itself
-// does not hold.
-std::optional<std::pair<sim::galactic::NativeEffectKind, std::vector<std::uint8_t>>> derived_row(const IntentRecord& record, bool announces) {
+// intent. The force's journal row keeps both creation flags even when a save omits the projected placement.
+std::optional<std::pair<sim::galactic::NativeEffectKind, std::vector<std::uint8_t>>> derived_row(
+    const IntentRecord& record, bool announces, bool plan_creation = false) {
     using Kind = sim::galactic::NativeEffectKind;
     if (const auto* made = std::get_if<Shadow::ProductionRequest>(&record.request); made && made->request.mark_cost)
         return std::pair{Kind::production, economic_replay::production(made->request, made->receipt)};
     if (const auto* made = std::get_if<Shadow::ForceRequest>(&record.request); made && made->force) {
         ActionRequest request; request.kind = ActionKind::magic;
         request.player = made->force->request.player; request.target = made->force->request.planet; request.type = made->force->request.type;
-        return std::pair{Kind::magic, economic_replay::magic(request, made->actors, announces)};
+        return std::pair{Kind::magic, economic_replay::magic(request, made->actors, announces, plan_creation)};
     }
     if (const auto* paid = std::get_if<Shadow::CashRequest>(&record.request))
         return std::pair{Kind::cash, economic_replay::cash(paid->player, paid->delta, paid->multiplier, paid->actual)};
@@ -258,6 +258,7 @@ core::Result<IntentCommitReport> commit_ordered_intents(sim::galactic::GalacticS
         };
         sim::galactic::GalacticSession::NativeCreationJournal journal;
         bool announces = false;
+        bool plan_creation = false;
         if (const auto wanted = derived_row(record, false); wanted && (outcome.kind != IntentKind::cash || options.journal_cash)) {
             const auto announced = derived_row(record, true);
             std::optional<std::vector<std::uint8_t>> unscaled; // the row of a payment to a faction a human played when the AI decided it
@@ -267,7 +268,11 @@ core::Result<IntentCommitReport> commit_ordered_intents(sim::galactic::GalacticS
                 const auto* row = std::get_if<Shadow::JournalRequest>(&plan[next].intent->record.request);
                 if (!row || rows[next] != Row::free || row->kind != wanted->first) continue;
                 announces = row->payload != wanted->second && row->payload == announced->second;
-                if (!announces && row->payload != wanted->second && row->payload != unscaled) continue;
+                if (!announces && row->payload != wanted->second && row->payload != unscaled) {
+                    if (outcome.kind != IntentKind::force || row->payload != derived_row(record, true, true)->second) continue;
+                    plan_creation = true;
+                    announces = true;
+                }
                 rows[next] = Row::dropped;
                 journal = [&session, &rows, next, row]() -> core::Result<void> {
                     if (auto recorded = session.append_native_effect(row->kind, row->payload, row->phase); !recorded) return recorded;
@@ -345,7 +350,17 @@ core::Result<IntentCommitReport> commit_ordered_intents(sim::galactic::GalacticS
                 if (placed && placed.value()) placed.value()->announce_construction = announces;
                 return placed;
             };
-            auto made = session.readmit_native_force(record, builder, executor, journal);
+            // A saved outbox retains the journal, but only the ordinary production fields of the force request.
+            // Rebuild its transient plan mark without changing the saved record or copying a live placement.
+            std::optional<IntentRecord> restored;
+            const auto& force = std::get<Shadow::ForceRequest>(record.request).force;
+            if (plan_creation && force && !force->request.plan_creation) {
+                restored = record;
+                auto input = force->request;
+                input.plan_creation = true;
+                std::get<Shadow::ForceRequest>(restored->request).force = std::make_shared<const Shadow::Force>(Shadow::Force{input, {}});
+            }
+            auto made = session.readmit_native_force(restored ? *restored : record, builder, executor, journal);
             if (!made) return failed(made.error());
             outcome.fate = made.value().admitted ? IntentFate::admitted : IntentFate::refused;
             outcome.actors = std::move(made.value().actors);

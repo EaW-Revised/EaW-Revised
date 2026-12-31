@@ -27,13 +27,21 @@ constexpr std::size_t max_paused_frame_commands = 3000;
 
 } // namespace
 
-// #10201 (retail: the call-in executes at once, while the world is paused). The command runs against the committed world
+// TM-10a: purchases, cancellations and call-ins run while the world is paused. The command runs against the committed world
 // between two ticks, with the code a tick runs for it (execute_economy), on copies of every map it touches; the births are
 // then published the way stage_spawn publishes a staged unit. No world service runs: nothing moves, shoots, recharges or
 // earns, and the completed tick does not change. Returns false, changing nothing, when this birth must wait for the next tick.
-core::Result<bool> TacticalSession::Impl::service_reinforcement(const PlayerCommand& command) {
+core::Result<bool> TacticalSession::Impl::service_paused_economy(const PlayerCommand& command, bool call_ins_only) {
     using Result = core::Result<bool>;
     const auto tick = completed_tick;
+    if (!paused_economy_payload(command.payload) || command.debug || land) return Result::success(false);
+    if (!std::holds_alternative<ReinforcePayload>(command.payload)) {
+        const auto player = economy.player_at(command.key.player_id, tick);
+        if (player && player->ai) return Result::success(false);
+    }
+    // execute_economy reads the tick's ownership scratch for prerequisites and current limits.
+    // Between ticks the committed census includes every birth, even an earlier paused call-in.
+    if (std::holds_alternative<BuyPayload>(command.payload)) ownership_counts = committed_ownership_counts;
     UnitStage staged(sorted_live());
     auto accounts = ledgers;
     auto arrival_rows = arrivals;
@@ -76,9 +84,18 @@ core::Result<bool> TacticalSession::Impl::service_reinforcement(const PlayerComm
     }
     std::vector<Event> snapshot_events{current_snapshot->events().begin(), current_snapshot->events().end()};
     snapshot_events.insert(snapshot_events.end(), events.begin(), events.end());
+    // Audio consumes a prefix of this tick's cues. Keep that prefix across same-tick publications.
+    const auto publish_cues = [&] {
+        if (cues.empty()) return;
+        const auto previous = current_snapshot->economy_cues();
+        if (!call_ins_only) cues.insert(cues.begin(), previous.begin(), previous.end());
+        economy_cues = std::make_shared<const std::vector<BattleEconomyCue>>(std::move(cues));
+    };
     if (created.empty()) {
-        // A refusal (population cap, pool, position): the world is unchanged; the refusal reaches the presentation.
-        if (!cues.empty()) economy_cues = std::make_shared<const std::vector<BattleEconomyCue>>(std::move(cues));
+        // Purchases and cancels commit the queue, identity counter and credits without creating an object.
+        // A refused call-in still discards its staging maps.
+        if (!std::holds_alternative<ReinforcePayload>(command.payload)) ledgers = std::move(accounts);
+        publish_cues();
         publish_paused_frame(live, {}, std::move(snapshot_events));
         return Result::success(true);
     }
@@ -206,12 +223,12 @@ core::Result<bool> TacticalSession::Impl::service_reinforcement(const PlayerComm
         command_ledger = std::move(*new_ledger);
         if (!fog) fog_modifiers_dirty = tracks_player_reveal();
     }
-    if (!cues.empty()) economy_cues = std::make_shared<const std::vector<BattleEconomyCue>>(std::move(cues));
+    publish_cues();
     publish_paused_frame(live, created, std::move(snapshot_events), disabled_revealers);
     return Result::success(true);
 }
 
-// Publishes the paused frame: the last tick's snapshot with the births added and the economy, the accepted or refused call-in
+// Publishes the paused frame: the last tick's snapshot with the births added and the economy, the command result
 // and the cues refreshed. Everything the tick derived for the other objects (their visibility, the squadron lines, the death
 // spins, the predicted paths) is carried over unchanged; publish_staged would rebuild only what a staged unit needs.
 void TacticalSession::Impl::publish_paused_frame(const std::vector<LiveUnit>& live, const std::vector<EntityId>& born,
@@ -288,24 +305,42 @@ void TacticalSession::Impl::publish_paused_frame(const std::vector<LiveUnit>& li
         economy_views(ledgers, shares), pad_views(), quits, losses, productions, manual_clock_views(), economy_cues,
         ability_spawns, retreat_views(), garrison_timer_views(), beacons, setup.controllers, std::move(tsw_rows),
         std::vector<SnapshotPredictedPath>{previous->predicted_paths().begin(), previous->predicted_paths().end()},
-        scan_debug_use(), land_passenger_views(), land_beam_views(), land_cues, land_ability_runs(), initial_movement, movement_rules);
+        scan_debug_use(), land_passenger_views(), land_beam_views(), land_cues, land_ability_runs(), initial_movement, movement_rules,
+        land_base_shield_views(live),
+        std::vector<JammingEffect>{previous->jammers().begin(), previous->jammers().end()},
+        TacticalSnapshot::publish_stances(combat, previous.get()), land_strike_views(live));
+}
+
+core::Result<bool> TacticalSession::execute_in_paused_frame(const PlayerCommand& command) {
+    return admit_paused(command, bool(impl_->setup.campaign));
 }
 
 core::Result<bool> TacticalSession::reinforce_in_paused_frame(const PlayerCommand& command) {
+    return admit_paused(command, true);
+}
+
+core::Result<bool> TacticalSession::admit_paused(const PlayerCommand& command, bool call_ins_only) {
     using Result = core::Result<bool>;
-    if (impl_->land || impl_->object_turn_running || command.debug || !std::holds_alternative<ReinforcePayload>(command.payload)
+    if (impl_->land || impl_->object_turn_running || command.debug
+        || (call_ins_only ? !std::holds_alternative<ReinforcePayload>(command.payload)
+                          : impl_->setup.controllers || command.origin != CommandOrigin::ordinary || !paused_economy_payload(command.payload))
         || command.key.tick != impl_->completed_tick || impl_->outcome
+        || (!call_ins_only && !impl_->paused_frame_due.empty() && impl_->paused_frame_due.begin()->tick == command.key.tick)
         || impl_->reinforcement_searches.contains(command.key)
         || impl_->paused_frame_ran.size() + impl_->paused_frame_due.size() >= max_paused_frame_commands
         || !impl_->order_room(command))
         return Result::success(false);
-    // The ordinary admission, except the issuer's sequence order: a call-in that skips an earlier queued order of the same
+    // The ordinary admission, except the issuer's sequence order: a command that skips an earlier queued order of the same
     // player only runs first, and the order after it still follows that player's last accepted command.
     if (auto admitted = admit(command); !admitted) return Result::failure(admitted.error());
     if (impl_->pending.contains(command.key) || impl_->paused_frame_ran.contains(command.key))
         return Result::failure(detail::diagnostic(diagnostic_codes::order,
             command_context(command.key) + ": this command key is already in the session"));
-    auto serviced = impl_->service_reinforcement(command);
+    // PAUS has no arrival-order field. Births share an entity allocator and can change
+    // another player's placement, so even across issuers only append in replay order.
+    if (!call_ins_only && !impl_->paused_frame_ran.empty() && command.key < *impl_->paused_frame_ran.rbegin())
+        return Result::success(false);
+    auto serviced = impl_->service_paused_economy(command, call_ins_only);
     if (!serviced) return serviced;
     if (!serviced.value()) return Result::success(false);
     impl_->record_paused_frame(command);
@@ -335,13 +370,13 @@ core::Result<void> TacticalSession::run_paused_frame() {
         const auto found = impl_->pending.find(key);
         if (found == impl_->pending.end())
             return Void::failure(detail::diagnostic(diagnostic_codes::malformed,
-                command_context(key) + ": the paused-frame call-in is not a queued command"));
+                command_context(key) + (impl_->setup.campaign ? ": the paused-frame call-in is not a queued command" : ": the paused-frame command is not a queued command")));
         const auto command = found->second;
-        auto serviced = impl_->service_reinforcement(command);
+        auto serviced = impl_->service_paused_economy(command, bool(impl_->setup.campaign));
         if (!serviced) return Void::failure(serviced.error());
         if (!serviced.value())
             return Void::failure(detail::diagnostic(diagnostic_codes::malformed,
-                command_context(key) + ": the paused-frame call-in cannot run in a paused frame"));
+                command_context(key) + (impl_->setup.campaign ? ": the paused-frame call-in cannot run in a paused frame" : ": the paused-frame command cannot run in a paused frame")));
         impl_->pending.erase(found);
         due.erase(due.begin());
         impl_->record_paused_frame(command);

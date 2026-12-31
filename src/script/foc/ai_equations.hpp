@@ -70,6 +70,9 @@ private:
 // PL-01: the order in which a goal's plan draw walks the plan definitions, given their upper-case names in load order
 // (indices into that list).
 [[nodiscard]] std::vector<std::size_t> plan_walk_order(const std::vector<std::string>& names);
+// PL-01: walk both tables before filtering. Both lists use upper-case names, the result indexes loaded.
+[[nodiscard]] std::vector<std::size_t> loaded_plan_walk(const std::vector<std::string>& registered,
+    const std::vector<std::string>& loaded);
 // PL-01: the entry a draw in [0, total] picks from cumulative weights (each the running total so far).
 [[nodiscard]] std::size_t weighted_choice(const std::vector<Real>& cumulative, Real draw) noexcept;
 
@@ -142,10 +145,14 @@ class EquationSet {
 public:
     // `files` in load order: (logical path, XML text).
     [[nodiscard]] static core::Result<EquationSet> parse(
-        const std::vector<std::pair<std::string, std::string>>& files, const ConverterFunction& converters);
+        const std::vector<std::pair<std::string, std::string>>& files, const ConverterFunction& converters,
+        std::vector<std::string>* rejected = nullptr);
     // First-wins addition; a failed batch leaves the existing equations unchanged.
+    // With `rejected` (here and in parse), an equation that does not parse is left out and named there, and the others
+    // stay (RGC-46). Without it, it fails the batch. A file whose elements cannot be told apart always fails.
     [[nodiscard]] core::Result<void> append(
-        const std::vector<std::pair<std::string, std::string>>& files, const ConverterFunction& converters);
+        const std::vector<std::pair<std::string, std::string>>& files, const ConverterFunction& converters,
+        std::vector<std::string>* rejected = nullptr);
     [[nodiscard]] const Equation* find(std::string_view name) const; // case-insensitive
     [[nodiscard]] bool uses_lookup(const std::vector<std::string>& tokens) const;
     [[nodiscard]] std::size_t size() const noexcept { return equations_.size(); }
@@ -154,7 +161,8 @@ public:
 
 private:
     [[nodiscard]] static core::Result<EquationSet> parse_new(
-        const std::vector<std::pair<std::string, std::string>>&, const ConverterFunction&, const EquationSet* prior);
+        const std::vector<std::pair<std::string, std::string>>&, const ConverterFunction&, const EquationSet* prior,
+        std::vector<std::string>* rejected);
     std::map<std::string, Equation, std::less<>> equations_; // key upper case
     std::vector<std::string> warnings_;
 };

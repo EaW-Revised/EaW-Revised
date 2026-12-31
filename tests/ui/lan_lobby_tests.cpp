@@ -608,6 +608,19 @@ void online_rows_and_paging() {
     ui::LobbyGame full = locked;
     full.players = full.max_players;
     expect(ui::check_join(&full, "Me", true).check == ui::JoinCheck::game_full, "a full private room is full before it asks for a password");
+    // Hot join: a running game says so before its map, and only its free seats decide whether it is full.
+    full.running = true; full.free_seats = 2;
+    expect(ui::online_row_text(full).map == "In progress, 2 free seats - Kessel", "a running game says how many seats are free");
+    expect(ui::check_join(&full, "Me", true).ok(), "a running game with a free seat can be asked");
+    full.other_mods = true;
+    expect(ui::online_row_text(full).map == "In progress, 2 free seats - other mods - Kessel"
+        && ui::lobby_row_text(full).map == ui::online_row_text(full).map && !ui::check_join(&full, "Me", true).ok(),
+        "both lists flag incompatible content before a private game asks for a password");
+    full.other_mods = false;
+    full.free_seats = 1;
+    expect(ui::running_game_text(full.free_seats) == "In progress, 1 free seat", "one seat is one seat");
+    full.free_seats = 0;
+    expect(ui::check_join(&full, "Me", true).check == ui::JoinCheck::game_full, "without one it is full");
     ui::LobbyGame other = locked;
     other.version_matches = false;
     expect(ui::check_join(&other, "Me", true).check == ui::JoinCheck::version_mismatch, "a private room from another build is refused first");

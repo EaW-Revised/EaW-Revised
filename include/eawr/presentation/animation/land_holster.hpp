@@ -46,6 +46,7 @@ struct HolsterInputs final {
     bool berserker{};      // a Berserker rush of the unit is running
     bool attack_clip{};    // the unit's clip is an ATTACK or SPINMOVE clip
     bool hero_clash{};     // a hero clash holds the unit
+    bool weapon_in_flight{}; // WLAN-27: from release through the last returning sample
     [[nodiscard]] bool fighting() const noexcept { return attack_target || berserker || attack_clip || hero_clash; }
 };
 
@@ -86,6 +87,7 @@ private:
 
     bool bone_{};
     bool drawn_{};
+    bool in_flight_{};
     bool engine_loops_blocked_{};
     // The running change's first and last frames; both zero for none.
     std::int64_t start_{};

@@ -16,6 +16,7 @@ Search::Search(const MotionTable& table, const MotionProfile& limits, const Foot
           position_(position), yaw_(yaw), speed_(speed), target_(target), mode_(mode),
           through_hazards_(through_hazards), filter_destination_(filter_destination.value_or(target)), scratch_(scratch) {
         work_.stats.entity = entity;
+        work_.stats.fleet_repair = !world.reserved.empty();
     }
 
 bool Search::run(const std::uint64_t until) {
@@ -67,6 +68,17 @@ bool Search::run(const std::uint64_t until) {
         return true;
     }
 
+// Use the original full circles and ignore the fleet as before. In a closed
+// area the original answer is the requested point. This last pass cannot
+// initiate another clearance retry, even if its route has no solution.
+void Search::original_destination() {
+    original_destination_ = true;
+    nodes_.clear();
+    segment_ = 0;
+    farthest_ = {};
+    prelude();
+}
+
 void Search::prelude() {
         if (!table_.avoidance || !motion_detail::within_coordinates(position_) || !motion_detail::within_coordinates(target_)
             || tick_ > max_ticks) {
@@ -79,8 +91,14 @@ void Search::prelude() {
             {filter_destination_.x, filter_destination_.y}, through_hazards_);
         // A group's centre path first moves the target to its nearest open position (AV-19), then
         // plans to it in the unit's height (MV-11); the 40-unit rule measures the moved target.
-        open_ = open_position(calc_, work_, boxes_, rules, footprint_, world_, entity_,
-            whole(static_cast<std::int64_t>(tick_)), {position_.x, position_.y}, {target_.x, target_.y}, world_.fleet, original_filter_);
+        const auto candidate = open_position(calc_, work_, boxes_, rules, footprint_, world_, entity_,
+            whole(static_cast<std::int64_t>(tick_)), {position_.x, position_.y}, {target_.x, target_.y}, world_.fleet, original_filter_,
+            original_destination_ ? std::span<const ParkingSlot>{} : world_.reserved, yaw_,
+            circle_retry_ || original_destination_ ? ParkingPass::circle : ParkingPass::normal);
+        const bool changed = !original_destination_ && (!world_.reserved.empty()
+            || (footprint_.parking_side.raw() > 0 && footprint_.parking_side < footprint_.parking_room));
+        if (!candidate && calc_.ok() && changed) return original_destination();
+        open_ = candidate.value_or(Vec2{target_.x, target_.y});
         const Vec3 end{open_.x, open_.y, position_.z};
         length_ = calc_.length(calc_.sub(end.x, position_.x), calc_.sub(end.y, position_.y));
         if (!calc_.ok()) {
@@ -88,6 +106,7 @@ void Search::prelude() {
             return;
         }
         if (!motion_detail::within_coordinates(end) || length_ < min_move_length) {
+            if (changed) return original_destination();
             // research E71-22: no path under 40 units, the move ends
             outcome_ = core::Result<MotionState>::success(MotionState{});
             return;
@@ -172,8 +191,37 @@ void Search::finish(const bool found) {
             outcome_ = core::Result<MotionState>::failure(calc_.error("move retry"));
             return;
         }
+        if (!found && !original_destination_ && (!world_.reserved.empty()
+            || (footprint_.parking_side.raw() > 0 && footprint_.parking_side < footprint_.parking_room)))
+            return original_destination();
         MotionState state;
         if (found && nodes_.size() >= 2) {
+            // A detour can end broadside to the predicted approach. Check the actual last
+            // node. One circle retry is safe for any new bearing. Keep the expansion cursor
+            // cumulative so a slice restored mid-retry replays both searches.
+            const auto& end = nodes_.back().position;
+            const bool missed = end.x != open_.x || end.y != open_.y;
+            if (!original_destination_ && (missed || (!circle_retry_ && !footprint_.parking_yaw)) && footprint_.parking_side.raw() > 0
+                && footprint_.parking_side < footprint_.parking_room) {
+                auto arrival = footprint_;
+                if (!arrival.parking_yaw) arrival.parking_yaw = nodes_.back().yaw;
+                const auto clear = open_position(calc_, work_, boxes_, *table_.avoidance, arrival, world_, entity_,
+                    whole(static_cast<std::int64_t>(tick_)), {position_.x, position_.y}, {end.x, end.y},
+                    world_.fleet, original_filter_, world_.reserved, yaw_, ParkingPass::verify);
+                if (!calc_.ok()) {
+                    outcome_ = core::Result<MotionState>::failure(calc_.error("arrival clearance"));
+                    return;
+                }
+                if (!clear) {
+                    if (circle_retry_) return original_destination();
+                    circle_retry_ = true;
+                    nodes_.clear();
+                    segment_ = 0;
+                    farthest_ = {};
+                    prelude();
+                    return;
+                }
+            }
             state.kind = MotionKind::path;
             state.start_tick = tick_;
             state.start_position = position_;
@@ -200,6 +248,7 @@ bool run_reported(Search& search, const std::uint64_t until, const PathSearchPar
         call.expansions -= before.expansions;
         call.children -= before.children;
         call.queries -= before.queries;
+        call.endpoint_points -= before.endpoint_points;
         call.windows -= before.windows;
         call.leaves -= before.leaves;
         call.narrow -= before.narrow;

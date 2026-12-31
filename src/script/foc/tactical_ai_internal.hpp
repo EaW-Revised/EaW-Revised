@@ -106,9 +106,10 @@ std::vector<std::string> contrast_script_directories();
 // one, so `require` inside PGAICommands resolves whatever the mounted library holds (ML-31, ML-38, L-03a) and no
 // fixed module list stands between the scripts and their data.
 core::Result<ScriptModules> read_contrast_modules(const vfs::Vfs& files);
-core::Result<std::vector<ai::PlanDef>> load_plans(const HostPtr& host,
+core::Result<std::vector<ai::PlanDef>> load_plans(const HostPtr& host, const ai::AiData& catalog,
     const ScriptModules& modules, std::vector<std::string>& notes,
-    const std::set<std::string>* selected_goals = nullptr, std::vector<std::string>* summary = nullptr);
+    const std::set<std::string>* selected_goals = nullptr, std::vector<std::string>* summary = nullptr,
+    std::vector<std::string>* registered_names = nullptr);
 ai::ConverterFunction converters(const HostPtr& host);
 
 } // namespace eawr::script::foc::tactical_ai_detail

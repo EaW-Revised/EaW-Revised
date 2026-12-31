@@ -825,7 +825,8 @@ ScrollRows scroll_rows(const TextureScroll& scroll) noexcept {
         {scroll.speed * std::cos(scroll.direction), scroll.speed * std::sin(scroll.direction)}};
 }
 
-assets::Model water_model(const WaterPlane& plane, const assets::Map& map, const bool visible_only) {
+assets::Model water_model(
+    const WaterPlane& plane, const assets::Map& map, const bool visible_only, const std::size_t wanted_block) {
     assets::Model model;
     model.source = map.source;
     if (!map.terrain) return model;
@@ -843,7 +844,7 @@ assets::Model water_model(const WaterPlane& plane, const assets::Map& map, const
         return depth(x, y) <= 0.0F && (!holes[ground.samples[y * width + x].material_slot]
             || (visible_only && water_opacity(plane, depth(x, y)) <= 0.0F));
     };
-    constexpr std::size_t block = 128; // 129 x 129 vertices stay under the 16-bit index bound
+    const std::size_t block = std::clamp<std::size_t>(wanted_block, 1, water_block); // 129 x 129 vertices stay under the 16-bit index bound
     constexpr std::uint16_t unused = std::numeric_limits<std::uint16_t>::max();
     std::vector<std::uint16_t> slots;
     for (std::size_t top = 0; top + 1 < height; top += block) {

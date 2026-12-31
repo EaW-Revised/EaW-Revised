@@ -714,6 +714,8 @@ std::shared_ptr<Host> make_tactical_host() {
         TaskForce third; third.id = 3; third.plan = 1; third.definition = 2;
         owner.taskforces[2] = second; owner.taskforces[3] = third;
         goal.active = true; goal.plan = 1; owner.active.push_back(std::move(goal));
+        // Every active goal comes from an entry of its player's goal functions; the journal of an order reads the name there.
+        if (owner.functions.empty()) owner.functions.push_back(GoalFunctionEntry{nullptr, "PAD", nullptr, "Desire"});
 
         engine.rebuild_runtime_index();
         return owner;
@@ -2807,7 +2809,7 @@ int main(int argc, char** argv) {
         else if (mode == "--spending-wallet") spending_wallet_reservations();
         else if (mode == "--spending-pad-refunds") spending_pad_refunds();
         else if (mode == "--pad-built-structure") pad_built_structure_joins_no_taskforce();
-        else if (mode == "--unreserved-pad-build") { unreserved_pad_build_ends_the_plan(); crossed_pad_builds(); pad_plans_across_a_load(); }
+        else if (mode == "--unreserved-pad-build") { unreserved_pad_build_ends_the_plan(); crossed_pad_builds(); pad_plans_across_a_load(); pad_target_changes_owner(); }
         else if (mode == "--reachable-target") { reachable_target_contract(); find_target_reach_contract(); retail_soft_error_contract(); unit_order_no_destination_contract(); script_error_thread_contract(); }
         else if (mode == "--installed-galactic-freestore") installed_galactic_freestore();
         else if (mode == "--installed-tsw-plan") installed_stock_fire_death_star();
@@ -2815,6 +2817,8 @@ int main(int argc, char** argv) {
         else if (mode == "--object-build") object_build_contracts();
         else if (mode == "--player-streams") tactical_player_streams();
         else if (mode == "--pool-retirement") retiring_pool_reservations();
+        else if (mode == "--land-goals") land_goal_contracts();
+        else if (mode == "--installed-land-goals") installed_land_goals();
         else return 2;
         return failures == 0 ? 0 : 1;
     }
@@ -2978,6 +2982,7 @@ int main(int argc, char** argv) {
     unreserved_pad_build_ends_the_plan();
     crossed_pad_builds();
     pad_plans_across_a_load();
+    pad_target_changes_owner();
     spending_wallet_reservations();
     allied_resource_upgrade_selection();
     completed_purchases_are_available();

@@ -5,6 +5,8 @@
 #include "../../src/campaign/galactic_ai_runtime.hpp"
 #include "galactic_ai_battle_listener.hpp"
 #include "eawr/campaign/mp_lobby_catalog.hpp"
+#include "eawr/campaign/auto_resolve_solver.hpp"
+#include "eawr/campaign/space_entry.hpp"
 #include "eawr/campaign/setup.hpp"
 #include "eawr/checkpoint/game.hpp"
 #include "eawr/core/degradation_ledger.hpp"
@@ -992,6 +994,180 @@ void native_provider_isolation_contracts() {
 
 // Supporting composition fixture, with explicitly empty gameplay inputs. All
 // retained owners are production implementations; this is not opponent proof.
+static void switched_battle_difficulty(const cp::GameSession& game) {
+    using Level = eawr::sim::tactical::AiLevel;
+    using Real = eawr::script::numeric::LuaNumber;
+    const auto table = must(eawr::script::foc::AiDifficultyTable::load({
+        {"data/xml/ai/players/fixture.xml", "<AIPlayerType><Name>Fixture</Name><Difficulty_Adjustments>"
+            "<Hard>Base</Hard></Difficulty_Adjustments></AIPlayerType>"},
+        {"data/xml/ai/players/fixture2.xml", "<AIPlayerType><Name>Fixture2</Name><Difficulty_Adjustments>"
+            "<Normal>Base</Normal><Hard>Boost</Hard></Difficulty_Adjustments></AIPlayerType>"},
+        {"data/xml/difficultyadjustments.xml", R"(<Difficulty_Adjustments><Difficulty_Adjustment Name="Base"/>
+            <Difficulty_Adjustment Name="Boost"><Health_Multiplier>2</Health_Multiplier><Shield_Multiplier>3</Shield_Multiplier>
+            <Damage_Multiplier>4</Damage_Multiplier><Credit_Multiplier>5</Credit_Multiplier>
+            <Space_Build_Time_Multiplier>6</Space_Build_Time_Multiplier></Difficulty_Adjustment></Difficulty_Adjustments>)"}}));
+    const cp::GameSession::BattleAiTypes initial{{1, "FIXTURE"}};
+    const auto switched = game.battle_ai_type_provider()();
+    for (const auto player : {1U, 2U}) {
+        const auto hard = cp::campaign_battle_adjustment(table, player, Level::hard, initial, switched);
+        expect(hard && hard->health == Real(2) && hard->shield == Real(3) && hard->damage == Real(4)
+            && hard->credit == Real(5) && hard->space_build_time == Real(6),
+            "a replaced or first controller supplies all five battle multipliers at the session level");
+        cp::AutoResolveBattleSide side;
+        side.owner = player;
+        side.computer = true;
+        cp::SpaceEntrySide owner;
+        owner.player = player;
+        std::vector<std::string> notes;
+        cp::populate_space_solver_side({}, {}, owner, nullptr, {}, hard ? &*hard : nullptr, side, notes);
+        using FixedValue = eawr::sim::math::Fixed;
+        expect(side.difficulty.health == FixedValue::from_integer(2).value()
+            && side.difficulty.shield == FixedValue::from_integer(3).value()
+            && side.difficulty.damage == FixedValue::from_integer(4).value(),
+            "the space solver receives the switched campaign controller's combat scales");
+    }
+    expect(!cp::campaign_battle_adjustment(table, 2, Level::hard, initial, {}),
+        "a side without an initial or switched type has no adjustment");
+}
+
+// The synthetic galaxy has no mounted maps. Give its real native AI a space host with two different freestores.
+static void switched_battle_checkpoint(cp::GameSession& live, ck::GameLoadOptions options,
+    const eawr::sim::PartitionExecutor& executor, std::string& continuation, bool handover = false) {
+    namespace tt = eawr::sim::tactical;
+    namespace foc = eawr::script::foc;
+    using Real = eawr::script::numeric::LuaNumber;
+    const auto& layout = live.galaxy().setup();
+    const auto identities = ck::game_identities(layout);
+    cp::ConflictRecord record;
+    record.id = live.galaxy().next_entity_id();
+    record.planet = layout.planets.front().id;
+    record.invader = 1; record.defender = 2;
+    record.tactical.content_identity = layout.content_identity;
+    record.tactical.first_free_entity_id = record.id + 3;
+    record.tactical.players = {{1, 1, 1, tt::player_flag_commandable}, {2, 2, 2, tt::player_flag_commandable}};
+    record.tactical.units = {{record.id + 1, 500, 1}, {record.id + 2, 500, 2}};
+    options.content = [](const cp::ConflictRecord&) { return eawr::core::Result<tt::TacticalContent>::success({}); };
+    if (handover) {
+        record.story_plot = "HANDOVER.XML";
+        record.tactical.story.emplace();
+    }
+    options.configure_session = [content = options.content, handover](cp::GameSession& game) {
+        if (handover) {
+            namespace st = galactic::story;
+            st::Config config; config.factions = {{"A", 1}, {"B", 2}};
+            st::SubPlotDef parent; parent.name = "PARENT.XML"; parent.owner = 1; parent.active = true;
+            must(game.install_story(config, {{1, parent.name}}, {parent}));
+            st::SubPlotDef mission; mission.name = "HANDOVER.XML"; mission.active = true;
+            const auto reward = [&](std::string name, std::string kind, std::string faction, std::string value) {
+                st::EventDef event; event.name = name; event.type = "STORY_ELAPSED"; event.params[0] = {"0"};
+                event.reward_type = kind; event.reward_params[0] = {faction}; event.reward_params[1] = {value};
+                mission.events.push_back(std::move(event));
+            };
+            reward("REMOVE", "SWITCH_CONTROL", "A", "Human");
+            reward("REPLACE", "SWITCH_CONTROL", "B", "Fixture");
+            reward("FINISH", "VICTORY", "A", "1");
+            game.set_story_missions({{mission.name, {mission}}});
+        }
+        cp::GameSession::ConflictLayerServices layer;
+        layer.content = content;
+        auto bind = std::make_shared<cp::GameSession::ChildConfigurator>();
+        layer.scripts = [ask = game.story_battle_hook_provider(), bind, handover](const cp::ConflictRecord& conflict) {
+            const auto hooks = must(ask(conflict));
+            const auto type = hooks && hooks->switched_types.contains(1) ? hooks->switched_types.at(1) : "FIXTURE";
+            const bool second = handover && conflict.story_plot.empty();
+            if (second) {
+                expect(type == "HUMAN" && hooks && hooks->switched_types.at(2) == "FIXTURE",
+                    "the next battle sees Human and the new AI from the completed mission");
+            } else {
+                expect(type == "FIXTURE2" && hooks && hooks->switched_types.at(2) == "FIXTURE2",
+                    "battle construction sees both the replaced controller and the first campaign profile");
+            }
+            foc::AiSetup host;
+            host.players = {{1, "A", false, !second, second ? "" : type, second},
+                {2, "B", false, handover, handover ? hooks->switched_types.at(2) : ""}};
+            if (handover && hooks) {
+                host.story_plots = hooks->link;
+                host.switches_control = hooks->switches_control;
+                host.wrap_engine = hooks->wrap;
+            }
+            foc::AiType ship; ship.name = "SHIP"; ship.type_id = 500;
+            host.content.types = {ship};
+            host.bounds = foc::AiBounds{-Real(1000), Real(1000), Real(1000), -Real(1000)};
+            host.xml = {{"data/xml/gameconstants.xml", "<Root><AI_SpaceEvaluatorRegionSize>1000</AI_SpaceEvaluatorRegionSize></Root>"},
+                {"data/xml/ai/players/fixture.xml", "<AIPlayerType><Name>Fixture</Name><SpaceFreeStoreScript>One</SpaceFreeStoreScript></AIPlayerType>"},
+                {"data/xml/ai/players/fixture2.xml", "<AIPlayerType><Name>Fixture2</Name><SpaceFreeStoreScript>Two</SpaceFreeStoreScript></AIPlayerType>"}};
+            const std::string service = "function Base_Definitions() ServiceRate=0; UnitServiceRate=0 end "
+                "function main() while true do pumps=pumps+1; coroutine.yield(true) end end";
+            auto prepared = must(foc::prepare_session(host, {
+                {"Data/Scripts/Library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end"},
+                {"Data/Scripts/FreeStore/One.lua", "pumps=0; " + service},
+                {"Data/Scripts/FreeStore/Two.lua", "pumps=10; " + service}}));
+            *bind = std::move(prepared.bind);
+            return eawr::core::Result<auth::ScriptScheduler>::success(std::move(prepared.scripts));
+        };
+        layer.configure = [bind](auth::ScriptedTacticalSession& child) { return (*bind)(child); };
+        return game.install_conflict_layer(cp::BattleLayer::space, std::move(layer));
+    };
+    must(options.configure_session(live));
+    if (handover) {
+        for (unsigned frame = 0; frame < 3; ++frame) must(live.step(executor));
+        for (const auto player : {1U, 2U})
+            expect(must((*live.ai_control_switch_slot())(player, "Fixture2")).empty(), "prepare the story sides");
+        for (unsigned frame = 0; frame < 3; ++frame) must(live.step(executor));
+        record.id = live.galaxy().next_entity_id();
+        record.tactical.first_free_entity_id = record.id + 3;
+        record.tactical.units = {{record.id + 1, 500, 1}, {record.id + 2, 500, 2}};
+    }
+    const auto map_save = must(ck::save_game_checkpoint(live, identities));
+    auto from_map = must(ck::load_game_checkpoint(map_save, identities, options, executor));
+    for (auto* session : {&live, &from_map.session}) {
+        must(session->stage_battle(record, must(options.content(record))));
+        must(session->step(executor));
+        expect(session->battle() != nullptr, "the switched campaign enters a space battle");
+    }
+    for (unsigned frame = 0; frame < 3; ++frame)
+        expect(must(live.step(executor)).state_hash.get() == must(from_map.session.step(executor)).state_hash.get(),
+            "a galaxy save before battle keeps the switched controller");
+    const auto saved = must(ck::save_game_checkpoint(live, identities));
+    auto resumed = must(ck::load_game_checkpoint(saved, identities, options, executor));
+    for (unsigned frame = 0; frame < 8; ++frame) {
+        const auto expected = must(live.step(executor)).state_hash.get();
+        expect(must(resumed.session.step(executor)).state_hash.get() == expected && resumed.session.battle(),
+            "a battle saved after the campaign switch continues like uninterrupted play");
+        continuation += expected;
+    }
+    if (!handover) return;
+    for (unsigned frame = 0; frame < 60 && live.battle(); ++frame) {
+        const auto expected = must(live.step(executor)).state_hash.get();
+        expect(must(resumed.session.step(executor)).state_hash.get() == expected, "restored mission returns the same controllers");
+        continuation += expected;
+    }
+    expect(!live.battle() && !resumed.session.battle(), "story victory returned to the campaign");
+    const auto after = must(ck::save_game_checkpoint(live, identities));
+    auto restored = must(ck::load_game_checkpoint(after, identities, options, executor));
+    for (auto* session : {&live, &restored.session}) {
+        const auto types = session->battle_ai_type_provider()();
+        expect(types.at(1) == "HUMAN" && types.at(2) == "FIXTURE", "campaign save keeps both final controllers");
+    }
+    for (unsigned frame = 0; frame < 4; ++frame) {
+        const auto expected = must(live.step(executor)).state_hash.get();
+        expect(must(restored.session.step(executor)).state_hash.get() == expected, "campaign continues equally after handover");
+        continuation += expected;
+    }
+    record.story_plot.clear();
+    record.tactical.story.reset();
+    record.id = live.galaxy().next_entity_id();
+    record.tactical.first_free_entity_id = record.id + 3;
+    record.tactical.units = {{record.id + 1, 500, 1}, {record.id + 2, 500, 2}};
+    for (auto* session : {&live, &restored.session}) must(session->stage_battle(record, must(options.content(record))));
+    for (unsigned frame = 0; frame < 4; ++frame) {
+        const auto expected = must(live.step(executor)).state_hash.get();
+        expect(must(restored.session.step(executor)).state_hash.get() == expected && restored.session.battle(),
+            "the same sides enter and continue their second battle after reload");
+        continuation += expected;
+    }
+}
+
 void real_factory_contracts(bool configured_cadence, bool invalid_freestore, bool broken_library, int freestore_fault) {
     std::string baseline, switch_baseline, broken_library_baseline;
     for (const auto workers : eawr::platform::determinism_worker_counts()) {
@@ -1084,8 +1260,16 @@ void real_factory_contracts(bool configured_cadence, bool invalid_freestore, boo
             pair.parent_queries = [](const auto&) { return cp::GalacticParentQuery{}; };
             return eawr::core::Result<cp::GalacticAiRuntimeProviders::ChildScripts>::success(std::move(pair));
         };
-        providers.prepare_battle = [](auto, auto, auto) {
-            return cp::GalacticAiRuntimeProviders::BattleListener([](const auto&) -> eawr::core::Result<void> { throw std::runtime_error("fixture must not create a battle"); });
+        using BattleKind = cp::GalacticAiBattleKind;
+        std::vector<BattleKind> notices;
+        bool staging = false;
+        providers.prepare_battle = [&notices, &staging](auto, auto, auto) {
+            return cp::GalacticAiRuntimeProviders::BattleListener([&notices, &staging](const auto& facts) {
+                expect(staging && facts.conflict.invader == 1 && facts.conflict.defender == 2 && !facts.auto_resolve,
+                    "only the staged controller battles notify the fixture");
+                notices.push_back(facts.kind);
+                return eawr::core::Result<void>::success();
+            });
         };
         providers.placement = [](const auto&, const auto&, auto) -> eawr::core::Result<galactic::GalacticSession::NativeForcePlacement> {
             throw std::runtime_error("fixture must not fabricate placement");
@@ -1389,9 +1573,13 @@ void real_factory_contracts(bool configured_cadence, bool invalid_freestore, boo
             const auto manager = game_manager.lock();
             expect(manager && manager->player_type(1) == "FIXTURE", "the fixture player starts as its authored type");
             const auto refused_type = must((*slot)(1, "Missing_Type"));
-            const auto refused_player = must((*slot)(2, "Fixture2"));
+            const auto refused_player = must((*slot)(3, "Fixture2"));
             expect(refused_type.find("not defined") != std::string::npos && refused_player.find("no native AI instance") != std::string::npos
-                && manager->player_type(1) == "FIXTURE", "an undefined type or a faction without an AI instance is refused by name and changes nothing");
+                && manager->player_type(1) == "FIXTURE", "an undefined type or unknown player is refused by name and changes nothing");
+            expect(must((*slot)(2, "Fixture2")).empty(), "a campaign switch supplies a first battle profile");
+            const auto profiles = must(game.story_battle_hooks({}));
+            expect(profiles && profiles->switched_types.at(2) == "FIXTURE2" && manager->player_type(2).empty(),
+                "WGS-136: the battle sees the first profile without adding a galactic service");
             expect(must((*slot)(1, "fixture")).empty(), "the same type is accepted and its instance is reused");
             for (unsigned frame = 0; frame < 3; ++frame) must(game.step(*executor));
             expect(manager->player_type(1) == "FIXTURE", "naming the current type changes no AI state");
@@ -1404,6 +1592,10 @@ void real_factory_contracts(bool configured_cadence, bool invalid_freestore, boo
             const auto switched_saved = must(ck::save_game_checkpoint(game, switched_identities));
             auto switched = must(ck::load_game_checkpoint(switched_saved, switched_identities, configuration->restore, *executor));
             expect(managers.back().lock()->player_type(1) == "FIXTURE2", "a save after the switch restores the new type");
+            switched_battle_difficulty(switched.session);
+            const auto restored_profiles = must(switched.session.story_battle_hooks({}));
+            expect(restored_profiles && restored_profiles->switched_types.at(2) == "FIXTURE2",
+                "WGS-136: a restored campaign supplies the same new battle profile");
             for (unsigned frame = 0; frame < 20; ++frame) {
                 const auto expected = must(game.step(*executor)).state_hash.get();
                 expect(must(switched.session.step(*executor)).state_hash.get() == expected, "the switched player continues equal to its restored copy");
@@ -1416,6 +1608,22 @@ void real_factory_contracts(bool configured_cadence, bool invalid_freestore, boo
                 for (unsigned frame = 0; frame < 3; ++frame) must(switched.session.step(*executor));
                 expect(managers.back().lock()->player_type(1) == "FIXTURE", "and applies it to its own restored AI state");
             }
+            switched_battle_difficulty(game);
+            expect(notices.empty(), "no battle notifications before the staged battles");
+            staging = true;
+            switched_battle_checkpoint(game, configuration->restore, *executor, continuation);
+            constexpr auto entered = BattleKind::entered, returned = BattleKind::returned;
+            expect(notices == std::vector{entered, entered},
+                "live and map reload each enter once, the in-battle reload does not enter again");
+            notices.clear();
+            auto mission = must(cp::GameSession::create(layout));
+            must(configuration->configure_native_ai(mission));
+            const auto mission_manager = managers.back();
+            switched_battle_checkpoint(mission, configuration->restore, *executor, continuation, true);
+            staging = false;
+            expect(notices == std::vector{entered, entered, returned, returned, entered, entered},
+                "two mission entries, returns for live and in-battle reload, then two entries after the handover");
+            expect(mission_manager.lock()->player_stood_down(1), "Human stops the campaign AI at the next service");
             if (switch_baseline.empty()) switch_baseline = continuation; else expect(switch_baseline == continuation, "a switched player equals on 1/2/4/8 workers");
             refuse_outer_scheduler = true;
             const auto prepared_sets = external.size();
@@ -1654,6 +1862,7 @@ void authored_selection_contracts() {
     for (const auto& name : {"Azure", "Copper", "Jade", "Rogue"}) {
         eawr::data::galactic::Faction faction; faction.name = name;
         faction.is_neutral = std::string_view(name) == "Rogue";
+        faction.is_playable = !*faction.is_neutral;
         faction.enemies = {"Azure", "Copper", "Jade", "Rogue"};
         data.factions.push_back(std::move(faction));
     }
@@ -1664,8 +1873,13 @@ void authored_selection_contracts() {
         {"Fiscal_Cycle_Time_In_Secs", "45", eawr::sim::math::Fixed::from_integer(45).value()}};
     eawr::data::galactic::Campaign campaign; campaign.name = "Renamed"; campaign.locations = {"Home"}; campaign.planets = {"Home"};
     campaign.ai_player_control = {{"azure", "QuietPlayer"}, {"copper", "BuilderPlayer"}, {"jade", "OtherPlayer"}, {"rogue", "NoPlans"}};
+    campaign.starting_forces = {{"Azure", "Home", "Ship"}, {"Copper", "Home", "Ship"}, {"Jade", "Home", "Ship"}};
     data.campaigns.push_back(campaign);
     cp::CampaignSetupOptions options; options.seed = 42;
+    eawr::units::GalacticTypeTable types;
+    auto& ship = types.types.emplace_back();
+    ship.name = "Ship"; ship.object_class = "SpaceUnit";
+    options.types = {{1, ship.name}};
     for (galactic::PlayerId id = 1; id <= 4; ++id) {
         options.players.push_back({{id, id, 0}, data.factions[id - 1].name, true});
         options.seats.push_back({galactic::SeatId{id}, id, id == 1 ? galactic::SeatKind::human : galactic::SeatKind::ai,
@@ -1677,8 +1891,9 @@ void authored_selection_contracts() {
         type.difficulty.emplace("HARD", "MOD_CHALLENGE");
         ai_data.players.emplace(ai::upper_case(type.name), std::move(type));
     }
+    const auto setup = [&] { return must(cp::plan_campaign_setup(data, types, campaign.name, options)); };
     const auto select = [&] {
-        auto plan = must(cp::plan_campaign_setup(data, {}, campaign.name, options));
+        auto plan = setup();
         return must(cp::select_live_galactic_ai_players(data, plan, ai_data, "mod_challenge"));
     };
     auto selected = select();
@@ -1699,7 +1914,7 @@ void authored_selection_contracts() {
     ai_data.players.at("NOPLANS").difficulty.erase("NORMAL");
     ai_data.players.at("QUIETPLAYER").difficulty.erase("NORMAL");
     ai_data.players.at("BUILDERPLAYER").difficulty.emplace("NORMAL", "MOD_CHALLENGE");
-    auto ambiguous_plan = must(cp::plan_campaign_setup(data, {}, campaign.name, options));
+    auto ambiguous_plan = setup();
     expect(!cp::select_live_galactic_ai_players(data, ambiguous_plan, ai_data, "mod_challenge"),
         "ambiguity in an installed AI player type still refuses");
     ai_data.players.at("BUILDERPLAYER").difficulty.erase("NORMAL");
@@ -1713,6 +1928,21 @@ void authored_selection_contracts() {
     selected = select();
     expect(selected.size() == 3 && !selected[0].human && selected[0].enemy == galactic::PlayerId{3} && selected[1].enemy == galactic::PlayerId{3},
         "no human context uses last non-rogue enemy");
+    data.campaigns.front().starting_forces.pop_back();
+    selected = select();
+    expect(selected.size() == 3 && selected[0].enemy == galactic::PlayerId{2},
+        "Azure skips Jade when Jade owns nothing at the start");
+    data.campaigns.front().starting_forces = campaign.starting_forces;
+    data.factions[2].is_playable = false;
+    selected = select();
+    expect(selected.size() == 3 && selected[0].enemy == galactic::PlayerId{2},
+        "Azure skips non-playable Jade under AI control even with a starting force");
+    options.seats[2].kind = galactic::SeatKind::human; options.seats[2].human_side_id = 3;
+    selected = select();
+    expect(selected.size() == 2 && selected[0].enemy == galactic::PlayerId{3},
+        "Azure chooses non-playable Jade when a human controls it");
+    options.seats[2].kind = galactic::SeatKind::ai; options.seats[2].human_side_id = 0;
+    data.factions[2].is_playable = true;
     options.seats[2].active = false; options.players[2].active = false;
     ai_data.players.at("OTHERPLAYER").difficulty.emplace("NORMAL", "MOD_CHALLENGE");
     selected = select();
@@ -1723,7 +1953,7 @@ void authored_selection_contracts() {
     selected = select();
     expect(selected.size() == 2 && selected[0].difficulty == "HARD" && selected[1].difficulty == "HARD",
         "CGS-07 a player type that authors another adjustment for the chosen level plays that level");
-    const auto plan = must(cp::plan_campaign_setup(data, {}, campaign.name, options));
+    const auto plan = setup();
     expect(!cp::select_live_galactic_ai_players(data, plan, ai_data, "Missing_Adjustment"),
         "missing difficulty mapping refuses instead of assuming Normal");
     // #6858: retail has no adjustment-name matching: the level is Easy/Normal/Hard and a type that authors no adjustment for it

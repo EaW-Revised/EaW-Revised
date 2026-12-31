@@ -158,7 +158,72 @@ int main() {
 """
 
 
+CARD_HARNESS = r"""
+#undef NDEBUG
+#include "eawr/presentation/audio/command_cues.hpp"
+#include "eawr/presentation/ui/command_sink.hpp"
+#include <cassert>
+#include <string>
+
+using namespace eawr;
+using namespace eawr::presentation;
+struct LiveSessionView {
+    std::vector<ui::TacticalIntent> sent;
+    bool view_only() const { return false; }
+    LiveSessionView* command_sink() { return this; }
+    bool issue(const ui::TacticalIntent& intent) { sent.push_back(intent); return true; }
+    bool land_passenger_exit_open(sim::EntityId host, sim::EntityId occupant) const {
+        return host == 9 && occupant == 1;
+    }
+};
+struct BattleInput {
+    struct Acknowledgement { audio::CommandCue cue{}; };
+    std::vector<Acknowledgement> acknowledgements_;
+    void note(const std::string&) {}
+    void negative_feedback();
+    bool release_occupant(sim::EntityId, sim::EntityId, LiveSessionView&);
+};
+__FEEDBACK__
+__CARD__
+int main() {
+    BattleInput input;
+    LiveSessionView live;
+    assert(!input.release_occupant(9, 3, live));
+    assert(live.sent.empty() && input.acknowledgements_.size() == 1);
+    assert(input.acknowledgements_.front().cue == audio::CommandCue::negative);
+    assert(input.release_occupant(9, 1, live));
+    assert(live.sent.size() == 1 && input.acknowledgements_.size() == 1);
+    const auto& order = live.sent.front();
+    assert(order.verb == ui::TacticalVerb::land_unload && order.target == 1);
+    assert(order.units == std::vector<sim::EntityId>{9});
+}
+"""
+
+
+def passenger_card_source():
+    def method(file, signature):
+        source = (ROOT / "apps/viewer/src" / file).read_text(encoding="utf-8")
+        begin = source.index(signature)
+        return source[begin:source.index("\n}", begin) + 2]
+
+    feedback = method("battle_input_commands.cpp", "void BattleInput::negative_feedback(")
+    card = method("battle_input_cards.cpp", "bool BattleInput::release_occupant(")
+    return CARD_HARNESS.replace("__FEEDBACK__", feedback).replace("__CARD__", card)
+
+
 class LandReticleReleaseCases:
+    def test_land_passenger_card_release(self):
+        toolchain = select_toolchain()
+        if toolchain is None:
+            self.skipTest("requires a C++ compiler for the passenger card contract")
+        with tempfile.TemporaryDirectory(prefix="land-passenger-card-") as directory:
+            cpp = Path(directory) / "card.cpp"
+            executable = Path(directory) / ("card.exe" if os.name == "nt" else "card")
+            cpp.write_text(passenger_card_source(), encoding="utf-8")
+            compile_fixture(toolchain, cpp, executable, include_dirs=(ROOT / "include",))
+            ran = subprocess.run([str(executable)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+
     def test_land_reticle_right_release(self):
         toolchain = select_toolchain()
         if toolchain is None:

@@ -252,6 +252,15 @@ int main() {
                     + ": the native campaign's full replay reaches the saved hash at " + std::to_string(workers) + " workers");
         drawn.live->stop();
         old.live->stop();
+        // #14015: AI fleet changes can coincide with a history sample. Check
+        // recordings that exposed the ordering error and one unaffected seed.
+        for (const auto seed : {467676725U, 2211773504U, 2611486533U}) {
+            const auto fixed = run(installed, directory, "history-" + std::to_string(seed), seed);
+            for (const std::size_t workers : {1U, 2U, 4U, 8U})
+                expect(full_replay(directory, fixed, workers) == "equal", fixed.name
+                    + ": the history sample matches the live save at " + std::to_string(workers) + " workers");
+            fixed.live->stop();
+        }
         for (const auto& [name, seed] : {std::pair<std::string, std::uint64_t>{"drawn-seed-no-ai", first}, {"seed-zero-no-ai", 0}}) {
             const auto plain = run(installed, directory, name, seed, false);
             expect(full_replay(directory, plain, 2) == "equal", name + ": the recording replays to the saved hash with its seed");

@@ -47,7 +47,10 @@ set(EAWR_CAMPAIGN_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/space_rules.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/conflict_policy.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/auto_resolve_strength.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/auto_resolve_exchange.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/auto_resolve_modern.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/auto_resolve_round.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/auto_resolve_outcome.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/auto_resolve_live.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/auto_resolve_profiles.cpp"
 )

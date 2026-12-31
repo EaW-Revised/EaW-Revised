@@ -5,9 +5,13 @@
 #include "eawr/core/gc_profile.hpp"
 #include "eawr/campaign/game_session.hpp"
 #include "eawr/campaign/fleets.hpp"
+#include "eawr/campaign/conflict_policy.hpp"
+#include "eawr/campaign/galactic_story_scripts.hpp"
+#include "eawr/campaign/galactic_world_immediate_host.hpp"
 #include "eawr/campaign/live_setup.hpp"
 #include "eawr/checkpoint/game.hpp"
 #include "eawr/platform/sim_workers.hpp"
+#include "eawr/script/foc/tactical_ai.hpp"
 #include "eawr/sim/galactic/movement.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "../../src/sim/galactic/fleet_contents.hpp"
@@ -19,6 +23,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <ios>
 #include <iostream>
 #include <memory>
@@ -73,10 +78,7 @@ const gc::Fleet& fleet(const gc::GalacticSnapshot& s, gc::FleetId id = 10) {
 bool event(const gc::GalacticSnapshot& s, gc::GalacticEventKind kind, gc::FleetId id = 10) {
     return std::any_of(s.events().begin(), s.events().end(), [&](const auto& e) { return e.kind == kind && e.subject == id; });
 }
-void staged_arrival_recheck_contracts() {
-    namespace ga = eawr::script::foc::galactic_ai;
-    using eawr::sim::math::Fixed;
-    const auto f = [](std::int64_t value) { return Fixed::from_integer(value).value(); };
+gc::GalacticSetup arrival_setup() {
     gc::GalacticSetup setup;
     setup.players = {{1, 1, 0}, {2, 2, 0}};
     setup.seats = {{{1}, 1, gc::SeatKind::ai, 0, true, 0}, {{2}, 2, gc::SeatKind::ai, 1, true, 0}};
@@ -107,18 +109,25 @@ void staged_arrival_recheck_contracts() {
     movement.planets = {{1, f(1), false}, {2, f(1), false}};
     for (const auto& player : setup.players) for (const auto& planet : setup.planets)
         movement.access.push_back({player.player_id, planet.id, true, false});
-    const auto bind = [](auto& actions, auto& world) {
-        actions.bind_admission_gate([] { return false; });
-        actions.bind_movement([](auto, const auto& snapshot) {
-            ga::NativeActions::MovementInput input; input.ai_player = true;
-            for (const auto& planet : snapshot.planets()) {
-                gc::PathPlanet row; row.id = planet.id; row.relation = gc::PathRelation::allied;
-                row.ai_classification_succeeded = false; row.ai_enemy_space_force = false;
-                input.access.push_back(row); input.orbital_occupants[planet.id] = 0;
-            }
-            return eawr::core::Result<ga::NativeActions::MovementInput>::success(std::move(input));
-        }, [] { return false; }, [&world](auto player, auto actor) { return world.recheck_native_orbit(player, actor); });
-    };
+    return setup;
+}
+template<class Actions> void bind_arrival_movement(Actions& actions, gc::GalacticSession& world) {
+    namespace ga = eawr::script::foc::galactic_ai;
+    actions.bind_admission_gate([] { return false; });
+    actions.bind_movement([](auto, const auto& snapshot) {
+        ga::NativeActions::MovementInput input; input.ai_player = true;
+        for (const auto& planet : snapshot.planets()) {
+            gc::PathPlanet row; row.id = planet.id; row.relation = gc::PathRelation::allied;
+            row.ai_classification_succeeded = false; row.ai_enemy_space_force = false;
+            input.access.push_back(row); input.orbital_occupants[planet.id] = 0;
+        }
+        return eawr::core::Result<ga::NativeActions::MovementInput>::success(std::move(input));
+    }, [] { return false; }, [&world](auto player, auto actor) { return world.recheck_native_orbit(player, actor); });
+}
+void staged_arrival_recheck_contracts() {
+    namespace ga = eawr::script::foc::galactic_ai;
+    const auto setup = arrival_setup();
+    const auto bind = [](auto& actions, auto& world) { bind_arrival_movement(actions, world); };
     const auto mutable_world = [](eawr::campaign::GameSession& current) -> gc::GalacticSession& {
         gc::GalacticSession* world{};
         take(current.configure_native_replay_owners([&](auto& owner) {
@@ -185,12 +194,61 @@ void staged_arrival_recheck_contracts() {
     }
 }
 
+void new_orbit_fleets() {
+    using eawr::sim::math::Vec3;
+    for (std::uint8_t slot = 0; slot < 3; ++slot) {
+        auto s = setup();
+        for (auto& planet : s.planets) planet.position = {planet.position.x, f(-4), f(7)};
+        s.fleets[0].members.push_back({23, 1});
+        s.fleets[0].motion.position = {f(8), f(9), f(7)}; // A stored position must survive a merge and a slot edit.
+        s.fleet_control->detached_units.push_back({{24, 1}, 1, 2});
+        std::string reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            auto world = take(gc::GalacticSession::create(s));
+            const auto split = world.next_entity_id();
+            const auto created = split + 1;
+            take(world.submit({{0, {1}, 1}, gc::TransferFleetMembers{{{10, 20}}, 0, slot}}));
+            take(world.submit({{0, {1}, 2}, gc::CreateFleet{2, {24}, slot}}));
+            take(world.step(executor));
+            const auto check = [&](gc::FleetId id, Vec3 point) {
+                const auto& row = fleet(*world.snapshot(), id);
+                expect(row.orbit_slot == slot && !row.motion.transit && row.motion.position == point
+                    && row.motion.facing == Vec3{{}, f(1), {}}, "creation places the fleet beside its planet in every slot");
+            };
+            check(split, {f(18), f(6), f(7)});
+            check(created, {f(30), f(6), f(7)});
+            const auto saved = take(world.save_checkpoint_state());
+            auto restored = take(gc::GalacticSession::from_replay(world.record()));
+            take(restored.load_checkpoint_state(saved));
+            expect(restored.state_sha256() == world.state_sha256()
+                && fleet(*restored.snapshot(), split).motion == fleet(*world.snapshot(), split).motion,
+                "checkpoint keeps new orbit motion");
+            take(restored.submit({{1, {1}, 3}, gc::MergeFleets{split, 10}}));
+            take(restored.submit({{1, {1}, 4}, gc::SetFleetOrbitSlot{10, 2}}));
+            take(restored.submit({{1, {1}, 5}, gc::MoveFleet{created, {2, 1}, {}, false, {}, true}}));
+            const auto tick = take(restored.step(executor));
+            const auto& target = fleet(*tick.snapshot);
+            expect(target.orbit_slot == 2 && target.members.size() == 2 && target.motion.position == s.fleets[0].motion.position,
+                "merging and changing slots leave the stored point alone");
+            const auto& leaving = fleet(*tick.snapshot, created);
+            expect(leaving.motion.transit && leaving.motion.position == s.planets[1].position,
+                "a straight departure starts at the planet without the orbit offset");
+            const auto trace = world.state_sha256() + restored.state_sha256();
+            if (reference.empty()) reference = trace;
+            else expect(trace == reference, "orbit placement and continuation agree across worker counts");
+        }
+    }
+}
+
 void native_movement_layers() {
-    for (const bool packing : {false, true}) {
+    for (const int remnant_slot : {-1, 0, 1, 2}) {
+        const bool packing = remnant_slot >= 0;
         std::vector<std::string> reference;
         for (const unsigned workers : {1U, 2U, 4U, 8U}) {
             auto source = setup();
             if (packing) {
+                source.fleets[0].orbit_slot = static_cast<std::uint8_t>(remnant_slot);
                 source.movement->types[0].squadron_capacity = 1;
                 source.fleets[0].members = {{20, 1}, {30, 2}, {31, 2}};
                 source.movement->contents = {{30, {{40, 3}}}, {31, {{41, 3}}}};
@@ -214,6 +272,10 @@ void native_movement_layers() {
                 "staged departure is visible locally while the completed publication remains immutable");
             if (packing) expect(lower.fleet(remnant) && lower.fleet(remnant)->members == std::vector<gc::FleetMember>{{30, 2}},
                 "packing stages the same remnant identity and membership as live admission");
+            if (packing) expect(lower.fleet(remnant) && lower.fleet(remnant)->orbit_slot == remnant_slot
+                && lower.fleet(remnant)->motion.position == eawr::sim::math::Vec3{f(18), f(10), {}}
+                && lower.fleet(remnant)->motion.facing == eawr::sim::math::Vec3{{}, f(1), {}},
+                "the private player view places left-behind ships in orbit");
             apply(lower, 1, gc::MoveFleet{10, {1, 2}, {}}); // a moving fleet cannot redirect
             apply(lower, 1, gc::SetFleetOrbitSlot{11, 1});
             auto higher = take(lower.for_player(2, 16));
@@ -537,18 +599,18 @@ void orbit_link_story_notices() {
     expect(links(rows, 102, 1) == 1 && remnant.types.empty() && remnant.owner == 1 && links(rows, 10, 2) == 1,
         "the remnant a departure leaves behind links while it is still empty");
 
-    // Fleet 10 fights at planet 3 and pulls in fleets 11 and 12, which are on their last hop.
+    // Fleet 10 starts a battle at planet 3. It does not pull in fleets 11 and 12: each arrives by itself and tells its own link (WGM-36).
     auto battle = setup(); battle.movement->access[2].potential_conflict = true;
     battle.fleets[0].orbit = 2; battle.fleets[1].motion.facing = {f(1), {}, {}};
     const std::vector<gc::GameCommand> orders{{{0, gc::SeatId{1}, 1}, gc::MoveFleet{10, {2, 3}, {}}},
         {{0, gc::SeatId{1}, 2}, gc::MoveFleet{11, {1, 2, 3}, {}}}, {{0, gc::SeatId{2}, 1}, gc::MoveFleet{12, {2, 3}, {}}}};
     rows = same_for_workers(battle, orders, "a battle's links are equal on 1/2/4/8 workers");
-    expect(links(rows, 10, 3) == 1 && links(rows, 11, 3) == 0 && links(rows, 12, 3) == 0, "fleets a battle pulls in link silently");
+    expect(links(rows, 10, 3) == 1 && links(rows, 11, 3) == 1 && links(rows, 12, 3) == 1, "each fleet tells its own arrival at a battle");
     auto stealthy = battle;
     auto hidden = stealthy.movement->types[0]; hidden.type = 5; hidden.skips_combat = true; stealthy.movement->types.push_back(hidden);
     stealthy.fleet_control->types.push_back({5, false, true, false}); stealthy.fleets[1].members = {{21, 5}};
     rows = same_for_workers(stealthy, orders, "a stealthy fleet's links are equal on 1/2/4/8 workers");
-    expect(links(rows, 11, 3) == 1 && one_row(rows, 11, 3).stealth, "a stealthy fleet that a battle pulls in is told");
+    expect(links(rows, 11, 3) == 1 && one_row(rows, 11, 3).stealth, "a stealthy fleet that arrives after the battle started is told as stealthy");
 
     // An orbit recheck (a script's conflict test, the relink after a unit reward) unlinks the fleet and links it again.
     for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
@@ -664,20 +726,25 @@ void arrival() {
     snap = run(s, {move}, 1); expect(fleet(snap).motion.transit->speed == f(6), "corruption/route speed bonuses use maximum, never product");
     s = setup(); s.movement->access[2].potential_conflict = true;
     s.fleets[0].orbit = 2;
-    s.fleets[1].motion.facing = {f(1), {}, {}};
     const gc::GameCommand first{{0, gc::SeatId{1}, 1}, gc::MoveFleet{10, {2, 3}, {}}};
     const gc::GameCommand far{{0, gc::SeatId{1}, 2}, gc::MoveFleet{11, {1, 2, 3}, {}}};
-    const gc::GameCommand defender{{0, gc::SeatId{2}, 1}, gc::MoveFleet{12, {2, 3}, {}}};
+    s.fleets[2].orbit = 1;
+    const gc::GameCommand defender{{0, gc::SeatId{2}, 1}, gc::MoveFleet{12, {1, 2, 3}, {}}};
     snap = run(s, {first, far, defender}, 5);
-    expect(fleet(snap).orbit == 3 && fleet(snap, 11).orbit == 3 && fleet(snap, 12).orbit == 3, "conflict gathering matches final/current hop and attacker/planet owner without distance threshold");
-    expect(fleet(snap, 11).motion.position.x == f(42) && fleet(snap, 12).motion.position.x == f(42),
-        "WGM-153 gathered fleets use planet-relative orbit position instead of hop endpoints");
+    expect(fleet(snap).orbit == 3 && event(snap, gc::GalacticEventKind::movement_conflict),
+        "first arrival starts the conflict");
+    for (const auto id : {11U, 12U}) {
+        const auto& inbound = fleet(snap, id);
+        expect(!inbound.orbit && inbound.motion.transit && inbound.motion.transit->hop == 1
+            && !event(snap, gc::GalacticEventKind::movement_finished, id),
+            "WGM-36 attacker and planet owner still on the last leg stay in transit");
+    }
     s = setup(); s.planets[1].owner = 2; s.movement->access[1].potential_conflict = true;
     s.fleets[0].motion.facing = {f(1), {}, {}};
     snap = run(s, {{{0, gc::SeatId{1}, 1}, gc::MoveFleet{10, {1, 2}, {}}},
         {{0, gc::SeatId{1}, 2}, gc::MoveFleet{11, {1, 2}, {}}}}, 1);
-    expect(fleet(snap, 11).orbit == 2 && !fleet(snap, 11).motion.transit
-        && fleet(snap, 11).motion.position.x == f(30), "WGM-36 gather links other inbound fleet at planet-2 offset");
+    expect(fleet(snap).orbit == 2 && !fleet(snap, 11).orbit && fleet(snap, 11).motion.transit
+        && fleet(snap, 11).motion.transit->hop == 0, "direct route still turning at departure cannot join");
     s = setup(); s.fleets[1].orbit = 2; s.fleets[1].orbit_slot = 2;
     const gc::GameCommand slot{{0, gc::SeatId{1}, 1}, gc::MoveFleet{10, {1, 2}, std::uint8_t{2}}};
     snap = run(s, {slot}, 3); expect(snap.fleets().size() == 2 && fleet(snap, 11).members.size() == 2, "explicit nonzero slot merges into first equal owner fleet");
@@ -747,29 +814,31 @@ void orbit_placement_and_recheck() {
         s.fleets[1].motion.facing = {f(1), {}, {}};
         auto game = take(eawr::campaign::GameSession::create(s));
         expect(bool(game.submit({{0, {1}, 1}, gc::MoveFleet{10, {2, 3}, {}}})), "distinct-endpoint arrival submits");
-        expect(bool(game.submit({{0, {1}, 2}, gc::MoveFleet{11, {1, 2, 3}, {}}})), "gathered fleet earlier hop submits");
+        expect(bool(game.submit({{0, {1}, 2}, gc::MoveFleet{11, {1, 2, 3}, {}}})), "second fleet earlier hop submits");
         std::vector<std::string> hashes;
         auto tick = take(game.step(executor)); hashes.push_back(tick.state_sha256);
         expect(fleet(*tick.galaxy, 11).motion.transit && fleet(*tick.galaxy, 11).motion.transit->desired.x == f(20),
-            "gather candidate advances from distinct earlier endpoint to its matching final hop");
+            "second fleet installs its final leg");
         tick = take(game.step(executor)); hashes.push_back(tick.state_sha256);
         const eawr::sim::math::Vec3 position{f(42), f(17), f(9)}, facing{{}, f(1), {}};
         for (const auto id : {10U, 11U}) {
             const auto& actor = fleet(*tick.galaxy, id);
             expect(actor.orbit == 3 && actor.motion.position == position && actor.motion.facing == facing
                 && !actor.motion.transit, "WGM-153 orbit position, facing and cleared velocity/path differ from planet and hop endpoints");
-            expect(event(*tick.galaxy, gc::GalacticEventKind::movement_finished, id), "gathered movement finishes once");
+            expect(event(*tick.galaxy, gc::GalacticEventKind::movement_finished, id)
+                && event(*tick.galaxy, gc::GalacticEventKind::movement_conflict, id),
+                "each same-tick arrival finishes independently");
         }
         const auto ids = eawr::checkpoint::game_identities(s);
         const auto saved = take(eawr::checkpoint::save_game_checkpoint(game, ids));
         auto restored = take(eawr::checkpoint::load_game_checkpoint(saved, ids, {}, executor)).session;
         expect(restored.state_sha256() == game.state_sha256()
             && fleet(*restored.galaxy().snapshot(), 11).motion == fleet(*game.galaxy().snapshot(), 11).motion,
-            "checkpoint retains gathered fleet position/facing and absent transit");
+            "checkpoint retains arrived fleet position/facing and absent transit");
         game = std::move(restored);
         tick = take(game.step(executor)); hashes.push_back(tick.state_sha256);
-        expect(fleet(*tick.galaxy, 11).motion.position == position, "discarded gathered staging cannot restore old lane motion");
-        if (reference.empty()) reference = hashes; else expect(reference == hashes, "gathered arrival and restore equal on 1/2/4/8 workers");
+        expect(fleet(*tick.galaxy, 11).motion.position == position, "arrived fleet stays in orbit after restore");
+        if (reference.empty()) reference = hashes; else expect(reference == hashes, "same-tick arrival and restore equal on 1/2/4/8 workers");
 
         s = setup(); s.seats.push_back({{99}, 1, gc::SeatKind::script, 0, true, 0});
         s.fleets[0].orbit = 3; s.fleets[0].motion.position = {f(100), {}, {}};
@@ -803,7 +872,7 @@ void orbit_placement_and_recheck() {
             staged_notices.push_back(notice);
             expect(staged.snapshot()->canonical_bytes() == initial->canonical_bytes(), "recheck listeners observe the preceding publication until relink and gather finish");
         });
-        expect(bool(world.recheck_native_orbit(1, 10)), "native AI no-hop provider relinks and gathers at an existing planet");
+        expect(bool(world.recheck_native_orbit(1, 10)), "native AI no-hop provider relinks at an existing planet");
         const auto stale_commit = world.commit_native_actions(stale);
         expect(!stale_commit && stale_commit.error().message.find("stale, unordered") != std::string::npos,
             "a genuinely replaced base snapshot is still rejected before replay");
@@ -815,7 +884,7 @@ void orbit_placement_and_recheck() {
         expect(bool(barrier->select_player(1)), "select orbit-recheck player");
         expect(!staged.recheck_native_orbit(2, 10) && !staged.recheck_native_orbit(1, 11),
             "staged recheck preserves owner and planet-parent admission");
-        expect(bool(staged.recheck_native_orbit(1, 10)), "staged orbit recheck gathers inbound attacker and defender");
+        expect(bool(staged.recheck_native_orbit(1, 10)), "staged orbit recheck starts the conflict");
         expect(staged.snapshot()->canonical_bytes() == world.snapshot()->canonical_bytes()
             && staged.canonical_state_bytes() == owner_bytes && staged_notices == direct_notices,
             "same-chain recheck reads and listener order match the oracle while the live owner stays unchanged");
@@ -830,11 +899,11 @@ void orbit_placement_and_recheck() {
         expect(staged.canonical_state_bytes() == world.canonical_state_bytes() && staged.record() == world.record(),
             "staged recheck committed state and record bytes equal the unbatched oracle");
         barrier.reset();
-        expect(fleet(*world.snapshot(), 11).orbit == 3 && event(*world.snapshot(), gc::GalacticEventKind::movement_conflict)
-            && fleet(*world.snapshot()).motion.position.x == f(42), "native and ordinary arrival share gathered orbit placement");
-        expect(fleet(*world.snapshot(), 12).orbit == 3 && !fleet(*world.snapshot(), 12).motion.transit
+        expect(!fleet(*world.snapshot(), 11).orbit && fleet(*world.snapshot(), 11).motion.transit && event(*world.snapshot(), gc::GalacticEventKind::movement_conflict)
+            && fleet(*world.snapshot()).motion.position.x == f(42), "only the relinked actor moves to orbit");
+        expect(!fleet(*world.snapshot(), 12).orbit && fleet(*world.snapshot(), 12).motion.transit
             && fleet(*world.snapshot(), 13).motion.transit && fleet(*world.snapshot(), 14).motion.transit
-            && fleet(*world.snapshot(), 15).motion.transit, "recheck gathering admits planet owner but excludes third owner, different final and different current hop");
+            && fleet(*world.snapshot(), 15).motion.transit, "planet owner and controls remain enroute after recheck");
         if (!native_reference) native_reference = world.state_sha256();
         else expect(*native_reference == world.state_sha256(), "native recheck/filter state equal on 1/2/4/8 workers");
         auto replayed = take(gc::GalacticSession::from_replay(world.record()));
@@ -929,6 +998,22 @@ void console_orbit_recheck() {
     }
 }
 
+// The subjects of the conflicts at planet 2 that the conflict tail of one step sees.
+std::vector<gc::FleetId> tail_conflicts(gc::GalacticSession& world, const eawr::sim::PartitionExecutor& executor, const bool pending = false) {
+    std::vector<gc::FleetId> subjects;
+    world.set_conflict_tail_handler([&](gc::GalacticSession& owner) {
+        for (const auto& row : owner.snapshot()->events())
+            if (row.kind == gc::GalacticEventKind::movement_conflict) {
+                expect(row.value == 2 && row.tick == owner.completed_tick(), "a carried conflict names its planet and the step that reads it");
+                subjects.push_back(row.subject);
+            }
+        return eawr::core::Result<void>::success();
+    });
+    (void)take(world.step(executor, pending));
+    world.set_conflict_tail_handler({});
+    return subjects;
+}
+
 // #11377: an orbit recheck outside the step leaves its conflict to the next step's conflict tail. The conflict waits while another
 // battle is pending, survives a save and a replay, is one per planet, and names a fleet of its invader that stands at the planet.
 void carried_orbit_recheck() {
@@ -940,21 +1025,7 @@ void carried_orbit_recheck() {
         s.movement->access[4].potential_conflict = enemy_conflict; // player 2 at planet 2
         return s;
     };
-    // The subjects of the conflicts the tail of one step sees.
-    const auto tail = [&](gc::GalacticSession& world, const bool pending = false) {
-        std::vector<gc::FleetId> subjects;
-        world.set_conflict_tail_handler([&](gc::GalacticSession& owner) {
-            for (const auto& row : owner.snapshot()->events())
-                if (row.kind == gc::GalacticEventKind::movement_conflict) {
-                    expect(row.value == 2 && row.tick == owner.completed_tick(), "a carried conflict names its planet and the step that reads it");
-                    subjects.push_back(row.subject);
-                }
-            return eawr::core::Result<void>::success();
-        });
-        (void)take(world.step(executor, pending));
-        world.set_conflict_tail_handler({});
-        return subjects;
-    };
+    const auto tail = [&](gc::GalacticSession& world, const bool pending = false) { return tail_conflicts(world, executor, pending); };
     using Subjects = std::vector<gc::FleetId>;
     auto world = take(gc::GalacticSession::create(base(false)));
     expect(tail(world).empty(), "no conflict before the recheck");
@@ -1011,6 +1082,317 @@ void carried_orbit_recheck() {
     expect(leaves(base(false), 11) == Subjects{10}, "the invader's other fleet carries the conflict");
     auto alone = base(true); alone.fleets.erase(alone.fleets.begin() + 1);
     expect(leaves(alone, 10).empty(), "without a fleet of the invader there no battle starts");
+}
+
+// A waiting battle keeps the invader, but needs a current enemy when released.
+void release_waiting_conflict() {
+    using Subjects = std::vector<gc::FleetId>;
+    auto s = setup();
+    s.debug_commands = true;
+    s.seats.push_back({{99}, 1, gc::SeatKind::script, 0, true, 0});
+    s.fleets[0].orbit = 2;
+    s.fleets[1].orbit = 2;
+    s.players.push_back({3, 3, 0});
+    s.movement->players.push_back({3, f(1), f(3), false});
+    for (const auto& planet : s.planets) s.movement->access.push_back({3, planet.id, true, false});
+    s.fleets[1].owner = 3;
+    // Fleet 11 remains in orbit when 10 goes. Only the replacement case makes its owner an enemy too.
+    const auto provide = [](gc::GalacticSession& world, bool third_enemy = false) {
+        world.set_movement_access_provider([third_enemy](const gc::GalacticSnapshot& snapshot, const auto&) {
+            auto rows = snapshot.movement()->access;
+            for (auto& row : rows) row.potential_conflict = std::ranges::any_of(snapshot.fleets(), [&](const auto& present) {
+                return present.orbit == row.planet && ((row.player == 2 && (present.owner == 1 || (third_enemy && present.owner == 3)))
+                    || (row.player == 1 && present.owner == 2));
+            });
+            return eawr::core::Result<std::vector<gc::MovementAccess>>::success(std::move(rows));
+        });
+    };
+    namespace campaign = eawr::campaign;
+    gc::ProductionSetup production;
+    production.nested_creation.emplace().relations = {{2, 1, true}, {2, 3, false}};
+    gc::GalacticSnapshot snapshot(0, {}, s.players, s.planets, {}, s.fleets, {}, {}, {}, {}, {}, {}, {}, production);
+    gc::GalacticEvent arrival{0, gc::GalacticEventKind::movement_conflict, {}, 12, 0, 2};
+    campaign::LayerPresence presence;
+    presence.invader = 2;
+    presence.attached_fleets = {{3, {}, {{}}}, {1, {}, {{}}}};
+    const auto defender = [&] {
+        return campaign::resolve_conflict_parties(&snapshot, {.arrival = &arrival, .presence = &presence}).defender;
+    };
+    expect(defender() == 3, "the first other fleet defends even when its owner is not an enemy");
+    presence.attached_fleets.clear();
+    presence.starbase_level = 1; presence.starbase_owner = 3;
+    expect(defender() == 3, "another player's starbase defends without an alliance test");
+
+    const auto orbit_defender = [&](const gc::GalacticSession& game) {
+        return take(campaign::collect_conflict_presence(*game.snapshot(), arrival,
+            [](const gc::FleetMember& member, gc::PlayerId owner, eawr::sim::EntityId parent) {
+                campaign::AdmissionForce row;
+                row.force = {member.id, member.type, owner, parent};
+                return eawr::core::Result<campaign::AdmissionForce>::success(row);
+            }, [](const gc::Fleet&) {
+                return eawr::core::Result<campaign::OuterFleetFacts>::success({false, true, true, false});
+            })).defender;
+    };
+
+    enum class Enemy { stays, leaves, dies };
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto replacement = take(gc::GalacticSession::create(s)); provide(replacement, true);
+        expect(bool(replacement.recheck_native_orbit_for_next_step(2, 12, executor)) && orbit_defender(replacement) == 1,
+            "player 1 holds the first defending fleet when the request is queued");
+        expect(tail_conflicts(replacement, executor, true).empty(), "the two-enemy request waits");
+        const std::array<eawr::sim::EntityId, 1> lost{20};
+        expect(bool(replacement.apply_battle_losses(lost)), "the first defender loses its only ship");
+        expect(tail_conflicts(replacement, executor) == Subjects{12} && orbit_defender(replacement) == 3,
+            "another enemy can defend on release because the request retains only planet and invader");
+
+        auto world = take(gc::GalacticSession::create(s)); provide(world);
+        expect(bool(world.recheck_native_orbit_for_next_step(2, 12, executor)), "queue the invader's orbit test");
+        expect(tail_conflicts(world, executor, true).empty(), "an existing battle holds the request");
+        const auto saved = take(world.save_checkpoint_state());
+        const auto recorded = world.record();
+        for (const auto enemy : {Enemy::stays, Enemy::leaves, Enemy::dies}) {
+            auto loaded = take(gc::GalacticSession::from_replay(recorded)); provide(loaded);
+            expect(bool(loaded.load_checkpoint_state(saved)), "load while the battle waits");
+            auto replayed = take(gc::GalacticSession::from_replay(recorded)); provide(replayed);
+            expect(tail_conflicts(replayed, executor, true).empty(), "replay carries the request");
+            const auto release = [&](gc::GalacticSession& game) {
+                if (enemy == Enemy::leaves)
+                    expect(bool(game.submit({{1, {1}, 1}, gc::DebugSetFleetOrbit{10, 1}})), "enemy leaves on release");
+                if (enemy == Enemy::dies) {
+                    const std::array<eawr::sim::EntityId, 1> losses{20};
+                    expect(bool(game.apply_battle_losses(losses)), "enemy lost while waiting");
+                }
+                const auto expected = enemy == Enemy::stays ? Subjects{12} : Subjects{};
+                expect(tail_conflicts(game, executor) == expected && tail_conflicts(game, executor).empty(),
+                    "only a remaining enemy allows one battle");
+            };
+            auto live = take(gc::GalacticSession::create(s)); provide(live);
+            expect(bool(live.recheck_native_orbit_for_next_step(2, 12, executor))
+                && tail_conflicts(live, executor, true).empty(), "live request waits");
+            release(live); release(loaded); release(replayed);
+            expect(loaded.canonical_state_bytes() == live.canonical_state_bytes(), "live and loaded release agree");
+            expect(loaded.canonical_state_bytes() == replayed.canonical_state_bytes(), "load and replay agree on release");
+        }
+
+        // A resident service must not remove the earlier command's event at the same planet.
+        world.set_pre_mode_service([](const auto&, const std::function<void()>& publish) {
+            publish(); return eawr::core::Result<void>::success();
+        });
+        expect(bool(world.submit({{1, {99}, 1}, gc::RecheckOrbit{10}})), "command raises the opposite invader");
+        expect(tail_conflicts(world, executor, true) == Subjects{10} && world.has_carried_conflict(),
+            "the command reaches the tail and the earlier request still waits");
+        auto still_present = take(gc::GalacticSession::from_replay(world.record())); provide(still_present);
+        expect(tail_conflicts(still_present, executor, true).empty()
+            && tail_conflicts(still_present, executor, true) == Subjects{10}
+            && tail_conflicts(still_present, executor) == Subjects{12},
+            "the replay releases the waiting invader if the enemy stays");
+        expect(bool(world.apply_battle_losses(lost)) && world.has_carried_conflict(),
+            "the command's fleet is lost while the request waits");
+        expect(tail_conflicts(world, executor).empty() && !world.has_carried_conflict(),
+            "release drops the waiting request once the last enemy is gone");
+
+        auto legacy = recorded;
+        // The old receipt had zero target and pending fields after the player and fleet.
+        auto& payload = legacy.native_effects.at(0).payload;
+        std::fill_n(payload.begin() + 12, 9, std::uint8_t{});
+        auto old = take(gc::GalacticSession::from_replay(legacy)); provide(old);
+        expect(bool(old.refresh_movement_access(executor)) && bool(old.replay_native_barrier(executor))
+            && event(*old.snapshot(), gc::GalacticEventKind::movement_conflict, 12)
+            && tail_conflicts(old, executor).empty(), "a planetless recording relinks without carrying its event");
+    }
+}
+
+// #11580: a story script's Move_To that ends in orbit (WST-132) and the galactic AI's movement without a next hop (WGM-154) test the
+// orbit after the step's conflict tail too. The next step starts their battle, once, also from a save and in a replay.
+void movement_end_starts_its_battle() {
+    namespace auth = eawr::script::authoritative;
+    namespace campaign = eawr::campaign;
+    namespace ga = eawr::script::foc::galactic_ai;
+    using Subjects = std::vector<gc::FleetId>;
+    // Player 1's fleet 10 and player 2's fleet 12 stand at planet 2, and no battle has been asked for yet. The access rows come from a
+    // provider, as in the game.
+    const auto base = [](const bool enemy) {
+        auto s = arrival_setup();
+        s.fleets = {{10, 1, 2, {{20, 1}}}};
+        s.census->objects = {{10, 1, 1, 2, 2, false, false, 1, 0, gc::ActorCombatRole::fleet, {}, {}},
+            {20, 1, 1, 2, 10, false, false, 1, 0, gc::ActorCombatRole::ordinary, {}, {}}};
+        if (enemy) {
+            s.fleets.push_back({12, 2, 2, {{22, 1}}});
+            s.census->objects.push_back({12, 1, 2, 2, 2, false, false, 1, 0, gc::ActorCombatRole::fleet, {}, {}});
+            s.census->objects.push_back({22, 1, 2, 2, 12, false, false, 1, 0, gc::ActorCombatRole::ordinary, {}, {}});
+            std::ranges::sort(s.census->objects, {}, &gc::CensusObject::id);
+        }
+        return s;
+    };
+    const auto provide = [](gc::GalacticSession& world) {
+        world.set_movement_access_provider([](const gc::GalacticSnapshot& snapshot, const auto&) {
+            auto rows = snapshot.movement()->access;
+            for (auto& row : rows) row.potential_conflict = std::any_of(snapshot.fleets().begin(), snapshot.fleets().end(),
+                [&](const auto& present) { return present.orbit == row.planet && present.owner != row.player; });
+            return eawr::core::Result<std::vector<gc::MovementAccess>>::success(std::move(rows));
+        });
+    };
+    enum class Orders { finish, both, leave };
+    const auto script_move = [](gc::GalacticSession& world, Orders orders = Orders::finish) {
+        campaign::GalacticWorldImmediateRules rules;
+        rules.credit_multipliers.emplace(1, f(1));
+        campaign::add_galactic_fleet_move_rules(rules, [] { return false; });
+        auto host = campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
+        const auto object = [](std::uint64_t id) { return auth::Value{auth::Handle{eawr::script::foc::handle_game_object, id}}; };
+        auto batch = take(host->capture());
+        const auto move = [&](gc::PlanetId destination, bool finished) {
+            const auto block = take(batch->apply("galactic.story_move", {object(10), object(destination)}));
+            const auto* handle = block.size() == 1 ? std::get_if<auth::Handle>(&block[0].data) : nullptr;
+            expect(handle && (handle->aux == 0) == finished, "the first block finishes and the second stays open");
+        };
+        if (orders != Orders::leave) move(2, true);
+        if (orders != Orders::finish) move(1, false);
+        const auto published = host->publish(std::move(batch));
+        if (!published) std::cerr << published.error().message << '\n';
+        expect(bool(published), "the finished Move_To publishes its orbit test");
+    };
+    const auto ai_move = [](gc::GalacticSession& world, const bool staged, Orders orders = Orders::finish, bool enemy = false) {
+        ga::NativeActions actions(world, std::make_shared<eawr::script::foc::ai::GalacticFunding>(), {}, {});
+        bind_arrival_movement(actions, world);
+        ga::ActionRequest request; request.kind = ga::ActionKind::move; request.player = 1; request.object = 10; request.target = 2;
+        const std::array<gc::PlayerId, 1> players{1};
+        decltype(take(world.begin_native_barrier(players, 16))) barrier{};
+        if (staged) { barrier = take(world.begin_native_barrier(players, 16)); expect(bool(barrier->select_player(1)), "the AI's layer opens"); }
+        if (orders != Orders::leave) {
+            const auto admitted = take(actions.admit(request));
+            expect(admitted.admitted && take(actions.poll_movement(admitted.request)).finished, "the AI's move finishes without a next hop");
+        }
+        if (orders != Orders::finish) {
+            request.target = 1;
+            const auto next = take(actions.admit(request));
+            expect(next.admitted, "the second AI movement registers");
+            const auto movement = take(actions.poll_movement(next.request));
+            expect(!movement.finished && movement.advance_requested == enemy, "only the held AI order requests another advance");
+        }
+        if (staged) expect(bool(barrier->commit()), "the AI's layer commits");
+    };
+    struct Path { const char* name; std::function<void(gc::GalacticSession&)> end; };
+    const std::vector<Path> paths{{"story Move_To", [&](auto& world) { script_move(world); }}, {"AI movement", [&](auto& world) { ai_move(world, false); }},
+        {"AI movement in its layer", [&](auto& world) { ai_move(world, true); }}};
+    for (const auto& path : paths) {
+        const auto check = [&](const bool ok, const char* what) {
+            if (!ok) std::cerr << path.name << ": " << what << '\n';
+            expect(ok, what);
+        };
+        std::string reference;
+        for (const unsigned workers : {1U, 2U, 4U, 8U}) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers), other(workers == 8 ? 1 : workers * 2);
+            auto world = take(gc::GalacticSession::create(base(true))); provide(world);
+            check(tail_conflicts(world, executor).empty(), "standing together asks for no battle by itself");
+            path.end(world);
+            check(!world.native_effects().empty() && world.native_effects().back().kind == gc::NativeEffectKind::orbit_recheck, "the orbit test is journaled");
+            const auto recorded = world.record();
+            const auto saved = take(world.save_checkpoint_state());
+            auto restored = take(gc::GalacticSession::from_replay(recorded)); provide(restored);
+            check(bool(restored.load_checkpoint_state(saved)), "a save between the orbit test and the next step loads");
+            auto replayed = take(gc::GalacticSession::from_replay(recorded)); provide(replayed);
+            check(tail_conflicts(replayed, other).empty() && bool(replayed.replay_native_barrier(other)), "the replay repeats the orbit test");
+            check(tail_conflicts(world, executor) == Subjects{10}, "the next step starts the battle the orbit test raised");
+            check(tail_conflicts(restored, other) == Subjects{10}, "the loaded game starts it too");
+            check(tail_conflicts(replayed, other) == Subjects{10}, "the replayed game starts it too");
+            check(tail_conflicts(world, executor).empty() && tail_conflicts(restored, other).empty() && tail_conflicts(replayed, other).empty(),
+                "the battle is asked for once");
+            check(restored.canonical_state_bytes() == world.canonical_state_bytes() && replayed.canonical_state_bytes() == world.canonical_state_bytes(),
+                "live, loaded and replayed games agree");
+            if (reference.empty()) reference = world.state_sha256(); else check(reference == world.state_sha256(), "equal on 1/2/4/8 workers");
+
+            auto busy = take(gc::GalacticSession::create(base(true))); provide(busy);
+            (void)tail_conflicts(busy, executor);
+            path.end(busy);
+            check(tail_conflicts(busy, executor, true).empty() && tail_conflicts(busy, executor) == Subjects{10}, "it waits while another battle is pending");
+            auto quiet = take(gc::GalacticSession::create(base(false))); provide(quiet);
+            (void)tail_conflicts(quiet, executor);
+            path.end(quiet);
+            check(tail_conflicts(quiet, executor).empty(), "without an enemy there no battle starts");
+        }
+    }
+
+    // Two calls in one service, then the same orders split by a checkpoint at publication.
+    enum class Caller { story, direct, staged };
+    for (const auto caller : {Caller::story, Caller::direct, Caller::staged}) for (const bool enemy : {false, true}) {
+        std::string reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            const auto serve = [&](gc::GalacticSession& game, Orders orders) {
+                if (caller == Caller::story) script_move(game, orders);
+                else ai_move(game, caller == Caller::staged, orders, enemy);
+            };
+            const auto open = [&] {
+                auto game = take(gc::GalacticSession::create(base(enemy))); provide(game);
+                (void)tail_conflicts(game, executor);
+                return game;
+            };
+            auto live = open();
+            serve(live, Orders::both);
+            auto repeated = take(gc::GalacticSession::from_replay(live.record())); provide(repeated);
+            repeated.mark_repeated_step(true);
+            (void)tail_conflicts(repeated, executor);
+            if (caller == Caller::story) serve(repeated, Orders::both);
+            repeated.mark_repeated_step(false);
+
+            auto split = open();
+            serve(split, Orders::finish);
+            const auto saved = take(split.save_checkpoint_state());
+            auto loaded = take(gc::GalacticSession::from_replay(split.record())); provide(loaded);
+            expect(bool(loaded.load_checkpoint_state(saved)), "load between movement orders");
+            serve(loaded, Orders::leave);
+            for (auto* game : {&live, &repeated, &loaded}) {
+                expect(fleet(*game->snapshot()).motion.transit.has_value() == !enemy, "only a clear orbit permits the second hop");
+                expect(tail_conflicts(*game, executor) == (enemy ? Subjects{10} : Subjects{}), "the second order preserves the battle");
+            }
+            expect(live.canonical_state_bytes() == repeated.canonical_state_bytes(), "two orders replay identically");
+            if (reference.empty()) reference = live.state_sha256();
+            else expect(reference == live.state_sha256(), "two movement orders agree on 1/2/4/8 workers");
+        }
+    }
+
+    // Both computer players act in one service. The second player inherits the first player's
+    // orbit test before the barrier has committed anything to the galaxy.
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto game = take(gc::GalacticSession::create(base(true))); provide(game);
+        (void)tail_conflicts(game, executor);
+        ga::NativeActions actions(game, std::make_shared<eawr::script::foc::ai::GalacticFunding>(), {}, {});
+        bind_arrival_movement(actions, game);
+        const std::array<gc::PlayerId, 2> players{1, 2};
+        auto barrier = take(game.begin_native_barrier(players, 16));
+        expect(bool(barrier->select_player(1)), "the first computer player acts");
+        ga::ActionRequest request; request.kind = ga::ActionKind::move;
+        request.player = 1; request.object = 10; request.target = 2;
+        const auto first = take(actions.admit(request));
+        expect(first.admitted && take(actions.poll_movement(first.request)).finished, "the first player ends its move beside an enemy");
+        expect(bool(barrier->select_player(2)), "the second computer player acts in the same service");
+        request.player = 2; request.object = 12; request.target = 1;
+        const auto second = take(actions.admit(request));
+        expect(second.admitted, "the second player's move registers");
+        const auto held = take(actions.poll_movement(second.request));
+        expect(!held.finished && held.advance_requested, "the first player's battle holds the second player's move for retry");
+        expect(bool(barrier->commit()), "both players commit together");
+        expect(!fleet(*game.snapshot(), 12).motion.transit && tail_conflicts(game, executor) == Subjects{10},
+            "the second fleet stays and the first player remains the invader");
+    }
+
+    // A resident plot's scripts run inside the step, before its conflict tail: the same step starts the battle, and no later one again.
+    const eawr::platform::ThreadWorkerAdapter executor(2);
+    auto world = take(gc::GalacticSession::create(base(true))); provide(world);
+    expect(tail_conflicts(world, executor).empty(), "no battle before the resident script runs");
+    world.set_pre_mode_service([&](const auto&, const std::function<void()>& publish) {
+        publish(); script_move(world);
+        return eawr::core::Result<void>::success();
+    });
+    expect(tail_conflicts(world, executor) == Subjects{10}, "a resident script's Move_To starts its battle in the same step");
+    world.set_pre_mode_service({});
+    const auto recorded = world.record();
+    expect(tail_conflicts(world, executor).empty(), "and the next step does not start it again");
+    auto replayed = take(gc::GalacticSession::from_replay(recorded)); provide(replayed);
+    expect(tail_conflicts(replayed, executor).empty() && tail_conflicts(replayed, executor) == Subjects{10} && tail_conflicts(replayed, executor).empty()
+        && replayed.canonical_state_bytes() == world.canonical_state_bytes(), "the replay starts the resident script's battle in that step too");
 }
 
 void transports() {
@@ -1364,7 +1746,8 @@ int case_galactic_movement_tests(int argc, const char* const argv[]) {
         if (argc == 3 && std::string_view(argv[1]) == "--generate") { generate(argv[2]); return 0; }
         if (argc == 2 && std::string_view(argv[1]) == "--installed") { installed(); return galactic_test::failures == 0 ? 0 : 1; }
 
-        staged_arrival_recheck_contracts(); native_movement_layers(); departure(); mixed_squadron_packing(); move_after_merge(); roundtrip_and_parity(); arrival(); straight_hops(); contents_walk_cycle(); fleet_story_notices(); orbit_link_story_notices(); waiting_link_reward_survives_a_save(); battle_loss_story_notices(); orbit_placement_and_recheck(); console_orbit_recheck(); carried_orbit_recheck(); transports(); pathfinder_movement(); adapter();
+        new_orbit_fleets();
+        staged_arrival_recheck_contracts(); native_movement_layers(); departure(); mixed_squadron_packing(); move_after_merge(); roundtrip_and_parity(); arrival(); straight_hops(); contents_walk_cycle(); fleet_story_notices(); orbit_link_story_notices(); waiting_link_reward_survives_a_save(); battle_loss_story_notices(); orbit_placement_and_recheck(); console_orbit_recheck(); carried_orbit_recheck(); release_waiting_conflict(); movement_end_starts_its_battle(); transports(); pathfinder_movement(); adapter();
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
     return galactic_test::failures == 0 ? 0 : 1;
 }

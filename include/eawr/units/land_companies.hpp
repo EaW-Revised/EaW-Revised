@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -100,6 +101,7 @@ struct LandStaticObject final {
     bool hide_when_fogged{}, dummy_tooltip{};
     bool immune_to_damage{}, valid_target{true};
     bool influences_capture{true};                    // Influences_Capture_Point, default true
+    bool has_land_evaluator{};                        // WLAI-04: Has_Land_Evaluator, a land AI goal target (AI-only)
     bool living_projectile_collision{};               // WBP-50: Collidable_By_Projectile_Living (default false) admits it to the capture query
     bool ownership_sticks{};                          // Ownership_Sticks (capture points)
     std::string affiliation;                          // Affiliation as authored (capture eligibility)
@@ -165,6 +167,7 @@ struct LandLocomotionData final {
     std::optional<Fixed> scale_factor, soft_radius, hard_x, hard_y, collision_x, collision_y;
     Fixed collision_centre_x{}, collision_centre_y{}; // PL-02: the model box's centre from the position, unscaled, model axes
     std::optional<Fixed> formation_spacing;
+    std::optional<Fixed> prediction_interval;
     // WLPA-90/91: Min_Speed_Fraction_For_Turn and Close_Enough_Angle_For_Move_Start (degrees), as authored.
     std::optional<Fixed> min_speed_fraction_for_turn, close_enough_angle;
     // WLPA-102: only enabled hover locomotors supply these four authored values.
@@ -242,6 +245,7 @@ struct LandCompany final {
     bool team_type_authored{};
     std::string team_locomotor;
     std::optional<Fixed> team_formation_spacing;
+    std::optional<Fixed> team_prediction_interval;
     std::optional<Fixed> team_max_speed;    // LC-06: the team type's Max_Speed, the team speed source
     // WLPA-82/95: the container type's own collision class and MaxJiggleDistance. A formation team's body is read
     // from the container, never from its members; class None means the team has no body.
@@ -274,6 +278,9 @@ struct LandCompany final {
     std::vector<sim::tactical::SpecialAbilityProfile> team_special_abilities;
     std::vector<std::string> team_categories{}; // WLAB-03: the container's own CategoryMask
     std::vector<TagSource> economy_sources{};
+    // PL-20: the company definition's position in the type table (UnitType::table_order); the land AI type registry is in
+    // this order.
+    std::uint64_t table_order{std::numeric_limits<std::uint64_t>::max()};
     bool operator==(const LandCompany&) const = default;
 };
 

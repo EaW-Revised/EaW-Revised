@@ -353,6 +353,56 @@ bool MapParticleProvider::sync_attached(const particles::MapEffectPlan& before,
     return !failed_;
 }
 
+void MapParticleProvider::ride(std::vector<AttachedRide> rides, const std::uint64_t clock_offset) {
+    rides_ = std::move(rides);
+    ride_clock_offset_ = clock_offset;
+    for (AttachedRide& ride : rides_) {
+        // From the record of the plan to the place in the list, which is what a sample needs.
+        std::map<std::size_t, std::size_t> placed;
+        for (std::size_t index = 0; index < placements_.size(); ++index) {
+            const ParticlePlacement& placement = placements_[index];
+            if (!placement.attached || placement.handle == 0) continue;
+            if (const auto bone = ride.bones.find(placement.effect_plan_index); bone != ride.bones.end())
+                placed.emplace(index, bone->second);
+        }
+        ride.bones = std::move(placed);
+    }
+}
+
+void MapParticleProvider::follow_rides(const std::uint32_t sample) {
+    for (const AttachedRide& ride : rides_) {
+        if (std::none_of(ride.bones.begin(), ride.bones.end(),
+                [this](const auto& entry) { return placements_[entry.first].handle != 0; })) continue;
+        // The environment view samples the same clip and fails the run where it cannot; the effects then keep their place.
+        if (!animation::sample_idle(*ride.player, ride.playback, ride.start_frame, sample + ride_clock_offset_,
+                particles::map_owner_ticks_per_second, ride_pose_)) continue;
+        for (const auto& [index, bone] : ride.bones) {
+            ParticlePlacement& placement = placements_[index];
+            if (placement.handle == 0) continue;
+            const auto frame = particles::map_owner_frame(ride_pose_, bone, ride.placement, scene::fixed_from_binary32);
+            if (!frame || !registry_->set_frame(placement.handle, frame.value())) continue;
+            placement.frame = frame.value();
+            if (!placement.mesh_bone) continue;
+            if (const auto mesh = particles::map_owner_frame(ride_pose_, *placement.mesh_bone, ride.placement, scene::fixed_from_binary32))
+                static_cast<void>(registry_->set_mesh_frame(placement.handle, {mesh.value().origin, mesh.value().basis}));
+        }
+    }
+}
+
+void MapParticleProvider::stop_attached(const std::span<const std::uint32_t> records) {
+    if (records.empty()) return;
+    for (ParticlePlacement& placement : placements_) {
+        if (!placement.attached || placement.handle == 0
+            || std::find(records.begin(), records.end(), placement.record_ordinal) == records.end()) continue;
+        const auto released = registry_->release(placement.handle);
+        placement.handle = 0;
+        placement.status = released ? "stopped_with_its_object" : "failed";
+        if (released) continue;
+        placement.causes.push_back(core::format_diagnostic(released.error()));
+        failed_ = true;
+    }
+}
+
 void MapParticleProvider::start_attached(const particles::MapEffectPlan& plan, const std::size_t index,
     const scene::Scene& scene, const MapOwnerInput* owners) {
     const particles::MapEffectRecord& effect = plan.records[index];
@@ -396,7 +446,7 @@ void MapParticleProvider::start_attached(const particles::MapEffectPlan& plan, c
         do {
             auto model = scene::VfsAssetCache(*filesystem_).shared_model(effect.model_logical_path);
             if (!model) { binding_failure = core::format_diagnostic(model.error()); break; }
-            auto binding = particles::bind_proxy_mesh(*model.value(), effect.proxy_name);
+            auto binding = particles::bind_proxy_mesh(*model.value(), effect.proxy_ordinal); // a model may name two points alike
             if (!binding) { binding_failure = core::format_diagnostic(binding.error()); break; }
             mesh_binding.emplace(std::move(binding.value()));
             const auto placement = std::find_if(scene.placements.begin(), scene.placements.end(),
@@ -412,6 +462,7 @@ void MapParticleProvider::start_attached(const particles::MapEffectPlan& plan, c
                 placement->transform->matrix, scene::fixed_from_binary32);
             if (!owner) { binding_failure = core::format_diagnostic(owner.error()); break; }
             mesh_frame = particles::MeshFrame{owner.value().origin, owner.value().basis};
+            current.mesh_bone = mesh_binding->owner_bone;
         } while (false);
         if (!binding_failure.empty()) {
             mesh_binding.reset();
@@ -529,6 +580,7 @@ bool MapParticleProvider::advance_to(const std::uint32_t tick, const particles::
 bool MapParticleProvider::advance(const float delta, const particles::CameraFrame& camera, const bool last) {
     const std::uint32_t sample = frames_;
     ++frames_;
+    follow_rides(sample);
     // One pose per clip-bound placement per sample, at the exact n/30 s frame.
     for (Clip& clip : clips_) {
         auto pose = particles::map_owner_sample(*clip.player, sample);
@@ -668,9 +720,14 @@ bool MapMode::State::sync_space_attached(Node3D& host, SpacePopulation& populati
         particles = std::make_unique<MapParticleProvider>(host, *filesystem);
         particles->set_drop_unpreparable(true);
         particles->set_reject_resource_for_test(particle_reject_resource_test);
+        particles->set_live(live_session != nullptr);
+        particles->set_real_time(live_session && options.interactive);
     }
     const bool synced = !particles || particles->sync_attached(before, attached_plan, *scene);
+    if (particles) particles->ride(std::move(attached_rides), idle_offset.value_or(0U));
+    attached_rides.clear();
     population.set_attached_effects(space_attached_effects());
+    if (live_session) scene.reset(); // a battle keeps no copy of the map's scene
     return synced;
 }
 

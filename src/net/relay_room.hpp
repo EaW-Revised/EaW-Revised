@@ -2,12 +2,16 @@
 
 #include "relay_prefix_budget.hpp"
 #include "relay_protocol.hpp"
+#include "relay_secret.hpp"
 #include "relay_stats.hpp"
 #include "eawr/net/gns_room.hpp"
+#include "eawr/net/online_lobby.hpp"
+#include "eawr/net/seat_claim.hpp"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <deque>
 #include <map>
 #include <optional>
 #include <set>
@@ -46,6 +50,9 @@ static_assert(room_slots == 9, "The wire layouts and docs assume nine seats");
 inline constexpr std::size_t room_signal_max = 65536;
 inline constexpr std::size_t room_denylist_max = 64;
 class Directory;
+struct PasswordHashInput;
+struct PasswordHashOutput;
+struct ClaimRequest;
 
 struct RoomOptions {
     std::chrono::milliseconds session_lifetime{7200000}, max_session_lifetime{86400000}, renewal_window{600000};
@@ -57,6 +64,7 @@ struct RoomOptions {
     std::size_t operations_per_member{480}, bytes_per_member{2 * 1024 * 1024};
     std::size_t reservations_per_room{2}, unpaired_per_prefix{2}, failed_guesses{100};
     std::chrono::milliseconds renew_cooldown{30000};     // per member, after a renewal attempt it started
+    std::chrono::milliseconds claim_answer_time{60000};  // how long the host has to answer a seat claim (relay_claim.hpp)
     bool aliases{};
 };
 // What the operator's activity log says about a room (#3738). A seat is attached once its member has its credentials, lost when
@@ -106,6 +114,13 @@ public:
     void renew(std::uint64_t connection, Time);
     void disconnect(std::uint64_t connection, Time);
     bool member(std::uint64_t connection) const { return bound_.contains(connection); }
+    // Seat claims (relay_claim.hpp) from a connection that is not a member. `pending` is filled when the password must be hashed
+    // off this thread; the same frame then comes back with `completed`. Null computes it here (contracts).
+    void claim(std::uint64_t connection, const std::string& prefix, const Bytes& bytes, Time,
+        std::optional<PasswordHashInput>* pending = nullptr, const PasswordHashOutput* completed = nullptr);
+    std::size_t claims() const { return claimants_.size(); }
+    // The started matches with a free seat, for the list of running games: only rooms whose host opted in and is attached.
+    Bytes running_page(const std::string& after, std::uint32_t limit) const;
     void poll(Time);
     bool owns_turn(const std::string& key) const { return turns_.contains(key); }
     void turn_done(const std::string& key, std::optional<GnsTurnCredentials>, std::optional<core::Diagnostic>, Time);
@@ -127,9 +142,17 @@ private:
         std::uint64_t connection{}, reserver{};
         Time deadline{}, turn_deadline{};
         bool attaching{}, counted{};
+        bool handed_over{}; // given to a new person who has not attached yet; `grant_ends` bounds the wait
+        Time grant_ends{};
         Kind reply{Kind::room_attached};
         std::optional<GnsTurnCredentials> refreshed;
         Budget budget;
+    };
+    struct Claim {
+        std::uint32_t number{};
+        std::uint64_t connection{};
+        std::string identity, prefix;
+        Time ends{};
     };
     struct Room {
         std::string id, alias;
@@ -143,6 +166,16 @@ private:
         Time renewal_deadline{};
         Budget budget;
         std::set<std::string> denied_identities, denied_principals;
+        // Seat claims. The salt and hash outlive the directory row (it may expire after Start) and are overwritten with the room; the
+        // password itself is never kept. `listing` is the directory row's public text as it was at Start.
+        bool claims_on{}, passworded{};
+        std::uint32_t free_seats{}, claim_sequence{};
+        SeatOfferList offers; // what the host says can be played now
+        PasswordRecord password;
+        OnlineRoomMetadata listing;
+        std::optional<Claim> claim;
+        Budget claims_seen, claim_passwords;
+        std::deque<std::pair<std::string, Time>> refused_prefixes;
     };
     struct PendingTurn { std::string room; std::uint32_t slot{}; Purpose purpose{}; Time created{}; };
     RoomOptions options_;
@@ -155,6 +188,7 @@ private:
     std::map<std::string, std::string> aliases_;
     std::map<std::uint64_t, std::pair<std::string, std::uint32_t>> bound_, reservers_;
     std::map<std::string, PendingTurn> turns_;
+    std::map<std::uint64_t, std::pair<std::string, std::string>> claimants_; // connection: room, address prefix
 
     Time lease_end(const Room& r) const { return r.opened + options_.session_lifetime + r.extension; }
     Time lease_hard_end(const Room& r) const { return r.opened + options_.max_session_lifetime; }
@@ -175,6 +209,14 @@ private:
     void refuse_refresh(Room&, Time);
     void settle_renewal(Room&, Time);
     void leave(Room&, std::uint32_t, Time);
+    void start_match(Room&);
+    bool host_attached(const Room& r) const { return r.slots[0].state == GnsRoomSlotState::attached && !r.slots[0].attaching && r.slots[0].connection != 0; }
+    void allow_claims(std::uint64_t, Room&, std::uint32_t self, Reader&);
+    void answer_claim(std::uint64_t, Room&, std::uint32_t self, Reader&, Time);
+    void end_claim(Room&, unsigned reason, bool tell_newcomer = true);
+    void pause_prefix(Room&, const std::string& prefix, Time);
+    unsigned hand_over(Room&, std::uint32_t seat, Time);
+    void poll_claims(Room&, Time);
     bool duplicate_identity(const Room&, std::uint32_t self, const std::string& identity) const;
     Bytes attached_frame(const Room&, std::uint32_t, const std::optional<GnsTurnCredentials>&, Time, Kind) const;
     Bytes roster_frame(const Room&) const;

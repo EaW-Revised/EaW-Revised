@@ -370,7 +370,7 @@ A container needs a second, writable mount for it next to the read-only config, 
 | Field | Counts |
 | --- | --- |
 | `rooms`, `matches` | rooms whose host attached; rooms in which the host pressed Start |
-| `joins`, `reconnects` | guests who took a seat; seats attached again in a started match after a link between players broke. Every player who has to reconnect counts, also one who never left, so this is a measure of broken links and not of returning players |
+| `joins`, `reconnects` | guests who took a seat, also a seat of a started match the host gave them; seats attached again in a started match after a link between players broke. Every player who has to reconnect counts, also one who never left, so this is a measure of broken links and not of returning players |
 | `invitations`, `invitations_joined` | two-player invitation codes handed out (the path without a room); those somebody used |
 | `peak_connections`, `peak_rooms` | the most in use at the same moment, as in the usage line above; what is open at midnight counts in the new day too |
 | `signal_bytes` | introduction messages passed between players. This is **not** game traffic |

@@ -43,11 +43,12 @@ enum class BlockFit : std::uint8_t {
 
 // Whether a set of layers loads at least as fast compressed as unpacked. Unpacking a layer, resizing it and making its levels
 // counts 1. Measured on 2048 pixel files for a 1024 pixel array: averaging and compressing costs 1.6 times that, and a layer
-// that is first unpacked and resized pays both.
-[[nodiscard]] inline bool blocks_pay(const std::span<const BlockFit> layers) {
+// that is first unpacked and resized pays both. `allowed`: the number of unpacked layers to compare with, for a set that replaces
+// more of them than it has; 0 is as many as there are.
+[[nodiscard]] inline bool blocks_pay(const std::span<const BlockFit> layers, const std::size_t allowed = 0) {
     double work = 0.0;
     for (const BlockFit fit : layers) work += fit == BlockFit::ready ? 0.0 : fit == BlockFit::made ? 1.6 : 2.6;
-    return work <= static_cast<double>(layers.size());
+    return work <= static_cast<double>(allowed != 0 ? allowed : layers.size());
 }
 
 // The BC3 levels of `rgba` (`edge` x `edge`) one after another. Every level is averaged from texels that were never compressed

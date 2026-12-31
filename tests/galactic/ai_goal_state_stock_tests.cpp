@@ -160,7 +160,7 @@ struct EngineContractAccess {
         Plan plan; plan.id = *e.allocate_plan_id(p); plan.instance = *e.allocate_instance_id(p); plan.definition = potential.plan;
         plan.goal = retained.id; plan.player = p.player; plan.target = retained.target; plan.start_tick = 0;
         TaskForce tf; tf.id = *e.allocate_taskforce_id(p); tf.plan = plan.id; tf.name = "Main"; tf.units = {51};
-        tf.types = {100}; tf.sources = {0}; tf.producers = {0}; tf.pool_tokens = {0}; tf.had_units = true; tf.last_target[51] = 61;
+        tf.types = {100}; tf.sources = {0}; tf.producers = {0}; tf.pool_tokens = {0}; tf.had_units = true; tf.last_target[51] = 0; // a mark of Add_Force
         plan.taskforces = {tf.id}; retained.plan = plan.id; p.assigned[51] = tf.id;
         const auto block = block_id(plan.instance, 17);
         Block b; b.id = block; b.instance = plan.instance; b.taskforce = tf.id; b.kind = Block::Kind::produce;

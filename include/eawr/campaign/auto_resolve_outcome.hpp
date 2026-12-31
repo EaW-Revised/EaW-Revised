@@ -1,7 +1,8 @@
 #pragma once
 
-#include "eawr/campaign/auto_resolve_round.hpp"
+#include "eawr/campaign/auto_resolve_solver.hpp"
 #include "eawr/sim/galactic/session.hpp"
+#include "eawr/sim/tactical/motion.hpp"
 
 #include <optional>
 #include <span>
@@ -33,6 +34,8 @@ struct AutoResolveOutcomeApplication {
     // WAR-43a: the planet's space special structures cleared with the loser's destroyed base. They die as scoring kills
     // (the results screen lists them) but are not battle history (`record`), so the advisor counts stay WAR-64's.
     std::vector<AutoResolveRecordEntry> structure_losses;
+    std::optional<AutoResolveSolverRecord> solver_record{};
+    std::vector<std::string> solver_notes{}; // consumed on delivery, outside the result codec
     friend bool operator==(const AutoResolveOutcomeApplication&, const AutoResolveOutcomeApplication&) = default;
 };
 struct AutoResolveOutcomeInputs {
@@ -100,6 +103,7 @@ struct AutoResolveOutcomeServices {
     std::function<core::Result<void>(sim::galactic::GalacticSession&, const AutoResolveOutcomeApplication&)> bounty;
     // WAR-47/48/55/59: structures, victory parameter 5, learning, cleanup and story consumers.
     std::function<core::Result<void>(sim::galactic::GalacticSession&, const AutoResolveOutcomeApplication&)> effects;
+    sim::tactical::CompanyReturnRules companies{};
 };
 [[nodiscard]] core::Result<void> apply_auto_resolve_outcome(sim::galactic::GalacticSession& galaxy,
     const AutoResolveOutcomeApplication& application, const AutoResolveOutcomeServices& services);

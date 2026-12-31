@@ -130,10 +130,10 @@ code the engine includes (FreeType, mbedTLS and others) and ships in each packag
 
 The player and debug archives bundle the patched Godot 4.7.2 fork, built from our public fork
 https://github.com/Thom-Ernst/godot (branch `eawr/4.7.2-stable`; Windows: commit
-`b6a8724697edec8a0a329e9d777962b1b16a02f4`, Linux and macOS: commit `5b733a90f6516916dc19d530ecdd433fdd0bc4ee`):
+`b664db5616d87889cb3a5d57585b14f938779bc0`, Linux and macOS: commit `5b733a90f6516916dc19d530ecdd433fdd0bc4ee`):
 upstream 4.7.2-stable plus small changes (two fixes for the Separate render thread, re-spirv switched off to drop
-retained shader copies and, in the Windows build, a Vulkan barrier that works around an AMD driver hang and a fix for
-resizing the window on Vulkan) (see
+retained shader copies and, in the Windows build, a Vulkan barrier that works around an AMD driver hang, a fix for
+resizing the window on Vulkan and one that frees the loaded pipeline cache file) (see
 `third_party/godot/README.md`). Godot is MIT-licensed
 (Copyright (c) 2014-present Godot Engine contributors, 2007-2014 Juan Linietsky, Ariel Manzur);
 the fork keeps the upstream licence files and every package bundles them.

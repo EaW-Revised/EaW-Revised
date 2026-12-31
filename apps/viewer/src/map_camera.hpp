@@ -284,7 +284,7 @@ public:
     }
     // #82: while FoC's tactical overview is on, the yaw it draws at (see
     // TacticalOverview::view_yaw): pan reads its view axes at that yaw, and
-    // rotate and orbit input is dropped, as FoC's Tilt_Pan_Camera does
+    // rotate and orbit input is dropped, as FoC's camera tilt and pan do
     // nothing in the overview. nullopt: the overview is off.
     void set_overview_view_yaw(const std::optional<float> yaw_degrees) noexcept { overview_view_yaw_ = yaw_degrees; }
     [[nodiscard]] bool active() const noexcept { return controller_.has_value(); }

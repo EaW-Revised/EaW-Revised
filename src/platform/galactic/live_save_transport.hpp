@@ -33,7 +33,8 @@ using InputWindows = std::array<sim::galactic::ReplayCommandWindow, 2>;
     std::span<const sim::galactic::Seat> seats, sim::galactic::SeatId);
 [[nodiscard]] checkpoint::Section encode_campaign(const LiveSaveCampaign&);
 // #9796 section 0x8004: who held each logical seat (never hashed). Null when the session records no seating.
-[[nodiscard]] std::optional<checkpoint::Section> seating_section(const LiveSaveOptions&);
+// `changes`: the names that replace the start's for the seats somebody else took since.
+[[nodiscard]] std::optional<checkpoint::Section> seating_section(const LiveSaveOptions&, const std::vector<LiveSaveSeating>& changes = {});
 // Absent section: no identity. A present but malformed section fails.
 [[nodiscard]] core::Result<std::optional<LiveSaveCampaign>> decode_campaign(const checkpoint::Checkpoint&);
 // DC-7 #8374: a multiplayer game whose agreed setup has the host's cheats switch on. It counts as cheated from its start. The

@@ -90,6 +90,14 @@ void land_selection_bars() {
     picks[3].screen = std::array{470.0F, 80.0F};
     ui::Selection selected;
     expect(ui::land_bar_groups(picks, selected).empty(), "idle land units have no selection bar");
+    expect(ui::bar_candidates(picks, selected, 2) == std::vector{ui::BarCandidate{2, 22}},
+        "WU-16a: an unselected land hover offers just the pointed member");
+    picks[2].hostile = true;
+    picks[2].own = false;
+    expect(ui::bar_candidates(picks, selected, 2) == std::vector{ui::BarCandidate{2, 22}},
+        "a visible enemy member has the same hover rule");
+    picks[2].hostile = false;
+    picks[2].own = true;
     expect(selected.click(20, {}, picks, {0, 0, 640, 480}), "a member click selects its land squad");
     auto bars = ui::land_bar_groups(picks, selected);
     expect(bars.size() == 1 && bars[0].root == 20 && bars[0].slots == std::vector<std::size_t>{0, 2},
@@ -454,6 +462,12 @@ void ground_overlay_sheets() {
     }
     expect(facing_up, "every triangle faces up for Godot's clockwise front face");
     expect(on_diagonal, "the cells are cut along the ground's own diagonal");
+    expect(close_to(ui::ground_sheet_span(sheet), 164.0F), "the whole drop lies under the square");
+    // This square ends at x 124, a fifth of the way down the drop and short of the vertices at its foot.
+    const auto edge = ui::ground_overlay_sheet({94.0F, 90.0F}, 60.0F, grid, cliff, 0.1F);
+    expect(close_to(ui::ground_sheet_span(edge), 164.0F / 5.0F), "ground that drops away under the square's edge counts as far as the edge");
+    expect(ui::ground_sheet_span(ui::ground_overlay_sheet({70.0F, 90.0F}, 60.0F, grid, cliff, 0.1F)) == 0.0F
+        && ui::ground_sheet_span({}) == 0.0F, "a level square has no span, whatever lies beside it");
     const auto corner = ui::ground_overlay_sheet({0.0F, 0.0F}, 100.0F, grid, cliff, 0.1F);
     expect(corner.positions.size() == 4 * 4, "a square over the map edge keeps the part on the map");
     expect(ui::ground_overlay_sheet({-500.0F, 90.0F}, 100.0F, grid, cliff, 0.1F).indices.empty()
@@ -468,11 +482,13 @@ void authored_world_ui() {
     const auto mod = tree.root / "mod";
     test::ui::write_text(base / "XML/GameConstants.xml", "<GameConstants>"
         "<Health_Bar_Scale>1500</Health_Bar_Scale><Min_Health_Bar_Scale>1</Min_Health_Bar_Scale>"
+        "<Land_Health_Bar_Scale>500</Land_Health_Bar_Scale>"
         "<Health_Bar_Spacing>2</Health_Bar_Spacing><Team_Healthbar_Offset>20</Team_Healthbar_Offset>"
         "<MinimumDragSelectDistance>100</MinimumDragSelectDistance><MinimumDragDistance>4</MinimumDragDistance>"
         "</GameConstants>");
     test::ui::write_text(mod / "XML/GameConstants.xml", "<GameConstants>"
         "<Health_Bar_Scale>3000</Health_Bar_Scale><Min_Health_Bar_Scale>3.0f</Min_Health_Bar_Scale>"
+        "<Land_Health_Bar_Scale>920</Land_Health_Bar_Scale>"
         "<Health_Bar_Spacing>7</Health_Bar_Spacing><Team_Healthbar_Offset>91</Team_Healthbar_Offset>"
         "<MinimumDragSelectDistance>25</MinimumDragSelectDistance><MinimumDragDistance>12</MinimumDragDistance>"
         "</GameConstants>");
@@ -502,6 +518,8 @@ void authored_world_ui() {
     expect(a.health_bar_scale == 1500 && b.health_bar_scale == 3000 && b.min_health_bar_scale == 3,
         "world bar scale and minimum use winning XML");
     expect(a.health_bar_spacing == 2 && b.health_bar_spacing == 7, "spacing uses winning XML");
+    expect(a.land_health_bar_scale == 500 && b.land_health_bar_scale == 920,
+        "land bar distance scales independently of space");
     expect(ui::bar_scale(750, *b.health_bar_scale, *b.min_health_bar_scale) == 4
         && ui::bar_scale(10000, *b.health_bar_scale, *b.min_health_bar_scale) == 3,
         "authored scale and floor change bar geometry");
@@ -530,7 +548,7 @@ void authored_world_ui() {
         auto bad_mount = vfs::Vfs::mount(mod_mounts);
         if (!bad_mount) { expect(false, "invalid settings fixture mounts"); continue; }
         const auto bad = ui::world_ui_settings(bad_mount.value());
-        expect(!bad.health_bar_scale && bad.diagnostics.size() == 6,
+        expect(!bad.health_bar_scale && !bad.land_health_bar_scale && bad.diagnostics.size() == 7,
             "missing and malformed display constants are diagnosed without literal fallbacks");
         // A missing drag distance never stops input: the stock values apply, with one diagnostic each.
         expect(bad.drag_select_distance == ui::default_drag_select_distance
@@ -556,6 +574,14 @@ void bars() {
     expect(ui::bar_size("capital_ship", std::nullopt) == ui::BarSize::large, "a capital ship has the large bars");
     expect(ui::bar_size("", std::nullopt) == ui::BarSize::medium, "a station without a class has the medium bars");
     expect(ui::bar_size("frigate", 0) == ui::BarSize::small, "GUI_Bracket_Size wins");
+    const std::array infantry{std::string{"INFANTRY"}, std::string{"Vehicle"}};
+    const std::array vehicle{std::string{"vehicle"}};
+    expect(ui::land_bar_size(infantry, false, std::nullopt) == ui::BarSize::small
+        && ui::land_bar_size(vehicle, true, std::nullopt) == ui::BarSize::medium
+        && ui::land_bar_size({}, true, std::nullopt) == ui::BarSize::small
+        && ui::land_bar_size({}, false, std::nullopt) == ui::BarSize::large
+        && ui::land_bar_size(infantry, false, 2) == ui::BarSize::large,
+        "land bracket size follows the override, then infantry, vehicle and hero in order");
     expect(close_to(ui::bar_width(ui::BarSize::large), 102.0F) && close_to(ui::bar_width(ui::BarSize::small), 34.0F),
            "the bar widths are the atlas widths");
 
@@ -613,6 +639,29 @@ void bars() {
     ship.health = 0.05F;
     ship.fogged = true;
     expect(!ui::bar_visibility(ship).health, "a fogged ship shows none");
+
+    ui::BarUnit factory;
+    factory.land = true;
+    factory.has_health = true;
+    factory.health = 1.0F;
+    factory.hide_health_bar = true;
+    factory.hovered = true;
+    expect(ui::bar_visibility(factory).health, "WU-16a: hover reveals an unselected factory's hidden health");
+    factory.selected = true;
+    expect(!ui::bar_visibility(factory).health, "WU-16a: a selected factory keeps health hidden under the pointer");
+    factory.shielded = true;
+    shown = ui::bar_visibility(factory);
+    expect(!shown.health && shown.shield, "WU-16a: land shields stay visible with health hidden");
+    factory.hovered = false;
+    shown = ui::bar_visibility(factory);
+    expect(!shown.health && shown.shield, "WU-16a: moving off the selected factory leaves just the shield");
+    factory.selected = false;
+    factory.hovered = true;
+    shown = ui::bar_visibility(factory);
+    expect(shown.health && shown.shield, "WU-16a: hover reveals both bars on an unselected land shield pool");
+    factory.land = false;
+    shown = ui::bar_visibility(factory);
+    expect(shown.health && !shown.shield, "in space hover reveals hidden health alone");
 
     ui::BarUnit craft;
     craft.has_health = true;

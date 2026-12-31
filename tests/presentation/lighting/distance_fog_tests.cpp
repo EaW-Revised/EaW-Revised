@@ -149,9 +149,10 @@ void program_contracts() {
     expect(program_fades_to_fog("MeshBumpAlphaColorize.fx") && program_fades_to_fog("FSAMeshGlow.fxo"),
            "the mod-shipped alpha-map and constant-glow effects compute the fog factor (CEM-27, CEM-28)");
     for (const char* name : {"MeshGlow.fx", "MeshBumpLight.fx", "MeshBumpReflectColorize1.fx", "MeshBumpSpecGlowColorize.fx", "MeshShieldFarseer.fxo",
-             "Planet_Shim_Closeup.fx", "MeshAlphaScrollLit.fx", "MeshGlowBrightness.fx"})
+             "Planet_Shim_Closeup.fx", "MeshAlphaScrollLit.fx", "MeshGlowBrightness.fx", "MeshAlphaLit.fx"})
         expect(program_fades_to_fog(name), std::string(name) + " computes the fog factor");
-    expect(fog_program_key("MeshAlphaScrollLit.fx") == "meshalphascroll" && fog_program_key("MeshGlowBrightness.fx") == "meshglow", "a project label stands for the file it was chosen from");
+    expect(fog_program_key("MeshAlphaScrollLit.fx") == "meshalphascroll" && fog_program_key("MeshGlowBrightness.fx") == "meshglow"
+               && fog_program_key("MeshAlphaLit.fx") == "meshalpha", "a project label stands for the file it was chosen from");
     expect(program_fades_to_fog("MeshAdditiveReflection.fx"), "the additive reflection computes the fog factor (CEM-29)");
     expect(program_fades_to_fog("TerrainRenderBump.fx") && program_fades_to_fog("TerrainFogOfWar.fx")
                && program_fades_to_fog("TerrainWater.fx"),

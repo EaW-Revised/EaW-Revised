@@ -90,6 +90,24 @@ struct SeatInput {
     friend bool operator==(const SeatInput&, const SeatInput&) = default;
 };
 
+// Both histories encode seat, sequence and length before the payload. Reserve half
+// for tick boundaries, controls and transfer overhead. A quit must still get through.
+struct SeatHistoryBudget {
+    std::size_t used{};
+    bool extra_quit{};
+    template<class IsQuit>
+    bool admit(const SeatInput& input, std::size_t limit, std::size_t seats, IsQuit is_quit) {
+        const auto size = 16 + input.bytes.size();
+        if (used + size <= sim::seat_order_share(limit, seats)) {
+            used += size;
+            return true;
+        }
+        if (extra_quit || !is_quit()) return false;
+        extra_quit = true;
+        return true;
+    }
+};
+
 struct PeerSeat {
     sim::SeatId seat{};
     bool may_submit{true}; // Observers still seal empty batches and participate in completeness.
@@ -199,6 +217,8 @@ public:
     virtual core::Result<CompletedTick> step() = 0;
     virtual bool is_departure(const SeatInput& input) const = 0;
     virtual bool is_rejoin(const SeatInput&) const { return false; }
+    // The first input of a seat the simulation does not know yet (WGS-P12): it seats a new person.
+    virtual bool is_admission(const SeatInput&) const { return false; }
     // True only after an accepted SaveRequest executed at the last tick.
     virtual bool checkpoint_requested() const { return false; }
 };
@@ -383,6 +403,15 @@ public:
     // here. The guest departs as after a closed link. True while it has not departed yet: its return has to wait for that. False for
     // any other seat.
     [[nodiscard]] bool depart_returning_guest(PeerIndex peer) noexcept;
+    // Hot join (#11147): one more row in the seat table of this running match, for a player who comes later. The transport already has the
+    // peer (its count is one higher than the table). Until a recorded return brings somebody in, the row is what a seat that departed at
+    // tick `since` and never sent anything looks like: it votes on nothing and nobody waits for it. Its content depends on `seat` and
+    // `since` alone, so two peers that add it at different moments still hold the same table. Works beside every running agreement;
+    // refused, with nothing changed, for a full table, a seat that is in it, or a session with reconnect or resync.
+    [[nodiscard]] core::Result<void> add_vacant_seat(PeerSeat seat, std::uint64_t since);
+    // The same refusals, asked before the transport shows the new peer.
+    [[nodiscard]] bool may_add_vacant_seat(PeerSeat seat) const;
+    [[nodiscard]] std::size_t seat_count() const noexcept { return seats_.size(); }
     // This session went on without a peer that may have gone on too: the two histories can never be joined again.
     [[nodiscard]] bool split() const noexcept { return recovery_split_; }
     // #9636: tell every other peer that this seat ends the session with `error`, best effort and at most once. A failure
@@ -450,7 +479,7 @@ public:
         };
     }
     // GC checkpoint recovery has independent allocation limits and named candidate
-    // refusals. Dispatch its reserved 90..98 range before the gameplay frame cap.
+    // refusals. Dispatch its reserved kinds (galactic_recovery_kind: 90..98, 111..115) before the gameplay frame cap.
     void set_galactic_recovery_handler(std::function<void(Received)> handler) { galactic_recovery_handler_ = std::move(handler); }
     // An obsolete owner discards ordinary traffic. A published owner awaiting
     // release retains it in a bounded queue for normal receive after release. The
@@ -468,6 +497,12 @@ public:
     // A player who was removed while it was cut off is told so when its links are back. That stays owed when this session replaces
     // `replaced` for another player's return. Call after restore_recovery_frontier().
     void keep_removals(const LockstepSession& replaced) { if (mesh_ && replaced.mesh_) mesh_->keep_removals(*replaced.mesh_); }
+    // Hot join C3: the seat belongs to a new person; what this peer still owed its former player must not reach them, and what that
+    // player's stream was closed for is not held against them.
+    void forget_removal(PeerIndex peer) { if (mesh_) mesh_->forget_removal(peer); if (peer < rejected_.size()) rejected_[peer].reset(); }
+    // Hot join C3, a new person's own first session, before its first pump: it never plays. It only listens for the recovery that
+    // replaces it, as the session of a player whose connection was lost does.
+    void await_recovery(core::Diagnostic reason) { if (!recorded_zero_ && !failure_) failure_ = std::move(reason); }
     // Opt-in for modes supporting replayable synthetic departure inputs. Without it,
     // closed/silent streams retain the fail-closed LAN-1 behavior.
     using EncodeDeparture = std::function<core::Result<std::vector<std::uint8_t>>(sim::SeatCommandKey)>;
@@ -824,6 +859,8 @@ private:
     std::map<PeerIndex, std::string> pending_expiry_proofs_;
     std::optional<std::uint64_t> expired_reconnect_epoch_;
     std::vector<std::uint64_t> recovered_control_ticks_;
+    bool admit_history_order(PeerIndex peer, const SeatInput& input);
+    std::array<SeatHistoryBudget, max_match_seats> history_budgets_{};
     std::size_t reconnect_bytes_{}, incoming_size_{};
     std::array<std::uint8_t, 32> incoming_digest_{};
     std::vector<std::uint8_t> incoming_package_;

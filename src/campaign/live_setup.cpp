@@ -115,6 +115,21 @@ core::Result<Fixed> number(const data::XmlNode* node, std::optional<Fixed> omitt
     if (!value) return refuse<Fixed>("invalid " + node->name);
     return core::Result<Fixed>::success(value->value);
 }
+// WGCH-70/77/210: the authored absence (seconds) of an ability's consumed hero, read alike for the siphon and the sabotage. An
+// endpoint that is not authored is zero and an inverted pair is swapped. Without a time above zero nothing is authored.
+bool read_ability_absence(const data::XmlNode& ability, Fixed& low, Fixed& high) {
+    low = high = Fixed{};
+    for (const auto& value : ability.children) {
+        const auto tag = key(value.name);
+        if ((tag != "MIN_RESPAWN_TIME" && tag != "MAX_RESPAWN_TIME") || data::retail::is_placeholder(value.raw_text)) continue;
+        const auto parsed = number(&value);
+        if (!parsed) return false;
+        (tag == "MIN_RESPAWN_TIME" ? low : high) = parsed.value();
+    }
+    if (low > high) std::swap(low, high);
+    if (high <= Fixed{}) low = high = Fixed{};
+    return true;
+}
 struct Prepared {
     mutable core::LoadNoteBuffer load_buffer;
     mutable core::LoadNoteCollector load_collector;
@@ -1207,6 +1222,11 @@ void install_live_ability_services(CampaignSetupServices& services,
 #else
             const auto& original = original_for(binding.original_type);
 #endif
+            // WGCH-39/103: a special structure of this type keeps generic heroes from siphoning at its planet.
+            if (const auto* node = data::retail::single(original, "Prevents_Minor_Credit_Siphons")) {
+                data::tag_trace::used(node);
+                if (data::retail::boolean(node->raw_text).value_or(false)) result.siphon_preventing_types.push_back(binding.id);
+            }
             auto sabotage_cost = number(data::retail::single(original, "Sabotage_Cost_Credits"), Fixed{});
             // WGCH-97: the loader keeps any authored signed cost; a cost below one is simply not a sabotage target (legacy #8529).
             if (!sabotage_cost) return refuse<gc::GalacticAbilitySetup>("invalid sabotage cost");
@@ -1240,8 +1260,10 @@ void install_live_ability_services(CampaignSetupServices& services,
         const auto by_type = [](const auto& a, const auto& b) { return a.type < b.type; };
         std::sort(result.sabotage_costs.begin(), result.sabotage_costs.end(), by_type);
         std::sort(result.neutralization_targets.begin(), result.neutralization_targets.end(), by_type);
-        std::sort(result.generic_hero_types.begin(), result.generic_hero_types.end());
-        result.generic_hero_types.erase(std::unique(result.generic_hero_types.begin(), result.generic_hero_types.end()), result.generic_hero_types.end());
+        for (auto* list : {&result.generic_hero_types, &result.siphon_preventing_types}) {
+            std::sort(list->begin(), list->end());
+            list->erase(std::unique(list->begin(), list->end()), list->end());
+        }
         const auto same_type = [](const auto& a, const auto& b) { return a.type == b.type; };
         result.sabotage_costs.erase(std::unique(result.sabotage_costs.begin(), result.sabotage_costs.end(), same_type), result.sabotage_costs.end());
         result.neutralization_targets.erase(std::unique(result.neutralization_targets.begin(), result.neutralization_targets.end(), same_type), result.neutralization_targets.end());
@@ -1418,11 +1440,6 @@ void install_live_ability_services(CampaignSetupServices& services,
                         if (!flag) return refuse<gc::GalacticAbilitySetup>("invalid siphon ability flag");
                         if (tag == "INITIALLY_ENABLED") siphon.initially_enabled = *flag;
                         else siphon.causes_despawn = *flag;
-                    } else if (tag == "MIN_RESPAWN_TIME" || tag == "MAX_RESPAWN_TIME") {
-                        // WGCH-70/40: the absence the consumed bearer's respawn is scheduled with (seconds).
-                        data::tag_trace::used(&value); const auto parsed = number(&value);
-                        if (!parsed) return refuse<gc::GalacticAbilitySetup>("invalid siphon respawn time");
-                        (tag == "MIN_RESPAWN_TIME" ? siphon.respawn_minimum : siphon.respawn_maximum) = parsed.value();
                     } else if (tag == "MIN_SIPHON_PERCENTAGE" || tag == "MAX_SIPHON_PERCENTAGE" || tag == "SIPHON_DURATION_IN_CYCLES") {
                         data::tag_trace::used(&value); const auto parsed = number(&value);
                         if (!parsed) return refuse<gc::GalacticAbilitySetup>("invalid siphon ability number");
@@ -1434,8 +1451,8 @@ void install_live_ability_services(CampaignSetupServices& services,
                     } else if (tag == "ACTIVATION_STYLE") data::tag_trace::used(&value); // the style routes the group above; the viewer reads SFXEvent_Activate when it plays it
                 }
                 if (siphon.minimum > siphon.maximum) return refuse<gc::GalacticAbilitySetup>("siphon percentage range is inverted");
-                // An authored absence with only one endpoint, or an inverted pair, reads as the default hero absence.
-                if (siphon.respawn_minimum > siphon.respawn_maximum) siphon.respawn_minimum = siphon.respawn_maximum = Fixed{};
+                if (!read_ability_absence(*siphoner, siphon.respawn_minimum, siphon.respawn_maximum))
+                    return refuse<gc::GalacticAbilitySetup>("invalid siphon respawn time");
             }
             if (remover) {
                 data::tag_trace::used_attribute(*remover, "Name");
@@ -1484,7 +1501,10 @@ void install_live_ability_services(CampaignSetupServices& services,
                         if (!factor || factor.value().raw() < 0) return refuse<gc::GalacticAbilitySetup>("invalid sabotage cost factor");
                         profile.sabotage->cost_factor = factor.value();
                     }
+                    if (key(value.name) == "CAUSES_DESPAWN") data::tag_trace::used(&value); // WGCH-77: validation forces yes, whatever it says
                 }
+                if (!read_ability_absence(*saboteur, profile.sabotage->respawn_minimum, profile.sabotage->respawn_maximum))
+                    return refuse<gc::GalacticAbilitySetup>("invalid sabotage respawn time");
             }
             if (neutralizer) {
                 profile.neutralize = gc::NeutralizeAbilityProfile{}; auto& n = *profile.neutralize; n.name = neutralize_name;

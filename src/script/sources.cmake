@@ -104,6 +104,7 @@ set(EAWR_SCRIPT_FOC_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/foc/ai_equations.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/foc/ai_data.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/foc/ai_mode.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/foc/ai_land_zones.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/foc/ai_perception.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/foc/ai_script_evaluators.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/foc/ai_engine.cpp"

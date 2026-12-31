@@ -87,7 +87,7 @@
     "\\| 18 \\| land-state \\|[^\\n]*v(\\d+), absent for space",
     "Both land version words must match version (\\d+)\\."
    ],
-   "value": "57"
+   "value": "67"
   },
   "tactical-host": {
    "holds": "section 20",
@@ -340,7 +340,7 @@
     ]
    ],
    "doc": [],
-   "value": "15"
+   "value": "17"
   },
   "ability-state": {
    "holds": "the galactic ability state",
@@ -842,7 +842,58 @@
    "doc": [
     "hint payload is `EAWRUIS` and version byte (\\d+)"
    ],
-   "value": "7"
+   "value": "8"
+  },
+  "child-parking-sides": {
+   "holds": "optional section 11 layout bit for parking side fields",
+   "code": [
+    [
+     "src/sim/tactical/session_state.cpp",
+     "out\\.parking_sides \\? (\\d+)U"
+    ],
+    [
+     "src/sim/tactical/session_state.cpp",
+     "const bool sides = version >= (\\d+)U"
+    ]
+   ],
+   "doc": [
+    "Increment (\\d+) accompanies any grouping"
+   ],
+   "value": "33554432"
+  },
+  "child-script-stances": {
+   "holds": "optional section 11 layout bit for directional script stances",
+   "code": [
+    [
+     "src/sim/tactical/session_state.cpp",
+     "stances \\? (\\d+)U"
+    ],
+    [
+     "src/sim/tactical/session_state.cpp",
+     "const bool stances = version >= (\\d+)U"
+    ]
+   ],
+   "doc": [
+    "TL-24 adds (\\d+) to the domain"
+   ],
+   "value": "134217728"
+  },
+  "campaign-start-relations": {
+   "holds": "optional campaign extension 10 bit for directed starting relations",
+   "code": [
+    [
+     "src/sim/tactical/replay_encode.cpp",
+     "binding\\.relations\\.empty\\(\\) \\? 0U : (\\d+)U"
+    ],
+    [
+     "src/sim/tactical/replay_parse_header.cpp",
+     "has_relations = .*?& (\\d+)U"
+    ]
+   ],
+   "doc": [
+    "Campaign extension 10 adds (\\d+) to the payload version"
+   ],
+   "value": "512"
   }
  },
  "records": {
@@ -1512,7 +1563,9 @@
   "child-state": {
    "versions": [
     "child-state",
-    "child-state-layout"
+    "child-state-layout",
+    "child-parking-sides",
+    "child-script-stances"
    ],
    "encoders": [
     {
@@ -1546,7 +1599,7 @@
    ],
    "fields": {
     "checkpoint_access_internal.hpp:Access::fog": "e7b8ef44f279f7ce",
-    "checkpoint_access_internal.hpp:Access::state": "34e1172d0c6731b1",
+    "checkpoint_access_internal.hpp:Access::state": "4fa56160a41aecce",
     "checkpoint_access_internal.hpp:Access::tree": "ea8e3f3274f54836",
     "checkpoint_access_internal.hpp:Access::trees": "a4f17ea16399044f",
     "checkpoint_access_internal.hpp:Fields<Access::FogAnchor>::apply": "893c583b46a0d5ce",
@@ -1596,7 +1649,7 @@
     "checkpoint_fields_internal.hpp:Fields<DurabilityState>::apply": "c72255331a6636f1",
     "checkpoint_fields_internal.hpp:Fields<FlightProfile>::apply": "c7aaabe97b58cc16",
     "checkpoint_fields_internal.hpp:Fields<FlightState>::apply": "8108cd7fbd330baf",
-    "checkpoint_fields_internal.hpp:Fields<Footprint>::apply": "d566139731e7aa9e",
+    "checkpoint_fields_internal.hpp:Fields<Footprint>::apply": "a55af8c65f958a37",
     "checkpoint_fields_internal.hpp:Fields<FreeGarrisonSetup>::apply": "cacc078b508c86df",
     "checkpoint_fields_internal.hpp:Fields<HardpointProfile>::apply": "abc0bf0876390c9b",
     "checkpoint_fields_internal.hpp:Fields<IncomeModifierState>::apply": "39c80b6a5eda3cb2",
@@ -1623,7 +1676,7 @@
     "checkpoint_fields_internal.hpp:Fields<ScriptViewState>::apply": "b788d86b8b375457",
     "checkpoint_fields_internal.hpp:Fields<SelfDestructScript>::apply": "395fc99acb3b2887",
     "checkpoint_fields_internal.hpp:Fields<SnapshotPlayer>::apply": "0ec2c3c0be580b0e",
-    "checkpoint_fields_internal.hpp:Fields<SpaceMovementRules>::apply": "57127d96fe28c801",
+    "checkpoint_fields_internal.hpp:Fields<SpaceMovementRules>::apply": "05da439c5b56fb45",
     "checkpoint_fields_internal.hpp:Fields<SpawnEntryState>::apply": "2dd399a0263d9f49",
     "checkpoint_fields_internal.hpp:Fields<SpawnedShip>::apply": "e498311e41e2310a",
     "checkpoint_fields_internal.hpp:Fields<SpawnerState>::apply": "67535e530d445f55",
@@ -1646,7 +1699,7 @@
     "checkpoint_fields_internal.hpp:Fields<StoryWorld>::apply": "5364ab8d85281388",
     "checkpoint_fields_internal.hpp:Fields<TacticalSession::ReinforcementSearch>::apply": "0ba55057b482a934",
     "checkpoint_fields_internal.hpp:Fields<TacticalSession::ReinforcementSearchResult>::apply": "b9e9f4632ad229ff",
-    "checkpoint_fields_internal.hpp:Fields<TrackedLeaf>::apply": "110e757488461528",
+    "checkpoint_fields_internal.hpp:Fields<TrackedLeaf>::apply": "6876e129dd270253",
     "checkpoint_fields_internal.hpp:Fields<TrackingLayerView>::apply": "12d344e26b419cd6",
     "checkpoint_fields_internal.hpp:Fields<TswDeferredVictory>::apply": "291a892ca6085fb4",
     "checkpoint_fields_internal.hpp:Fields<TswState>::apply": "76d57dd5bf70be35",
@@ -1671,10 +1724,10 @@
     "checkpoint_fields_internal.hpp:Fields<session_detail::RespawnBatch>::apply": "8a80ba8bbc7d465b",
     "checkpoint_fields_internal.hpp:Fields<session_detail::Sighting>::apply": "b960b956f5e4ef60",
     "checkpoint_fields_internal.hpp:Fields<session_detail::Waypoint>::apply": "5b8fe7324fac24d0",
-    "checkpoint_fields_internal.hpp:Fields<session_detail::WaypointRoute>::apply": "c3724df83bc8c62d",
-    "session_state.cpp:TacticalSession::save_checkpoint_state": "643d129bc480eb9e"
+    "checkpoint_fields_internal.hpp:Fields<session_detail::WaypointRoute>::apply": "3055418e881820b2",
+    "session_state.cpp:TacticalSession::save_checkpoint_state": "eab13d6554cb0d6a"
    },
-   "same_bytes": "DEV-66 extends only the grouping layouts selected by +4194304, +8388608 or +16777216. Without any of these flags the original fields and domain are unchanged."
+   "same_bytes": "PU-06 adds the beaten accounts only under +67108864, set only while an account is beaten on land; TL-24 adds the script stances only under +134217728, set only when a story battle has one. Without the flags the fields and the domain are unchanged. DEV-66: the one-byte fleet pacing field keeps 0 and 1 unchanged. Only a pending fleet turn with a passing check can write 2, and 3 once that turn has landed."
   },
   "retreat": {
    "versions": [
@@ -1737,15 +1790,18 @@
     "land_checkpoint_fields_internal.hpp:Fields<LandSearch::Entry>::apply": "c61c7c501670759a",
     "land_checkpoint_fields_internal.hpp:Fields<LandSearch::Node>::apply": "82b74fd8082525ee",
     "land_checkpoint_fields_internal.hpp:Fields<LandTroopDrop>::apply": "577bf8bf92cc6f04",
-    "land_checkpoint_fields_internal.hpp:Fields<LandWalkerMotion>::apply": "5ce3cbafcdff4fac",
+    "land_checkpoint_fields_internal.hpp:Fields<LandWalkerMotion>::apply": "ddc2963b4d6cf616",
+    "land_checkpoint_fields_internal.hpp:Fields<LandWeaponClock>::apply": "a1440d3835df7d07",
     "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandAbilityMotion>::apply": "dc53d8eeae1aff58",
     "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandAreaAttack>::apply": "3afb6e782d8bfcce",
     "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandBaseShield>::apply": "e0dad56d4fc81bdf",
     "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandBombardment>::apply": "3a576568667de480",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandBomber>::apply": "4544e1ba7e4e2694",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandBombingRun>::apply": "bc816e81f14b3244",
     "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandBurning>::apply": "000c59b9eda5c1f6",
     "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandCable>::apply": "dea6586d740b8aba",
     "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandCharge>::apply": "ac84935172070952",
-    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandCombatState>::apply": "f94eec4a95b7e7a4",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandCombatState>::apply": "a188a3ae0a2b4f76",
     "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandConfusion>::apply": "c022de05320e74e5",
     "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandConversion>::apply": "6ee9676e0cf4f481",
     "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandDeployment>::apply": "1f831e84f14d2f78",
@@ -1753,7 +1809,7 @@
     "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandDrain>::apply": "92354360da5f9a1f",
     "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandDuel>::apply": "e6fedb6b96de604a",
     "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandEarthquake>::apply": "8fcd4949e4e3b33a",
-    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandGarrisonEntry>::apply": "d1b590c32f979c18",
+    "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandGarrisonEntry>::apply": "b2a4c8abf9de775c",
     "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandHack>::apply": "24ee71cf9f34fdea",
     "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandIndigenousHome>::apply": "bdcebb324966f69f",
     "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandIndigenousSpawner>::apply": "067cd7cb34062ffc",
@@ -1776,11 +1832,10 @@
     "land_checkpoint_fields_internal.hpp:Fields<session_detail::LandWhirlwind>::apply": "21aae2b6a001793f",
     "land_checkpoint_fields_internal.hpp:Fields<units::LandCompanyMember>::apply": "cddf7e0593144c22",
     "session_land_checkpoint.cpp:TacticalSession::Impl::encode_land_partition": "e35b559bb2686272",
-    "session_land_checkpoint.cpp:TacticalSession::Impl::land_bytes": "cdec49f45cd7807f",
+    "session_land_checkpoint.cpp:TacticalSession::Impl::land_bytes": "e0a3c585c1aab525",
     "session_land_checkpoint.cpp:append_parts": "a7405004dc5dbd7e",
     "session_land_checkpoint.cpp:encode_rows": "8a8c5d63e99ff2a2"
-   },
-   "same_bytes": "The strafe leg, height and length of a flying member are written by Fields<LandMovingMember>::strafe, which apply calls last: same values, order and conditions for the writer and the reader."
+   }
   },
   "campaign-owner": {
    "versions": [
@@ -1853,6 +1908,8 @@
     "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::AutoResolveSide>::apply": "b40e82ec87b8aa18",
     "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::AutoResolveSideStrength>::apply": "730bd64156df6a21",
     "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::AutoResolveSides>::apply": "cd739e2cf8bf6c82",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::AutoResolveSolverRecord>::apply": "165e8203276216c2",
+    "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::AutoResolveSolverUnit>::apply": "df954222ee8210e5",
     "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::AutoResolveStrength>::apply": "3c8c456ca1d8408c",
     "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::AutoResolveTech>::apply": "277e66a62290a874",
     "checkpoint_fields_internal.hpp:Fields<::eawr::campaign::BattleSeat>::apply": "8ce9ef62172e7c47",
@@ -2021,6 +2078,7 @@
     "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::story::Waiting::Turn>::apply": "c8c93c0666bae59d",
     "checkpoint_fields_internal.hpp:Fields<::eawr::sim::galactic::story::Waiting>::apply": "9748f2245ade530c",
     "checkpoint_fields_internal.hpp:Fields<::eawr::sim::math::Vec3>::apply": "0d0f68872e16ed94",
+    "checkpoint_fields_internal.hpp:Fields<AutoResolveSelection>::apply": "92ffe4ada4e22bf8",
     "checkpoint_owner_internal.hpp:Fields<ChildOwner>::apply": "04b80f78a4c87bf2",
     "checkpoint_owner_internal.hpp:Fields<campaign::ModeId>::apply": "f80626d45ed04fb0",
     "checkpoint_owner_internal.hpp:Fields<campaign::ModeTimelineSnapshot>::apply": "313748a22beffba2",
@@ -2033,12 +2091,12 @@
     "checkpoint_owner_internal.hpp:Fields<script::numeric::LuaNumber>::apply": "bd7196d142582108",
     "checkpoint_owner_internal.hpp:Fields<tactical::TacticalReplay>::apply": "5a2f4c7a3c0cced2",
     "checkpoint_owner_internal.hpp:Fields<tactical::TacticalSetup>::apply": "da43f2e5e01a8c1a",
-    "game_session_lifecycle.cpp:GameSession::save_checkpoint_state": "c956d3d23a8b6d30",
+    "game_session_lifecycle.cpp:GameSession::save_checkpoint_state": "1f45cb9df75afa3a",
     "game_session_lifecycle.cpp:checkpoint_game_owner": "83d2cbb9d4af71c2",
     "session.cpp:GalacticSession::save_checkpoint_state": "ef167d40b22c67e7",
     "session.cpp:checkpoint_owner": "083824c2670b2f54"
    },
-   "same_bytes": "WGS-P10: an invasion request's reader byte keeps 0 and 1; 2 and more are written only for a released order of an AI, or an order of an AI that lost its faction during the battle"
+   "same_bytes": "The optional tail follows waiting story rewards only for a solo rule change, modern battle history, or a networked campaign on the modern rules whose history has moved. All other campaigns keep their bytes and the WGS-P10 invasion request encoding, and older builds read the tail."
   },
   "story-battle": {
    "versions": [
@@ -2361,7 +2419,7 @@
    "fields": {
     "ability_host_encoding.cpp:corruption_choice(const CorruptionChoice)": "6ea466643b91ac02",
     "ability_host_encoding.cpp:curve(const std::vector<AbilityCurvePoint>)": "45ef5855208d30d1",
-    "ability_host_encoding.cpp:encode_ability_setup": "16c7e44a087db0e8",
+    "ability_host_encoding.cpp:encode_ability_setup": "7ca6db0f5024bca3",
     "ability_host_encoding.cpp:encode_prepared_ability": "bf555291bc729528",
     "ability_host_encoding.cpp:identities(const std::vector<TypeId>)": "978d896164a3bbc2",
     "ability_host_encoding.cpp:target": "d0d0c42ebebadbf5",
@@ -2595,7 +2653,7 @@
     "battle_view_hints.hpp:put": "7966e5c9b1ceaec7",
     "battle_view_hints.hpp:put_battle_camera": "ace62fbf5e50bea3",
     "battle_view_hints.hpp:put_battle_groups": "a65273377eb2f368",
-    "galactic_save_hints.hpp:view_hints(ViewHints)": "94030b9cfa28995b"
+    "galactic_save_hints.hpp:view_hints(ViewHints)": "e993d24a8257e96f"
    }
   }
  },
@@ -2603,9 +2661,14 @@
   "BOUNTY": "block of the tactical state hash, not saved bytes",
   "ai-deny-hero-attach": "tag inside the AI configuration identity, never saved",
   "ai-dummy-freestore": "tag inside the AI configuration identity, never saved",
+  "ai-ground-structure": "tag inside the AI configuration identity, never saved",
   "ai-hero-candidate": "tag inside the AI configuration identity, never saved",
   "ai-hero-type-script": "tag inside the AI configuration identity, never saved",
   "ai-never-fogged": "tag inside the AI configuration identity, never saved",
+  "ai-population-capacity": "tag inside the AI configuration identity, never saved",
+  "ai-reinforcement-point": "tag inside the AI configuration identity, never saved",
+  "auto_resolve_modern_version": "modern solver rules version stored as a value in the auto-resolve selection, independent of the save record layout",
+  "auto_resolve_original_version": "rules version of the original auto-resolve solver, a stored value and not a record layout; it is written only when not the default, in replay header extension tag 20",
   "eawr-ai-admission": "tag inside the AI configuration identity, never saved",
   "eawr-authoritative-state": "state hash or digest domain, not saved bytes",
   "eawr-campaign-galaxy-content": "identity of immutable content or configuration, compared and never decoded",
@@ -2640,6 +2703,8 @@
   "eawr-gc-story": "identity of immutable content or configuration, compared and never decoded",
   "eawr-gc-tick-zero": "identity of immutable content or configuration, compared and never decoded",
   "eawr-instant-build": "state hash domain for players with instant build enabled, never written into section 23",
+  "eawr-land-ai-fog": "tag inside the AI configuration identity, never saved",
+  "eawr-land-ai-targets": "tag inside the AI configuration identity, never saved",
   "eawr-lua-sandbox": "identity of immutable content or configuration, compared and never decoded",
   "eawr-mod-content-xxh3": "identity of immutable content or configuration, compared and never decoded",
   "eawr-mode-timeline": "state hash or digest domain, not saved bytes",
@@ -2652,6 +2717,7 @@
   "eawr-script-state": "state hash or digest domain, not saved bytes",
   "eawr-script-sync-state": "state hash or digest domain, not saved bytes",
   "eawr-skirmish-room-content": "identity of immutable content or configuration, compared and never decoded",
+  "eawr-solo-auto-resolve": "State digest domain for a recorded solo rule change",
   "eawr-space-ai-fog": "tag inside the AI configuration identity, never saved",
   "eawr-story-engine": "state hash or digest domain, not saved bytes",
   "eawr-summary-hold": "state hash or digest domain, not saved bytes",
@@ -2671,6 +2737,7 @@
   "grid_schema_version": "fog recording format of the validation tools, not part of a save",
   "hold_fire_block_version": "block of the tactical state hash, not saved bytes",
   "income_pooled_version": "the version of the record income with its high bit set: the pooled form of the same encoding inside galaxy sections",
+  "land-control-game": "tag inside the AI configuration identity, never saved",
   "math_version": "replay format, numbered by its own registry (replay-numbers.json, galactic-session-opcodes.json) and pinned by the committed replays",
   "native-provider-retirement": "tag of an optional tail, fingerprinted with the record that writes it",
   "native_sync_digest_version": "state hash or digest domain, not saved bytes",

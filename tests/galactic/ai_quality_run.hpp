@@ -216,7 +216,8 @@ int run(const Fixture& fixture, const Options& options, const Periods& service_p
         if (frame.summary_hold) {
             live->submit(eawr::platform::LiveGameOrder{fixture.human, gc::BattleSummaryAcknowledge{frame.summary_hold}, {}});
         } else if (frame.pending_conflict && frame.pending_conflict->choice_ready) {
-            const auto choice = eawr::platform::battle_choice_order(frame, fixture.human, frame.pending_conflict->conflict.id, false);
+            const auto choice = eawr::platform::battle_choice_order(frame, fixture.human, frame.pending_conflict->conflict.id, false,
+                eawr::platform::wait_for_battle_forecast(frame));
             if (choice) live->submit(*choice);
         }
     };

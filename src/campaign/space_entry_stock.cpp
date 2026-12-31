@@ -1,5 +1,6 @@
 #include "eawr/script/program_identity.hpp"
 #include "eawr/campaign/space_entry.hpp"
+#include "eawr/campaign/auto_resolve_solver.hpp"
 #include "eawr/campaign/story_plots.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/battle/start.hpp"
@@ -31,6 +32,7 @@
 #include "eawr/sim/galactic/victory.hpp"
 #include "eawr/sim/tactical/session.hpp"
 #include "../script/foc/ai_data.hpp"
+#include "battle_return_internal.hpp"
 
 #include <algorithm>
 #include <array>
@@ -270,7 +272,7 @@ std::set<std::string> record_roots(const units::UnitTables& raw, const ConflictR
 // tables it keeps the loader's meaning, "here only because a script names it" (lookup-only).
 std::optional<units::ScriptTypeNames> script_lookup_scan(const vfs::Vfs& filesystem, units::LoadInput& load) {
     core::gc_load::Scope scan_scope("prep.space_entry.script_type_scan");
-    auto scanned = units::script_type_names(filesystem, false);
+    auto scanned = units::script_type_names(filesystem, false, load.catalog);
     load.script_named_types = true;
     // On a failure the loader scans again and reports it as a missing input; the caller hands the names to the loader.
     if (!scanned) return std::nullopt;
@@ -864,6 +866,10 @@ struct StockSpaceEntry::Impl {
     units::LoadInput replay_source;
     std::vector<SpaceEntryType> types;
     std::vector<SpaceEntrySide> sides;
+    std::map<gc::PlayerId, std::string> active_names;
+    gc::PlayerId active_owner(const tt::Player& player) const {
+        return campaign_owner(player, active_names, [](auto) { return true; });
+    }
     std::vector<SpaceEntryRelation> relations{};
     bool in_game_cinematics{}; // OA-02
     std::set<gc::PlayerId> missing_caps;
@@ -1149,6 +1155,7 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
         const bool human = std::any_of(plan.galaxy().seats.begin(), plan.galaxy().seats.end(), [&](const auto& seat) {
             return seat.active && seat.player == player.player.player_id && seat.kind == gc::SeatKind::human;
         });
+        if (player.active) impl->active_names.emplace(player.player.player_id, player.faction);
         impl->sides.push_back({player.player.player_id, player.faction, cap ? cap->value : Fixed{}, human});
         StockSpaceEntry::Impl::Briefing briefing; briefing.player = player.player.player_id;
         std::vector<const data::Definition*> layers;
@@ -1702,8 +1709,211 @@ bool StockSpaceEntry::map_absent(const ConflictRecord& record) const {
     const auto path = map_path(record.map_identity);
     return path && impl_->absent_planet_maps.contains(path.value());
 }
+tt::StoryDifficulty campaign_battle_scales(const script::foc::AiDifficultyAdjustment& adjustment) {
+    const auto bounded = [](const script::numeric::LuaNumber value, const std::int64_t lower, const std::int64_t upper) {
+        const auto converted = script::numeric::to_fixed(value);
+        const auto raw = converted ? converted.value().raw() : (value < script::numeric::LuaNumber{0} ? lower : upper);
+        return Fixed::from_raw(std::clamp(raw, lower, upper));
+    };
+    constexpr auto combat = tt::max_damage_multiplier * Fixed::scale;
+    constexpr auto economy = tt::StoryDifficulty::economy_limit;
+    return {bounded(adjustment.health, 1, combat), bounded(adjustment.shield, 0, combat),
+        bounded(adjustment.damage, 0, combat), bounded(adjustment.credit, 0, economy),
+        bounded(adjustment.space_build_time, 1, economy)};
+}
+
+std::optional<script::foc::AiDifficultyAdjustment> campaign_battle_adjustment(
+    const script::foc::AiDifficultyTable& table, tt::PlayerId player, tt::AiLevel level,
+    const GameSession::BattleAiTypes& initial, const GameSession::BattleAiTypes& switched) {
+    if (const auto type = switched.find(player); type != switched.end()) {
+        if (key(type->second) == "HUMAN") return script::foc::AiDifficultyAdjustment{};
+        return table.resolve(type->second, level);
+    }
+    if (const auto type = initial.find(player); type != initial.end()) return table.resolve(type->second, level);
+    return std::nullopt;
+}
+
+namespace {
+tt::DifficultyScale space_difficulty_scale(tt::PlayerId player, const script::foc::AiDifficultyAdjustment& adjustment) {
+    const auto scales = campaign_battle_scales(adjustment);
+    return {player, scales.hull, scales.shields, scales.damage};
+}
+std::vector<const gc::Fleet*> ordered_space_fleets(const ConflictRecord& record, const gc::GalacticSnapshot& snapshot) {
+    std::vector<const gc::Fleet*> fleets;
+    for (const auto& fleet : snapshot.fleets()) if (fleet.orbit == record.planet
+        && (fleet.owner == record.invader || fleet.owner == record.defender)) fleets.push_back(&fleet);
+    std::stable_sort(fleets.begin(), fleets.end(), [](const auto* a, const auto* b) {
+        return std::pair(a->motion.orbit_entry, a->id) < std::pair(b->motion.orbit_entry, b->id);
+    });
+    return fleets;
+}
+} // namespace
+
+bool populate_space_solver_side(const ConflictRecord& record, const SpaceEntryInputs& input, const SpaceEntrySide& owner,
+    const PendingRetreatRules* retreat, const std::span<const std::string> station_levels,
+    const script::foc::AiDifficultyAdjustment* adjustment, AutoResolveBattleSide& side, std::vector<std::string>& notes) {
+    side.capacity = std::max(Fixed{}, owner.cap);
+    const auto deployed = select_initial_force_ids(record, input, owner, notes);
+    if (!deployed) {
+        notes.insert(notes.begin(), deployed.error().message);
+        return false;
+    }
+    // WR-45/47: a prompt forfeit alone cannot withdraw a side. Only roster members escape.
+    std::vector<sim::EntityId> leaving;
+    if (retreat) {
+        // WGM-213: the original's auto-resolve withdraws whatever the tactical retreat gate says, so an owned superweapon (WR-43),
+        // which only keeps its owner in a fought battle, holds nobody back here.
+        auto rules = *retreat;
+        for (auto& row : rules.sides) row.owns_superweapon = false;
+        (void)pending_retreat_gate(rules, side.owner, &leaving);
+        for (const auto& row : retreat->sides) if (row.player == side.owner) side.countdown = row.countdown_seconds;
+    }
+    side.can_retreat = false;
+    for (auto& entry : side.roster) {
+        entry.can_leave = !entry.unit.planet && std::find(leaving.begin(), leaving.end(), entry.unit.id) != leaving.end();
+        side.can_retreat |= entry.can_leave;
+        if (entry.unit.planet) {
+            entry.population = Fixed{};
+            if (station_levels.empty()) {
+                notes.insert(notes.begin(), "missing station level");
+                return false;
+            }
+            entry.station_levels.assign(station_levels.begin(), station_levels.end());
+            continue;
+        }
+        const auto force = std::find_if(record.forces.begin(), record.forces.end(),
+            [&](const auto& row) { return row.id == entry.unit.id; });
+        if (force == record.forces.end()) { notes.insert(notes.begin(), "missing live space force"); return false; }
+        const auto type = std::find_if(input.types.begin(), input.types.end(), [&](const auto& row) { return row.galactic == force->type; });
+        // WGT-19: transports have a separate admission count and register no population.
+        if (type == input.types.end()) {
+            notes.insert(notes.begin(), "unknown space force type " + entry.unit.type);
+            return false;
+        }
+        entry.population = type->transport || entry.unit.transport ? Fixed{} : std::max(Fixed{}, type->population);
+        entry.waiting = std::find(deployed.value().begin(), deployed.value().end(), force->id) == deployed.value().end();
+    }
+    if (adjustment && side.computer) {
+        const auto scale = space_difficulty_scale(side.owner, *adjustment);
+        side.difficulty = {scale.health, scale.shield, scale.damage};
+    }
+    return true;
+}
+
+// WGT-128, #8171: MP leaves non-playable and neutral slots at their default level.
+std::optional<script::foc::AiDifficultyAdjustment> StockSpaceEntry::solver_adjustment(const AutoResolveBattleContext& battle,
+    const AutoResolveBattleSide& side, const std::string& faction, const std::string& map_name,
+    const GameSession::BattleAiTypes& switched) const {
+    if (!battle.difficulty_enabled || !side.computer || !impl_->difficulty_table || impl_->campaign_difficulty.empty()) return {};
+    auto level = impl_->campaign_level;
+    if (impl_->plan.rules_flavour() == CampaignRulesFlavour::multiplayer) {
+        level = tt::AiLevel::normal;
+        const auto path = map_path(map_name);
+        if (path) if (const auto map = impl_->maps.find(path.value()); map != impl_->maps.end()) {
+            for (const auto& row : map->second.inputs.factions) if (key(row.name) == key(faction)) {
+                if (row.playable && !row.neutral) {
+                    const auto ai = impl_->ai_players.find(key(row.basic_ai));
+                    const auto entries = ai == impl_->ai_players.end() ? MpLevelEntries{}
+                        : mp_type_entries(impl_->difficulty_table.get(), ai->first);
+                    level = choose_mp_ai_difficulty(entries, impl_->campaign_level).level;
+                }
+                break;
+            }
+        }
+    }
+    return campaign_battle_adjustment(*impl_->difficulty_table, side.owner, level, impl_->battle_ai_types, switched);
+}
+
+void StockSpaceEntry::auto_resolve_land_difficulty(const ConflictRecord& record, AutoResolveBattleContext& battle,
+    const GameSession::BattleAiTypes& switched) const {
+    // The factions of a prepared map are those of the campaign, so the planet's space map answers for its ground too.
+    const auto planet = impl_->planet_maps.find(record.planet);
+    for (auto& side : battle.sides) {
+        if (const auto controller = switched.find(side.owner); controller != switched.end() && key(controller->second) == "HUMAN") {
+            side.computer = false;
+            for (auto& entry : side.roster) entry.learning_type.clear();
+        }
+        const auto owner = std::find_if(impl_->sides.begin(), impl_->sides.end(), [&](const auto& row) { return row.player == side.owner; });
+        if (owner == impl_->sides.end()) continue;
+        if (const auto adjustment = solver_adjustment(battle, side, owner->faction,
+                planet == impl_->planet_maps.end() ? std::string{} : planet->second, switched)) {
+            const auto scale = space_difficulty_scale(side.owner, *adjustment);
+            side.difficulty = {scale.health, scale.shield, scale.damage};
+        }
+    }
+}
+
+void StockSpaceEntry::auto_resolve_context(const ConflictRecord& record, const gc::GalacticSnapshot& snapshot,
+    AutoResolveBattleContext& battle, const GameSession::BattleAiTypes& switched) const {
+    // WGT-06/07/08/40: walk the same member order and the same two admission paths as a fought battle.
+    SpaceEntryInputs input;
+    input.types = impl_->types;
+    const auto visit = [&](auto&& self, const gc::FleetMember& member, unsigned depth) -> void {
+        if (depth > 32) return; // same containment bound as resolve()
+        if (std::any_of(record.forces.begin(), record.forces.end(), [&](const auto& f) { return f.id == member.id; })) {
+            input.roster_order.push_back(member.id);
+            if (member.pathfinder) input.pathfinders.push_back(member.id);
+        }
+        const auto* type = impl_->type(member.type);
+        if (!snapshot.movement() || !type || type->transport || type->squadron) return;
+        for (const auto& contents : snapshot.movement()->contents) if (contents.container == member.id) {
+            for (const auto& child : contents.children) self(self, child, depth + 1);
+            break;
+        }
+    };
+    for (const auto* fleet : ordered_space_fleets(record, snapshot))
+        for (const auto& member : fleet->members) visit(visit, member, 0);
+    auto level_count = record.station_level;
+    if (snapshot.production()) for (const auto& planet : snapshot.production()->planets) if (planet.planet == record.planet) {
+        level_count = planet.space_level > 0 ? static_cast<std::uint32_t>(planet.space_level) : 0;
+        break;
+    }
+    // WIN-03, WRP-02, WR-43/44/86/87: the same faction and prevention facts as the prompt.
+    const auto retreat = pending_retreat(record);
+    if (!retreat) {
+        battle.unavailable = true;
+        battle.notes.insert(battle.notes.begin(), retreat.error().message);
+        return;
+    }
+    for (auto& side : battle.sides) {
+        const auto owner = std::find_if(impl_->sides.begin(), impl_->sides.end(),
+            [&](const auto& row) { return row.player == side.owner; });
+        if (owner == impl_->sides.end() || impl_->missing_caps.contains(side.owner)) {
+            battle.unavailable = true;
+            battle.notes.insert(battle.notes.begin(), "missing space side or tactical cap");
+            return;
+        }
+        if (const auto controller = switched.find(side.owner); controller != switched.end() && key(controller->second) == "HUMAN") {
+            side.computer = false;
+            for (auto& entry : side.roster) entry.learning_type.clear();
+        }
+        // The gatherer stamped the live account's tech on every combatant of this owner.
+        if (!side.roster.empty()) side.tech = side.roster.front().unit.tech;
+        std::vector<std::string> levels;
+        // WAR-41..44: retain the faction's actual lower levels, in level order.
+        if (std::any_of(side.roster.begin(), side.roster.end(), [](const auto& entry) { return entry.unit.planet; }))
+            for (std::uint32_t level = 1; level <= level_count; ++level) {
+                const auto station = std::find_if(impl_->stations.begin(), impl_->stations.end(), [&](const auto& row) {
+                    return row.level == level && key(row.faction) == key(owner->faction);
+                });
+                if (station == impl_->stations.end()) {
+                    battle.unavailable = true;
+                    battle.notes.insert(battle.notes.begin(), "missing station level " + std::to_string(level));
+                    return;
+                }
+                levels.push_back(station->type);
+            }
+        const auto adjustment = solver_adjustment(battle, side, owner->faction, record.map_identity, switched);
+        if (!populate_space_solver_side(record, input, *owner, &retreat.value(), levels,
+            adjustment ? &*adjustment : nullptr, side, battle.notes)) {
+            battle.unavailable = true;
+            return;
+        }
+    }
+}
+
 core::Result<ResolvedConflictEntry> StockSpaceEntry::resolve(const ConflictRecord& record,
-    const gc::GalacticSnapshot& snapshot, sim::EntityId first_free) const {
+    const gc::GalacticSnapshot& snapshot, sim::EntityId first_free, const GameSession::BattleAiTypes& switched) const {
     std::optional<gc_profile::Scope> phase; // #9640: the hand-off's wall time by step (diagnostic counters only)
     phase.emplace(gc_profile::Phase::be_res_prep);
     if (const auto admitted = availability(record); !admitted)
@@ -1826,12 +2036,7 @@ core::Result<ResolvedConflictEntry> StockSpaceEntry::resolve(const ConflictRecor
         if (station == impl_->stations.end()) return fail<ResolvedConflictEntry>("missing current faction station");
         input.station_type = station->type; input.station_galactic_type = station->galactic;
     }
-    std::vector<const gc::Fleet*> fleets;
-    for (const auto& fleet : snapshot.fleets()) if (fleet.orbit == record.planet
-        && (fleet.owner == record.invader || fleet.owner == record.defender)) fleets.push_back(&fleet);
-    std::stable_sort(fleets.begin(), fleets.end(), [](const auto* a, const auto* b) {
-        return std::pair(a->motion.orbit_entry, a->id) < std::pair(b->motion.orbit_entry, b->id);
-    });
+    const auto fleets = ordered_space_fleets(record, snapshot);
     const auto visit = [&](auto&& self, gc::FleetMember member, const gc::Fleet& fleet, unsigned depth) -> core::Result<void> {
         if (depth > 32) return fail<void>("cyclic fleet contents");
         const auto* type = impl_->type(member.type);
@@ -1947,6 +2152,9 @@ core::Result<ResolvedConflictEntry> StockSpaceEntry::resolve(const ConflictRecor
     // One hash for every start and content build of the entry below (each used to hash the same closure again, #9742).
     skirmish::remember_tables_identity(input.map, units::content_identity(selected.value()));
     phase.emplace(gc_profile::Phase::be_res_build);
+    // WST-45: bind a solo mission's story before deciding which starting relations to record.
+    if (!record.story_plot.empty() && impl_->plan.mode() != CampaignSetupMode::multiplayer)
+        conflict.tactical.story = tt::StoryBattleSetup{};
     auto entry = build_space_entry(conflict, input, first_free, impl_->plan.galaxy().seed);
     if (!entry) return core::Result<ResolvedConflictEntry>::failure(entry.error());
     std::vector<std::string> slot_infos; // one line per AI slot (#8171), published at info level
@@ -1981,19 +2189,14 @@ core::Result<ResolvedConflictEntry> StockSpaceEntry::resolve(const ConflictRecor
         for (auto& slot : entry.value().conflict.tactical.skirmish->slots) if (!slot.human) slot.difficulty = impl_->campaign_level;
     // WGT-128: every side but a human one that holds an AI player fights at its level (its slot's, else the campaign's) through
     // its own AI player type's entry; the story sides' `None` type maps the three levels to the stock adjustments.
-    const auto adjustment_of = [&](const tt::PlayerId player, const bool human) -> std::optional<script::foc::AiDifficultyAdjustment> {
+    const auto adjustment_of = [&](const tt::PlayerId player, const bool human) -> std::optional<tt::StoryDifficulty> {
         if (human || !impl_->difficulty_table || impl_->campaign_difficulty.empty()) return std::nullopt;
-        const auto type = impl_->battle_ai_types.find(player);
-        if (type == impl_->battle_ai_types.end()) return std::nullopt;
         auto level = impl_->campaign_level;
         if (const auto& scene = entry.value().conflict.tactical.skirmish)
             for (const auto& slot : scene->slots) if (slot.player == player && !slot.human) level = slot.difficulty;
-        return impl_->difficulty_table->resolve(type->second, level);
-    };
-    const auto bounded = [](const script::numeric::LuaNumber value, const std::int64_t lower, const std::int64_t upper) {
-        const auto converted = script::numeric::to_fixed(value);
-        const auto raw = converted ? converted.value().raw() : (value < script::numeric::LuaNumber{0} ? lower : upper);
-        return Fixed::from_raw(std::clamp(raw, lower, upper));
+        const auto adjustment = campaign_battle_adjustment(*impl_->difficulty_table, player, level, impl_->battle_ai_types, switched);
+        if (!adjustment) return std::nullopt;
+        return campaign_battle_scales(*adjustment);
     };
     entry.value().conflict.upgrades = record.upgrades;
     phase.emplace(gc_profile::Phase::be_res_rules);
@@ -2028,14 +2231,14 @@ core::Result<ResolvedConflictEntry> StockSpaceEntry::resolve(const ConflictRecor
         SpaceRulePlayer player; player.player = side.player; player.credits = account->credits;
         player.tech = static_cast<std::uint32_t>(account->current_tech); player.max_tech = static_cast<std::uint32_t>(account->maximum_tech);
         player.owned_planets = static_cast<std::uint32_t>(std::count_if(snapshot.planets().begin(), snapshot.planets().end(), [&](const auto& p) { return p.owner == side.player; }));
-        player.ai = !side.human;
+        const auto controller = switched.find(side.player);
+        player.ai = !side.human && (controller == switched.end() || key(controller->second) != "HUMAN");
         if (const auto& control = snapshot.control())
             player.tutorial = std::any_of(control->players.begin(), control->players.end(),
                 [&](const auto& row) { return row.player == side.player && row.tutorial; });
         if (const auto adjustment = adjustment_of(side.player, side.human)) {
-            constexpr auto economy_limit = (std::int64_t{1} << 32) * Fixed::scale;
-            player.credit_multiplier = bounded(adjustment->credit, 0, economy_limit);
-            player.build_time_multiplier = bounded(adjustment->space_build_time, 1, economy_limit);
+            player.credit_multiplier = adjustment->credits;
+            player.build_time_multiplier = adjustment->build_time;
         }
         if (side.player != record.invader && side.player != record.defender) player.strategic_credit_cap = account->credit_cap;
         for (const auto& [owner, yaw] : prepared.value().reinforcement_facing) if (owner == side.player) player.reinforcement_yaw = yaw;
@@ -2056,25 +2259,26 @@ core::Result<ResolvedConflictEntry> StockSpaceEntry::resolve(const ConflictRecor
     }
     auto& scales = entry.value().conflict.tactical.campaign->difficulty;
     for (const auto& scene_player : entry.value().conflict.tactical.players) {
-        const auto side = std::find_if(input.sides.begin(), input.sides.end(), [&](const auto& row) { return row.player == scene_player.player_id; });
-        const auto adjustment = adjustment_of(scene_player.player_id, side == input.sides.end() || side->human);
+        const auto owner = impl_->active_owner(scene_player);
+        if (!owner) continue;
+        const auto side = std::find_if(input.sides.begin(), input.sides.end(), [&](const auto& row) { return row.player == owner; });
+        const auto adjustment = adjustment_of(owner, side == input.sides.end() || side->human);
         if (!adjustment) continue;
-        constexpr auto limit = tt::max_damage_multiplier * Fixed::scale;
-        const tt::DifficultyScale scale{scene_player.player_id, bounded(adjustment->health, 1, limit), bounded(adjustment->shield, 0, limit),
-            bounded(adjustment->damage, 0, limit)};
+        const tt::DifficultyScale scale{scene_player.player_id, adjustment->hull, adjustment->shields, adjustment->damage};
         if (scale != tt::DifficultyScale{scene_player.player_id}) scales.push_back(scale);
     }
     // WGT-21: unique passenger ships count population, though their temporary
     // force role intentionally has no persistent fleet-parent validation.
     auto& registered = entry.value().conflict.tactical.campaign->population_registered;
     // WGT-19: a galactic transport enters as itself with its passengers still inside and registers no population; only a
-    // plain object registers its own type's value. An occupied hero ship (Tyber's Peacebringer, Boba Fett's Slave I) counts nothing.
+    // plain object registers its own type's value. An occupied hero ship (Tyber's Peacebringer, Boba Fett's Slave I) counts
+    // nothing, and neither does any superweapon (WGT-20), also when a side brings several.
     std::erase_if(registered, [&](const sim::EntityId id) {
         const auto force = std::find_if(entry.value().conflict.forces.begin(), entry.value().conflict.forces.end(),
             [id](const auto& row) { return row.id == id; });
         if (force == entry.value().conflict.forces.end() || force->role != ForceRole::deployed) return false;
         const auto* type = impl_->type(force->type);
-        return type != nullptr && type->transport;
+        return type != nullptr && (type->transport || (type->superweapon && !type->squadron));
     });
     for (const auto& force : entry.value().conflict.forces) if (force.role == ForceRole::escort && force.destroy_after_tactical
         && std::any_of(entry.value().conflict.forces.begin(), entry.value().conflict.forces.end(), [&](const auto& rider) {
@@ -2114,10 +2318,7 @@ core::Result<ResolvedConflictEntry> StockSpaceEntry::resolve(const ConflictRecor
     skirmish::remember_tables_identity(input.map, exact_identity);
     entry.value().conflict.tactical.content_identity = exact_identity;
     entry.value().conflict.tactical.native_scene = native_scene_selection(impl_->replay_source, exact.value());
-    // WST-45: a battle with a mission plot (a story battle or a corruption mission) in a solo game carries its story, whose
-    // plot runs in the battle and owns the victory waits and retreat blocks.
-    if (!record.story_plot.empty() && impl_->plan.mode() != CampaignSetupMode::multiplayer)
-        entry.value().conflict.tactical.story = tt::StoryBattleSetup{};
+    record_network_conflict(entry.value().conflict, snapshot.multiplayer()); // WGT-30
     // TSW-17: the galaxy is paused during the battle, so the leader kill (WGT-102) is decided here, once, for the owner of the
     // conflict's super weapon; the battle only carries the answer.
     if (auto& tsw = entry.value().conflict.tactical.tsw; tsw && tsw->conflict) {
@@ -2132,6 +2333,8 @@ core::Result<ResolvedConflictEntry> StockSpaceEntry::resolve(const ConflictRecor
     if (!rebound) return core::Result<ResolvedConflictEntry>::failure(rebound.error());
     if (auto rules_bound = bind_space_rules(entry.value().conflict.tactical, input.map, rebound.value()); !rules_bound)
         return core::Result<ResolvedConflictEntry>::failure(rules_bound.error());
+    // WST-35: a battle-start plot can still need the rows omitted from an ordinary setup.
+    rebound.value().combat.campaign_relations = std::move(entry.value().content.combat.campaign_relations);
     entry.value().content = std::move(rebound).value();
     core::LoadNoteCollector source_note_collector;
     source_note_collector.merge(source_load_notes);
@@ -2309,6 +2512,7 @@ core::Result<script::foc::PreparedAiSession> StockSpaceEntry::prepare_ai(const C
     auto inputs = map->second.inputs; inputs.tables = &tables;
     if (resolved) skirmish::remember_tables_identity(inputs, resolved->identity);
     battle::BattleStart start; start.setup = record.tactical; start.match = record.tactical.skirmish->match;
+    std::map<tt::PlayerId, gc::PlayerId> owners;
     std::optional<tt::PlayerId> local; // PG: Find_Player("local"), the first human slot, standby AI or not
     for (const auto& player : record.tactical.players) {
         const auto faction = std::find_if(inputs.factions.begin(), inputs.factions.end(), [&](const auto& row) {
@@ -2321,8 +2525,10 @@ core::Result<script::foc::PreparedAiSession> StockSpaceEntry::prepare_ai(const C
         if (!local && p.human) local = player.player_id;
         if (p.lobby && !p.human) p.difficulty = slot->difficulty;
         // WGT-124: a story battle's other sides (WST-120) hold no slot but keep the AI player their galactic player holds.
-        if (!p.lobby)
-            if (const auto type = impl_->battle_ai_types.find(player.player_id); type != impl_->battle_ai_types.end())
+        const auto owner = impl_->active_owner(player);
+        owners.emplace(player.player_id, owner);
+        if (!p.lobby && impl_->ai_profiles.contains(owner))
+            if (const auto type = impl_->battle_ai_types.find(owner); type != impl_->battle_ai_types.end())
                 p.ai_player_type = type->second;
         if (record.tactical.controllers && p.lobby) {
             // Prepare a dormant, authored fallback for opt-in sides. Completed
@@ -2359,32 +2565,46 @@ core::Result<script::foc::PreparedAiSession> StockSpaceEntry::prepare_ai(const C
         if (type != impl_->battle_ai_types.end()) { entry.player_type = type->second; continue; }
         entry.ai = false; entry.player_type.clear(); entry.difficulty = tt::AiLevel::normal;
     }
-    // WGS-136: a side with no AI player that the mission plot switches to one has it prepared, dormant until the reward runs.
-    if (story)
-        for (const auto& [faction, type] : story->control_switches) {
-            if (!impl_->authored_ai_types.contains(script::foc::ai::upper_case(type))) continue;
-            for (auto& entry : setup.players) {
-                if (entry.ai || entry.human || entry.faction != script::foc::ai::upper_case(faction)) continue;
-                entry.ai = true; entry.player_type = type;
-                if (!impl_->campaign_difficulty.empty()) entry.difficulty = impl_->campaign_level; // WGT-128
-                setup.switch_players.push_back(entry.player);
-            }
+    // WGS-136: the reward names the actual type at service time. Start from the paused campaign's profiles.
+    const auto has_profile = [&](gc::PlayerId id) {
+        if (story) if (const auto changed = story->switched_types.find(id); changed != story->switched_types.end())
+            return key(changed->second) != "HUMAN";
+        return impl_->ai_profiles.contains(id);
+    };
+    if (story) {
+        setup.switches_control = story->switches_control;
+        if (setup.switches_control && impl_->difficulty_table && !impl_->campaign_difficulty.empty())
+            setup.switch_difficulty = [table = impl_->difficulty_table](const script::foc::AiPlayer& side) {
+                if (!side.ai) return tt::StoryDifficulty{};
+                return campaign_battle_scales(table->resolve(side.player_type, side.difficulty));
+            };
+        for (auto& entry : setup.players) {
+            if (!entry.ai && !impl_->campaign_difficulty.empty()) entry.difficulty = impl_->campaign_level;
+            const auto switched = story->switched_types.find(owners.at(entry.player));
+            if (switched == story->switched_types.end() || entry.human) continue;
+            entry.human = key(switched->second) == "HUMAN";
+            entry.ai = !entry.human;
+            entry.player_type = entry.ai ? switched->second : std::string{};
         }
+    }
     // SOS-48: the profile is the campaign's, not the battle's: a human side has one if the campaign assigns it a type, a side a human
     // took over keeps its own, and the dormant Basic_AI fallback of a human side is none.
-    for (auto& entry : setup.players) entry.profile = impl_->ai_profiles.contains(entry.player);
+    for (auto& entry : setup.players) {
+        entry.profile = has_profile(owners.at(entry.player));
+        setup.campaign_players.push_back({entry.faction, entry.player, entry.profile});
+    }
     setup.journal = std::move(journal);
     setup.xml = impl_->ai_xml;
     setup.evaluate_in_galactic_context = std::move(parent_query);
     setup.campaign_globals = std::move(globals); // L-55 (#8532): the battle continues the campaign's registry
     setup.galactic_planets.assign(impl_->planets.begin(), impl_->planets.end());
     std::sort(setup.galactic_planets.begin(), setup.galactic_planets.end());
-    // SSU-11: the campaign's other active players stay findable by faction (battle player identities are the campaign's).
-    for (const auto& binding : impl_->plan.player_bindings()) {
-        if (!binding.active) continue;
-        const auto id = binding.player.player_id;
-        if (std::any_of(setup.players.begin(), setup.players.end(), [&](const auto& entry) { return entry.player == id; })) continue;
-        setup.campaign_players.push_back({script::foc::ai::upper_case(binding.faction), id, impl_->ai_profiles.contains(id)});
+    // Older battles can lack tactical owners. Retain their lookup-only handles where the ID is free.
+    for (const auto& [id, name] : impl_->active_names) {
+        const auto faction = script::foc::ai::upper_case(name);
+        if (std::none_of(setup.players.begin(), setup.players.end(), [&](const auto& entry) {
+                return entry.player == id || entry.faction == faction;
+            })) setup.campaign_players.push_back({faction, id, has_profile(id)});
     }
     configure_space_ai(setup, record);
     // #11879: every battle of a network campaign is a network battle, whichever sides fight it.

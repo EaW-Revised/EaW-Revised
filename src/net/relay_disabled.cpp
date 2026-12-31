@@ -22,6 +22,7 @@ NetworkOnlineLobby::NetworkOnlineLobby(NetworkIntroductionOptions, std::string) 
 NetworkOnlineLobby::~NetworkOnlineLobby() = default;
 std::string NetworkOnlineLobby::principal() const { return {}; }
 core::Result<OnlineRoomPage> NetworkOnlineLobby::list(std::string, std::uint32_t) { return core::Result<OnlineRoomPage>::failure(relay_disabled()); }
+core::Result<RunningGamePage> NetworkOnlineLobby::running(std::string) { return core::Result<RunningGamePage>::failure(relay_disabled()); }
 core::Result<OnlineRoomPublication> NetworkOnlineLobby::publish(OnlineRoomMetadata, std::string) { return core::Result<OnlineRoomPublication>::failure(relay_disabled()); }
 core::Result<OnlineRoomPublication> NetworkOnlineLobby::publish_bridge(OnlineRoomMetadata, std::string, std::string, std::string) { return core::Result<OnlineRoomPublication>::failure(relay_disabled()); }
 core::Result<void> NetworkOnlineLobby::heartbeat(const OnlineRoomPublication&, const OnlineRoomMetadata&) { return core::Result<void>::failure(relay_disabled()); }
@@ -81,5 +82,26 @@ core::Result<void> NetworkGnsRoom::kick(PeerIndex) { return core::Result<void>::
 core::Result<void> NetworkGnsRoom::lock() { return core::Result<void>::failure(relay_disabled()); }
 core::Result<bool> NetworkGnsRoom::lock_roster(std::uint32_t, std::uint64_t) { return core::Result<bool>::failure(relay_disabled()); }
 std::pair<std::uint64_t, std::string> NetworkGnsRoom::renewal_failure() const { return {}; }
+core::Result<void> NetworkGnsRoom::allow_claims(const SeatClaimSupport&, bool, std::uint32_t, const SeatOfferList&) { return core::Result<void>::failure(relay_disabled()); }
+std::optional<std::pair<bool, std::uint32_t>> NetworkGnsRoom::claims_allowed() const { return {}; }
+std::optional<SeatClaimNotice> NetworkGnsRoom::next_claim() { return {}; }
+std::optional<SeatClaimClosed> NetworkGnsRoom::next_claim_closed() { return {}; }
+core::Result<void> NetworkGnsRoom::accept_claim(std::uint32_t, PeerIndex) { return core::Result<void>::failure(relay_disabled()); }
+core::Result<void> NetworkGnsRoom::refuse_claim(std::uint32_t, SeatClaimRefusal) { return core::Result<void>::failure(relay_disabled()); }
+
+struct NetworkSeatClaim::Impl {};
+NetworkSeatClaim::NetworkSeatClaim(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+NetworkSeatClaim::~NetworkSeatClaim() = default;
+core::Result<SeatClaimSupport> NetworkSeatClaim::probe(NetworkIntroductionOptions) { return core::Result<SeatClaimSupport>::failure(relay_disabled()); }
+core::Result<SeatOfferList> NetworkSeatClaim::offers(NetworkIntroductionOptions, const SeatClaimRequest&) {
+    return core::Result<SeatOfferList>::failure(relay_disabled());
+}
+core::Result<RunningGamePage> NetworkSeatClaim::running(NetworkIntroductionOptions, std::string, std::uint32_t) {
+    return core::Result<RunningGamePage>::failure(relay_disabled());
+}
+core::Result<std::shared_ptr<NetworkSeatClaim>> NetworkSeatClaim::submit(NetworkIntroductionOptions, const SeatClaimRequest&) {
+    return core::Result<std::shared_ptr<NetworkSeatClaim>>::failure(relay_disabled());
+}
+core::Result<std::optional<SeatClaimGrant>> NetworkSeatClaim::result() const { return core::Result<std::optional<SeatClaimGrant>>::failure(relay_disabled()); }
 #endif
 } // namespace eawr::net

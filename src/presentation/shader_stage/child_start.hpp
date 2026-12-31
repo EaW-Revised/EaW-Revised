@@ -1,6 +1,7 @@
 #pragma once
-// Starts a helper process of ours and hands it one shared memory block and two events (Windows only). The shader translator and the
-// film player use it; rights, limits and the choice of the program are the same for both (docs/behaviour/shader-helper.md).
+// Starts a Windows helper with one shared memory block and two events. Shaders and films run at low integrity.
+// The crash writer needs the viewer's rights and has a 512 MiB limit. All three share the same two places
+// for starts in progress (docs/behaviour/shader-helper.md).
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -37,8 +38,8 @@ struct ChildPlan {
     // Not empty: `program` is EAWR.exe, which becomes a helper when it is asked to (SHP-10). It is started only when the file itself
     // says that it belongs to the build with this label.
     std::string role_build;
-    std::wstring_view role;  // role_shader or role_film; text that lives as long as the program
-    std::wstring argument;   // the last argument: the package folder or the film library
+    std::wstring_view role;  // role_shader, role_film or role_crash; text that lives as long as the program
+    std::wstring argument;   // the last argument: the package folder, film library or crash marker
     std::uint64_t shared_bytes{};
     std::size_t memory_bytes{};
     std::vector<std::byte> head;                        // the first bytes of the shared memory

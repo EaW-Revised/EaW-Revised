@@ -18,6 +18,13 @@ namespace eawr::sim::tactical::replay_detail {
 
 using sim::detail::Reader;
 
+inline bool edits_movement(const TacticalReplay& replay) {
+    return std::any_of(replay.commands.begin(), replay.commands.end(), [](const auto& command) {
+        const auto* edit = std::get_if<BattleCheatPayload>(&command.payload);
+        return edit && edit->kind == BattleCheatKind::movement;
+    });
+}
+
 constexpr std::array<std::uint8_t, 8> replay_magic{'E', 'A', 'W', 'R', 'P', 'L', 'Y', 0};
 constexpr std::uint32_t math_version = 1;
 constexpr std::uint32_t fractional_bits = 24;

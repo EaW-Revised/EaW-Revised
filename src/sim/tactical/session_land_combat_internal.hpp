@@ -8,6 +8,9 @@ namespace eawr::sim::tactical::session_detail {
 
 struct LandSession;
 
+[[nodiscard]] LandWeaponClock advance_weapon_clock(const CombatProfile& profile, const LandMovingMember* member,
+    const LandWeaponClock* previous, std::uint64_t tick, std::uint64_t seed, EntityId id, bool tracking);
+
 // LC-30/Q2: sourced opportunity cadence. Keep its land policy replaceable independently
 // of the space service; the existing ship-slot key supplies deterministic scan jitter.
 inline constexpr std::uint32_t land_opportunity_scan_frames = logical_frames_per_second;

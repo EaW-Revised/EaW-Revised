@@ -416,6 +416,18 @@ settings (`Main_Menu_Demo_Attract_Mode`, `Demo_Attract_Maps`, `Demo_Attract_Map_
 `Demo_Attract_Start_Timeout_Seconds`; MAT-01, MAT-03..05) and the staging credits slider's bounds
 (`Min_Skirmish_Credits`, `Max_Skirmish_Credits`; WSS-25).
 
+**Land-only scene consumers.** `scene: "land"` is the same exception for a row whose every consumer runs only in land
+battles: the M2 start is a space battle, so none of its loaders reads the tag. The requirements are the same (reviewed
+basis, a note, a rule ID on every target), and the row may also be `partial`, because the gap stays in `missing_types` and
+its ticket (`HardPoint/Fire_When_Deployed` has a land reader and no space one). A land path in the citation is not enough.
+Leave the annotation out when space, campaign or galactic code uses the value too:
+
+- a hero, prop or marker class whose tag the shared unit loader reads, because such an object can stand in a space battle;
+- the `Land_Damage_*` tags, which the loader also reads for defence satellites;
+- a tag the galactic map or its AI reads for the same class (`CategoryMask`, `Tactical_Health`, `Enhance_Defense_Ability`).
+
+When a space consumer is added to such a row, remove its `scene` in the same PR.
+
 An applied row may declare `engine_default: "GameObjectType"` for a recognized
 object-definition tag absent from the effective FoC XML. The gate checks the tag
 and its evidence ID against `docs/tag-coverage/engine-tags.json`, and still checks

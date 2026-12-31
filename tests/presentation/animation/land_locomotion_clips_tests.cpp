@@ -147,7 +147,7 @@ int main() {
     if (land_flyer_roll(0, 4.5F, 20, 5, 4) != -4.5F || land_flyer_roll(-18, 4.5F, 20, 5, 4) != -20
         || land_flyer_roll(3, 4.5F, 20, -0.5F, 1) != 5.25F || land_flyer_roll(3, 4.5F, 20, 0.01F, 1) != 0) return 23;
     input = {}; input.motion = LandMotion::turning; input.has_turn = true; input.pre_turn = true;
-    input.heading_degrees = -30; input.stopped_turn_rate = 7.5F; input.rotation_speed = 2.5F;
+    input.heading_degrees = 30; input.stopped_turn_rate = 7.5F; input.rotation_speed = 2.5F;
     const auto turn = select_land_clip(input);
     if (turn.kind != LandClip::turn_left_half || turn.rate != 3 || turn.loop) return 9;
     input.turn_phase = LandTurnPhase::end; input.heading_degrees = 10; input.active = LandClip::turn_left_half;
@@ -177,7 +177,17 @@ int main() {
         if (!step(LandClip::idle)) return 108;
         walker.motion = LandMotion::turning;
         walker.turn_phase = land_turn_phase(LandTurnPhase::main, false, true, false, walker.motion, 0);
-        const float sign = left ? -1.0F : 1.0F;
+        const float sign = left ? 1.0F : -1.0F;
+        LandClipInputs plain;
+        plain.motion = LandMotion::turning;
+        plain.has_turn = true;
+        plain.heading_degrees = sign * 30;
+        if (select_land_clip(plain).kind != (left ? LandClip::turn_left : LandClip::turn_right)) return 130;
+        plain.heading_degrees = sign * 180;
+        if (select_land_clip(plain).kind != LandClip::turn_right) return 131;
+        plain.infantry = true;
+        plain.heading_degrees = sign * 30;
+        if (select_land_clip(plain).kind != (left ? LandClip::turn_right : LandClip::turn_left)) return 132;
         walker.heading_degrees = sign * 90;
         walker.stopped_turn_rate = 1;
         walker.rotation_speed = 0.5F;
@@ -258,6 +268,21 @@ int main() {
     input.motion = LandMotion::stopped; input.active = LandClip::stop; input.aligning_start = true;
     if (select_land_clip(input, false).kind != LandClip::start) return 121;
     if (select_land_clip(input, true).kind == LandClip::start) return 123;
+    // A redirect releases the simulation stop region one sample before
+    // moving again. Keep the outgoing region until the start clock runs.
+    auto redirect = input;
+    redirect.stop_clip_count = 3;
+    redirect.stop_variant = 3;
+    const auto plant = select_land_clip(redirect, false);
+    if (plant.kind != LandClip::stop || plant.stop_index != 2 || plant.rate != 0 || plant.loop
+        || plant.blend_seconds != 0 || plant.start_frame != LandStartFrame::carried) return 141;
+    if (select_land_clip(redirect, true).kind == LandClip::stop) return 142;
+    redirect.motion = LandMotion::starting;
+    redirect.aligning_start = false;
+    redirect.stop_variant = 0;
+    const auto departure = select_land_clip(redirect, false);
+    if (departure.kind != LandClip::start || departure.start_frame != LandStartFrame::zero
+        || departure.blend_seconds != start.blend_seconds || departure.rate != start.rate) return 143;
     input.aligning_start = false;
     if (select_land_clip(input).kind != LandClip::idle) return 122;
     input.idle_walk_blend = 0.5F;

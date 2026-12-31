@@ -39,6 +39,8 @@ struct LinkStats {
     // without the acknowledgement's own delay. Empty when the transport cannot tell.
     struct Network { std::uint64_t delivered_bytes{}, unacked_bytes{}; std::uint32_t ping_ms{}; };
     std::optional<Network> network{};
+    // The transport identified a direct, probably local path. A short ping alone cannot establish this.
+    bool fast_local{};
 };
 
 // What a send-rate floor request found and did on one link (transfer start re-seed).

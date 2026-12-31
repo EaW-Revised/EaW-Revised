@@ -37,7 +37,6 @@ private:
     struct Pointer {
         data::ui::CursorDefinition definition;
         std::vector<godot::Ref<godot::Image>> images;
-        std::vector<godot::Ref<godot::ImageTexture>> textures;
         // The frames at `scaled_for` (the art itself at 1), made when the pointer is first shown at that scale.
         std::vector<godot::Ref<godot::Image>> scaled_images;
         std::vector<godot::Ref<godot::ImageTexture>> scaled_textures;
@@ -49,7 +48,7 @@ private:
     [[nodiscard]] bool holds_pointer() const noexcept;
     void prepare_pointer(const vfs::Vfs& filesystem, const std::string& name, data::ui::CursorDefinition definition);
     std::map<std::string, Pointer, std::less<>> pointers_;
-    const Pointer* active_{};
+    Pointer* active_{};
     std::vector<std::string> problems_;
     std::string id_;
     std::size_t frame_{};

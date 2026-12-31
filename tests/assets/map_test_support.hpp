@@ -57,6 +57,7 @@ struct Fixture final {
     bool include_main{true};
     bool land_groups{true};         // write 1/257, 1/266, 1/267
     bool patch_group{true};         // write 1/267
+    std::vector<std::byte> ai_zones; // the 1/267 group's payload (WLAI-05 zone records)
     std::uint32_t width{2};
     std::uint32_t height{3};
     std::uint32_t cell_count{6};

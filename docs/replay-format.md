@@ -416,7 +416,7 @@ reserved (zero) and unit_count uint64 entity IDs, nonzero and strictly increasin
 | 55 | Debug (OrderKind 55) | the common header's flags byte carries the inner opcode, one of 4, 14, 21, 34, 39, 40, 41, 43, 44, 57, 61, 68, followed by that inner opcode's own payload and unit list unchanged; any other inner opcode is refused; applied through the inner payload's own path only when the battle permits debug commands (header tag 21), refused otherwise | inner size |
 | 56 | Script garrison spawn (Lua Set_Garrison_Spawn; OrderKind 48) | uint32 enabled (0 or 1), uint32 reserved (zero); one or more listed units; sets each listed object's garrison-spawn flag (FL-13, the GSPN state); script host only | 40 + 8n |
 | 57 | Battle console command (OrderKind 49) | uint32 kind (0 ObjectsDamaged, 1 CeaseFire, 2 Victory, 3 end the battle, 4 remove an object by type, 5 complete a player's build queues, 6 grant credits, 7 the issuer's instant recharge, 8 the issuer's instant build, 9 heal the listed units, 10 edit space movement), uint32 value (0 or 1 for the four toggles (kinds 0, 1, 7 and 8), 2 to flip the session's own state in command order; the winning player for kinds 2 and 3, a commandable declared player; the named player for kind 5, any declared player; the commandable declared player whose ledger changes for kind 6; zero for kind 4, movement part for kind 10), uint64 object type (nonzero for kind 4; for kind 6 the signed Q24 credit amount in two's complement, never zero and at most 1,000,000,000 whole credits either way; kind 10 carries the movement setting below; zero otherwise); no units, except one or more for kind 9; only inside the debug wrapper (opcode 55), standalone land skirmishes accept switches 0, 1, 7 and 8 and kind 9 from the local human and kinds 3, 5 and 6 for commandable players; the session picks its own targets in ascending unit id: kind 4 removes the first object of the type whatever its owner, with no death (matched on the original type; a squadron goes with all its craft and a loaded carrier with its passengers), kind 2 removes every object of a player hostile to the winner the same way and decides the battle for the winner at once, kind 3 only decides it, kind 5 makes the first entry of each of the named player's two build queues and each structure it is building on a pad due now (the tick's own economy and pad services then finish them, so a unit joins the pool and an upgrade is held as usual), kind 6 adds the amount to the named player's credits (a balance stops at zero, an AI's income multiplier does not scale it) under the typist's own key, so any slot can be credited, and is rejected like any credit order when that player has no ledger | 48 |
-| 58 | Story battle command (WST-45; OrderKind 50) | uint32 action (1 victory wait, 2 victory release, 3 victory, 4 retreat, 5 release the held opening arrival, OA-05; 6 ability lock, WST-41; 7 reinforcements, WST-43; 8 fog, WST-42; 9 owner change, WST-40) with bit 8 the flag (victory: text suppressed, a 1 s delay instead of 7 s; retreat and reinforcements: blocked; ability lock: locked; fog: off) and bit 9 the place mark (WST-55: the command runs after every command of its tick with a lower sequence and before every one with a higher sequence, of any player; without it, and for all other commands on either side of it, the order is by player, then sequence), uint32 player (the winner, the player the action is for or the new owner; zero for 1, 2, 5 and 8); action 6 appends uint64 type, uint32 length and the ability name, action 9 uint64 type and uint32 count (the first that many units of the type in identity order, at least 1); lists no unit; only in a battle with tag 23, otherwise refused with a diagnostic; story runtime only | 40, 52 + name for action 6, 52 for action 9 |
+| 58 | Story battle command (WST-45; OrderKind 50) | uint32 action (1 victory wait, 2 victory release, 3 victory, 4 retreat, 5 release the held opening arrival, OA-05; 6 ability lock, WST-41; 7 reinforcements, WST-43; 8 fog, WST-42; 9 owner change, WST-40, 10 control switch) with bit 8 the flag (victory: text suppressed, a 1 s delay instead of 7 s; retreat and reinforcements: blocked; ability lock: locked; fog: off) and bit 9 the place mark (WST-55: the command runs after every command of its tick with a lower sequence and before every one with a higher sequence, of any player; without it, and for all other commands on either side of it, the order is by player, then sequence), uint32 player (the winner, the player the action is for or the new owner; zero for 1, 2, 5 and 8); action 6 appends uint64 type, uint32 length and the ability name, action 9 uint64 type and uint32 count (the first that many units of the type in identity order, at least 1); lists no unit; only in a battle with tag 23, otherwise refused with a diagnostic; story runtime only | 40, 52 + name for action 6, 52 for action 9, 80 for action 10 |
 | 59 | Ability recharge (TL-23 Lua `Force_Ability_Recharge`; OrderKind 51) | uint32 ability kind with bit 8 set for the authored length, uint32 frames (zero with bit 8); lists one or more units; engine only | 40 + 8n |
 | 60 | Stance change (TL-24 Lua `Make_Ally` / `Make_Enemy`; OrderKind 52) | uint32 player, uint32 other player with bit 31 set for ally; lists no unit; only in a battle with tag 23, otherwise refused with a diagnostic; engine only | 40 |
 | 61 | Script immediate facing (Lua Face_Immediate; OrderKind 53) | three int64 Q24 target coordinates x, y, z; one or more listed units turn toward that point without moving; script host only | 56 + 8n |
@@ -429,6 +429,7 @@ reserved (zero) and unit_count uint64 entity IDs, nonzero and strictly increasin
 | 70 | Script debit (WGA-100; OrderKind 60) (legacy EAWR-10169) | positive int64 Q24 credit amount; no unit; a script's Give_Money(negative) outside an object turn: takes up to the amount the wallet holds from any player, whoever controls it; script host only | 40 |
 | 71 | Script force weather (WLEN-13; OrderKind 61) | two zero uint32 words; no unit; land battles only: the weather goes on to its next pattern; script host only | 40 |
 | 72 | Script enable behavior (Lua Enable_Behavior, foc-tactical-ai TL-29; OrderKind 62) | uint32 behaviour number in the low byte (24, the reveal behaviour, is the only one with a switch) plus 256 for on, uint32 reserved (zero); one or more listed units, no squadron fan-out; script host only | 40 + 8n |
+| 73 | Script pad build (Lua `GameObject.Build` on a pad no AI owns, foc-tactical-ai EX-60; OrderKind 12, as opcode 13) | uint64 under-construction type ID; exactly one listed pad; starts at once and charges nothing; script host only, never a seat's or a debug command | 48 |
 | 74 | Land strike (land-combat LC-60/LC-64; OrderKind 63) | uint32 kind (1 bombing run, 2 orbital bombardment), uint32 zero, int64 Q24 x, y, z of the target point; no unit. The issuer's strike of that kind starts at the point when the land rules admit it; otherwise the command is refused with an order-rejected event and changes nothing. Any other kind, a nonzero reserved word, a point outside the command coordinate bound, a debug command and a space battle are refused | 64 |
 
 The explicit-facing reinforcement command is an EAWR extension. Its facing drives both the arrival-lane placement sweep and the spawned unit's rotation and flight direction. Each drop carries the local player's chosen value; absence of a wheel choice retains opcodes 11/19 and the player's authored FoC facing, including their existing bytes. A present zero yaw is an explicit choice. Negative yaw and yaw at or above 360 degrees are rejected during command validation.
@@ -789,6 +790,7 @@ SHA-256 consumes, without padding:
 | optional | With script reinforcements (`Reinforce_Unit`) still waiting to arrive (foc-tactical-ai TL-20): ASCII `PCRE`, a uint64 count and per creation in creation order the uint32 issuer, uint64 command sequence, uint64 type, uint32 owner, int64 requested x, y and z raw, uint64 creation reference, uint32 creation flags, uint32 next search attempt (the SAE-10 candidate index of its next ring) and uint32 held AI exclusion (0 none, 1 false, 2 true). Absent when none waits, so a battle without one hashes as before |
 | optional | With units flying out of the battle (`Hyperspace_Away`, foc-tactical-ai TL-22): ASCII `DPRT`, a uint64 count and per unit in ascending ID the uint64 unit, uint32 frames left (1 to 90) and uint32 keep link (0 or 1). Absent when none does, so a battle without one hashes as before |
 | optional | With jamming stamps a later frame can still read (`Sensor_Jamming_Time`, frame-service-schedule FC-78): ASCII `JSTP`, a uint64 count and per unit in ascending ID the uint64 unit and the uint64 tick of its last stamp. Absent when there is none, so a battle without one hashes as before |
+| optional | With accounts beaten on land (their alliance lost its last ground structure, space-purchasing PU-06): ASCII `BTEN`, a uint64 count and per account in ascending ID the uint32 player. Absent when nobody is beaten, so a battle without one hashes as before |
 | optional | With live capture points, construction children or pending tactical respawns (WBP-01..29): ASCII `PADS`, uint32 version 2 and uint32 zero; uint64 capture-point count, then ascending-ID records of uint64 point, uint32 target owner, uint32 contents-lock flag (0 or 1; WBP-30), int64 progress raw, uint64 UC link, completed-child link, cooldown expiry and cooldown start; uint64 UC count, then ascending-ID records of uint64 child and parent, uint32 builder and uint32 zero, uint64 fixed finish frame, int64 healing increment raw, uint64 creation frame; uint64 respawn-batch count, then ascending due-frame records of uint64 due frame and object count, followed by requests in death-notification order: uint64 type, uint32 owner and zero, three int64 position components and four int64 quaternion components. Empty sessions omit the entire block. |
 | optional | With reinforced units (station purchasing, PU-21): ASCII `POPS`, a uint64 count and per unit in ascending ID the uint64 unit, uint32 owner, uint32 zero and int64 population share (1/720720 of a population point) |
 | optional | With active arrival vulnerability timers (WR-41): ASCII `AVUL`, uint32 block version 1, uint32 zero, uint64 count, then per unit in ascending ID the uint64 unit and uint64 expiry tick. Expiry is independent of the frame-150 arrival completion; the default data expires at frame 150. |
@@ -886,6 +888,10 @@ Event 30 `object_owner_changed` reports a Lua `Change_Owner` transition (opcode 
 changed owner, in ascending ID order within the command: player is the new owner, sequence the previous owner, unit the
 object. It carries no pad capture cue; the viewer uses it to drop the previous owner's selection and control groups. A
 same-owner call, a missing unit and a player that is not in the battle emit nothing.
+
+Event 33 `overwhelming_odds` reports that the player, the invader or the defender of a campaign's network battle, now has
+overwhelming odds (WGT-30), on the frame of its whole-map reveal and at most once for each. Sequence and unit are zero.
+Event 32 is reserved for another change.
 
 Event 10 `pad_captured` reports a real ownership transition, including capture,
 neutralization and child-death reclamation of a surviving pad (WNO-23/42).
@@ -1385,8 +1391,10 @@ recipient. The recipient must be a declared player; it need not be commandable. 
 holds one.
 
 After `FOGC`'s existing cell bytes, the optional coordinator-reserved `FREV` block records
-a uint64 count followed by ascending uint32 player IDs whose grids are held fully revealed.
-It appears only while a whole-map reveal is held (a restore removes the player's entry, and the block with the last one),
+a uint64 count followed by ascending uint32 player IDs whose grids are held fully revealed. An entry with bit 31 set is no
+hold but a mark: the player with the remaining bits got its one overwhelming-odds reveal of a campaign's network battle (WGT-30), and
+a restore leaves it. The block appears only while a whole-map reveal is held or a mark is set (a restore removes the player's
+hold, and the block with the last entry),
 so previous replay commands and canonical state bytes stay unchanged. The holds survive normal refresh and replay without Lua.
 
 After that, the optional `SREV` block records the script reveals that hold cells (V-25): a uint64 count, then per reveal in
@@ -1548,8 +1556,15 @@ plus a sum of optional-section bits, each section appended in bit order after th
 1 the reserve order, 2 the retreat heading, 4 the difficulty scales (WGT-128), 8 the named-ability
 locks (WST-41), 16 the retreat block list (WST-43: a uint32 count and that many ascending
 uint32 players), 32 one uint32 nonzero player, the conflict defender a neutral healer serves
-(WSH-01, BHR-10). Versions 7 through 70 are read; a setup without a section writes the same
-bytes as before that section existed. A uint32 location flag word immediately follows the payload
+(WSH-01, BHR-10), 64 the reinforcement block list (WST-43, laid out like the retreat block list), 128 the fog
+is off at the start (WST-42; no bytes of its own), 256 the network marks (WGT-30): uint32 flags (bit 1 the
+overwhelming-odds rule is off; other bits are rejected), uint32 invader and uint32 defender, two different
+players of the setup. Only a battle of a network campaign has the network marks.
+Bit 512 appends starting relations when any pair differs from teams. A uint32 roster count
+precedes three uint64 masks per player in roster order (defined, allied, enemy). Each bit
+addresses a target by roster index. A defined pair with neither outcome is neutral.
+Without this part playback uses teams, including for old recordings. Versions 7 through 1030
+are read. An absent section preserves the previous bytes. A uint32 location flag word immediately follows the payload
 version: bit 1 the location is corrupted, bit 2 the conflict planet was destroyed before the battle (WSW-07); other bits are
 rejected. These copied flags survive child replays and checkpoints independently of the retained parent. Each account stores its Q24 AI build-time multiplier
 immediately after its credit multiplier. Replay and checkpoint loading retain this
@@ -1650,6 +1665,18 @@ then per test uint32 kind, uint32 owner, uint64 unit, uint64 blocked-player coun
 team-change count then per change uint32 player and uint32 team (TL-24, ascending player)), placed after the super weapon
 block. A battle without the tag writes neither and keeps every other byte.
 
+Opcode 58 action 10 uses bit 8 for AI (set) or Human (clear). After the player it carries exactly five signed
+64-bit Q24 multipliers in hull, shields, damage, credits and build time order. Combat values are in [0, 256]
+and economy values in [0, 2^32]. Hull and build time must be positive. Human requires five ones.
+The command changes the side's rules in command order. Hull, shields and hardpoint health follow the same
+rule. When a side gains an AI, each value keeps its share of the new maximum. When an AI gives way to Human,
+current points stay unchanged up to the new maximum. Replacing an AI with another type multiplies current
+points by the incoming factor and caps them at the new maximum. Hardpoints use the hull factor. Naming the
+current type again changes nothing and emits no command, even though different types can share factors.
+Playback needs no AI tables. The save's child log retains the resolved values. Loading binds
+only executed changes, leaving saved health untouched and queued switches pending. Without action 10 the
+entry rules remain in force, including in older recordings and saves.
+
 ## Opening arrival
 
 Tag 24 (`replay_extension_opening_arrival`) is optional and present only in a campaign space battle whose attacker arrives
@@ -1663,10 +1690,10 @@ state. A battle without the tag writes the same bytes as before.
 
 ## Paused frame
 
-Tag 25 (`replay_extension_paused_frame`) is optional and present only in a space battle in which a reinforcement call-in ran
+Tag 25 (`replay_extension_paused_frame`) is optional and present only in a space battle in which a purchase, cancel or call-in ran
 in a paused frame (`docs/behaviour/tactical-time-controls.md` TM-10a, TP-03a). Its body is a uint32 version 1, a uint32 count
 (at least one) and then that many keys, each uint64 tick, uint32 player and uint64 sequence, strictly increasing. Every key
-names a command of the replay's command table, a reinforcement call-in that is not a debug command. The call-in does not run in
+names a command of the replay's command table, a non-debug purchase, cancel or call-in. The command does not run in
 its tick's command phase: it ran after tick `tick - 1` completed and before tick `tick` ran, so a replay, a restored log and a
 playback run each marked command first, before that tick, in key order. A recording that ends in the paused frame has its final
 tick count one past the completed tick, so every command stays below it. A battle without the tag writes the same bytes as
@@ -1682,6 +1709,20 @@ a command, but it has its tick track ships and prepares the collision views of i
 them (legacy EAWR-11456); a replay does the same at the same point of the tick, without searching. The per-tick input of a network
 match leaves the records out, because every peer runs the searches itself. A battle without the tag writes the same bytes as before,
 and a replay recorded before the tag existed plays back as it did.
+
+## Space fleet grouping
+
+Tag 27 (`replay_extension_space_fleet_grouping`) identifies the initial grouping rule, live movement edits and transitions from older saves. See the DEV-66 values below.
+
+## Fitted space fog
+
+Tag 29 (`replay_extension_fitted_space_fog`) selects fitted fog cells (V-18) in new space battles.
+Its four-byte body is a single uint32 version, which must be 1. Land battles reject it.
+For each axis divide the declared extent by the desired spacing, round up and cap the count at 512.
+With the tag, divide the extent by that count to get the spacing, rounded to the nearest Q24 value.
+Cells are square: where the two axes give different values, both keep the authored spacing.
+Without it, retain the authored spacing even at the cap. A checkpoint carries this choice in its
+tactical replay header. Continuing and saving an untagged battle leaves it untagged.
 
 ## Cooperative battle controllers
 
@@ -1804,6 +1845,15 @@ The optional controller setup extension now requires v4. Its field layout is
 unchanged. All co-op synthetic fixtures use the current extension; older opt-in
 extensions are rejected. Policy-disabled replay and encoding bytes are unchanged.
 
+## Galactic free creation
+
+The native `magic` entry stores a version, player, planet, requested type, tagged actor count
+and actor identities as little-endian uint64 values. Bit 63 of the count reports construction
+to the story. Bit 62 marks a plan's free creation. When it creates an object of the requested
+type, playback cancels pending returns of that type for all players on all planets.
+`Spawn_Unit` leaves bit 62 clear. Older recordings also have it clear and cancel no returns.
+Readers mask off both bits before reading the actor list.
+
 ## Galactic checkpoint agreement
 
 The GC setup domain is `galactic-campaign-v2` and its `GCSU` payload requires wire version 3.
@@ -1826,7 +1876,13 @@ committing; tactical and skirmish fixtures are outside this upgrade target.
 
 ### Fleet grouping
 
-Optional tactical header extension 27 has length 4 and a little-endian uint32 value of 1. It selects DEV-66 for the battle and adds FGRP to canonical state. Absence keeps the previous bytes. Skirmish staging text v6 places the host flag after cheats.
+Optional tactical header extension 27 begins with a little-endian uint32. Values 1 to 3 have length 4. Value 1 keeps the original grouped circles and FGRP hash. Value 2 selects grouped side clearance and adds the starting Q24 share after FGRP. Value 3 identifies an initially disabled battle with live movement edits. Without a tag those edits use the old circles. Unedited disabled battles keep their bytes.
+
+Values 4 (originally grouped) and 5 (originally disabled) have length 12. The following uint64 is the first tick with side clearance after loading an older save. Earlier ticks use circles. This keeps the original campaign entry and avoids adding a player command or requiring debug permission. Skirmish staging text v6 places the host flag after cheats. Matching builds derive the same two-thirds starting share from that flag. Host edits travel as orders.
+
+Values 1 through 5 always wheel. Values 6 through 9 use the same layouts as 2 through 5 respectively, with DEV-66 mirroring and passing; every ship keeps its own place. Values 8 and 9 first use circles and wheel until the parking transition, then use both new rules. Values 14 through 17 are values 6 through 9 with the exchange of equal ships within a column. Value 14 is the normal grouped start.
+
+Values 10 through 13 preserve a battle that started under values 2 through 5 and resumed from a save. They append a uint64 turn transition tick to the corresponding old layout, giving lengths 12, 12, 20 and 20. At this tick new orders start using the DEV-66 turn, without the exchange. A battle keeps the exchange rule it started with. It cannot precede the parking transition. An order already planned retains its path.
 
 ### Space movement edits
 
@@ -1840,3 +1896,4 @@ Opcode 55 wraps 57 kind 10 with no units. Only an enabled space battle accepts i
 | 3 hullfactor, 4 turnfactor | unsigned Q24 from 0 to 10 |
 | 10 minturnspeed | unsigned Q24 from 0.05 to 1 |
 | 11 scatter | unsigned Q24 from 1 to 100 |
+| 12 sides | unsigned Q24 from 0.5 to 1, default 11184811 raw |

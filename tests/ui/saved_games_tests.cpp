@@ -585,6 +585,10 @@ void checkpoint_screen_models() {
             "a saved human seat nobody holds is no human row");
         expect(eawr::viewer::checkpoint_room_options(room, saved, humans, 77, {}, {5}).rows[1].human,
             "a faction a player joins or takes back a departed seat of is a human row");
+        // #14110: the save's auto-resolve rules, its fingerprint included, replace the room's choice.
+        saved.auto_resolve_selection = net::galactic_lobby_auto_resolve_rules(true, false); saved.auto_resolve_selection.fingerprint = 42;
+        expect(eawr::viewer::checkpoint_room_options(room, saved, humans, 77, assigned, {}).auto_resolve_selection == saved.auto_resolve_selection,
+            "a resumed room carries the saved auto-resolve rules");
         saved.vote_timeout_seconds = 0;
         expect(eawr::viewer::checkpoint_room_options(room, saved, humans, 77, assigned, {}).vote_timeout == 30,
             "a save that recorded no vote timeout keeps the room's value");
@@ -635,6 +639,27 @@ void checkpoint_screen_models() {
         const auto shown = eawr::viewer::checkpoint_lobby_model(false, true, timed, 90, bindings, peers, 3, progress, "", "", "");
         expect(!none && std::find(shown.rows.begin(), shown.rows.end(), "Battle vote timeout: 45 s") != shown.rows.end(),
             "the saved battle vote timeout is shown in the load summary");
+    }
+    {   // #14110: host and guest read the saved auto-resolve rules in the load summary, in the caption texts the screen passes in.
+        const auto caption = [](const std::string& key) {
+            return key == "TEXT_AR_RULE" ? std::string("Rules") : key == "TEXT_AR_MODERN" ? std::string("New")
+                : key == "TEXT_AR_ORIGINAL" ? std::string("Old") : key == "TEXT_AR_DIFFICULTY" ? std::string("Difficulty counts") : key;
+        };
+        for (const bool as_host : {true, false}) {
+            const auto rows_of = [&](const sim::galactic::MpRoster& from) {
+                return eawr::viewer::checkpoint_lobby_model(as_host, true, from, 90, bindings, peers, as_host ? 0U : 3U, progress, "", "", "",
+                    eawr::viewer::IdentityFactionName{}, "", caption).rows;
+            };
+            const auto has = [](const auto& rows, const std::string& line) { return std::find(rows.begin(), rows.end(), line) != rows.end(); };
+            const auto any = [](const auto& rows, const std::string& part) {
+                return std::any_of(rows.begin(), rows.end(), [&](const auto& row) { return row.find(part) != std::string::npos; });
+            };
+            const auto original = rows_of(roster);
+            expect(has(original, "Rules: Old") && !any(original, "Difficulty counts"), "an Original save shows its rules and no difficulty line");
+            auto modern = roster; modern.auto_resolve_selection = net::galactic_lobby_auto_resolve_rules(true, false);
+            const auto shown = rows_of(modern);
+            expect(has(shown, "Rules: New") && has(shown, "Difficulty counts: Off"), "a Modern save shows its rules and the saved difficulty choice");
+        }
     }
     progress.agreed = true; progress.restored = true;
     guest = eawr::viewer::checkpoint_lobby_model(false, true, roster, 90, bindings, peers, 3,
@@ -998,8 +1023,8 @@ void checkpoint_screen_reconciles_by_peer() {
     std::size_t calls = 0;
     for (auto at = source.find("viewer::reconcile_checkpoint_bindings("); at != std::string::npos;
          at = source.find("viewer::reconcile_checkpoint_bindings(", at + 1)) ++calls;
-    // The two real call sites, the restore fixture's own seat assignment (#7858) and the seat assignment applied again to a converted save (#7881).
-    expect(calls == 4, "exactly the two screen call sites, the restore fixture and the converted-save re-apply fit the assignment to the room (found " + std::to_string(calls) + ")");
+    // The two real call sites and three layout fixtures: a restore in progress (#7858), a converted save (#7881) and a save of several sides (hot join).
+    expect(calls == 5, "exactly the two screen call sites and the three layout fixtures fit the assignment to the room (found " + std::to_string(calls) + ")");
     const auto read = source.find("void EawrLanLobby::process_checkpoint_read()");
     const auto select = source.find("void EawrLanLobby::new_campaign()", read);
     expect(read != std::string::npos && select != std::string::npos, "the saved-game read source is present");
@@ -1575,7 +1600,9 @@ void checkpoint_bindings_follow_the_room() {
         listed.seats = {human(1, 1), human(2, 2), ai(3, 3)};
         listed.seats[0].human_side_id = 1; listed.seats[1].human_side_id = 2;
         const auto sided = eawr::viewer::checkpoint_join_choices(listed, [](const auto&) { return true; });
-        expect(sided.size() == 2, "#7869 with two human sides saved, no further faction is offered");
+        expect(sided.size() == 3 && sided[2].player == 3, "#11147 with two human sides saved, a playable AI faction is offered as a third side");
+        const auto two_playable = eawr::viewer::checkpoint_join_choices(listed, [](const auto& player) { return player.player != 3; });
+        expect(two_playable.size() == 2, "#11147 a faction the campaign does not let a player take is still not offered");
         listed.seats = {human(1, 1), human(2, 1), ai(3, 3)};
         listed.seats[0].human_side_id = 1; listed.seats[1].human_side_id = 1;
         const auto one_side = eawr::viewer::checkpoint_join_choices(listed, [](const auto&) { return true; });
@@ -1696,7 +1723,7 @@ void checkpoint_seating_never_refuses() {
         expect(crowd.size() == 7 && held.size() == 5 && joining == 2 && std::all_of(crowd.begin(), crowd.end(), [](const auto& row) { return row.player != 0; }),
             "#9796 more players than saved humans: the five saved seats (departed one included) are held, the other two join a faction");
     }
-    // A join to a faction the save cannot take (a third human side) or a peer without an entry never refuses.
+    // A join to a faction the save cannot take (here one no player may take) or a peer without an entry never refuses.
     {
         auto third = fitting; third[2] = {2, {}, 3};
         const auto fixed = eawr::viewer::normalize_checkpoint_bindings(saved, third, 3, joins);

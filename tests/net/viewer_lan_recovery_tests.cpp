@@ -136,9 +136,20 @@ void loopback(bool abrupt, bool departed_ahead, bool closed_before_launch, int f
         } occupied;
         const auto relay = [&] {
             if (!relay_host) return;
-            if (dropped) { require(relay_host->repair_closed_links(socket_auth)); require(relay_join->repair_closed_links(socket_auth)); }
+            const bool repairing_listener = dropped && final_window == 8;
+            if (dropped) {
+                require(relay_host->repair_closed_links(socket_auth));
+                // The temporary listener cannot forward anything. Let the host retry
+                // its bind before dialing the host-facing side of the relay.
+                if (repairing_listener && (!transient_seen || host->view().diagnostic_code == "EAWR-NET-1017")) return;
+                require(relay_join->repair_closed_links(socket_auth));
+            }
             for (unsigned i = 0; i < 256; ++i) {
-                auto a = relay_join->poll(), b = relay_host->poll();
+                auto a = relay_join->poll();
+                // Poll consumes a frame. Keep the guest's first rejoin request on
+                // its stream until the other side can actually forward it.
+                auto b = repairing_listener && relay_join->link(0) != net::LinkState::open
+                    ? std::optional<net::Received>{} : relay_host->poll();
                 if (b && !b->frame.empty() && b->frame[0] == net::lan_credentials_ack_kind) credential_ack = b->frame;
                 if (policy_disagreement == 8 && b && b->frame.size() == 37 && b->frame[0] == net::lan_credentials_ack_kind) b->frame[10] ^= 1U;
                 if (a && !a->frame.empty() && a->frame.front() == net::lan_credentials_kind) {
@@ -602,9 +613,9 @@ void loopback(bool abrupt, bool departed_ahead, bool closed_before_launch, int f
             if (fail_recovery && failed[0] && failed[1]) {
                 host->cancel(); join->cancel(); return;
             }
-            // The rejoin retry gate runs on this virtual clock; step it faster while the seat is held so a
-            // 1 s virtual retry does not cost ~1000 real sleeps.
-            clock += final_window == 8 && dropped && host->view().phase == viewer::LanPhase::reconnecting ? 100 : 1;
+            // Port release and rejoin already advance past the retry gates above.
+            // Keep the grace period at normal speed while real TCP handshakes run.
+            ++clock;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         if (final_window >= 5) {

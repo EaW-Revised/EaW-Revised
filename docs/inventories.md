@@ -164,7 +164,7 @@ players are most likely to notice.
 |---|---|---|---|
 | `ShipNameTextFiles` | 15 / 0 / 650 / 158 / 28 / 18 / authored | Pairs a unit type with a file of ship names; saves store the names (WGS-41). Choice and display are unverified | Not read (legacy EAWR-11888) |
 | `Tactical_Bribe_Cost` | 109 / 71 / 932 / 369 / 188 / 271 / 274 | Price of the bribe ability | Price is read; no effect in space battles (legacy EAWR-7621) |
-| `Sensor_Jamming_Ability/Owner_Particle_Effect` | 3 / 53 / 80 / 37 / 5 / 4 / 24 | Particle stays attached while the unit jams (ABG-16) | Not read (legacy EAWR-11890) |
+| `Sensor_Jamming_Ability/Owner_Particle_Effect` | 3 / 53 / 80 / 37 / 5 / 4 / 24 | Particle stays attached while the unit jams (ABG-16) | Applied in space battles (WJM-02) |
 | `Unit_Ability/Armor_Type` | 0 / 0 / 0 / 25 / 2 / 0 / 0 | Read as ability data; unverified | Dropped; only the object's own tag is read (legacy EAWR-11889) |
 | `MoveAttackWhileStopped` | 0 / 0 / 84 / 3 / 0 / 40 / 0 | Unverified | Not read (legacy EAWR-7743) |
 | `Always_Side_With_Defender`, `Always_Side_With_Invader` | 0 / 0 / 4 / 34 / 0 / 0 / 0 | Ownership fix-up after loading; not fully verified | Not read (legacy EAWR-7670) |

@@ -186,7 +186,12 @@ template <class FactionOf>
     for (const auto& seat : seats) {
         if (seat.player == 0) continue;
         if (seat.kind == SeatKind::human) humans.push_back(&seat);
-        else if (seat.kind == SeatKind::ai) computers.push_back(&seat);
+        else if (seat.kind == SeatKind::ai) {
+            // The computer's seat rests while a human plays its faction (hot join A4, or a loaded save): it is no player then.
+            const bool taken_over = !seat.active && std::any_of(seats.begin(), seats.end(), [&](const auto& other) {
+                return other.kind == SeatKind::human && other.active && other.player == seat.player; });
+            if (!taken_over) computers.push_back(&seat);
+        }
     }
     std::sort(humans.begin(), humans.end(), [](const auto* a, const auto* b) {
         return a->lobby_slot != b->lobby_slot ? a->lobby_slot < b->lobby_slot : a->seat_id < b->seat_id;

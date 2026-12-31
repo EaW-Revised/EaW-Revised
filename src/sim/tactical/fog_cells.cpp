@@ -182,6 +182,24 @@ core::Result<std::uint32_t> fog_ramp_down_step(const math::Fixed regrow_seconds)
     return core::Result<std::uint32_t>::success(static_cast<std::uint32_t>(quotient.limb[0]));
 }
 
+std::uint64_t overrun_first_frame(const math::Fixed seconds) noexcept {
+    if (seconds.raw() <= 0) return 0;
+    constexpr std::uint64_t frames_per_second = 30;
+    constexpr auto scale = static_cast<std::uint64_t>(math::Fixed::scale);
+    // Whole seconds and the rest apart: the product of a very long time and the frame rate would not fit.
+    const auto raw = static_cast<std::uint64_t>(seconds.raw());
+    return raw / scale * frames_per_second + (raw % scale * frames_per_second + scale - 1) / scale;
+}
+
+bool overwhelms(const math::Fixed stronger, const math::Fixed weaker, const math::Fixed multiple) noexcept {
+    if (multiple.raw() <= 0 || stronger <= weaker) return false;
+    const auto magnitude = [](const math::Fixed value) { return static_cast<std::uint64_t>(std::max<std::int64_t>(value.raw(), 0)); };
+    // stronger > weaker * multiple, both sides times the Q24 scale: 128-bit products neither round nor overflow.
+    const auto left = math::detail::multiply_u64(magnitude(stronger), static_cast<std::uint64_t>(math::Fixed::scale));
+    const auto right = math::detail::multiply_u64(magnitude(weaker), magnitude(multiple));
+    return math::detail::compare(left, right) > 0;
+}
+
 core::Result<void> validate_fog_rules(const FogRules& rules) {
     if (rules.cell_size.raw() <= 0) {
         return invalid("fog rules: the cell size must be positive");

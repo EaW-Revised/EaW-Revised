@@ -40,7 +40,7 @@ constexpr double degrees_per_radian = 180.0 / pi;
     return axes;
 }
 
-// FoC's two-sided segment-triangle test (Collision3::Collision_Test): the fraction along the
+// FoC's two-sided segment-triangle test: the fraction along the
 // segment where it meets `triangle`, when that lies in (0, limit). `min_determinant` is FoC's
 // 0.0001, rescaled when the test runs in a space other than the world's.
 [[nodiscard]] std::optional<double> segment_meets(const ShieldTriangle& triangle, const Vec3d& start,

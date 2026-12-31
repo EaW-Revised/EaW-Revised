@@ -67,13 +67,15 @@ Nothing here reaches the simulation.
 
 - WU-10. The bars are drawn in screen pixels over the unit (the command bar's `st_health*` and
   `st_shields*` components).
-- WU-11. The bar set is `GUI_Bracket_Size` 0, 1 or 2 when the type sets it; otherwise a fighter or
-  bomber gets the small bars, a frigate or capital ship the large ones, anything else (corvettes,
-  stations) the medium ones.
+- WU-11. `GUI_Bracket_Size` 0, 1 or 2 sets small, medium or large bars. Without an override,
+  land checks the body's categories in order. Infantry gets small bars, vehicles get medium bars,
+  remaining heroes get small bars and other objects get large bars (debug build). In space a fighter
+  or bomber gets the small bars, a frigate or capital ship the large ones, anything else the medium ones.
 - WU-12. Small, medium and large bars are 34, 68 and 102 reference pixels wide and 2 high (the
   atlas entries), scaled by the UI scale (screen height / 768).
-- WU-13. Each frame the bars are scaled by `Health_Bar_Scale` (1500) over the camera's distance to
-  the unit, never below `Min_Health_Bar_Scale` (1) (debug build). The owner's
+- WU-13. Each frame the bars are scaled by `Land_Health_Bar_Scale` (500) on land or
+  `Health_Bar_Scale` (1500) in space, divided by the camera's distance to the unit,
+  never below `Min_Health_Bar_Scale` (1) (debug build). The owner's
   retail footage (issue-311) agrees: at FoC's default camera distance (1000) a corvette's medium
   bar is about 100 reference pixels wide (68 x 1.5). A close camera therefore draws large bars:
   a craft's small bar is 51 reference pixels at distance 1000 and six times its width at 250
@@ -102,11 +104,21 @@ Nothing here reaches the simulation.
   close camera), so a hovered squadron of several craft showed a wall of oversized bars covering
   them. The squadron's own small bar by its icon (WU-22) already shows its health; hovering the
   icon shows nothing more (owner, hovered squadron health bars).
-- WU-16a (land). Pointing at any body of an unselected land squad shows the squad's one bar over the
-  squad, not the pointed trooper's own bar. No garrison flag shows until the squad is selected. A
-  hovered land vehicle shows its shield bar over its health bar, the same pair as when selected, so
-  WU-17 is a fighter-craft rule only. Retail capture (rig, retail debug build, Naboo, 20 December):
-  a hovered Stormtrooper squad and a hovered T2-B tank.
+- WU-16a (land, debug build). Hovering an unselected squad shows one bar over the body under
+  the pointer. The bar uses that member's display health, size and model bounds (WU-11 to WU-15,
+  WU-18). The same rule covers visible enemies, heroes and their escorts. The glow can cover
+  the whole squad and the tooltip can name the squad. The bar follows the current hit on each
+  update, with no delay on entry or linger on exit. With `GUI_Hide_Health_Bar` set, hover reveals
+  health only while the object is unselected. A selected factory with this flag keeps its health
+  hidden even under the pointer. The flag leaves land shields visible whether selected or hovered.
+  A selected infantry team keeps one bar showing the mean of its
+  members' health fractions, with the garrison flag when applicable. Moving across selected
+  members adds no bar.
+  Retail capture (Naboo, 1280 × 720, 29 December) showed the green bar move between two
+  full-health soldiers in one squad. A wounded member showed a shorter yellow fill. Selecting
+  the squad replaced the individual bar with a partly filled yellow-green bar that stayed when
+  the pointer moved away. A friendly guard, an enemy field commander and an enemy soldier each
+  showed one small bar. Friendly and enemy tanks both showed the cyan and green pair.
 - WU-17. A craft of a squadron never shows a shield bar and shows its own health bar only while it
   is shown by the pointer (WU-16); a squadron's container shows no bars in space (its icon does).
   Owner (battle world UI and squadron selection): "hovering a craft shows that craft's stats": the remake shows the hovered craft's
@@ -160,7 +172,7 @@ Nothing here reaches the simulation.
   layout for multiple heads: stacked flagship identities and the hero tray
   remain separate work (legacy EAWR-1194).
 
-The viewer reads `Health_Bar_Scale`, `Min_Health_Bar_Scale` and `Health_Bar_Spacing`
+The viewer reads `Health_Bar_Scale`, `Land_Health_Bar_Scale`, `Min_Health_Bar_Scale` and `Health_Bar_Spacing`
 from effective GameConstants XML (WSU-51/53). Team brackets replace the bounds lift
 with `Team_Healthbar_Offset` (WSU-54); squadron containers still have no space bracket.
 Missing or malformed constants are diagnosed and their dependent display is omitted.
@@ -171,9 +183,8 @@ root. The command wrapper has no hull. For a team the viewer takes the mean disp
 of visible members, centres the bracket over their posed bounds and applies the team offset.
 It reads the team's bracket size and hide flag, using the small bar when no size is authored.
 A vehicle with its own command wrapper uses the body's bounds, health and any authored shield
-pool. The viewer caps member bars at reference size unless the authored minimum is larger.
-The averaging, close-zoom cap and exact placement are presentation choices pending comparison
-with damaged teams at different zoom levels. No team shield pool is inferred from member health.
+pool. The WU-13 viewport limit applies on land too. The viewer approximates the selected team's
+position with the visible members' bounds. No team shield pool is inferred from member health.
 
 Selection reads both authored drag distances for box drawing, release and the
 right-button compass/cancel classification (selection S-2/O-2).

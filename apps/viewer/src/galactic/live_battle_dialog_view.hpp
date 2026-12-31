@@ -91,24 +91,61 @@ private:
     std::uint64_t metadata_{}, builds_{};
     bool valid_{};
 };
+// Only the prompt may supply the ticket. Reading the latest frame here checks admission, never re-polls the exchange.
+[[nodiscard]] inline std::optional<platform::LiveGameOrder> drawn_battle_order(const platform::LiveGameFrame& frame,
+    sim::galactic::SeatId seat, std::uint64_t conflict, bool tactical, const BattleDialogView* drawn,
+    const campaign::ForecastTicket* displayed = nullptr) {
+    if (drawn && drawn->conflict != conflict) drawn = nullptr;
+    if (drawn && drawn->pending_multiplayer) return platform::battle_choice_order(frame, seat, conflict, tactical, {});
+    if (!tactical && drawn && drawn->forecast_waiting) return std::nullopt;
+    auto ticket = drawn ? drawn->forecast : nullptr;
+    if (!tactical && drawn && displayed && ticket) {
+        if (*displayed) ticket = *displayed;
+        else if (frame.pending_conflict && frame.pending_conflict->conflict.id == conflict && frame.pending_conflict->forecast) {
+            ticket = frame.pending_conflict->forecast();
+            if (!ticket) return std::nullopt;
+        }
+    }
+    return platform::battle_choice_order(frame, seat, conflict, tactical, std::move(ticket));
+}
+
 // Pending/progress content is retained between immutable owner publications.
 class LivePendingBattlePublication final {
 public:
+    [[nodiscard]] std::string_view forecast_status() const {
+        if (!pending_ || !pending_->forecast) return "off";
+        if (!ticket_) return "waiting";
+        using Status = campaign::AutoResolveForecast::Status;
+        switch (ticket_->status) {
+        case Status::original: return "original";
+        case Status::forced: return "forced";
+        case Status::story: return "story";
+        case Status::land: return "land";
+        case Status::fallback: return "fallback";
+        case Status::ready: return "ready";
+        case Status::unavailable: return "unavailable";
+        }
+        return "unavailable";
+    }
     bool reuse(const platform::LiveGameFrame& frame, sim::galactic::SeatId seat,
         sim::galactic::PlayerId local, std::uint64_t metadata) {
-        if (!frame.pending_conflict) { pending_.reset(); return false; }
+        if (!frame.pending_conflict) { pending_.reset(); ticket_.reset(); return false; }
+        // The exchange can finish while the owner is paused on this same publication.
+        const auto ticket = frame.pending_conflict->forecast ? frame.pending_conflict->forecast() : nullptr;
         std::uint64_t response{};
         for (const auto& row : frame.battle_choice_responses)
             if (row.seat == seat && row.conflict == frame.pending_conflict->conflict.id) response = row.revision;
-        if (pending_ == frame.pending_conflict && tick_ == frame.session_tick && response_ == response
+        if (ticket_ == ticket && pending_ == frame.pending_conflict && tick_ == frame.session_tick && response_ == response
             && seat_ == seat && local_ == local && metadata_ == metadata && available_ == frame.tactical_available
             && refusal_ == frame.tactical_refusal && code_ == frame.tactical_refusal_code) return true;
+        ticket_ = ticket;
         pending_ = frame.pending_conflict; tick_ = frame.session_tick; response_ = response;
         seat_ = seat; local_ = local; metadata_ = metadata; available_ = frame.tactical_available;
         refusal_ = frame.tactical_refusal; code_ = frame.tactical_refusal_code;
         return false;
     }
 private:
+    campaign::ForecastTicket ticket_;
     std::shared_ptr<const campaign::PendingConflictView> pending_;
     sim::galactic::SeatId seat_{};
     sim::galactic::PlayerId local_{};
@@ -245,14 +282,17 @@ private:
         view.conflict = entry.id;
         view.pending_land = entry.layer == campaign::BattleLayer::land;
         view.pending_multiplayer = multiplayer;
+        view.solo_story_link = !multiplayer && !entry.linked_mission_options.empty();
         describe(entry.planet, entry.defender, entry.invader, passive_prompt);
         view.phase = BattleDialogPhase::choice;
         view.choice_ready = pending.choice_ready && !view.passive;
-        if (view.involved) view.refusal = frame.tactical_refusal;
+        view.land_prompt = pending.land.active;
+        if (view.involved) show_tactical_refusal(view, frame.tactical_refusal);
         for (const auto& response : frame.battle_choice_responses)
             if (response.conflict == entry.id && response.seat == seat) {
                 view.response_revision = response.revision;
-                if (!view.passive) view.refusal = response.refusal; // #8451: a bystander's panel has no advisor refusal
+                view.forecast_changed = !view.passive && response.refusal_key == campaign::forecast_changed.key;
+                if (!view.passive && !view.forecast_changed) view.refusal = response.refusal; // #8451: a bystander's panel has no advisor refusal
             }
         view.pending_retreat = pending.retreat;
         // DEV-43: the room's agreed rule, read from the session's own refusal (the session decides from the agreed setup).
@@ -281,6 +321,22 @@ private:
             const auto prompt = battle_prompt_state(frame, seat, local);
             view.fight_refusal = view.passive ? BattleClickRefusal::read_only : prompt.begin_refusal;
             view.auto_refusal = view.passive ? BattleClickRefusal::read_only : prompt.auto_refusal;
+        }
+        if (view.involved && (!view.pending_land || view.land_prompt) && !view.single_button && view.choice_ready
+            && !frame.auto_resolve_progress && pending.forecast) {
+            const auto ticket = pending.forecast();
+            if (!ticket) {
+                view.forecast_waiting = true;
+                // A networked vote never waits for the forecast of one machine.
+                if (!multiplayer) {
+                    view.auto_allowed = false;
+                    view.auto_refusal = BattleClickRefusal::not_ready;
+                }
+            } else if (ticket->status == campaign::AutoResolveForecast::Status::ready) {
+                view.forecast = ticket;
+                for (const auto& unit : ticket->player.units)
+                    view.forecast_icons.push_back(names.force_icon ? names.force_icon(unit.type) : std::string{});
+            }
         }
         // H073/H074 remain WGM-BP-U01 seams; no extra modal or pending retreat.
         if (pending.arbitration.forced_tactical && !tactical_available && view.refusal.empty() && !view.passive)

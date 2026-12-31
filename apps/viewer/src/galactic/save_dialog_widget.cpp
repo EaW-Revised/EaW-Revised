@@ -1,6 +1,7 @@
 #include "galactic_save.hpp"
 #include "saved_games.hpp"
 #include "galactic_mode_internal.hpp"
+#include "eawr/campaign/auto_resolve_fingerprint.hpp"
 #include "ui/battle_overlay.hpp"
 #include "ui/theme_builder.hpp"
 #include "ui/kit.hpp"
@@ -181,6 +182,32 @@ bool GalacticSaveControls::build_widgets() {
             }
         }
     }
+    // Only the host owns a door. Keep the setting with the Escape menu, under its authored buttons.
+    if (const auto& door = state_.options.lan_door) {
+        auto* frame = escape_dialog_->frame;
+        auto* joining = memnew(EawrUiCheck);
+        frame->add_child(joining);
+        joining->set_name("EAWR_GAME_JOINING");
+        joining->set_text(String::utf8(localized("TEXT_EAWR_ALLOW_JOINING").c_str()));
+        joining->set_tooltip_text(String::utf8(localized("TEXT_EAWR_ALLOW_JOINING_TIP").c_str()));
+        joining->set_pressed_no_signal(door->open());
+        const auto box = joining->get_combined_minimum_size();
+        // Keep the new row inside the frame with padding on all sides. Long translations may also need a wider frame.
+        const auto size = frame->get_size();
+        const float gap = box.y * 0.5F;
+        const float width = std::max(size.x, box.x + 2.0F * box.y);
+        frame->set_size(Vector2(width, size.y + box.y + gap));
+        if (width > size.x) {
+            for (const auto& gadget : escape_dialog_->gadgets)
+                if (auto* control = gadget.control)
+                    control->set_position(control->get_position() + Vector2((width - size.x) * 0.5F, 0));
+        }
+        // The caption renderer rounds each glyph. Let it use the spare right padding beyond the measured advance.
+        joining->set_size(Vector2(box.x + gap, box.y));
+        joining->set_position(Vector2((width - box.x) * 0.5F, size.y - gap));
+        action(joining, [this, joining] { state_.options.lan_door->set_open(joining->is_pressed()); });
+        buttons_.push_back(joining);
+    }
     modal_root_ = memnew(Control); root_->add_child(modal_root_);
     modal_root_->set_name("SaveModal"); modal_root_->set_anchors_and_offsets_preset(Control::PRESET_FULL_RECT);
     modal_root_->set_mouse_filter(Control::MOUSE_FILTER_STOP); modal_root_->hide();
@@ -196,11 +223,30 @@ bool GalacticSaveControls::prepare_options(const bool finish) {
         screen_options.game_root = state_.options.game_root;
         screen_options.mod_root = state_.options.mod_root;
         screen_options.context = EawrOptionsScreen::Context::in_game;
+        screen_options.multiplayer = state_.options.lan_start != nullptr;
+        if (!screen_options.multiplayer) screen_options.campaign_rules = [this](presentation::ui::PlayerSettings& settings) {
+            if (!state_.game || !state_.galaxy) return;
+            const auto rule = state_.game->frame(sim::galactic::SeatId{state_.galaxy->local.seat}).auto_resolve_selection;
+            settings.gameplay.modern_auto_resolve = rule.solver == sim::galactic::AutoResolveSolverId::modern;
+            settings.gameplay.auto_resolve_difficulty = rule.difficulty_modifiers;
+            settings.chosen_tweaks.insert("modern_auto_resolve");
+            settings.chosen_tweaks.insert("auto_resolve_difficulty");
+        };
         screen_options.apply_window = state_.options.capture_path.empty();
         // #9031: Accept with a changed galactic speed step sets this game's speed now.
         screen_options.gameplay_committed = [this](const presentation::ui::GameplaySettings& before,
                                                    const presentation::ui::GameplaySettings& after) {
             state_.apply_options_galactic_speed(before.strategic_speed, after.strategic_speed);
+            if (!state_.options.lan_start && state_.game && state_.galaxy
+                && (before.modern_auto_resolve != after.modern_auto_resolve
+                    || before.auto_resolve_difficulty != after.auto_resolve_difficulty)) {
+                sim::galactic::AutoResolveSelection rule;
+                if (after.modern_auto_resolve) rule.solver = sim::galactic::AutoResolveSolverId::modern;
+                rule.difficulty_modifiers = after.auto_resolve_difficulty;
+                if (after.modern_auto_resolve && state_.filesystem)
+                    rule.fingerprint = campaign::auto_resolve_file_fingerprint(*state_.filesystem);
+                state_.game->submit(platform::LiveGameOrder{sim::galactic::SeatId{state_.galaxy->local.seat}, sim::galactic::SetAutoResolve{rule}, {}});
+            }
             if (before.simplified_faction_colours != after.simplified_faction_colours)
                 state_.apply_options_faction_colours();
         };

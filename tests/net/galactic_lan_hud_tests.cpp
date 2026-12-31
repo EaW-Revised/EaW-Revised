@@ -1,4 +1,6 @@
 #include "galactic_lan_disconnect.hpp"
+#include "galactic_lan_door.hpp"
+#include "seat_offer_words.hpp"
 #include "galactic_lan_hud.hpp"
 #include "galactic_lan_roster.hpp"
 #include "eawr/platform/live_game_lockstep.hpp"
@@ -662,6 +664,15 @@ void players_list() {
     rows = gv::lan_roster_rows(seats, std::span<const gv::LanPlayer>{}, view, SeatId{2}, faction_of, words);
     expect(rows[1].name == "Player 2" && !rows[0].host, "a seat the lobby did not name gets a numbered name");
     expect(gv::lan_roster_rows(std::span<const Seat>{}, players, view, SeatId{2}, faction_of, words).empty(), "no seats, no rows");
+    // Hot join A4: a human took the computer's faction, so the computer's seat rests and is no row; it is one again when the human leaves.
+    auto taken = seats;
+    for (auto& row : taken) if (row.seat_id == SeatId{7}) row.active = false;
+    taken.push_back(seat(12, 4, SeatKind::human, 5));
+    rows = gv::lan_roster_rows(taken, players, view, SeatId{2}, faction_of, words);
+    expect(rows.size() == 5 && std::none_of(rows.begin(), rows.end(), [](const auto& row) { return row.seat == SeatId{7}; }), "a computer that rests is not listed");
+    for (auto& row : taken) if (row.seat_id == SeatId{7}) row.active = true; else if (row.seat_id == SeatId{12}) row.active = false;
+    rows = gv::lan_roster_rows(taken, players, view, SeatId{2}, faction_of, words);
+    expect(rows.size() == 6 && std::any_of(rows.begin(), rows.end(), [](const auto& row) { return row.seat == SeatId{7} && row.state == gv::LanRosterState::ai; }), "it plays on after the human");
     // Another language: the states and the AI name follow the table.
     gv::LanRosterWords french = words;
     french.you = "Vous"; french.left_quit = "A quittÃ©"; french.computer = "Ordinateur"; french.player = "Joueur";
@@ -911,6 +922,8 @@ void rejoin_screen() {
     const auto synced = hud::lan_rejoin_screen(view, three, true);
     expect(synced.shown && !synced.button && synced.title == "Back in the match" && synced.detail.find("tick 3364") != std::string::npos
         && synced.timing == "Rejoin took 7 s.", "the return is announced with its time");
+    const auto joined = hud::lan_rejoin_screen(view, three, true, true);
+    expect(joined.title == "You joined the game" && joined.timing == "Joining took 7 s.", "a new person was never here before");
     expect(!hud::lan_rejoin_screen(view, three, false).shown, "the line goes away");
     // The survivors' notice: a lost connection of a larger match may come back, a deliberate leave may not.
     view.departed = {{7}}; view.departed_lost = {{7}}; view.phase = lan::GalacticLanPhase::departed;
@@ -1084,8 +1097,130 @@ void disconnect_dialog() {
     expect(hud::lan_disconnect_chat(chat, 2, "Player") == "Leia: line 2\nPiett: line 3", "the newest lines");
 }
 
+// Hot join C5: the host's question about a new person, the lines about their way in, and the names afterwards.
+void somebody_wants_to_join() {
+    namespace lan = eawr::presentation::godot_backend;
+    namespace hud = eawr::viewer::galactic;
+    hud::LanDoorModel model;
+    model.words = hud::lan_door_words([](const std::string_view key) -> std::string {
+        if (key == "TEXT_EAWR_JOIN_ASKS") return "%s wants to play %s";
+        if (key == "TEXT_EAWR_JOIN_PLAYED") return "%s played %s.";
+        if (key == "TEXT_EAWR_JOIN_WAS_REMOVED") return "%s was removed.";
+        if (key == "TEXT_EAWR_JOIN_TIME") return "Refused in %s";
+        if (key == "TEXT_EAWR_JOIN_JOINED") return "%s joined";
+        if (key == "TEXT_EAWR_JOIN_LOADING") return "%s loads";
+        if (key == "TEXT_EAWR_JOIN_RETURNING") return "%s gets the game";
+        if (key == "TEXT_EAWR_JOIN_BATTLE") return "%s waits for the battle";
+        if (key == "TEXT_EAWR_JOIN_REFUSE") return "Refuse";
+        if (key == "TEXT_EAWR_JOIN_FAILED") return "%s failed: %s";
+        return {};
+    });
+    expect(model.words.accept == "TEXT_EAWR_JOIN_ACCEPT", "a missing word shows its key");
+    lan::GalacticLanView view;
+    view.phase = lan::GalacticLanPhase::running;
+    std::vector<hud::LanDoorSeat> seats{{{1}, "Rebels", "Leia", 1, false}, {{2}, "Empire", "Piett", 2, true}, {{3}, "Zann", "Tyber", 3, true}};
+    std::optional<lan::GalacticSeatDoor::Request> request;
+    expect(!model.dialog(request, view, seats).shown, "nobody asks");
+    request = lan::GalacticSeatDoor::Request{"Nova", 7, 38'001, false, 2};
+    auto dialog = model.dialog(request, view, seats);
+    expect(dialog.shown && dialog.number == 7 && dialog.title == "Nova wants to play Empire" && dialog.detail.empty() && dialog.timing == "Refused in 39 s", "the person chose; the host says yes or no");
+    request->faction = 9;
+    expect(model.dialog(request, view, seats).title == "Nova wants to play faction 9", "a faction without a seat in the list still has a name");
+    request->faction = 2;
+    // The name of a player the host removed, then of one whose seat somebody else has now.
+    view.removed_by_host = {{3}}; request->name = "Tyber";
+    expect(model.dialog(request, view, seats).detail == "Tyber played Zann.\nTyber was removed.", "the host reads what the name stood for");
+    view.removed_by_host.clear();
+    std::vector<hud::LanPlayer> players{{0, {1}, "Leia", "REBEL", "", 1}, {1, {2}, "Piett", "EMPIRE", "", 2}, {2, {3}, "Tyber", "UNDERWORLD", "", 3}};
+    view.newcomers = {{{3}, "Nova", 4}}; view.newcomers_joined = 1;
+    expect(model.take_newcomers(players, view) && players[2].player == "Nova" && !model.take_newcomers(players, view), "the new name, once");
+    seats[2].player = "Nova";
+    expect(model.dialog(request, view, seats).detail == "Tyber played Zann.\nTyber was removed.", "it still does after the seat has a new player");
+    // Beside a player who is there: a place of its own in the list, and a player of its own afterwards.
+    auto beside = view;
+    beside.newcomers.push_back({{6}, "Lando", 0, 3, 1});
+    expect(model.take_newcomers(players, beside) && players.size() == 4 && players[3].peer == 3 && players[3].player == "Lando" && players[3].faction == "REBEL"
+        && players[0].departure_control == players[3].departure_control && !players[0].departure_control.empty() && players[1].departure_control.empty()
+        && !model.take_newcomers(players, beside), "a player on a new seat is added once, and shares the faction");
+    // Hot join A4: a faction the computer plays, after the ones with players.
+    auto computers = view;
+    auto with_computer = seats; with_computer.push_back({{8}, "Hutts", "Computer", 4, false, true});
+    request->name = "Computer"; request->faction = 4;
+    dialog = model.dialog(request, computers, with_computer);
+    expect(dialog.title == "Computer wants to play Hutts" && dialog.detail.empty(), "the computer's faction has its name, and the computer is not a name somebody had here");
+    request->name = "Tyber";
+    const std::vector<hud::LanFaction> factions{{4, "HUTTS", "nobody plays the faction"}};
+    auto alone = players;
+    computers.newcomers = {{{7}, "Jabba", 0, 4, 4}};
+    expect(model.take_newcomers(alone, computers, factions) && alone.back().faction == "HUTTS" && alone.back().departure_control == "nobody plays the faction",
+        "a player on the computer's faction has its name, and nobody to share it with");
+    request->answering = true;
+    expect(!model.dialog(request, view, seats).shown, "the question closes with the answer");
+    // The notices.
+    expect(model.notice(view, 1000) == "Nova joined" && model.notice(view, 1000 + hud::LanDoorModel::notice_ms).empty(), "who joined, for a moment");
+    view.entry = {lan::GalacticLanEntryStage::loading, {2}, "Orion", {}, 0}; view.entries = {view.entry};
+    expect(model.notice(view, 9000) == "Orion loads", "how far somebody is");
+    using Stage = lan::GalacticLanEntryStage;
+    for (const auto stage : {Stage::asking, Stage::confirming, Stage::connecting, Stage::loading, Stage::returning}) {
+        view.entries.front().stage = stage;
+        expect(model.waiting(view) == std::vector<hud::LanDoorWaiting>{{{2}, "Orion", "Refuse (Orion)"}}, "the host may refuse them at every stage of the way in");
+        expect(model.waiting(view, true).size() == (stage == Stage::returning ? 1U : 0U), "beside the disconnect dialog only somebody the match may stand still for");
+    }
+    for (const auto stage : {Stage::none, Stage::joined, Stage::failed}) { view.entries.front().stage = stage; expect(model.waiting(view).empty(), "nothing to take back before or after it"); }
+    view.entry.stage = lan::GalacticLanEntryStage::waiting_battle; view.entries = {view.entry};
+    expect(model.notice(view, 9001) == "Orion waits for the battle", "nobody comes in during a battle");
+    expect(model.waiting(view) == std::vector<hud::LanDoorWaiting>{{{2}, "Orion", "Refuse (Orion)"}}, "and the host may still refuse them");
+    view.entries.insert(view.entries.begin(), {lan::GalacticLanEntryStage::waiting_battle, {3}, "Vega", {}, 0});
+    expect(model.notice(view, 9001) == "Vega waits for the battle\nOrion waits for the battle", "each who waits is named, not only the latest");
+    expect(model.waiting(view) == std::vector<hud::LanDoorWaiting>{{{3}, "Vega", "Refuse (Vega)"}, {{2}, "Orion", "Refuse (Orion)"}}, "and each has a Refuse of their own seat");
+    view.entries.front().stage = Stage::returning;
+    expect(model.notice(view, 9001) == "Vega gets the game\nOrion waits for the battle", "also one who is further than the other");
+    view.entries.front().stage = lan::GalacticLanEntryStage::failed;
+    expect(model.waiting(view) == std::vector<hud::LanDoorWaiting>{{{2}, "Orion", "Refuse (Orion)"}}, "one who is refused leaves the other's button");
+    view.entry.stage = lan::GalacticLanEntryStage::failed; view.entry.refusal = "no_link";
+    expect(model.notice(view, 9002) == "Orion failed: no connection" && model.notice(view, 9002 + hud::LanDoorModel::failed_notice_ms).empty(), "why it failed, for a moment");
+    // The new person's own screen: the steps of a return, in the words of somebody who was never here.
+    lan::GalacticLanView own;
+    own.entering = true; own.phase = lan::GalacticLanPhase::connecting;
+    auto screen = hud::lan_rejoin_screen(own, players, false);
+    expect(screen.shown && screen.quit && !screen.button && !screen.alone && screen.title == "Joining the game", "on the way in, with a way out");
+    own.rejoin.stage = lan::GalacticLanRejoinStage::receiving; own.rejoin.received_bytes = 512; own.rejoin.total_bytes = 1024; own.rejoin.can_continue_alone = true;
+    screen = hud::lan_rejoin_screen(own, players, false);
+    expect(screen.title == "Joining the game" && screen.progress == 0.5 && !screen.alone, "how much of the game is here");
+    own.recovery_refusal = "battle_running";
+    expect(hud::lan_rejoin_screen(own, players, false).detail == "The players are in a battle. You join when it is over.", "the battle comes first");
+    hud::LanNoticeModel news;
+    own.departed = {{2}, {3}};
+    const auto coming = news.notice(own, players, 1000);
+    expect(coming.find("left") == std::string::npos && coming.find("control") == std::string::npos, "on the way in nobody has left, the own seat least of all");
+    own.entering = false; own.phase = lan::GalacticLanPhase::running; own.recovery_refusal.clear(); own.departed = {{2}};
+    expect(news.notice(own, players, 1100).find("left") == std::string::npos, "nor does it hear afterwards who left before");
+    own.departed = {{2}, {1}};
+    expect(news.notice(own, players, 1200).find("left") != std::string::npos, "who leaves from then on is news");
+    for (unsigned code = 1; code < static_cast<unsigned>(eawr::net::GalacticSeatRefusal::count); ++code) {
+        const auto refusal = static_cast<eawr::net::GalacticSeatRefusal>(code);
+        if (refusal != eawr::net::GalacticSeatRefusal::invalid)
+            expect(hud::lan_entry_failure_line(std::string(eawr::net::galactic_seat_refusal_reason(refusal))) != "an unknown problem", "every reason has its words");
+    }
+}
+
+// The new person's own choice, before the host is asked.
+void faction_choice_words() {
+    namespace hud = eawr::viewer::galactic;
+    using Kind = eawr::net::SeatOfferKind;
+    const auto words = hud::seat_offer_words([](const std::string_view key) -> std::string {
+        if (key == "TEXT_EAWR_JOIN_PICK_FREE") return "%s (left)";
+        if (key == "TEXT_EAWR_JOIN_PICK_BESIDE") return "%s (shared)";
+        if (key == "TEXT_EAWR_JOIN_PICK_COMPUTER") return "%s (computer)";
+        return {};
+    });
+    expect(words.choose == "TEXT_EAWR_JOIN_PICK" && words.taken == "TEXT_EAWR_JOIN_PICK_TAKEN", "a missing word shows its key");
+    expect(hud::seat_offer_caption(words, Kind::free_seat, "Empire") == "Empire (left)" && hud::seat_offer_caption(words, Kind::beside_players, "Rebels") == "Rebels (shared)"
+        && hud::seat_offer_caption(words, Kind::computer, "Hutts") == "Hutts (computer)", "each faction says who plays it now");
+}
+
 int main() {
-    try { rejoin_screen(); notices(); refusal_releases_its_own_request(); departure_notice_expires(); transient_clock_notices(); clock_policy(); waiting_threshold(); shared_speed(); fixed_pace_storage(); cached_pause_notice(); battle_speed_notice(); players_list(); players_list_grouping(); disconnect_dialog(); host_removal(); }
+    try { somebody_wants_to_join(); faction_choice_words(); rejoin_screen(); notices(); refusal_releases_its_own_request(); departure_notice_expires(); transient_clock_notices(); clock_policy(); waiting_threshold(); shared_speed(); fixed_pace_storage(); cached_pause_notice(); battle_speed_notice(); players_list(); players_list_grouping(); disconnect_dialog(); host_removal(); }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
     return 0;
 }

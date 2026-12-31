@@ -373,14 +373,41 @@ struct EngineContractAccess {
         const auto& p = *e.player_ai(player);
         expect(!p.functions.empty() && !p.targets.empty(), "stock qualification test has authored functions and real planets");
         Goal goal; goal.function = 0; goal.target = p.targets.front();
-        // PL-25: the cash drop plans name no unit, so nothing about unit admission is missing for them.
-        const auto names_units = [](const PlanDef& plan) {
-            return std::any_of(plan.taskforces.begin(), plan.taskforces.end(), [](const auto& force) { return !force.teams.empty(); });
-        };
-        for (const auto& plan : e.plans_) if ((plan.magic && names_units(plan)) || plan.allow_free_store) {
+        for (const auto& plan : e.plans_) if (!plan.magic && plan.allow_free_store) {
             const auto input = e.galactic_selection(p, goal, plan);
             expect(input && !input->complete && !input->missing_facts.empty(), "unsupported stock plan names and refuses its missing live qualifications");
         }
+    }
+    // WGA-60/93: the installed magic plans that name units have every selection fact. The space defence plans find units, and every
+    // type a plan proposes by name is of the player's own faction.
+    static std::string magic_stock_facts(Engine& e, const Owner& owner, gc::GalacticSession& galaxy) {
+        const auto snapshot = galaxy.snapshot();
+        const auto& planets = snapshot->production()->planets;
+        const auto home = std::find_if(planets.begin(), planets.end(), [&](const auto& row) { return row.target_owner == owner.empire; });
+        expect(home != planets.end(), "the installed campaign gives the Empire a planet");
+        const auto provider = stock_selection_provider(owner.selection_content, owner.selection_plans, owner.world, owner.engine,
+            [&galaxy] { return galaxy.snapshot(); });
+        const auto& registry = snapshot->production()->technology_types;
+        std::string trace; std::size_t named{};
+        for (const auto& plan : e.plans_) {
+            if (!plan.magic || std::all_of(plan.taskforces.begin(), plan.taskforces.end(), [](const auto& force) { return force.teams.empty(); })) continue;
+            ++named;
+            const auto input = must(provider(owner.empire, home->planet, e.data_.goals.at(plan.goals.front()), plan));
+            expect(input->complete && input->missing_facts.empty(), "installed magic plan " + plan.name + " has every selection fact");
+            for (const auto& force : plan.taskforces) for (const auto& team : force.teams) for (const auto type : team.types) {
+                const auto row = std::lower_bound(registry.begin(), registry.end(), type, [](const auto& value, auto id) { return value.type < id; });
+                expect(row != registry.end() && row->type == type, "the type registry is complete");
+                expect(input->foreign_types.contains(type) != std::binary_search(row->affiliated_players.begin(), row->affiliated_players.end(), owner.empire),
+                    "WGA-510 only a type of another faction is left out of the proposals");
+            }
+            const auto usable = std::count_if(input->types.begin(), input->types.end(), [](const auto& row) { return row.second.magic_allowed; });
+            expect(std::none_of(input->types.begin(), input->types.end(), [&](const auto& row) {
+                return row.second.magic_allowed && owner.selection_content->types.at(row.first).cinematic_only; }), "no installed cutscene type is created");
+            if (plan.name.starts_with("GENERATEMAGICSPACEDEFENSE")) expect(usable > 0, "installed magic space defence finds units it may create");
+            trace += plan.name + ':' + std::to_string(input->types.size()) + ':' + std::to_string(usable) + ';';
+        }
+        expect(named > 0, "the installed catalog holds magic plans that name units");
+        return trace;
     }
     static std::string targeted_stock_facts(Engine& e, tactical::PlayerId player,
         const galactic_goals::MaterializedPlanCatalog& catalog) {
@@ -771,6 +798,7 @@ int main(int argc, char** argv) {
             }
             control.qualify(galaxy, executor, normal_runtime, normal_usability);
             const auto starbase_trace = ai::EngineContractAccess::starbase_stock_facts(*control.engine, control, galaxy);
+            const auto magic_trace = ai::EngineContractAccess::magic_stock_facts(*control.engine, control, galaxy);
             const auto targeted_trace = ai::EngineContractAccess::targeted_stock_facts(*control.engine, control.empire, *control.selection_plans);
             const auto goal = ai::EngineContractAccess::reserve_stock(*control.engine, control.empire);
             expect(goal.has_value(), "Normal Empire positive authored goal selects and reserves real paid proposal");
@@ -860,7 +888,7 @@ int main(int argc, char** argv) {
             const auto trace = replacement.state_sha256() + must(restored.state_hash()) + must(resumed.actions->state_hash()) + resumed.scripts.state_digest();
             expect(trace == galaxy.state_sha256() + must(saved.state_hash()) + must(control.actions->state_hash()) + control.scripts.state_digest()
                 && resumed.funding->state() == control.funding->state(), "fresh restored owner preserves next authored decisions, funding, Lua and paid admissions");
-            if (baseline.empty()) baseline = starbase_trace + targeted_trace + trace; else expect(starbase_trace + targeted_trace + trace == baseline, "Normal targeted facts/selection/reservation/Lua paid admission equal on 1/2/4/8");
+            if (baseline.empty()) baseline = starbase_trace + magic_trace + targeted_trace + trace; else expect(starbase_trace + magic_trace + targeted_trace + trace == baseline, "Normal targeted facts/selection/reservation/Lua paid admission equal on 1/2/4/8");
             std::cout << "Normal Empire live paid plan " << resumed.engine->plan(running->running_plan)->definition << ", builds=" << resumed.actions->purchases().size() << ", workers=" << count << '\n';
         }
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

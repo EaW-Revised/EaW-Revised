@@ -14,7 +14,7 @@ using namespace eawr::presentation::godot_backend::detail;
 
 namespace {
 
-assets::Texture make_texture(const std::uint8_t fill, const std::size_t levels = 1, const std::size_t authored = 0) {
+assets::Texture make_texture(const std::uint8_t fill, const std::size_t levels = 1, const std::uint8_t authored = 0) {
     assets::Texture texture;
     texture.source.logical_path = "data/art/textures/t" + std::to_string(fill) + ".dds";
     texture.source.authored_levels = authored;
@@ -285,6 +285,50 @@ int main() {
         try { TextureRecipe::settle_all(); }
         catch (const std::runtime_error& e) { threw = std::string(e.what()) == "destroyed loader failed"; }
         check(threw, "destroyed recipe retains its ordered exception");
+    }
+    {
+        ArrivalTextureWindow window;
+        for (unsigned i = 0; i < 8; ++i) check(window.admit(1), "a short arrival batch fits");
+        check(!window.admit(1), "a burst of small jobs stops at the request limit");
+        window = {};
+        constexpr auto cap = 128ULL << 20U;
+        check(!window.admit(0) && !window.admit(cap + 1), "invalid and oversized images do not consume a slot");
+        check(window.admit(cap - 1) && !window.admit(2) && window.admit(1) && !window.admit(1),
+              "the remaining byte limit survives a refused job and admits an exact fit");
+    }
+    // A synchronous arrival can ask before its restore recipe has been verified.
+    // Keep the verifier gated until the caller has obtained the worker's reader.
+    {
+        UploadIdentityPool verifier(1);
+        auto pixels = std::make_shared<const assets::Texture>(make_texture(84));
+        std::weak_ptr<const assets::Texture> lifetime = pixels;
+        auto file = *pixels;
+        std::promise<void> entered, resume;
+        auto gate = resume.get_future().share();
+        std::atomic<int> loads{};
+        TextureRecipe recipe(*pixels, [&](const assets::Source&) {
+            if (++loads == 1) {
+                entered.set_value();
+                gate.wait();
+            }
+            return std::optional<assets::Texture>(file);
+        }, texture_item(*pixels), pixels);
+        recipe.uploaded(&verifier);
+        entered.get_future().wait();
+        auto starting = std::async(std::launch::async, [&] { return recipe.arrival_reader(); });
+        const auto status = starting.wait_for(std::chrono::seconds(2));
+        resume.set_value();
+        auto read = starting.get();
+        TextureRecipe::settle_all();
+        check(status == std::future_status::ready, "a live request does not block on verification");
+        check(!recipe.retained() && read() == pixels && loads == 1,
+              "a delayed worker receives the exact upload without another decode");
+        read = {};
+        pixels.reset();
+        verifier.submit_job([] { return UploadIdentity{}; }, 0).wait();
+        check(lifetime.expired(), "the completed arrival holds no extra snapshot");
+        file.mips.front().bytes.front() = std::byte{0};
+        check(!recipe.arrival_reader()(), "a later request still refuses changed pixels");
     }
     // The upload path shares a recipe's snapshot into the identity inputs. The snapshot is released when a verdict is applied,
     // and every accessor settles ready verdicts first, so reading it twice (test, then use) can return null the second time

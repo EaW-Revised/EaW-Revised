@@ -145,6 +145,13 @@ void placement_rings() {
         return y >= -Fixed::scale / 1000 && x >= y - Fixed::scale / 1000;
     }), "no place lies outside the sweep");
 
+    all.places.clear();
+    query.outside_radius = Fixed::from_ratio(33, 100).value();
+    static_cast<void>(land_find_open_position(open.occupancy, query));
+    expect(lies(1, whole(1), {}) && lies(2, {}, query.outside_radius) && lies(5, tenths(28), {})
+        && lies(6, {}, query.outside_radius), "WLPA-57: beyond the cutoff each ring uses the same short distance");
+    query.outside_radius = {};
+
     // WLAB-16: a search that starts 50 units out does not try the point itself.
     all.places.clear();
     query.sweep.reset(); query.start_radius = whole(50);

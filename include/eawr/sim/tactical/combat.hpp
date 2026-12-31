@@ -2,6 +2,7 @@
 
 #include "eawr/core/result.hpp"
 #include "eawr/sim/tactical/damage.hpp"
+#include "eawr/sim/tactical/land_weapon_pose.hpp"
 #include "eawr/sim/tactical/tsw.hpp"
 #include "eawr/sim/tactical/types.hpp"
 
@@ -9,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -105,6 +107,8 @@ struct ShotProfile {
     bool damages_random_hardpoints{}; // WAD-27: every delivery redirects to a random live destroyable hardpoint
     math::Fixed acceleration{}; // WPJ-08: Projectile_Acceleration_Per_Frame, either sign
     ShotCategory category{ShotCategory::other}; // WLEN-19
+    // LR2-14: Projectile_Category DEFAULT. On its way to its target the ground does not stop it.
+    bool default_category{};
     friend bool operator==(const ShotProfile&, const ShotProfile&) = default;
 };
 
@@ -196,6 +200,8 @@ struct WeaponProfile {
     math::Fixed turbo_delay{math::Fixed::from_raw(math::Fixed::scale)};
     math::Fixed power_to_weapons_delay{math::Fixed::from_raw(math::Fixed::scale)};
     bool fire_in_defend_mode{true}, fire_in_turbo_mode{true}, fire_in_power_to_weapons_mode{true};
+    // Spawn uses the authored maximum seconds directly. Synthetic profiles may supply only hundredths.
+    std::optional<std::uint32_t> spawn_limit_frames{};
     [[nodiscard]] bool fires_in_mode(const bool rocket) const noexcept {
         return rocket ? fire_in_rocket_mode : fire_in_normal_mode;
     }
@@ -514,6 +520,10 @@ struct CombatProfile {
     math::Fixed stickiness{};
     // WDP-01: present only on a type whose SPOILER_LOCK clips move a weapon bone off its bind point.
     std::optional<DeployPoseTable> deploy_poses{};
+    LandWeaponRig land_rig{};
+    math::Fixed land_blend_ticks{}, land_move_blend_ticks{}, land_walk_cutoff{};
+    math::Fixed land_speed_factor{math::Fixed::from_raw(math::Fixed::scale)};
+    bool projectile_selects_muzzle{};
     friend bool operator==(const CombatProfile&, const CombatProfile&) = default;
 };
 
@@ -578,6 +588,10 @@ struct CombatTable {
     bool auto_rotate_for_targeting{};
     [[nodiscard]] const TargetFootprint* footprint(TypeId type_id) const noexcept;
     std::vector<CombatProfile> avoidance_obstacles{}; // FD-10: geometry-only, strictly increasing type_id
+    std::vector<CampaignRelations> campaign_relations{};
+    // TL-24: the session owns its combat table. Script stances are sparse and directional.
+    using ScriptStances = std::map<std::pair<PlayerId, PlayerId>, bool>;
+    ScriptStances script_stances{};
     friend bool operator==(const CombatTable&, const CombatTable&) = default;
 };
 
@@ -640,7 +654,7 @@ inline constexpr std::uint32_t first_scan_slot = 0xffff0003U;    // spawn: the f
 inline constexpr std::uint32_t station_upgrade_phase_slot = 0xfffe0009U; // WSL-31, coordinator-reserved
 inline constexpr std::uint32_t rocket_path_slot = 0xfffe0010U; // RFL-03, coordinator-reserved
 inline constexpr std::uint32_t opening_arrival_slot = 0xfffe0014U; // OA-04: the opening arrival's head start
-inline constexpr std::uint32_t land_attack_variant_slot = 0xfffe001aU; // UA-16, coordinator-reserved: drawn by the view only
+inline constexpr std::uint32_t land_attack_variant_slot = 0xfffe001aU; // UA-16: shared shot clip selection
 inline constexpr std::uint32_t death_clone_slot = 0xfffe001fU; // UA-07, coordinator-reserved: drawn by the view only
 inline constexpr std::uint32_t spawn_slot_flag = 0x80000000U;    // | weapon index: initial countdown
 
@@ -811,6 +825,7 @@ enum class ProjectileExpiryReason : std::uint32_t {
     rocket_path_exhausted = 4,
     explicit_request = 5,
     ground_contact = 6, // coordinator-reserved: LR2-12, terminal once at terrain/water contact
+    base_shield_contact = 7, // coordinator-reserved: LBS-05, spent at a dome without striking the generator
 };
 
 // weapon is the slot's HardPoints index (object_weapon for the unit's own weapon); a shot's
@@ -868,6 +883,9 @@ struct CombatEvent {
     // WABS-07: an Absorb_Blaster handler took this redirected hit without raising the hull, so no handler sound plays.
     // Presentation only, excluded from canonical event encoding.
     bool absorbed_full{};
+    // Preserve the launch decision for the interpolated skeleton without taking another draw.
+    bool presentation_b{};
+    std::optional<std::array<std::uint16_t, 3>> presentation_box{};
     friend constexpr bool operator==(const CombatEvent&, const CombatEvent&) noexcept = default;
 };
 

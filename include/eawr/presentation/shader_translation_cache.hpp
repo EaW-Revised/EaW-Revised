@@ -81,6 +81,8 @@ public:
     // never a mod, game or release directory. Construction does no I/O.
     Cache(std::filesystem::path user_directory, Limits limits);
     [[nodiscard]] Result lookup(const Key& key, bool translation_allowed, const Validate& validate) const;
+    // STC-11: an entry that is there already stays readable until the new one has taken its place in one step; on any other
+    // answer than `stored` it is unchanged.
     [[nodiscard]] Status store(const Key& key, bool translation_allowed,
         std::span<const std::uint8_t> payload, const Validate& validate) const;
     [[nodiscard]] Status invalidate(const Key& key, bool translation_allowed) const;

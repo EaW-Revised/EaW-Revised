@@ -8,6 +8,7 @@
 #include "../math/wide.hpp"
 #include "../replay_internal.hpp"
 #include "combat_internal.hpp"
+#include "entity_lookup.hpp"
 #include "blast_internal.hpp"
 #include "fighters_internal.hpp"
 #include "motion_internal.hpp"
@@ -140,6 +141,34 @@ core::Result<void> detail::prepare_projectile_defences(CombatWorld& world,
     return world.projectile_defences.rebuild(std::move(registered));
 }
 
+// BP-01: the workers fill one owner mask each and the masks are combined in order.
+core::Result<std::uint64_t> TacticalSession::Impl::base_power_players(const std::vector<LiveUnit>& units,
+    const PartitionExecutor& executor) const {
+    std::array<std::uint64_t, tick_partition_count> bearers{};
+    const auto gathered = executor.execute_phase("base-power", tick_partition_count, [&](const std::size_t partition) {
+        const auto range = partition_range(partition, units.size());
+        for (auto slot = range.begin; slot < range.end; ++slot) {
+            const auto* health = health_profile(units[slot]);
+            if (health == nullptr || !health->provides_base_power
+                || (units[slot].durability && units[slot].durability->hull.raw() <= 0)) continue;
+            const auto owner = std::lower_bound(setup.players.begin(), setup.players.end(), units[slot].state.owner,
+                [](const Player& candidate, const PlayerId id) { return candidate.player_id < id; });
+            bearers[partition] |= std::uint64_t{1} << static_cast<std::size_t>(owner - setup.players.begin());
+        }
+    });
+    if (!gathered) return core::Result<std::uint64_t>::failure(gathered.error());
+    std::uint64_t owners{};
+    for (const auto mask : bearers) owners |= mask;
+    std::uint64_t powered{};
+    for (std::size_t owner = 0; owner < setup.players.size(); ++owner) {
+        if ((owners & (std::uint64_t{1} << owner)) == 0) continue;
+        for (std::size_t player = 0; player < setup.players.size(); ++player)
+            if (player == owner || allied(setup.players[owner].player_id, setup.players[player].player_id))
+                powered |= std::uint64_t{1} << player;
+    }
+    return core::Result<std::uint64_t>::success(powered);
+}
+
 core::Result<detail::CombatWorld> TacticalSession::Impl::combat_world(std::vector<LiveUnit>& units,
     const std::vector<std::pair<EntityId, math::Vec3>>& starts, const std::uint64_t frame,
     const PartitionExecutor& executor, const bool cease_fire, detail::CombatWorld* const replaced) const {
@@ -162,32 +191,13 @@ core::Result<detail::CombatWorld> TacticalSession::Impl::combat_world(std::vecto
         std::vector<std::optional<core::Diagnostic>> errors(units.size());
         std::vector<detail::ProjectileDefenceAbilityInput> defence_inputs(units.size());
         const auto instances = current_snapshot->instances();
-        // BP-01: which players have base power. Only content with a type that needs it pays for the gather;
-        // the workers fill one owner mask each and the masks are combined in order.
+        // BP-01: which players have base power. Only content with a type that needs it pays for the gather.
         std::uint64_t powered_players{}; // bit k: players[k]
         if (std::any_of(durability.profiles.begin(), durability.profiles.end(),
                 [](const DurabilityProfile& profile) { return profile.requires_base_power; })) {
-            std::array<std::uint64_t, tick_partition_count> bearers{};
-            const auto gathered = executor.execute_phase("base-power", tick_partition_count, [&](const std::size_t partition) {
-                const auto range = partition_range(partition, units.size());
-                for (auto slot = range.begin; slot < range.end; ++slot) {
-                    const auto* health = health_profile(units[slot]);
-                    if (health == nullptr || !health->provides_base_power
-                        || (units[slot].durability && units[slot].durability->hull.raw() <= 0)) continue;
-                    const auto owner = std::lower_bound(setup.players.begin(), setup.players.end(), units[slot].state.owner,
-                        [](const Player& candidate, const PlayerId id) { return candidate.player_id < id; });
-                    bearers[partition] |= std::uint64_t{1} << static_cast<std::size_t>(owner - setup.players.begin());
-                }
-            });
-            if (!gathered) return core::Result<detail::CombatWorld>::failure(gathered.error());
-            std::uint64_t owners{};
-            for (const auto mask : bearers) owners |= mask;
-            for (std::size_t owner = 0; owner < setup.players.size(); ++owner) {
-                if ((owners & (std::uint64_t{1} << owner)) == 0) continue;
-                for (std::size_t player = 0; player < setup.players.size(); ++player)
-                    if (player == owner || allied(setup.players[owner].player_id, setup.players[player].player_id))
-                        powered_players |= std::uint64_t{1} << player;
-            }
+            const auto powered = base_power_players(units, executor);
+            if (!powered) return core::Result<detail::CombatWorld>::failure(powered.error());
+            powered_players = powered.value();
         }
         const auto filled = executor.execute_phase("combat-world", tick_partition_count, [&](const std::size_t partition) {
             const auto range = partition_range(partition, units.size());
@@ -242,6 +252,8 @@ core::Result<detail::CombatWorld> TacticalSession::Impl::combat_world(std::vecto
                 if (land && !fog) entry.visible_to = ~std::uint64_t{0};
                 const bool land_wrapper = land && land->requests.contains(state.entity_id);
                 entry.profile = land_wrapper ? nullptr : combat.find_target_type(state.type_id);
+                // WLAB-19/71, WDP-09: orders, squad scans and shots all select the active barrel, even on a static model.
+                if (land && entry.profile) entry.alternate_projectile = land->alternate_projectile(entry.id);
                 if (land && entry.profile && !land->content.fire_deployments.empty()) {
                     const auto fire = land->content.fire_deployments.find(state.type_id);
                     if (fire != land->content.fire_deployments.end()) {
@@ -285,11 +297,10 @@ core::Result<detail::CombatWorld> TacticalSession::Impl::combat_world(std::vecto
                         entry.facing_destination = destination->state.position;
                 }
                 // OR-12: a ship's attack or attack-move on a unit names its formation's attack target; a squadron's
-                // craft read their team's instead (WSQ-41). BP-01: an object that needs base power and has no locomotor has no
-                // formation (T-08), so nothing names the target again once the power loss dropped it.
-                const bool needs_power = entry.durability_profile != nullptr && entry.durability_profile->requires_base_power;
+                // craft read their team's instead (WSQ-41). Without a locomotor there is no formation to restore a
+                // lost target, even when the object has a speed and turn rate (T-08).
                 if ((state.order.kind == OrderKind::attack || state.order.kind == OrderKind::attack_move)
-                    && state.order.target != invalid_entity_id && !(entry.immobile && needs_power)
+                    && state.order.target != invalid_entity_id && !entry.immobile
                     && motion.find(state.type_id) != nullptr && !motion.squadrons.find_craft(state.type_id)) {
                     entry.order_target = state.order.target;
                     entry.order_hardpoint = state.order.hardpoint;
@@ -298,6 +309,7 @@ core::Result<detail::CombatWorld> TacticalSession::Impl::combat_world(std::vecto
                 entry.fire_rate = ion_fire_rate(unit.ion_stun, world.frame); // IS-06
                 entry.hold_fire = unit.hold_fire || cease_fire;
                 // BP-01: an object that needs base power has no target and does not fire while its player has none.
+                const bool needs_power = entry.durability_profile != nullptr && entry.durability_profile->requires_base_power;
                 entry.unpowered = needs_power
                     && (powered_players & (std::uint64_t{1} << entry.player_index)) == 0;
                 if (entry.unpowered) entry.hold_fire = true;
@@ -406,30 +418,27 @@ core::Result<detail::CombatWorld> TacticalSession::Impl::combat_world(std::vecto
         if (!cloaked) return core::Result<detail::CombatWorld>::failure(cloaked.error());
         for (std::size_t slot = 0; slot < world.teams.size(); ++slot) {
             const auto container = world.teams[slot].first;
-            const auto found = std::lower_bound(world.units.begin(), world.units.end(), container,
-                [](const detail::CombatUnit& unit, const EntityId id) { return unit.id < id; });
-            if (found == world.units.end() || found->id != container) continue;
+            auto* found = detail::find_entity(world.units, container, [](const auto& row) { return row.id; });
+            if (found == nullptr) continue;
             found->stealth_on = (team_stealth[slot] & 1U) != 0;
             found->stealth_invisible = (team_stealth[slot] & 2U) != 0;
         }
         // AB-66 (#561): the craft of a squadron whose ION_CANNON_SHOT is on hold every other shot.
         const auto live = [&](const EntityId id) -> const LiveUnit* {
-            const auto found = std::lower_bound(units.begin(), units.end(), id,
-                [](const LiveUnit& unit, const EntityId value) { return unit.state.entity_id < value; });
-            return found != units.end() && found->state.entity_id == id ? &*found : nullptr;
+            return detail::find_entity(units, id, [](const LiveUnit& unit) { return unit.state.entity_id; });
         };
         for (const auto& [container, members] : world.teams) {
             const auto* owner = live(container);
             const auto* slot = owner != nullptr ? ion_slot(*owner) : nullptr;
             if (slot == nullptr || !slot->active) continue;
+            const auto* target = live(slot->target);
             for (const auto member : members) {
                 const auto* craft = live(member);
-                auto entry = std::lower_bound(world.units.begin(), world.units.end(), member,
-                    [](const detail::CombatUnit& unit, const EntityId value) { return unit.id < value; });
-                if (craft == nullptr || entry == world.units.end() || entry->id != member) continue;
+                if (craft == nullptr) continue;
+                // Filled from the same live rows, in slot order.
+                auto* entry = &world.units[static_cast<std::size_t>(craft - units.data())];
                 const auto* own = ion_slot(*craft);
                 entry->ion_held = true;
-                const auto* target = live(slot->target);
                 entry->ion_armed = own != nullptr && own->active && !(owner->nebula && owner->nebula->present)
                     && !(target != nullptr && target->nebula && target->nebula->present);
                 entry->ion_target = slot->target;
@@ -442,15 +451,18 @@ core::Result<detail::CombatWorld> TacticalSession::Impl::combat_world(std::vecto
             const auto range = partition_range(partition, world.units.size());
             for (auto index = range.begin; index < range.end; ++index) {
                 auto& entry = world.units[index];
+                const auto* member = &units[index];
                 const auto* holder = live(world.container_of(entry.id));
-                if (!holder || !lucky_slot(*holder)) holder = live(entry.id);
                 const auto* lock = holder ? lucky_slot(*holder) : nullptr;
+                if (!lock) {
+                    holder = member;
+                    lock = lucky_slot(*member);
+                }
                 if (!lock || !lock->active) continue;
                 entry.lucky_holder_type = holder->state.type_id;
                 entry.lucky_held = entry.ion_held = true;
                 const auto* target = live(lock->target);
-                const auto* member = live(entry.id);
-                entry.ion_armed = member && lucky_slot(*member) && target && lucky_target_valid(*holder, *target);
+                entry.ion_armed = lucky_slot(*member) && target && lucky_target_valid(*holder, *target);
                 entry.ion_target = lock->target;
                 entry.ion_target_hardpoint = lock->target_hardpoint;
             }

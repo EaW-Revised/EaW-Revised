@@ -321,6 +321,38 @@ void test_selection_replace() {
     expect(selection.replace({}) && selection.empty(), "an empty list clears it");
 }
 
+void test_battle_loss_relations() {
+    namespace tactical = sim::tactical;
+    const std::vector<tactical::SnapshotPlayer> players{{1, 10, false}, {2, 20, false}, {3, 30, false}};
+    const auto losses = std::make_shared<const std::vector<tactical::BattleLoss>>(
+        std::vector<tactical::BattleLoss>{{1, 10, 3, 1, 0}, {2, 20, 3, 4, 1}, {3, 30, 1, 2, 2}});
+    const auto results = [&](const tactical::CombatTable& combat, bool skirmish = false) {
+        const tactical::TacticalSnapshot snapshot(3, players, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, losses,
+            {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
+            tactical::TacticalSnapshot::publish_stances(combat, nullptr));
+        const auto info = [](tactical::TypeId type) {
+            return ui::ResultType{std::to_string(type), true, false, {}, 1.0};
+        };
+        if (skirmish) return ui::battle_results(snapshot, tactical::SnapshotRelations::teams(players), 1, info);
+        return ui::battle_results(snapshot, 1, info);
+    };
+    tactical::CombatTable combat;
+    expect(results(combat).totals == std::array<std::uint64_t, 2>{1, 6},
+        "skirmish counts both opposing teams without campaign relations");
+    combat.script_stances[{1, 2}] = true;
+    expect(results(combat, true).totals == std::array<std::uint64_t, 2>{1, 6},
+        "the skirmish team view ignores a script stance");
+    combat.script_stances.clear();
+    // Player 2 considers us hostile in both cases. Only our view of player 2 changes.
+    combat.campaign_relations = {{1, 6, 2, 4}, {2, 1, 0, 1}, {4, 1, 0, 1}};
+    const auto allied = results(combat);
+    expect(allied.totals == std::array<std::uint64_t, 2>{1, 2}
+        && allied.losses[1] == std::vector<ui::ResultLoss>{{30, "30", 2}},
+        "WBF-45: an ally on a separate team belongs to neither loss column");
+    combat.campaign_relations[0].allies = 0;
+    expect(results(combat) == allied, "WGP-83: a neutral third faction also contributes no losses or power");
+}
+
 void test_battle_results() {
     namespace tactical = sim::tactical;
     const std::vector<tactical::SnapshotPlayer> players{{1, 10, false}, {2, 10, false}, {3, 20, false}, {4, 10, true}};
@@ -388,6 +420,7 @@ int main() {
     test_card_click();
     test_selection_replace();
     test_battle_results();
+    test_battle_loss_relations();
     if (test::ui::failures() != 0) {
         std::cerr << test::ui::failures() << " unit card check(s) failed\n";
         return 1;

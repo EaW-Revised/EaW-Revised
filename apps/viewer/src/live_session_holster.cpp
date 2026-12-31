@@ -82,6 +82,9 @@ void LiveSessionView::advance_land_holster(const BattleScene& population, const 
         inputs.attack_clip = clip && !live::is_duel_clip(*clip)
             && (live::clip_variant_type(*clip) == animation::clip_types::attack || *clip == spin_move_clip);
         inputs.hero_clash = member.duel.has_value();
+        inputs.weapon_in_flight = std::ranges::any_of(snapshot->land_runs(), [&](const auto& run) {
+            return run.caster == member.entity && run.saber && run.saber->released;
+        });
         // D-13: no Berserker rush reaches the view, so that input stays false.
         for (std::uint64_t tick = holster.tick + 1; tick <= motion.tick; ++tick)
             if (const auto cue = holster.state.service(tick, *type, tactical::logical_frames_per_second, inputs))

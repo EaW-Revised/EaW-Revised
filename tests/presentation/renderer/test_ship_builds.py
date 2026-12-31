@@ -145,8 +145,9 @@ struct SpacePopulation {
         sim::RenderInstance instance; std::int64_t render{}; std::optional<HardpointGate> gate; std::optional<std::size_t> live;
         std::optional<std::uint32_t> alternate; std::optional<bool> blast_charged; TeamColour colour{};
         std::optional<std::uint32_t> model_mesh{}; bool shield{}, cloak{}, cloak_hidden{}, cloak_shown{};
+        std::optional<bool> dome_upgraded{};
     };
-    struct TurretBinding { int pose{}; std::optional<int> applied; Matrix attachment_frame{}; };
+    struct TurretBinding { int pose{}; std::optional<int> applied; std::optional<std::size_t> attachment_bone{}; };
     struct LivePose {
         std::size_t ship{}; std::vector<scene::HardpointState> hardpoints;
         std::optional<std::uint32_t> damage_alternate; std::optional<int> construction_hull;
@@ -183,7 +184,7 @@ __BATCH__
         void mark(std::size_t a, std::size_t b) { values.emplace(a, b); } std::size_t count() const { return values.size(); } } attachment_marks_;
     bool trace_frames_{};
     double refresh_ms_{};
-    std::uint64_t instance_count_{}, attachments_drawn_{}, shield_shells_shown_{}, stealth_shells_shown_{};
+    std::uint64_t instance_count_{}, attachments_drawn_{}, base_shield_domes_shown_{}, shield_shells_shown_{}, stealth_shells_shown_{};
     unsigned hull_builds{}, attachment_builds{};
     bool frame_missing{};                       // the model has no such bind frame at any pose
     Matrix frame_of_gun{at(3, 0, 1)};
@@ -194,7 +195,8 @@ __BATCH__
     bool attached_art_shown(const GatedInstance&) const { return true; }
     void log_unknown_shaders(const scene::Placement&) {}
     void gather_frame_pieces() { frame_pieces_.resize(pieces_.size()); for (std::size_t i = 0; i < pieces_.size(); ++i) frame_pieces_[i] = i; }
-    void refresh_instances(const particles::StepExecutor* workers = nullptr);
+    std::map<std::size_t, bool> live_domes_;
+    void refresh_instances(const particles::StepExecutor* workers = nullptr, bool pieces_gathered = false);
     void reuse_attachments(std::size_t ship, std::size_t source);
     bool switched_off_by_cloak(const GatedInstance& piece, bool cloaked) const;
     void size_slots() {
@@ -258,7 +260,7 @@ __KEEP_BUILD__
             std::optional<sim::math::Mat3x4> frame;
             if (!frame_missing) frame = frame_of_gun;
 __PLACE_ATTACHMENT__
-            hardpoint_turret_bindings_[*live_ship].emplace(static_cast<std::uint32_t>(hardpoint_index), TurretBinding{0, std::nullopt, *frame});
+            hardpoint_turret_bindings_[*live_ship].emplace(static_cast<std::uint32_t>(hardpoint_index), TurretBinding{0, std::nullopt, attachment_index});
 __ADD_PIECE__
             add_piece({&uploads_.at(3), true});
         }
@@ -447,7 +449,7 @@ def harness():
         '__ATTACHMENT_STEPS__': cut(ARRIVALS, '            const auto hardpoint_pass = [this, range, cursor, decision_index]',
                                     '        }\n        enqueue([this, range, appending] {'),
         '__DAMAGE__': cut(animation, '        std::optional<std::uint32_t> alternate;\n        if (pose.construction_hull) {',
-                          '    }\n    FrameTimer compose_timer('),
+                          '    }\n    return true;\n}\n\nbool SpacePopulation::compose_live_pieces('),
         '__VISIBILITY__': function('include/eawr/presentation/space/population_index.hpp',
                                    '[[nodiscard]] bool prepare_population_visibility('),
         '__CLOAK_HARDPOINT__': function('src/scene/space_population.cpp', 'bool cloak_hides_hardpoint('),

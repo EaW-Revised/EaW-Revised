@@ -28,6 +28,31 @@ void test_occupation_radius() {
     tactical::TrackedLeaf held{9, {}, {}, {units(1), {}}, units(200), units(200), units(200),
         tactical::collision_static, hull.parking_room};
     view.windows = {{held}};
+    {
+        auto& peer = view.windows.front().front();
+        peer.parking_room = units(150);
+        peer.parking_side = units(100);
+        tactical::LinearQuery q;
+        q.parking = true;
+        q.parking_facing = {units(1), {}};
+        q.x_extent = q.y_extent = units(90);
+        q.parking_side = units(60);
+        const auto hit = [&](int x, int y) {
+            q.start = q.end = {units(x), units(y)};
+            const auto result = tactical::find_linear_collision(view, 90, q);
+            expect(static_cast<bool>(result), "parking query succeeds");
+            return result && result.value() != 0;
+        };
+        expect(hit(0, 159) && !hit(0, 160), "mixed beams can touch side by side");
+        expect(hit(239, 0) && !hit(240, 0), "bows keep their full room");
+        expect(!hit(180, 159) && hit(179, 159), "the diagonal remains bounded by the circle");
+        peer.facing = {{}, units(1)};
+        expect(hit(189, 0) && !hit(190, 0), "a turned peer presents its beam");
+        peer.parking_side = peer.parking_room;
+        q.parking_side = q.x_extent;
+        expect(hit(0, 239) && !hit(0, 240), "share one restores circles");
+        peer = held;
+    }
     tactical::CollisionWorld world{90, {}, nullptr};
     world.layers[2] = &view;
     const auto open = tactical::nearest_open_position(*large.avoidance, hull, world, 1, 0, {}, {});
@@ -45,6 +70,29 @@ void test_occupation_radius() {
         expect(distance(a.destination, {}) >= units(5328), "a held room stays clear");
         for (const auto& b : mapped.value()) if (a.entity != b.entity)
             expect(distance(a.destination, b.destination) >= units(5328), "placed rooms stay clear");
+    }
+    {
+        auto pair = ships;
+        pair.resize(2);
+        pair[0].position = at(-2000, 0, 0);
+        pair[1].position = at(2000, 0, 0);
+        for (auto& ship : pair) {
+            ship.occupation_radius = units(100);
+            ship.parking_side = units(66);
+            ship.parking_yaw = units(0);
+        }
+        view.windows.front().clear();
+        for (int x = 100; x <= 900; x += 200) {
+            auto blocker = held;
+            blocker.start = blocker.end = {units(x), {}};
+            blocker.parking_room = units(100);
+            blocker.parking_side = units(66);
+            view.windows.front().push_back(blocker);
+        }
+        const auto row = tactical::map_group_move(pair, {}, world, 0, *large.avoidance);
+        expect(row && std::any_of(row.value().begin(), row.value().end(), [](const auto& slot) {
+            return slot.destination.x == units(1100) && slot.destination.y == units(0);
+        }), "the original ray still reaches a clear slot past the fine samples");
     }
     const auto corvette_radius = tactical::occupation_radius(
         *table.footprint(corvette_type), decimal("3.72"), decimal("1.5"), *table.avoidance);

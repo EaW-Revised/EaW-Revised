@@ -1,6 +1,10 @@
 #pragma once
 
+#include "eawr/presentation/particles/map_effect_plan.hpp"
+
 #include <cctype>
+#include <optional>
+#include <string>
 #include <string_view>
 
 namespace eawr::presentation::godot_backend::unit_emitters_detail {
@@ -26,8 +30,18 @@ namespace eawr::presentation::godot_backend::unit_emitters_detail {
 [[nodiscard]] inline bool gravity_well_emitter(const std::string_view name) { return has_prefix(name, "pgw"); }
 [[nodiscard]] inline bool missile_shield_emitter(const std::string_view name) { return has_prefix(name, "prs"); }
 
-[[nodiscard]] inline bool suppress_engine(std::string_view name, bool online, bool turbo) {
-    return (!online || turbo) && engine_emitter(name);
+// BP-42, AB-31: why an engine emitter stays off, for the report; null for an engine that runs and for any other type.
+[[nodiscard]] inline const char* engine_refusal(const std::string_view name, const bool online, const bool turbo) {
+    if (!engine_emitter(name)) return nullptr;
+    if (!online) return "engines off-line";
+    return turbo ? "turbo engines stand in" : nullptr;
+}
+
+// The report's line for an effect the plan did not admit, whatever the cause, a hardpoint's state included (BP-41);
+// nullopt when it runs.
+[[nodiscard]] inline std::optional<std::string> plan_refusal(const particles::MapEffectRecord& record) {
+    if (record.status == particles::MapEffectStatus::admitted && record.emitter_frame) return std::nullopt;
+    return record.proxy_name + ": " + record.detail;
 }
 
 } // namespace eawr::presentation::godot_backend::unit_emitters_detail

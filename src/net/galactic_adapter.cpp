@@ -4,6 +4,8 @@
 #include "eawr/sim/tactical/admission.hpp"
 
 #include <algorithm>
+#include <map>
+#include <optional>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -33,7 +35,7 @@ EAWR_GALACTIC_POLICY(DebugSetFleetOrbit, human_wire);
 EAWR_GALACTIC_POLICY(TacticalLayerCommand, human_wire);
 EAWR_GALACTIC_POLICY(SaveRequest, human_wire);
 EAWR_GALACTIC_POLICY(PostLoadFixup, engine_only); // internal restore prologue
-EAWR_GALACTIC_POLICY(SeatAdmit, engine_only); // a human joining a loaded save, load prologue only (#7869)
+EAWR_GALACTIC_POLICY(SeatAdmit, engine_only); // a human joining a loaded save (#7869) or, agreed, a running game (WGS-P12)
 EAWR_GALACTIC_POLICY(CreateFleet, human_wire);
 EAWR_GALACTIC_POLICY(AddFleetMembers, human_wire);
 EAWR_GALACTIC_POLICY(RemoveFleetMembers, human_wire);
@@ -73,6 +75,7 @@ EAWR_GALACTIC_POLICY(GuiClick, human_wire); // a seat raises its own HUD click t
 EAWR_GALACTIC_POLICY(InvasionAccept, human_wire); // the sending seat accepts its own prepared selection (GCMP-04)
 EAWR_GALACTIC_POLICY(StorySpeechDone, human_wire); // a seat's presentation reports the front story speech line finished (WST-109)
 EAWR_GALACTIC_POLICY(ConflictZoomDone, human_wire); // single-player only in effect: no multiplayer session holds a zoom (#9377)
+EAWR_GALACTIC_POLICY(SetAutoResolve, engine_only); // solo only
 EAWR_GALACTIC_POLICY(PendingBattleRetreat, human_wire); // DEV-43 #9634: a seat withdraws its own side from the pending prompt
 EAWR_GALACTIC_POLICY(StoryBattleSpeechDone, human_wire); // the same for a story battle's own speech line (WST-121)
 EAWR_GALACTIC_POLICY(StoryEscape, human_wire); // Escape during a story battle's cinematic (WST-122)
@@ -273,6 +276,12 @@ core::Result<galactic::GameCommand> GalacticSessionAdapter::authorize(const Seat
     if (!decoded) return decoded;
     // Only static facts: the agreed seat table (admitted joiners included), the payload class and the agreed setup flags. Anything that
     // depends on live state (an alert, a departure) is decided at execution, identically on every peer.
+    // WGS-P12: a new seat enters a running game only through the one admission every peer agreed on and built itself.
+    if (std::holds_alternative<galactic::SeatAdmit>(decoded.value().payload)) {
+        if (recovery_admission_ == decoded.value()) return decoded;
+        return fail_with<galactic::GameCommand>(session_errors::admission,
+            "A seat admission is not a player command: a new seat joins only through an agreed admission (WGS-P12).");
+    }
     const auto* issuer = seat(input.key.seat);
     if (!issuer) return fail_with<galactic::GameCommand>(session_errors::admission, "galactic input has unbound seat");
     if (issuer->kind != sim::SeatKind::human || issuer->player == 0)
@@ -321,9 +330,23 @@ bool GalacticSessionAdapter::is_rejoin(const SeatInput& input) const {
     return decoded && std::holds_alternative<galactic::SeatRejoin>(decoded.value().payload);
 }
 
+bool GalacticSessionAdapter::is_admission(const SeatInput& input) const {
+    const auto decoded = decode_galactic_input(input);
+    return decoded && std::holds_alternative<galactic::SeatAdmit>(decoded.value().payload);
+}
+
 core::Result<void> GalacticSessionAdapter::validate_recovery_input(const SeatInput& input) {
     const auto decoded = decode_galactic_input(input);
     if (!decoded) return core::Result<void>::failure(decoded.error());
+    if (const auto* admit = std::get_if<galactic::SeatAdmit>(&decoded.value().payload)) {
+        if (recovery_admission_) return fail_with<void>(session_errors::admission, "another seat admission waits for its tick");
+        if (auto valid = game_->validate_seat_admission(decoded.value()); !valid)
+            return fail_with<void>(session_errors::admission, valid.error().message);
+        // Its id is above every existing one, so the roster stays in order.
+        roster_.push_back({input.key.seat, admit->player, sim::SeatKind::human, admit->lobby_slot, true, admit->human_side});
+        recovery_admission_ = decoded.value();
+        return core::Result<void>::success();
+    }
     if (!std::holds_alternative<galactic::SeatRejoin>(decoded.value().payload)) return validate(input);
     const auto* original = seat(input.key.seat);
     const auto live = game_->galaxy().seats();
@@ -364,7 +387,23 @@ core::Result<void> GalacticSessionAdapter::install(const std::span<const SeatInp
     speed_refusals_.clear();
     bool predicted_pause = game_->battle() ? game_->child_paused()
         : game_->galaxy().clock().pause_depth > (game_->pending_conflict() || game_->battle_summary_hold() ? 1U : 0U);
+    // A gameplay refusal still spends the sealed producer key. GameSession::submit only advances its cursor on
+    // success, so carry the last refused key per seat into checkpoints and recovery too. Only installed inputs
+    // count here: future batches are checked separately at publication, and SeatAdmit is a load prologue.
+    std::optional<std::map<sim::SeatId, std::uint64_t>> refused_sequences;
+    const auto retain_attempt = [&](galactic::GameCommand&& command) {
+        if (!refused_sequences) refused_sequences.emplace();
+        refused_sequences->insert_or_assign(command.key.seat, command.key.sequence);
+        tick_commands_.push_back(std::move(command));
+    };
     for (auto& command : decoded) {
+        if (std::holds_alternative<galactic::SeatAdmit>(command.payload)) {
+            if (auto staged = game_->stage_seat_admission(command); !staged)
+                return fail_with<void>(session_errors::simulation, staged.error().message);
+            recovery_admission_.reset();
+            tick_commands_.push_back(std::move(command));
+            continue;
+        }
         // #9223: a seat outside the running battle has no say in its clock. The step refuses such an order by name; here it must
         // not spend a budget, start a debounce or count as the pause a fighter gives in the same tick.
         const bool outside = game_->outside_battle_clock(command);
@@ -396,7 +435,7 @@ core::Result<void> GalacticSessionAdapter::install(const std::span<const SeatInp
                     + std::to_string(clock_limiter_.speed_wait_seconds(command.key.seat, tick)) + " s.";
             }
             refused_.push_back(fail_with<void>(session_errors::admission, text).error());
-            tick_commands_.push_back(std::move(command)); // Attempts remain in the agreed input journal.
+            retain_attempt(std::move(command));
             continue;
         }
         if (issuer != live_seats.end() && issuer->active && issuer->kind == galactic::SeatKind::human) {
@@ -413,7 +452,7 @@ core::Result<void> GalacticSessionAdapter::install(const std::span<const SeatInp
                 roles && roles->battle && !roles->battle->resolved && roles->battle->conflict == nested->conflict) {
                 refused_.push_back(fail_with<void>(session_errors::admission,
                     "tactical order refused: the battle has not started, a player is still choosing a side").error());
-                tick_commands_.push_back(std::move(command));
+                retain_attempt(std::move(command));
                 continue;
             }
             // Only the sealed executing tick may consult the canonical child.
@@ -426,7 +465,7 @@ core::Result<void> GalacticSessionAdapter::install(const std::span<const SeatInp
                 && (options_.host_seat.value == 0 || command.key.seat != options_.host_seat)) {
                 refused_.push_back(fail_with<void>(session_errors::admission,
                     tactical::console_refusal_prefix(command.key.seat.value) + "Only the host can change space movement rules.").error());
-                tick_commands_.push_back(std::move(command));
+                retain_attempt(std::move(command));
                 continue;
             }
             const bool reserve = inner && std::holds_alternative<tactical::ReinforcePayload>(inner.value().payload);
@@ -441,7 +480,7 @@ core::Result<void> GalacticSessionAdapter::install(const std::span<const SeatInp
                         + (!setup.debug_permitted ? std::string(tactical::console_cheats_off_text)
                             : inner ? reason : inner.error().message);
                 refused_.push_back(fail_with<void>(session_errors::admission, reason).error());
-                tick_commands_.push_back(std::move(command));
+                retain_attempt(std::move(command));
                 continue;
             }
             // Reserve availability and per-source control are rechecked by the child.
@@ -454,13 +493,13 @@ core::Result<void> GalacticSessionAdapter::install(const std::span<const SeatInp
                 const auto told = std::any_of(refused_.begin() + static_cast<std::ptrdiff_t>(tick_refusal_begin_), refused_.end(),
                     [&](const auto& earlier) { return earlier.code == submitted.error().code && earlier.message == submitted.error().message; });
                 if (!told) refused_.push_back(submitted.error());
-                tick_commands_.push_back(std::move(command));
+                retain_attempt(std::move(command));
                 continue;
             }
             if (std::holds_alternative<galactic::BattleChoice>(command.payload)
                 || (options_.child_battle_commands && std::holds_alternative<galactic::TacticalLayerCommand>(command.payload))) {
                 refused_.push_back(submitted.error());
-                tick_commands_.push_back(std::move(command));
+                retain_attempt(std::move(command));
                 continue;
             }
             return fail_with<void>(session_errors::simulation, submitted.error().message);
@@ -468,6 +507,7 @@ core::Result<void> GalacticSessionAdapter::install(const std::span<const SeatInp
         recovery_rejoins_.erase(sim::SeatCommandKey{command.key.tick, command.key.seat, command.key.sequence});
         tick_commands_.push_back(std::move(command));
     }
+    if (refused_sequences) return game_->retain_network_producer_sequences(*refused_sequences);
     return core::Result<void>::success();
 }
 

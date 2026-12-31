@@ -33,6 +33,15 @@ struct OnlineRoomRow {
     friend bool operator==(const OnlineRoomRow&, const OnlineRoomRow&) = default;
 };
 struct OnlineRoomPage { std::vector<OnlineRoomRow> rooms; std::string next; };
+// A started match whose host takes new players (hot join; docs/net-relay-server.md, "Running games"). A list row names no player.
+struct RunningGameRow {
+    std::string room;
+    OnlineRoomMetadata metadata; // as it was at Start; host_name is only running_host_name
+    bool passworded{};
+    std::uint32_t free_seats{};
+};
+struct RunningGamePage { std::vector<RunningGameRow> games; std::string next; };
+inline constexpr std::string_view running_host_name = "Host";
 struct OnlineRoomPublication { std::string room, ownership; std::uint32_t lease_ms{30000}; };
 struct OnlineRoomAdmission {
     std::string room; std::uint32_t seat{};
@@ -75,6 +84,11 @@ class OnlineLobbyService {
 public:
     virtual ~OnlineLobbyService() = default;
     virtual core::Result<OnlineRoomPage> list(std::string after = {}, std::uint32_t limit = 50) = 0;
+    // Started matches with a free seat, on a connection of its own. EAWR-NET-1521: this service has no such list; stop asking.
+    virtual core::Result<RunningGamePage> running(std::string /*after*/ = {}) {
+        core::Diagnostic error; error.code = "EAWR-NET-1521"; error.message = "This server does not list running games.";
+        return core::Result<RunningGamePage>::failure(std::move(error));
+    }
     virtual core::Result<OnlineRoomPublication> publish(OnlineRoomMetadata metadata, std::string password = {}) = 0;
     virtual core::Result<OnlineRoomPublication> publish_bridge(OnlineRoomMetadata metadata, std::string password, std::string invitation, std::string /*ownership*/ = {}) {
         if (invitation.empty()) return publish(std::move(metadata), std::move(password));

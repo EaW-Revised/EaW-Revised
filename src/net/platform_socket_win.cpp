@@ -89,8 +89,13 @@ bool numeric_ip(std::string_view text, bool ipv6) {
     std::array<std::uint8_t, 16> buffer{};
     return inet_pton(ipv6 ? AF_INET6 : AF_INET, std::string(text).c_str(), buffer.data()) == 1;
 }
+bool loopback_only() {
+    std::array<char, 4> value{};
+    return GetEnvironmentVariableA("EAWR_NET_LOOPBACK", value.data(), static_cast<DWORD>(value.size())) == 1 && value[0] == '1';
+}
 Open listen(std::string_view address, std::uint16_t port) {
     if (!initialize()) return {};
+    address = bind_address(address);
     // Wildcard hosts prefer one dual-stack socket, falling back to IPv4.
     for (const int family : {AF_INET6, AF_INET}) {
         sockaddr_storage target{};
@@ -165,7 +170,7 @@ void close(Handle handle) { if (handle != invalid) closesocket(native(handle)); 
 bool shutdown_write(Handle handle) { return ::shutdown(native(handle), SD_SEND) == 0; }
 Open udp_open(std::string_view address, std::uint16_t port, bool reuse) {
     sockaddr_in target{};
-    if (!initialize() || !endpoint(address, port, target)) return {};
+    if (!initialize() || !endpoint(bind_address(address), port, target)) return {};
     const SOCKET fd = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (fd == INVALID_SOCKET) return {};
     u_long nonblocking = 1;

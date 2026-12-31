@@ -80,6 +80,12 @@ struct Cursor {
     [[nodiscard]] bool done() const noexcept { return at == bytes.size(); }
 };
 
+// #13530: a level that a script sets, not a reward of the story.
+bool of_script(const st::Triggered& record) { return record.subplot.empty() && record.event.starts_with(script_effect_event); }
+std::int64_t held_level(const std::int64_t level, const gc::GalacticPlayerEconomy& account) {
+    return std::clamp(level, std::int64_t{0}, std::max(account.maximum_tech, std::int64_t{0}));
+}
+
 // Operation 0 reveals (WGUI-130), 1 restricts (WST-52), 2 enables or disables invasion; the rest of the access row is kept.
 core::Result<bool> apply_planet_access(gc::GalacticSession& world, gc::PlanetId planet, unsigned operation, bool flag) {
     if (operation == 0) return world.reveal_planet(planet, flag);
@@ -113,6 +119,8 @@ core::Result<void> story_removal(gc::GalacticSession& world, const gc::PlayerId 
     return planet ? world.sabotage_script_structure(planet, object) : world.destroy_script_object(object, executor);
 }
 
+core::Result<void> journal_capture(gc::GalacticSession&, gc::PoliticalControlEffect&);
+
 struct Rewards {
     CampaignSetupPlan plan;
     std::map<std::string, gc::TypeId> types;    // upper-case original name -> runtime type (every registered original)
@@ -121,6 +129,62 @@ struct Rewards {
     std::vector<std::string> black_market_items; // registered item names in registration order (WGEP-138)
     std::shared_ptr<const StartingForceInputs> force; // rebuilt from the live authoring on first use
     std::shared_ptr<GameSession::AiControlSwitch> ai_control; // filled when a native AI is installed (#6917)
+
+    GameSession::RewardConquestHandler conquest;
+    std::function<void(std::uint64_t)> end_group;
+    struct HeldTransfer {
+        std::uint64_t frontier, site_sequence;
+        gc::GalacticSession::ScriptConquest transfer;
+    };
+    std::vector<HeldTransfer> transfers{}; // replay only, until the corresponding script service
+
+    void note_script_credit(const gc::GalacticSession& world, gc::PlayerId player) {
+        // Both journal orders write awards in transfer order. Retain the
+        // paid view before a later call can touch the account or another site.
+        for (auto& row : transfers) {
+            auto& pending = row.transfer;
+            if (!pending.effect.first_capture || pending.balance) continue;
+            if (row.frontier == world.completed_tick() && pending.effect.new_owner == player)
+                for (const auto& account : world.snapshot()->player_economy()->players)
+                    if (account.player == player) {
+                        pending.balance = account.credits;
+                        if (pending.at_count) pending.at_balance = world.snapshot();
+                    }
+            return;
+        }
+    }
+
+    core::Result<void> deliver(const gc::GalacticSession& world, std::optional<gc::NativeAuthor> service,
+            const gc::GalacticSession::ScriptConquestHandler& tell) {
+        auto next = transfers.begin();
+        for (; next != transfers.end(); ++next) {
+            const auto author = world.native_author(next->site_sequence);
+            if (service && (next->frontier != world.completed_tick() || author != *service)) break;
+            // The next step's resident scripts share this step's final frontier.
+            if (!service && author.writer == gc::NativeWriter::resident && next->frontier > world.repeated_frontier()) break;
+            if (next->transfer.effect.first_capture && !next->transfer.balance)
+                return failure<void>("recorded script capture is missing its credit");
+            if (auto told = tell(next->transfer, true); !told) return told;
+        }
+        transfers.erase(transfers.begin(), next);
+        return core::Result<void>::success();
+    }
+
+    core::Result<void> keep_conquests(gc::GalacticSession& world, std::uint64_t sequence, std::size_t first,
+            bool claim) const {
+        if (!sequence) return core::Result<void>::success();
+        const auto snapshot = world.snapshot();
+        for (auto effect : snapshot->control_effects().subspan(first)) {
+            if (!effect.owner_changed) continue;
+            if (claim) world.record_story_capture(effect);
+            // Group the credit with its reward before the notices marker. The
+            // live account itself changes only after the count.
+            if (effect.first_capture && !world.repeats_recording())
+                if (auto saved = journal_capture(world, effect); !saved) return saved;
+            conquest(sequence, effect);
+        }
+        return core::Result<void>::success();
+    }
 
     [[nodiscard]] std::optional<gc::TypeId> type(std::string_view name) const {
         const auto at = types.find(upper(trimmed(name)));
@@ -177,7 +241,6 @@ private:
     core::Result<std::optional<gc::PlanetId>> destination(const gc::GalacticSnapshot&, gc::PlayerId,
         std::optional<gc::PlanetId> named, std::string& reason) const;
     core::Result<bool> spawn_one(gc::GalacticSession&, gc::PlayerId, gc::PlanetId, gc::TypeId, const sim::PartitionExecutor&);
-    core::Result<void> credit(gc::GalacticSession&, gc::PlayerId, Fixed);
 };
 
 // WST-20/31: the story hears the notices and orbit links a reward raises as that reward's own. The journal says which ones they
@@ -187,8 +250,12 @@ core::Result<Outcome> Rewards::apply(gc::GalacticSession& world, const st::Trigg
     const auto before = world.waiting_orbit_links();
     const auto notices = world.noted_story_notices();
     const auto effects = world.native_effects().size();
+    const auto controls = world.snapshot()->control_effects().size();
     auto outcome = run(world, record, executor);
     if (!outcome) return outcome;
+    if (record.reward_type == "PLANET_FACTION" || record.reward_type == "CHANGE_OWNER")
+        if (auto kept = keep_conquests(world, record.sequence, controls, true); !kept)
+            return core::Result<Outcome>::failure(kept.error());
     if (record.sequence && world.noted_story_notices() != notices && world.native_effects().size() != effects) {
         std::vector<std::uint8_t> bytes{op_notices};
         put(bytes, record.owner, 4); put(bytes, record.sequence, 8); put(bytes, world.native_effects().size() - effects, 4);
@@ -338,11 +405,22 @@ core::Result<void> relink_first_combat_fleet(gc::GalacticSession& world, const g
     return core::Result<void>::success();
 }
 
-core::Result<void> Rewards::credit(gc::GalacticSession& world, gc::PlayerId player, Fixed amount) {
+core::Result<void> credit(gc::GalacticSession& world, gc::PlayerId player, Fixed amount) {
     auto one = Fixed::from_integer(1);
     if (!one) return core::Result<void>::failure(one.error());
     auto added = world.add_credits(player, amount, one.value());
     return added ? core::Result<void>::success() : core::Result<void>::failure(added.error());
+}
+
+core::Result<void> journal_credit(gc::GalacticSession& world, gc::PlayerId player, Fixed value) {
+    std::vector<std::uint8_t> bytes{op_credits};
+    put(bytes, player, 4); put(bytes, static_cast<std::uint64_t>(value.raw()), 8);
+    return world.append_native_effect(gc::NativeEffectKind::story_reward, std::move(bytes));
+}
+
+core::Result<void> record_credit(gc::GalacticSession& world, gc::PlayerId player, Fixed value) {
+    if (auto saved = journal_credit(world, player, value); !saved) return saved;
+    return credit(world, player, value);
 }
 
 // WST-40: SPAWN_HERO and UNIQUE_UNIT run the same code (1 type, 2 planet, 3 count, default 1).
@@ -486,7 +564,8 @@ core::Result<Outcome> Rewards::script_tech(gc::GalacticSession& world, const st:
     return applied();
 }
 std::optional<gc::PlayerId> Rewards::script_technology(const gc::GalacticSession& world, const gc::GalacticSession::ScriptTechnologyCall& call) const {
-    st::Triggered record; record.reward_type = std::string(call.call); record.owner = call.player;
+    st::Triggered record; record.event = std::string(script_effect_event) + std::string(call.call);
+    record.reward_type = std::string(call.call); record.owner = call.player;
     record.reward_params[0] = {std::string(call.name)}; record.reward_params[1] = {std::string(call.level)};
     if (record.reward_type == "SET_TECH_LEVEL") {
         const auto write = level_write(world, record, false);
@@ -513,7 +592,8 @@ core::Result<Outcome> Rewards::buildable_switch(gc::GalacticSession& world, cons
 
 // WST-41: SET_TECH_LEVEL (1 faction, 2 level) raises the maximum when needed, then sets the level;
 // SET_MAX_TECH_LEVEL sets the maximum alone. Both parameters are required. LSA-48: SET_TECH_LEVEL reads its level as an
-// integer field (a fraction is cut, text is 0) and holds a negative one at 0.
+// integer field (a fraction is cut, text is 0) and holds a negative one at 0. #13530: a script's Set_Tech_Level does not raise the
+// maximum. Its level is held there before it is written, so its journal entry is that of a reward with this level.
 core::Result<gc::GalacticSession::TechnologyWrite> Rewards::level_write(const gc::GalacticSession& world, const st::Triggered& record, bool maximum_only) const {
     using Write = gc::GalacticSession::TechnologyWrite;
     if (token(record, 0).empty() || token(record, 1).empty()) return no_write<Write>("needs a faction and a level (WST-41)");
@@ -522,8 +602,9 @@ core::Result<gc::GalacticSession::TechnologyWrite> Rewards::level_write(const gc
     auto level = integer(token(record, 1));
     if (!maximum_only) level = std::max<std::int64_t>(level, 0); // LSA-48: SET_TECH_LEVEL holds a negative level at 0
     if (level < 0) return no_write<Write>("level " + std::string(token(record, 1)) + " is not a non-negative number");
+    const bool script = !maximum_only && of_script(record);
     const auto supported = gc::supported_tech_level(world.setup());
-    if (level > supported) return no_write<Write>("level " + std::to_string(level) + " is past the highest supported tech level "
+    if (!script && level > supported) return no_write<Write>("level " + std::to_string(level) + " is past the highest supported tech level "
         + std::to_string(supported));
     const auto snapshot = world.snapshot();
     const gc::GalacticPlayerEconomy* account = nullptr;
@@ -532,7 +613,7 @@ core::Result<gc::GalacticSession::TechnologyWrite> Rewards::level_write(const gc
     if (!account) return no_write<Write>("the faction has no technology account");
     if (maximum_only && level < account->current_tech) return no_write<Write>("a maximum below the current level " + std::to_string(account->current_tech) + " is refused");
     Write write;
-    write.player = *player; write.target = level;
+    write.player = *player; write.target = script ? held_level(level, *account) : level;
     write.process_unlocks = !maximum_only; write.request_sound = !maximum_only;
     write.maximum = maximum_only ? gc::GalacticSession::TechnologyMaximum::set_only : gc::GalacticSession::TechnologyMaximum::raise_to_target;
     return core::Result<Write>::success(write);
@@ -564,11 +645,7 @@ core::Result<Outcome> Rewards::credits(gc::GalacticSession& world, const st::Tri
     const auto amount = data::retail::leading_number(token(record, 0));
     if (!amount) return declined("amount " + std::string(token(record, 0)) + " is not a number in range");
     const auto value = amount->value;
-    std::vector<std::uint8_t> bytes{op_credits};
-    put(bytes, record.owner, 4); put(bytes, static_cast<std::uint64_t>(value.raw()), 8);
-    if (auto recorded = world.append_native_effect(gc::NativeEffectKind::story_reward, std::move(bytes)); !recorded)
-        return core::Result<Outcome>::failure(recorded.error());
-    if (auto added = credit(world, record.owner, value); !added) return core::Result<Outcome>::failure(added.error());
+    if (auto added = record_credit(world, record.owner, value); !added) return core::Result<Outcome>::failure(added.error());
     return applied();
 }
 
@@ -677,6 +754,10 @@ core::Result<Outcome> Rewards::planet_faction(gc::GalacticSession& world, const 
     if (planet == planets.end()) return declined("planet " + std::string(token(record, 0)) + " is not in the galaxy");
     const auto owner = player_of(token(record, 1));
     if (!owner) return declined("no active player of faction " + std::string(token(record, 1)));
+    // Older recorded gifts still clear the site, even within a faction.
+    const auto snapshot = world.snapshot();
+    for (const auto& row : snapshot->planets())
+        if (row.id == planet->second && gc::same_planet_faction(snapshot->players(), row.owner, *owner)) return applied();
     // Apply first and journal only what applied: a refused reward leaves no journal entry for a replay to trip over.
     auto changed = world.set_planet_faction(planet->second, *owner);
     if (!changed) return core::Result<Outcome>::failure(changed.error());
@@ -913,7 +994,10 @@ core::Result<Outcome> Rewards::switch_control(gc::GalacticSession& world, const 
 core::Result<void> Rewards::replay(gc::GalacticSession& world, const gc::NativeEffect& effect, const sim::PartitionExecutor& executor) {
     Cursor in{effect.payload};
     std::uint64_t op{}, player{}, a{}, b{};
-    if (!in.read(op, 1) || !in.read(player, 4)) return failure<void>("invalid story reward journal");
+    if (!in.read(op, 1)) return failure<void>("missing story reward journal operation");
+    if (op == op_planet_site && effect.payload.size() != 13 && effect.payload.size() != 14)
+        return failure<void>("invalid story planet site length: expected 13 or 14 bytes");
+    if (!in.read(player, 4)) return failure<void>("invalid story reward journal");
     switch (op) {
     case op_spawn: {
         if (!in.read(a, 8) || !in.read(b, 8) || !in.done()) return failure<void>("invalid story spawn journal");
@@ -927,6 +1011,7 @@ core::Result<void> Rewards::replay(gc::GalacticSession& world, const gc::NativeE
     }
     case op_notices: // the effects before it have read it (story_reward_of_repeated_effect)
         if (!in.read(a, 8) || !a || !in.read(b, 4) || !b || !in.done()) return failure<void>("invalid story notice journal");
+        end_group(a);
         return core::Result<void>::success();
     case op_tutorial_player: {
         if (!in.done()) return failure<void>("invalid story tutorial player journal");
@@ -934,7 +1019,10 @@ core::Result<void> Rewards::replay(gc::GalacticSession& world, const gc::NativeE
     }
     case op_credits: {
         if (!in.read(a, 8) || !in.done()) return failure<void>("invalid story credits journal");
-        return credit(world, static_cast<gc::PlayerId>(player), Fixed::from_raw(static_cast<std::int64_t>(a)));
+        const auto recipient = static_cast<gc::PlayerId>(player);
+        auto paid = credit(world, recipient, Fixed::from_raw(static_cast<std::int64_t>(a)));
+        if (paid) note_script_credit(world, recipient);
+        return paid;
     }
     case op_buildable_switch: {
         std::uint64_t disable{};
@@ -942,15 +1030,74 @@ core::Result<void> Rewards::replay(gc::GalacticSession& world, const gc::NativeE
         auto written = world.set_production_disabled(static_cast<gc::PlayerId>(player), a, disable != 0);
         return written ? core::Result<void>::success() : core::Result<void>::failure(written.error());
     }
-    case op_planet_faction: {
-        if (!in.read(a, 8) || !in.done()) return failure<void>("invalid story planet faction journal");
-        auto changed = world.set_planet_faction(a, static_cast<gc::PlayerId>(player));
-        return changed ? core::Result<void>::success() : core::Result<void>::failure(changed.error());
-    }
-    case op_planet_site: case op_planet_departure: {
-        if (!in.read(a, 8) || !in.done()) return failure<void>("invalid story planet owner journal");
+    case op_planet_faction: case op_planet_site: {
+        if (!in.read(a, 8)) return failure<void>("invalid story planet owner journal length");
+        const bool scripted = op == op_planet_site && !in.done();
+        if (scripted && (!in.read(b, 1) || b != gc::GalacticSession::script_conquest_marker))
+            return failure<void>("invalid script conquest marker on story planet site");
+        if (!in.done()) return failure<void>("invalid story planet owner journal length");
+        const auto before = world.snapshot();
+        const auto controls = before->control_effects().size();
+        gc::PlayerId lost{};
+        if (scripted && before->control())
+            for (const auto& site : before->control()->planets)
+                if (site.planet == a && site.starbase.level) lost = site.starbase.owner;
         auto changed = op == op_planet_site ? world.set_planet_site_owner(a, static_cast<gc::PlayerId>(player))
-            : world.send_planet_forces_away(a, static_cast<gc::PlayerId>(player));
+            : world.set_planet_faction(a, static_cast<gc::PlayerId>(player));
+        if (!changed) return core::Result<void>::failure(changed.error());
+        if (scripted) {
+            const auto effects = world.snapshot()->control_effects();
+            if (effects.size() <= controls || !effects.back().owner_changed)
+                return failure<void>("script conquest marker without an ownership change");
+            auto change = effects.back();
+            world.record_story_capture(change);
+            if (!transfers.empty() && transfers.back().site_sequence == effect.sequence) {
+                auto& transfer = transfers.back().transfer;
+                transfer.effect = change;
+                transfer.at_count = world.snapshot();
+            } else {
+                // Older batches changed all sites before telling the first conquest.
+                transfers.push_back({world.completed_tick(), effect.sequence, {change, lost}});
+            }
+            return core::Result<void>::success();
+        }
+        const auto entries = world.repeated_native_effects();
+        if (const auto reward = story_reward_of_repeated_effect(entries)) {
+            // Older planet rewards had a notices group but no credit inside it.
+            // A later CREDITS reward must not claim this planet's type.
+            for (const auto& entry : entries.subspan(1)) {
+                if (entry.kind != gc::NativeEffectKind::story_reward || entry.payload.empty()) continue;
+                if (entry.payload.front() == op_notices) break;
+                if (entry.payload.front() == op_credits)
+                    return keep_conquests(world, *reward, controls, true);
+            }
+            return keep_conquests(world, *reward, controls, false);
+        }
+        return core::Result<void>::success();
+    }
+    case op_planet_departure: {
+        if (!in.read(a, 8) || !in.done()) return failure<void>("invalid story planet owner journal");
+        // A departure before the marked site still has its old owner. In the
+        // older site/departure order that owner has already been replaced.
+        const auto entries = world.repeated_native_effects();
+        const auto before = world.snapshot();
+        const auto planet = std::ranges::find(before->planets(), a, &gc::Planet::id);
+        gc::PlayerId incoming{};
+        if (planet != before->planets().end() && planet->owner == player && entries.size() > 1
+            && entries[1].frontier == effect.frontier && entries[1].kind == gc::NativeEffectKind::story_reward) {
+            Cursor site{entries[1].payload};
+            std::uint64_t operation{}, owner{}, id{}, mark{};
+            if (site.read(operation, 1) && operation == op_planet_site && site.read(owner, 4)
+                && site.read(id, 8) && id == a && site.read(mark, 1) && mark == gc::GalacticSession::script_conquest_marker
+                && site.done() && before->control()) {
+                incoming = static_cast<gc::PlayerId>(owner);
+                gc::GalacticSession::ScriptConquest transfer{};
+                for (const auto& row : before->control()->planets)
+                    if (row.planet == a && row.starbase.level) transfer.lost_base = row.starbase.owner;
+                transfers.push_back({effect.frontier, entries[1].sequence, std::move(transfer)});
+            }
+        }
+        auto changed = world.send_planet_forces_away(a, static_cast<gc::PlayerId>(player), incoming);
         return changed ? core::Result<void>::success() : core::Result<void>::failure(changed.error());
     }
     case op_change_owner: {
@@ -1085,10 +1232,56 @@ std::size_t first_of_frontier(const std::span<const gc::NativeEffect> effects, c
 }
 } // namespace
 
+RepeatedAuthors::RepeatedAuthors(const gc::GalacticSession& world, const gc::NativeAuthor mine) : world_(&world), mine_(mine) {
+    // The parts of a frontier in the order of the journal: the AI, the step's scripts, the story and the resident scripts.
+    const auto part = [](const gc::NativeAuthor& by) {
+        switch (by.writer) {
+        case gc::NativeWriter::ai: return 0;
+        case gc::NativeWriter::script: return 1;
+        case gc::NativeWriter::story: return 2;
+        default: return 3;
+        }
+    };
+    const auto effects = world.native_effects();
+    const auto first = first_of_frontier(effects, world.completed_tick());
+    std::size_t before = 0;
+    bool open = false, decided = false; // `open`: entries of unknown writers since the last one that stood before `mine`
+    for (auto at = first; at < effects.size(); ++at) {
+        const auto by = world.native_author(effects[at].sequence);
+        if (by.writer == gc::NativeWriter::unknown) { open = true; continue; }
+        const bool same_part = part(by) == part(mine);
+        marked_ = marked_ || (part(by) == 3) == (part(mine) == 3);
+        if (decided) continue;
+        if (part(by) < part(mine) || (same_part && by.service < mine.service)) { before = at - first + 1; open = false; continue; }
+        decided = true;
+        // Nothing but its services writes within one part, so an unmarked entry directly before one of them stood before the part.
+        if (!open || same_part) found_ = at - first;
+    }
+    if (!decided && !open) found_ = before;
+}
+bool RepeatedAuthors::elsewhere(const gc::NativeEffect& effect) const {
+    const auto by = world_->native_author(effect.sequence);
+    return by.writer == gc::NativeWriter::unknown ? marked_ : by != mine_;
+}
+
+bool landing_to_come(const gc::GalacticSession& world) {
+    const auto* waiting = world.repeats_recording() ? world.pending_native_invasion() : nullptr;
+    if (!waiting) return false;
+    const auto effects = world.native_effects();
+    return std::any_of(effects.begin() + static_cast<std::ptrdiff_t>(first_of_frontier(effects, world.completed_tick())), effects.end(),
+        [&](const auto& effect) {
+            if (effect.sequence <= world.repeated_order()) return false;
+            const auto read = read_scripted_invasion(effect);
+            return read && read.value().order.planet == waiting->planet
+                && std::ranges::equal(read.value().order.transports, waiting->transports, {}, {}, &gc::FleetMember::id);
+        });
+}
+
 void pass_repeated_invasion(gc::GalacticSession& world, const gc::PlanetId planet, const std::span<const sim::EntityId> transports) {
     const auto effects = world.native_effects();
+    const RepeatedAuthors authors(world, world.running_author());
     for (auto at = first_of_frontier(effects, world.completed_tick()); at < effects.size(); ++at) {
-        if (effects[at].sequence <= world.repeated_order()) continue;
+        if (effects[at].sequence <= world.repeated_order() || authors.elsewhere(effects[at])) continue;
         const auto read = read_scripted_invasion(effects[at]);
         if (!read || read.value().order.planet != planet || !std::ranges::equal(read.value().order.transports, transports)) continue;
         world.pass_repeated_order(effects[at].sequence);
@@ -1128,8 +1321,9 @@ std::optional<TechnologyEntry> read_technology_entry(const gc::NativeEffect& eff
 template<class Relevant, class Matches>
 void pass_technology_entry(gc::GalacticSession& world, const Relevant& relevant, const Matches& matches) {
     const auto effects = world.native_effects();
+    const RepeatedAuthors authors(world, world.running_author());
     for (auto at = first_of_frontier(effects, world.completed_tick()); at < effects.size(); ++at) {
-        if (effects[at].sequence <= world.repeated_order()) continue;
+        if (effects[at].sequence <= world.repeated_order() || authors.elsewhere(effects[at])) continue;
         const auto entry = read_technology_entry(effects[at]);
         if (!entry || !relevant(*entry)) continue;
         if (matches(*entry)) world.pass_repeated_order(effects[at].sequence);
@@ -1167,10 +1361,11 @@ std::optional<std::uint64_t> next_script_technology(const gc::GalacticSession& w
     const std::uint64_t after, const std::set<std::uint64_t>& orders) {
     const auto effects = world.native_effects();
     const bool resident = resident_service(world);
+    const RepeatedAuthors authors(world, world.running_author());
     const auto end = resident ? next_landing(world) : effects.size();
     std::optional<std::uint64_t> found;
     for (auto at = first_of_frontier(effects, world.completed_tick()); at < end; ++at) {
-        if (effects[at].sequence <= std::max(after, world.repeated_order())) continue;
+        if (effects[at].sequence <= std::max(after, world.repeated_order()) || authors.elsewhere(effects[at])) continue;
         if (resident && foreign_technology(effects[at])) { found.reset(); continue; }
         const auto entry = read_technology_entry(effects[at]);
         if (found || !entry || !written_by(*entry, call, player) || orders.contains(effects[at].sequence)) continue;
@@ -1184,7 +1379,7 @@ std::optional<gc::PlayerId> technology_account(const gc::GalacticSession& world,
     if (call.call != "SET_TECH_LEVEL") return call.player;
     gc::GalacticSession::TechnologyWrite write; write.player = call.player; write.target = integer(call.level);
     write.maximum = gc::GalacticSession::TechnologyMaximum::raise_to_target;
-    return write.target <= gc::supported_tech_level(world.setup()) && world.check_technology(write) ? std::optional(call.player) : std::nullopt;
+    return world.check_technology(write) ? std::optional(call.player) : std::nullopt;
 }
 gc::GalacticSession::ScriptTechnologyCall technology_call(const GalacticScriptOrder& order) {
     return {order.call, order.player, order.name, order.level};
@@ -1214,6 +1409,16 @@ bool writes_no_entry(const gc::GalacticSession& world, const GalacticScriptOrder
     return order.call != "INVADE" && !technology_account(world, technology_call(order));
 }
 
+std::optional<ScriptTechnologyLevel> script_technology_level(const gc::GalacticSession& world, const gc::GalacticSnapshot& found,
+    const GalacticScriptOrder& order) {
+    if (order.call != "SET_TECH_LEVEL") return std::nullopt;
+    const auto player = technology_account(world, technology_call(order));
+    const auto& economy = found.player_economy();
+    if (!player || !economy) return std::nullopt;
+    const auto account = std::ranges::find(economy->players, *player, &gc::GalacticPlayerEconomy::player);
+    return account == economy->players.end() ? std::nullopt : std::optional(ScriptTechnologyLevel{*player, held_level(integer(order.level), *account)});
+}
+
 std::optional<std::uint64_t> repeated_order_entry(const gc::GalacticSession& world, const GalacticScriptOrder& order,
     const std::uint64_t after, const std::set<std::uint64_t>& orders) {
     if (order.call != "INVADE") {
@@ -1221,8 +1426,9 @@ std::optional<std::uint64_t> repeated_order_entry(const gc::GalacticSession& wor
         return player ? next_script_technology(world, order.call, *player, after, orders) : std::nullopt;
     }
     const auto effects = world.native_effects();
+    const RepeatedAuthors authors(world, world.running_author());
     for (auto at = next_landing(world); at < effects.size(); ++at) {
-        if (effects[at].sequence <= after || orders.contains(effects[at].sequence)) continue;
+        if (effects[at].sequence <= after || orders.contains(effects[at].sequence) || authors.elsewhere(effects[at])) continue;
         const auto read = read_scripted_invasion(effects[at]);
         if (read && read.value().order.planet == order.planet && std::ranges::equal(read.value().order.transports, order.transports))
             return effects[at].sequence;
@@ -1292,6 +1498,27 @@ std::size_t change_owner_count(const std::string_view parameter, const std::size
     return wanted < 0 ? 0 : std::min(found, static_cast<std::size_t>(wanted));
 }
 
+namespace {
+core::Result<void> journal_capture(gc::GalacticSession& world, gc::PoliticalControlEffect& effect) {
+    // Like control, scale only positive awards. The credits journal takes the amount
+    // before clamping and applies it with a unit multiplier, including for a debit.
+    auto amount = effect.capture_reward;
+    if (amount.raw() > 0) {
+        auto scaled = sim::math::multiply(amount, world.credit_multiplier(effect.new_owner));
+        if (!scaled) return core::Result<void>::failure(scaled.error());
+        amount = scaled.value();
+    }
+    effect.capture_reward = amount;
+    return journal_credit(world, effect.new_owner, amount);
+}
+} // namespace
+
+core::Result<void> pay_story_capture(gc::GalacticSession& world, gc::PoliticalControlEffect effect, bool scripted) {
+    if (!effect.first_capture) return core::Result<void>::success();
+    if (scripted) if (auto saved = journal_capture(world, effect); !saved) return saved;
+    return credit(world, effect.new_owner, effect.capture_reward);
+}
+
 std::vector<std::uint8_t> story_planet_site_journal(const gc::PlayerId player, const gc::PlanetId planet) {
     std::vector<std::uint8_t> bytes{op_planet_site};
     put(bytes, player, 4); put(bytes, planet, 8);
@@ -1310,7 +1537,8 @@ std::vector<std::uint8_t> story_planet_faction_journal(const gc::PlayerId player
 
 core::Result<void> bind_story_rewards(GameSession& game, const CampaignSetupPlan& plan, const data::galactic::GalacticData& data,
     std::vector<std::string> black_market_items) {
-    auto state = std::make_shared<Rewards>(Rewards{plan, {}, {}, {}, std::move(black_market_items), {}, game.ai_control_switch_slot()});
+    auto state = std::make_shared<Rewards>(Rewards{plan, {}, {}, {}, std::move(black_market_items), {},
+        game.ai_control_switch_slot(), game.reward_conquest_handler(), game.reward_group_end_handler()});
     for (const auto& binding : plan.type_bindings()) state->types.emplace(upper(binding.original_type), binding.id);
     for (const auto& location : plan.locations()) {
         if (!location.planet) continue;
@@ -1326,6 +1554,10 @@ core::Result<void> bind_story_rewards(GameSession& game, const CampaignSetupPlan
         return state->apply(world, record, executor);
     });
     return game.configure_native_replay_owners([state](gc::GalacticSession& world) {
+        world.set_script_conquest_replay(
+            [state](const auto& owner, auto service, const auto& tell) {
+                return state->deliver(owner, service, tell);
+            }, [state] { return !state->transfers.empty(); });
         world.set_script_technology_rule([state](const gc::GalacticSession& owner, const gc::GalacticSession::ScriptTechnologyCall& call) {
             return state->script_technology(owner, call);
         });

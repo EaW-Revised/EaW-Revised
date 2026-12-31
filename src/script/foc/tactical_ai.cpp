@@ -116,11 +116,56 @@ public:
         return goals_ && found != host_->players.end() && found->second->ai && !found->second->player_type.empty();
     }
 
-    // WGS-136: the plot switches a prepared side to its AI player; its goals start with its next turn.
-    bool admit_battle_ai(const tactical::PlayerId player, const std::string_view type) override {
-        const auto found = host_->players.find(player);
-        if (found == host_->players.end() || !found->second->ai || upper(found->second->player_type) != upper(type)) return false;
+    bool admit_battle_ai(const tactical::PlayerId player, const std::string_view type,
+        authoritative::ServiceReport* report, std::optional<tactical::StoryDifficulty>* difficulty) override {
+        auto& setup = host_->setup;
+        const auto side = std::find_if(setup.players.begin(), setup.players.end(),
+            [&](const auto& entry) { return entry.player == player; });
+        if (side == setup.players.end()) return false;
+        const auto name = upper(type);
+        const bool human = name == "HUMAN";
+        const bool same = human ? side->human && !side->ai && !side->profile && side->player_type.empty()
+                                : side->ai && upper(side->player_type) == name;
+        if (same) {
+            host_->switch_pending.erase(player);
+            if (difficulty) difficulty->reset();
+            return true;
+        }
+        if (!setup.switches_control || (!human && !host_->switch_types.contains(name))) return false;
+        // The story save replays these edits before restoring the goal engine. The scheduler binds only afterwards.
+        side->ai = side->profile = !human;
+        side->human = human;
+        side->player_type = human ? std::string{} : name;
+        if (difficulty) *difficulty = setup.switch_difficulty ? setup.switch_difficulty(*side) : tactical::StoryDifficulty{};
         host_->switch_pending.erase(player);
+        if (std::ranges::find(setup.switch_players, player) == setup.switch_players.end())
+            setup.switch_players.push_back(player); // include the pending first budget in the existing player record
+        if (!scripts_) return true;
+
+        const auto instance = freestore_instance(player);
+        std::set<std::uint64_t> retired{instance};
+        if (goals_) goals_->replace_tactical_player(*side, *scripts_, retired);
+        // remove_instance drops pending events and timers too. Preserve object and story scripts of the same faction.
+        const auto instances = scripts_->instances();
+        if (std::binary_search(instances.begin(), instances.end(), instance))
+            if (auto removed = scripts_->remove_instance(instance); !removed) switch_error_ = removed.error();
+        std::erase_if(host_->order_blocks, [&](const auto& row) { return retired.contains(row.first >> 32); });
+        if (report) {
+            const auto obsolete = [&](const auto& command) { return retired.contains(command.issuer); };
+            std::erase_if(report->commands, obsolete);
+            std::erase_if(report->presentation, obsolete);
+        }
+        if (human) return true;
+        const auto module = freestore_module(setup, *side);
+        if (auto created = scripts_->create_instance(instance, module); !created) {
+            if (!is_script_fault(created.error())) switch_error_ = created.error();
+            else startup_notes_.push_back("freestore " + module + " not loaded: " + created.error().message);
+            return true;
+        }
+        // The scheduler saves these calls even if the switch came after the tick's script service.
+        std::uint64_t sequence = 0;
+        for (auto& event : freestore_start(player, scripts_->completed_tick() + 1, sequence))
+            if (auto posted = scripts_->submit_event(std::move(event)); !posted) switch_error_ = posted.error();
         return true;
     }
 
@@ -422,6 +467,7 @@ public:
 
     core::Result<void> after_service(authoritative::ServiceReport& report) override {
         host_->script_service_active.store(false, std::memory_order_relaxed);
+        if (switch_error_) return core::Result<void>::failure(*switch_error_);
         gather_report(report);
         std::sort(report.commands.begin(), report.commands.end(), [](const auto& left, const auto& right) {
             return std::tie(left.issuer, left.sequence) < std::tie(right.issuer, right.sequence);
@@ -527,22 +573,10 @@ public:
                 out.parameter = std::move(value);
                 events.push_back(std::move(out));
             };
-            if (scripts.completed_tick() == 0) {
-                // FH-10, on a fresh load, before the first service.
-                events.push_back(event(ScriptEvent::Kind::call, "Base_Definitions"));
-                events.push_back(event(ScriptEvent::Kind::start_thread, "main"));
-                assign("PlayerObject", handle(handle_player, player.player));
-                // SCH-03: the staggered schedule starts the player at position k of the AI players
-                // k frames into the service periods, so the players' freestore services (their
-                // pass over every free unit above all) fall on different ticks.
-                std::uint64_t phase = 0;
-                if (host_->setup.schedule.mode == AiSchedule::Mode::staggered) {
-                    for (const AiPlayer& other : host_->setup.players) {
-                        if (other.ai && other.player < player.player) ++phase;
-                    }
-                }
-                assign("LastService", phase == 0 ? number(LuaNumber(0)) : number(mode_seconds(phase)));
-                assign("LastUnitService", phase == 0 ? number(LuaNumber(0)) : number(mode_seconds(phase)));
+            if (scripts.completed_tick() == 0) events = freestore_start(player.player, next, sequence);
+            else if (host_->setup.switches_control && scripts.has_due_events(instance)) {
+                tested.insert(player.player); // a newly attached freestore runs its initialization before any tests
+                continue;
             }
             // SCH-03 / FD-73: translate the existing authored stamps on release,
             // including freestores whose execution phase is still pending.
@@ -611,6 +645,41 @@ public:
     }
 
 private:
+    std::optional<core::Diagnostic> switch_error_;
+    std::vector<ScriptEvent> freestore_start(tactical::PlayerId player, std::uint64_t next, std::uint64_t& sequence) const {
+        const auto instance = freestore_instance(player);
+        std::vector<ScriptEvent> events;
+        const auto event = [&](ScriptEvent::Kind kind, std::string name) {
+            ScriptEvent out;
+            out.key = authoritative::EventKey{next, producer_foc_engine, instance, sequence++};
+            out.target = instance;
+            out.kind = kind;
+            out.name = std::move(name);
+            return out;
+        };
+        const auto assign = [&](std::string name, Value value) {
+            ScriptEvent out = event(ScriptEvent::Kind::assign, std::move(name));
+            out.parameter = std::move(value);
+            events.push_back(std::move(out));
+        };
+        // FH-10, on a fresh load, before the first service.
+        events.push_back(event(ScriptEvent::Kind::call, "Base_Definitions"));
+        events.push_back(event(ScriptEvent::Kind::start_thread, "main"));
+        assign("PlayerObject", handle(handle_player, player));
+        // SCH-03: the staggered schedule starts the player at position k of the AI players
+        // k frames into the service periods, so the players' freestore services (their
+        // pass over every free unit above all) fall on different ticks.
+        std::uint64_t phase = 0;
+        if (host_->setup.schedule.mode == AiSchedule::Mode::staggered) {
+            for (const AiPlayer& other : host_->setup.players) {
+                if (other.ai && other.player < player) ++phase;
+            }
+        }
+        assign("LastService", phase == 0 ? number(LuaNumber(0)) : number(mode_seconds(phase)));
+        assign("LastUnitService", phase == 0 ? number(LuaNumber(0)) : number(mode_seconds(phase)));
+        return events;
+    }
+
     struct Pump { std::uint64_t instance{}; sim::EntityId object{}; bool first{}; LuaNumber rate{}; };
     core::Result<void> prepare_turn(const sim::PartitionExecutor& executor) {
         turn_tick_ = host_->view->tick;
@@ -963,16 +1032,26 @@ core::Result<PreparedAiSession> prepare_session(
             departures.erase(departure);
             player.ai = false; player.human = true; player.player_type.clear();
         }
+        // A plot edit can supply the type at the last moment. Freeze the union of reachable plans without
+        // starting any additional controllers or letting a malformed unused type abort battle preparation.
+        if (setup.switches_control) {
+            for (const auto& [name, type] : data.value().players) {
+                AiPlayer candidate;
+                candidate.player_type = name;
+                if (select_goals(candidate).empty()) host->switch_types.insert(name);
+            }
+        }
         // The load summary (what was loaded, what the selection left out) is journalled with the notes but is not a fault: it
         // never reaches the battle's diagnostics (#9246), whose startup warnings are the definition faults alone.
         std::vector<std::string> summary;
-        auto plans = load_plans(host, modules, notes, &selected_goals, &summary);
+        std::vector<std::string> registered_names;
+        auto plans = load_plans(host, data.value(), modules, notes, &selected_goals, &summary, &registered_names);
         if (!plans) return SessionResult::failure(plans.error());
         if (setup.journal) {
             for (const auto& note : notes) setup.journal->append_plan({0, 0, {}, {}, {}, "definition_diagnostic", note});
             for (const auto& note : summary) setup.journal->append_plan({0, 0, {}, {}, {}, "definition_diagnostic", note});
         }
-        goals = std::make_shared<ai::Engine>(host, std::move(data).value(), std::move(plans).value());
+        goals = std::make_shared<ai::Engine>(host, std::move(data).value(), std::move(plans).value(), registered_names);
         host->engine = goals.get();
         // #1702: Script_* perception runs the corpus's own evaluator modules (WGA-453).
         auto evaluators = ScriptEvaluators::create(host, modules);
@@ -1064,7 +1143,7 @@ core::Result<PreparedAiSession> prepare_session(
             std::sort(omitted_types.begin(), omitted_types.end());
             if (auto admitted = session.omit_object_script_decisions(omitted_types); !admitted) return admitted;
         }
-        for (const std::string_view verb : {verb_move, verb_face, verb_face_immediate, verb_attack_detour, verb_reset_ability_counter, verb_suspend_locomotor, verb_attack, verb_attack_move, verb_guard, verb_ability, verb_special_fire, verb_tactical_superweapon, verb_buy, verb_pad_build, verb_reinforce, verb_credit_grant, verb_reservation_debit, verb_script_debit, verb_reveal_all, verb_fog_reveal, verb_fog_undo_reveal, verb_make_invulnerable, verb_set_cannot_be_killed, verb_prevent_opportunity_fire, verb_override_max_speed, verb_disable_capture, verb_enable_behavior, verb_set_targeting_set, verb_take_damage, verb_teleport_and_face, verb_garrison_spawn, verb_garrison_enter, verb_garrison_leave, verb_force_weather, verb_prevent_ai_usage, verb_prevent_all_fire, verb_change_owner, verb_create_object, verb_poll_creations, verb_despawn, verb_stop, verb_force_recharge, verb_stance, verb_teleport_position, verb_hide, verb_hyperspace_in, verb_selectable, verb_cancel_hyperspace}) {
+        for (const std::string_view verb : {verb_move, verb_face, verb_face_immediate, verb_attack_detour, verb_reset_ability_counter, verb_suspend_locomotor, verb_attack, verb_attack_move, verb_guard, verb_ability, verb_special_fire, verb_tactical_superweapon, verb_buy, verb_pad_build, verb_pad_sell, verb_reinforce, verb_credit_grant, verb_reservation_debit, verb_script_debit, verb_campaign_credit_release, verb_reveal_all, verb_fog_reveal, verb_fog_undo_reveal, verb_make_invulnerable, verb_set_cannot_be_killed, verb_prevent_opportunity_fire, verb_override_max_speed, verb_disable_capture, verb_enable_behavior, verb_set_targeting_set, verb_take_damage, verb_teleport_and_face, verb_garrison_spawn, verb_garrison_enter, verb_garrison_leave, verb_force_weather, verb_prevent_ai_usage, verb_prevent_all_fire, verb_change_owner, verb_create_object, verb_poll_creations, verb_despawn, verb_stop, verb_force_recharge, verb_stance, verb_teleport_position, verb_hide, verb_hyperspace_in, verb_selectable, verb_cancel_hyperspace}) {
             if (auto added = session.register_verb(verb, translate_order); !added) return added;
         }
         if (auto added = session.register_presentation_verb(verb_letter_box); !added) return added;

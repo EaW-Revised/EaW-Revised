@@ -377,7 +377,7 @@ core::Result<void> TacticalSession::Impl::select_passive_damage(const UnitStage&
                             || std::binary_search(containers.begin(), containers.end(), candidate->state.entity_id)))) continue;
                     const auto* fighting = combat.find(candidate->state.type_id);
                     const auto* health = health_profile(*candidate);
-                    if (!fighting || !health || !players_hostile(snapshot_players, *served, candidate->state.owner)
+                    if (!fighting || !health || !is_hostile_to(*served, candidate->state.owner)
                         || !special_type_matches(handler.filter, candidate->state.type_id, fighting->category_bits)
                         || !heal_in_range(source, *candidate, handler.heal_range)) continue;
                     if (!handler.single_target_heal) {
@@ -453,7 +453,7 @@ bool TacticalSession::Impl::beam_target_valid(const LiveUnit& source, const Live
     const SpecialAbilityProfile& nested, const bool admission) const {
     const auto* profile = combat.find(target.state.type_id);
     return target.durability && profile != nullptr
-        && players_hostile(snapshot_players, source.state.owner, target.state.owner)
+        && is_hostile_to(source.state.owner, target.state.owner)
         && special_target_admitted(nested, special_target_state(target, *profile), admission);
 }
 
@@ -1273,7 +1273,7 @@ AbilitySlot* TacticalSession::Impl::ion_slot(LiveUnit& unit) const {
 
 bool TacticalSession::Impl::ion_target_valid(const PlayerId owner, const LiveUnit* target) const {
         // TL-22: a departing unit is no ion shot target.
-        return target != nullptr && players_hostile(snapshot_players, owner, target->state.owner)
+        return target != nullptr && is_hostile_to(owner, target->state.owner)
             && combat.find(target->state.type_id) != nullptr && !(target->nebula && target->nebula->present)
             && !departing(target->state.entity_id);
     }
@@ -1470,7 +1470,7 @@ void TacticalSession::Impl::detect_stealth(LiveUnit& unit, const std::span<const
     if (!unit.abilities || !unit.abilities->stealth_on) return;
     for (const auto& other : units) {
         if (other.state.entity_id == unit.state.entity_id
-            || !players_hostile(snapshot_players, unit.state.owner, other.state.owner)) continue;
+            || !is_hostile_to(unit.state.owner, other.state.owner)) continue;
         const auto* profile = combat.find(other.state.type_id);
         if (profile == nullptr || profile->stealth_detection_range.raw() <= 0) continue;
         if (strictly_within_range(other.state.position, unit.state.position, profile->stealth_detection_range, RangeMetric::spatial)) {
@@ -1634,7 +1634,7 @@ bool TacticalSession::Impl::service_self_destruct(std::vector<LiveUnit>& units, 
     const detail::CullBox query{{low(at.x), low(at.y), low(at.z)}, {high(at.x), high(at.y), high(at.z)}};
     std::set<EntityId> seen;
     for (const auto& player : snapshot_players) {
-        if (!players_hostile(snapshot_players, unit.state.owner, player.player_id)) continue;
+        if (!is_hostile_to(unit.state.owner, player.player_id)) continue;
         for (const auto id : boxes.collect(player.player_id, query)) {
             const auto parent = craft_squadron.find(id);
             const auto key = parent != craft_squadron.end() ? parent->second : id;
@@ -1731,7 +1731,7 @@ bool TacticalSession::Impl::service_mc30(LiveUnit& unit, const std::span<const U
     };
     std::set<EntityId> seen;
     for (const auto& player : snapshot_players) {
-        if (!players_hostile(snapshot_players, unit.state.owner, player.player_id)) continue;
+        if (!is_hostile_to(unit.state.owner, player.player_id)) continue;
         for (const auto id : boxes.collect(player.player_id, query)) {
             const auto parent = craft_squadron.find(id);
             const auto key = parent == craft_squadron.end() ? id : parent->second;

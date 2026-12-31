@@ -190,6 +190,18 @@
     "constant": "replay_extension_searched_ticks",
     "name": "searched ticks",
     "documented": true
+   },
+   {
+    "tag": 27,
+    "constant": "replay_extension_space_fleet_grouping",
+    "name": "space fleet grouping",
+    "documented": true
+   },
+   {
+    "tag": 29,
+    "constant": "replay_extension_fitted_space_fog",
+    "name": "fitted space fog",
+    "documented": true
    }
   ],
   "opcodes": [
@@ -614,6 +626,12 @@
     "documented": true
    },
    {
+    "value": 73,
+    "constant": "opcode_script_pad_build",
+    "name": "script pad build",
+    "documented": true
+   },
+   {
     "value": 74,
     "constant": "opcode_land_strike",
     "name": "land strike",
@@ -660,6 +678,11 @@
   {
    "tag": "BLST",
    "constant": "charged_blast_tag",
+   "documented": true
+  },
+  {
+   "tag": "BTEN",
+   "constant": "beaten_tag",
    "documented": true
   },
   {

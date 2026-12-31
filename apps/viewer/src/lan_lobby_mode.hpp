@@ -30,6 +30,7 @@ namespace eawr::presentation::godot_backend {
 //   --eawr-online-room <spec>              a room the Online half lists (a fixed online source, no
 //                                          network): name|host|map|type|players/max[|password];
 //                                          repeatable
+//   --eawr-online-running <n>|<spec>       a running game with n free seats the Online half lists, repeatable
 //   --eawr-online-password <room>=<pw>     the password a fixture room asks for, repeatable
 //   --eawr-online-list-failed <bool>       the fixed source reports its room list as unavailable
 //   --eawr-lan-fake <state>                a presentation fixture transport (lan_match_fake) instead
@@ -73,7 +74,7 @@ public:
         std::vector<std::uint16_t> extra_ports;
         std::vector<std::string> games;
         std::vector<std::string> players;
-        std::vector<std::string> online_rooms, online_passwords;
+        std::vector<std::string> online_rooms, online_running, online_passwords;
         bool online_list_failed{};
         // #5512 fault knobs: --eawr-lan-fault listing-hang, --eawr-lan-listing-timeout-ms N.
         bool fault_listing_hang{};

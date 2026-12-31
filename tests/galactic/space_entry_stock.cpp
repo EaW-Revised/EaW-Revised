@@ -6,6 +6,7 @@
 #include "../support/result.hpp"
 #include "../support/temp_dir.hpp"
 #include "space_entry_private.hpp"
+#include "../../src/campaign/story_battle.hpp"
 #include "galactic_support.hpp"
 #include "eawr/campaign/space_entry.hpp"
 #include "eawr/core/gc_profile.hpp"
@@ -71,12 +72,79 @@ campaign::CampaignSetupPlan gateway_plan(const vfs::Vfs& files,
     return take(campaign::plan_live_campaign_setup(files, authored, types, source->name, options, "Normal_Default"));
 }
 
+// Empire mission 4's Pirates use the campaign None profile until the plot hands them to Human.
+// Isolate that reward from the mission timeline, reading both adjustments from mounted data.
+void pirates_to_human(const vfs::Vfs& files) {
+    namespace st = gc::story;
+    namespace foc = script::foc;
+    using Real = script::numeric::LuaNumber;
+    const auto table = skirmish::load_difficulty_table(files);
+    if (!table) throw std::runtime_error("missing stock difficulty table");
+    for (const auto level : {tt::AiLevel::easy, tt::AiLevel::hard}) {
+        const auto d = campaign::campaign_battle_scales(table->resolve("None", level));
+        expect(d.damage != tt::StoryDifficulty::one, "Pirates begin with a non-neutral stock damage factor");
+        tt::TacticalSetup setup;
+        setup.story.emplace();
+        setup.players = {{1, 1, 1, tt::player_flag_commandable}, {2, 2, 2, tt::player_flag_commandable}};
+        setup.units = {{1, 100, 2}};
+        tt::TacticalContent content;
+        content.durability.difficulty = {{2, d.hull, d.shields, d.damage}};
+        tt::DurabilityProfile ship;
+        ship.type_id = 100;
+        ship.max_hull = sim::math::Fixed::from_integer(100).value();
+        ship.max_shields = sim::math::Fixed::from_integer(80).value();
+        ship.hardpoints = {{tt::HardpointRole::weapon, true, sim::math::Fixed::from_integer(20).value(), {}, {}}};
+        content.durability.profiles = {ship};
+        content.economy.players = {{1, {}, 10, false, {}}, {2, {}, 10, true, {}}};
+        content.economy.players.back().credit_multiplier = d.credits;
+        content.economy.players.back().ai_build_time_multiplier = d.build_time;
+        campaign::StoryBattleRuntime::Spec spec;
+        spec.owner = 1;
+        spec.plot = "CONTROL.XML";
+        spec.config.factions = {{"EMPIRE", 1}, {"PIRATES", 2}};
+        st::EventDef event;
+        event.name = "HANDOVER"; event.type = "STORY_ELAPSED"; event.params[0] = {"0"};
+        event.reward_type = "SWITCH_CONTROL"; event.reward_params[0] = {"Pirates"}; event.reward_params[1] = {"Human"};
+        st::SubPlotDef plot;
+        plot.name = spec.plot; plot.active = true; plot.events = {event};
+        spec.subplots = {plot};
+        auto story = take(campaign::StoryBattleRuntime::create(std::move(spec)));
+        foc::AiSetup host;
+        host.players = {{1, "EMPIRE", false, false, ""}, {2, "PIRATES", false, true, "NONE", false, level}};
+        foc::AiType type; type.name = "SHIP"; type.type_id = 100;
+        host.content.types = {type};
+        host.bounds = foc::AiBounds{-Real(1000), Real(1000), Real(1000), -Real(1000)};
+        host.xml = {{"data/xml/gameconstants.xml", "<Root><AI_SpaceEvaluatorRegionSize>1000</AI_SpaceEvaluatorRegionSize></Root>"},
+            {"data/xml/ai/players/none.xml", "<AIPlayerType><Name>None</Name><SpaceFreeStoreScript>Idle</SpaceFreeStoreScript></AIPlayerType>"}};
+        host.switches_control = story->switches_control();
+        host.story_plots = story->link();
+        host.wrap_engine = [story](auto& child, auto inner) { return story->wrap(child, std::move(inner)); };
+        auto prepared = take(foc::prepare_session(host, {
+            {"Data/Scripts/Library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end"},
+            {"Data/Scripts/FreeStore/Idle.lua", "function Base_Definitions() ServiceRate=0 end function main() end"}}));
+        auto child = take(script::authoritative::ScriptedTacticalSession::create(
+            take(tt::TacticalSession::create(setup, content)), std::move(prepared.scripts)));
+        check(prepared.bind(child));
+        const auto before = child.world().durability_state(1).value();
+        const sim::InlineExecutor executor;
+        for (int frame = 0; frame < 5; ++frame) (void)take(child.step(executor));
+        const auto& account = child.world().economy().players.back();
+        const auto after = child.world().durability_state(1).value();
+        expect(!child.world().durability().difficulty_of(2) && after.hull == std::min(before.hull, ship.max_hull)
+            && after.shields == std::min(before.shields, ship.max_shields)
+            && after.hardpoints.front() == std::min(before.hardpoints.front(), ship.hardpoints.front().max_health)
+            && !account.ai && account.credit_multiplier == tt::StoryDifficulty::one
+            && account.ai_build_time_multiplier == tt::StoryDifficulty::one,
+            "Empire mission 4: Human Pirates lose all five AI factors and keep their points up to the new maxima");
+    }
+}
+
 void gateway_route(const vfs::Vfs& files, const data::Catalog& catalog,
     const data::galactic::GalacticData& authored, const units::GalacticTypeTable& types) {
     const auto plan = gateway_plan(files, authored, types);
     auto root = take(campaign::CampaignRoot::create(plan,
         take(campaign::prepare_live_campaign_services(files, catalog, authored, types, plan, "Normal_Default"))));
-    const auto provider = take(campaign::prepare_stock_space_entry(files, catalog, authored, types, plan));
+    const auto provider = take(campaign::prepare_stock_space_entry(files, catalog, authored, types, plan, "Hard_Default"));
     check(campaign::configure_live_campaign_conflicts(root, files, catalog, authored, types, provider));
     auto& game = *root.game();
     const auto planet = [&](std::string_view name) {
@@ -121,6 +189,9 @@ void gateway_route(const vfs::Vfs& files, const data::Catalog& catalog,
         if (!pending) throw std::runtime_error("Gateway announcement disappeared before Fight");
     }
     expect(pending->choice_ready && provider->available(pending->conflict), "Gateway Fight is enabled with supported reachable content");
+    const auto initial = take(provider->resolve(pending->conflict, *game.galaxy().snapshot(), game.galaxy().next_entity_id()));
+    expect(initial.content.durability.difficulty_of(empire), "Gateway defender starts with a Hard adjustment");
+    game.set_battle_ai_types([empire] { return campaign::GameSession::BattleAiTypes{{empire, "HUMAN"}}; });
     check(game.submit({{game.completed_tick(), {rebel}, 2}, gc::BattleChoice{pending->conflict.id, true}}));
     const auto selected = take(game.step(executor));
     if (!selected.diagnostics.empty()) {
@@ -128,6 +199,8 @@ void gateway_route(const vfs::Vfs& files, const data::Catalog& catalog,
         throw std::runtime_error("Gateway Fight: " + diagnostic.code + ": " + diagnostic.message);
     }
     expect(game.battle() && game.conflict(), "Gateway Fight stages the real stock tactical child");
+    expect(game.battle() && !game.battle()->durability().difficulty_of(empire),
+        "the live entry service reads a controller changed after configuration and drops the AI scales");
     if (game.battle()) (void)take(game.step(executor));
 }
 
@@ -1654,6 +1727,98 @@ void installed_map_spawn(const std::string& id) {
     expect(markers > 0, "the campaign map has station markers");
 }
 
+// #13462 (WGT-20): the Super category is a mod's to give, and its maps need no Death Star marker. Every ship type of that
+// category fights as an attacker and as a defender of one ship over the mod's Lantea, and so does the reported city ship,
+// whatever category the mod's version gives it.
+void installed_super_ships(const std::string& id) {
+    const auto root = eawr::testing::game_root();
+    if (!root) { std::cout << "SKIPPED: set EAWR_EAW_GAME_ROOT\n"; return; }
+    const std::filesystem::path game(*root);
+    const auto folder = galactic_test::workshop_mod_folder(id, game);
+    if (folder.empty()) { std::cout << "SKIPPED: missing workshop item " << id << '\n'; return; }
+    auto layers = vfs::mod_chain_roots(folder);
+    layers.emplace_back("expansion", game / "corruption" / "Data");
+    layers.emplace_back("base", game / "GameData" / "Data");
+    std::vector<vfs::MountSpec> mounts;
+    for (auto& layer : take(vfs::resolve_manifest_chain(layers))) mounts.push_back(std::move(layer.mount));
+    const auto files = take(vfs::Vfs::mount(mounts));
+    const auto catalog = take(data::load_catalog(files, data::Profile::remake));
+    auto authored = take(data::galactic::load_galactic_data(files, catalog.catalog));
+    const auto types = units::galactic_type_table(catalog.catalog);
+    data::galactic::Campaign fixture; fixture.name = "SuperShipFixture";
+    fixture.locations = {"Universe_L_Lantea", "Universe_L_Earth"}; fixture.planets = fixture.locations;
+    fixture.starting_active_player = "Underworld";
+    fixture.starting_tech_levels = {{"Underworld", 0}, {"Empire", 0}};
+    fixture.max_tech_levels = {{"Underworld", 5}, {"Empire", 5}};
+    authored.campaigns.push_back(fixture);
+    campaign::CampaignSetupOptions options; options.seed = 17; options.solo_reference_human = 1;
+    options.players = {{{1, 1, 0}, "Underworld", true}, {{2, 2, 0}, "Empire", true}, {{3, 3, 0}, "Neutral", true}};
+    options.seats = {{{1}, 1, gc::SeatKind::human, 0, true, 1}, {{2}, 2, gc::SeatKind::ai, 1, true, 0}};
+    for (const auto& type : types.types) options.types.push_back({assets::object_type_crc(type.name), type.name});
+    std::sort(options.types.begin(), options.types.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+    const auto plan = take(campaign::plan_campaign_setup(authored, types, fixture.name, options));
+    const auto provider = take(campaign::prepare_stock_space_entry(files, catalog.catalog, authored, types, plan));
+    const auto location = std::find_if(plan.locations().begin(), plan.locations().end(),
+        [](const auto& row) { return row.planet && row.original_type == "Universe_L_Lantea"; });
+    if (location == plan.locations().end()) throw std::runtime_error("missing campaign planet");
+    const auto planet = location->planet->id;
+    const std::string reported = "Tauri_Hero_Atlantis";
+    const auto listed = [](const std::vector<std::string>& values, const std::string_view wanted) {
+        return std::any_of(values.begin(), values.end(), [&](const std::string& value) {
+            return std::equal(value.begin(), value.end(), wanted.begin(), wanted.end(), [](const char a, const char b) {
+                return std::toupper(static_cast<unsigned char>(a)) == b;
+            });
+        });
+    };
+    std::vector<std::string> ships{reported};
+    for (const auto& type : types.types)
+        if (type.name != reported && listed(type.category_mask, "SUPER")
+            && (listed(type.behavior, "DUMMY_STARSHIP") || listed(type.space_behavior, "DUMMY_STARSHIP"))) ships.push_back(type.name);
+    for (const auto& name : ships) {
+        gc::GalacticSetup initial; initial.seed = options.seed; initial.content_identity = plan.galaxy().content_identity;
+        initial.players = plan.galaxy().players; initial.seats = options.seats; initial.planets = plan.galaxy().planets;
+        for (auto& row : initial.planets) if (row.id == planet) row.owner = 1;
+        const auto ship = assets::object_type_crc(name);
+        initial.fleets = {{10, 1, planet, {{100, ship}}}, {11, 2, planet, {{200, ship}}}};
+        initial.player_economy = gc::PlayerEconomySetup{{{1, whole(10000), whole(100000), 0, 5},
+            {2, whole(10000), whole(100000), 0, 5}, {3, {}, whole(100000), 0, 5}}};
+        auto galaxy = take(gc::GalacticSession::create(initial));
+        campaign::ConflictRecord conflict; conflict.id = 900; conflict.planet = planet;
+        conflict.invader = 2; conflict.defender = 1; conflict.seats = {{{1}, 1}, {{2}, 2}};
+        conflict.map_identity = authored.planet(location->original_type)->space_tactical_map;
+        for (const auto& fleet : initial.fleets) for (const auto& member : fleet.members)
+            conflict.forces.push_back({member.id, member.type, fleet.owner, fleet.id});
+        const auto entry = provider->resolve(conflict, *galaxy.snapshot(), 901);
+        if (!entry) {
+            std::cout << "SUPER_SHIP " << name << " refused: " << entry.error().message << '\n';
+            expect(false, name + " starts a battle");
+            continue;
+        }
+        const auto& units = entry.value().conflict.tactical.units;
+        const auto present = [&](const sim::EntityId wanted) {
+            return std::any_of(units.begin(), units.end(), [&](const auto& unit) { return unit.entity_id == wanted; });
+        };
+        const auto binding = std::find_if(types.types.begin(), types.types.end(), [&](const auto& type) { return type.name == name; });
+        const bool transport = listed(binding->behavior, "TRANSPORT") || listed(binding->space_behavior, "TRANSPORT");
+        std::cout << "SUPER_SHIP " << name << (transport ? " transport" : "") << " defender=" << present(100) << " attacker=" << present(200) << '\n';
+        if (transport) continue; // a hero's transport without its hero is taken out of the battle (WGT-21), which still starts
+        expect(present(100) && present(200), name + " is in the battle on both sides");
+        // WR-43: the retreat follows the superweapon behaviour, not the Super category: the city ship may leave, a Death Star may not.
+        const bool weapon = listed(binding->behavior, "TACTICAL_SUPER_WEAPON") || listed(binding->space_behavior, "TACTICAL_SUPER_WEAPON");
+        if (name == reported) expect(!weapon, name + " has no superweapon behaviour");
+        const auto& ban = entry.value().content.retreat->superweapons;
+        for (const auto ship_id : {sim::EntityId{100}, sim::EntityId{200}})
+            expect(std::count(ban.begin(), ban.end(), ship_id) == (weapon ? 1 : 0),
+                name + (weapon ? " forbids its owner's retreat" : " leaves its owner's retreat free"));
+        std::cout << "SUPER_SHIP_RETREAT " << name << " forbidden=" << weapon << '\n';
+        const auto view = take(provider->presentation(entry.value().conflict, entry.value().content));
+        for (const auto wanted : {sim::EntityId{100}, sim::EntityId{200}})
+            expect(std::any_of(view->start->units.begin(), view->start->units.end(), [&](const auto& unit) {
+                return unit.state.entity_id == wanted && unit.type == name;
+            }), name + " is drawn on both sides");
+    }
+}
+
 // #11248 (CGS-28): a mod's campaign with 200 planets, each naming its own space map, and one planet with a space corruption
 // mission. The original opens no planet map at campaign start, so the number of maps never refuses the campaign, and the
 // mission map after them is prepared as well.
@@ -1851,6 +2016,10 @@ void installed(bool garrison_only, bool population_only, bool commander_only, bo
             }
 
             expect(resolved.conflict.superweapon == (with_super ? 201U : 0U), "the conflict names the superweapon force");
+            // WR-43: its behaviour forbids its owner's retreat from the battle.
+            expect(resolved.content.retreat && resolved.content.retreat->superweapons
+                    == (with_super ? std::vector<sim::EntityId>{201} : std::vector<sim::EntityId>{}),
+                "WR-43: the battle's retreat ban names the Death Star");
             expect(resolved.conflict.planet_destroyable_by_tsw && !resolved.conflict.planet_destroyed,
                 "WGT-100: the conflict carries the planet's gate facts (destroyable, not yet destroyed)");
             if (with_super) {
@@ -2470,6 +2639,7 @@ void installed(bool garrison_only, bool population_only, bool commander_only, bo
                 "a stock satellite that dies with the last pad loses its record");
         }
     }
+    pirates_to_human(files);
     gateway_route(files, catalog.catalog, authored, types);
     for (const bool forced : {false, true}) absent_planet_map_route(files, catalog.catalog, authored, types, forced);
 }

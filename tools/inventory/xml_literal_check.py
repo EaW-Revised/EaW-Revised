@@ -229,7 +229,7 @@ def calls(text: str):
         yield match.group(1), args
 
 
-_LOAD_CALLS = {"read", "has", "fixed", "retail_float", "last_child", "number", "integer", "child", "find_child"}
+_LOAD_CALLS = {"read", "has", "fixed", "retail_float", "last_child", "number", "integer", "child", "find_child", "optional_constant"}
 
 
 def reads_key(text: str, key: str) -> bool:

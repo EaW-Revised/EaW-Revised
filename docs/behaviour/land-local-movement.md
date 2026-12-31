@@ -45,12 +45,17 @@ Start transition (legacy EAWR-6115, EAWR-6277), LR13-17/24. In the debug build a
 `MOVESTART`. The almost-finished test switches the animation state to moving. A stationary walker begins at
 zero speed, then approaches the requested speed on each physical step. In a Naboo observation, the AT-ST
 and AT-AA both began translating within the first third of a second and built up speed over several more steps.
-The AT-AT pivoted before accelerating. For a forward departure the single walker lines up within one turn
-step before spending its start clock. In an admitted reversal the matched walkers initially step along
-their old facing. The current approximation projects that step onto the turning body's direction
-until the new leg is ahead. It does not consume any route node during this outward step.
-As the walker lines up at zero speed, the viewer holds the opening step instead of flashing
-idle between braking and launch. The last brake ignores sub-progress position error for
+The AT-AT pivoted before accelerating. Once admitted, a single walker follows its turning
+body during the opening stride, including on the first leg of a routed move. A body beside
+the return leg cannot redirect that outward step back along the route. A zero-speed
+forward step spends no moving yaw. During the start and end transitions the available yaw
+scales with the fraction of top speed. A moving stride between those transitions has the
+full turn budget from the tick the start gate opens, even below top speed.
+During alignment after braking, the viewer holds the last playable pose of the selected
+stop region. In two Naboo scout recordings the fourth order at tick 540 led to the same
+plant at ticks 562 and 563. Travel resumed at 563. The opening pose contributed one sixth
+at 564 and fully replaced the stop at 569 (WLAN-04/06, seven-bone fit). Without a preceding
+stop the walker can line up on the opening step. The last brake ignores sub-progress position error for
 heading selection, preventing a one-frame turn as the feet come to rest. A path turn, deployment or other independent movement gate can still
 hold translation. An externally driven profile without a clip clock retains its explicit start gate.
 
@@ -60,20 +65,37 @@ frame and the movement animation speed scaled by model size A. The speed increme
 ramp to each walker. A single object's path tracker follows its own ramp so it cannot race ahead of the model.
 The adapter retains its ordinary acceleration fallback for missing or unusable clip data.
 
-The separate transition clock uses the stored frame count minus two, clip FPS and the current authored speed
-ratio. It rounds up to logical frames and opens one step early. The member's `transition_frame` counts elapsed
-start steps. A published `start_almost_finished` can open that gate earlier. Exact blend timing, model scale in
-the playback clock and selection among multiple start variants remain open.
+The member's `transition_frame` counts elapsed start steps. For a stride-driven walker with
+a stopped turn rate, the opening takes a physical step when requested. Subsequent visits
+see the previous clip sample. The finishing threshold for N stored frames at scaled playback p
+is `N - 2 - p` clip frames (LR13-17). Convert the nonnegative threshold to logical ticks at
+clip FPS times p, round up and add the initial step. At 30 fps with 61 samples and playback
+72/35, this gives 29 opening steps. The next step uses ordinary speed control, full moving
+yaw and the saved MOVE playback rate together. A published `start_almost_finished` can
+open that gate earlier. Other profiles retain the separate authored-speed wait.
 
 The retail stop transition is documented in [LR13-18, debug read ER13-17](../research/land/R13-land-locomotion-animation.md).
 For a walker with MOVE and a contiguous set of MOVE_END clips, the land binding reads the playable
 frame counts and frame rates. Each stride step uses the effective top speed divided by the scaled
-movement reference, converted from clip frames to logical ticks. The first end clip supplies the
+movement reference, converted from clip frames to logical ticks. During `MOVE` the saved phase
+and viewer interpolation both use the larger of the speed fraction and the fraction of yaw
+spent on that tick (LR13-09/24). The stop selector divides the cycle into whole-frame
+regions and accepts an offset up to and including the active playback step. The checkpoint
+keeps that step with the cursor, so a slow turn across a boundary still counts after a load.
+An interrupted start goes directly to the first end clip. The first end clip supplies the
 path braking horizon. A pivot uses the authored stopped turn budget when positive. It leaves the
 start clock at zero until the body finishes turning.
 
-On an unobstructed single walker's final leg, entering braking range waits for the next stride
-region or the last step that reaches the destination. The body then sheds speed each tick and
+On a single walker's final leg, the remaining travel is the distance along the
+current facing to the perpendicular through the goal (LR13-24, debug build) (legacy EAWR-13900).
+A walker heading away has no forward crossing yet. After crossing, it keeps its bearing
+while finishing the stride. This lets a broad arc end beside the order point even when
+the lateral error alone exceeds the braking distance.
+
+An active MOVE inside braking range holds its speed until the next stop region, subject
+to external limits, even within one step of the marker (LR13-18/25) (legacy EAWR-13900). An earlier
+waypoint or the absence of lateral correction does not change the footfall. The first
+stop step saves the incoming speed. The body then sheds speed each tick and
 can pass the last node, subject to terrain and contact admission. The order finishes on the
 last physical step. At brake entry the discrete coast can be half a step shorter than the
 continuous braking distance. If that would leave the walker short of the goal it retains
@@ -307,10 +329,8 @@ walk-turning state (the parent rotates at the slowest member turn rate with no
 translation; a squad with a non-positive member turn rate never enters it). Members
 mirror the state, and slot correction or avoidance steer facing without zeroing speed.
 
-WLPA-88/89: a lone walker redirects from its current position. On a moving turn
-back, the body yaws immediately. While the new target remains behind it, the
-walker can use its residual braking speed along that heading without consuming
-the new waypoint. This coasting distance is an estimate. A replacement
+WLPA-88/89: a lone walker redirects from its current position. The outgoing step
+of a direct walk finishes before the new arc begins. A replacement
 move order given to a team container that is translating along its own path
 does not drop the order. The squad keeps walking while the new path is searched from
 the nearer of the current leg end and one second of travel (`land_reorder_lookahead_ticks`).
@@ -336,6 +356,33 @@ off at once when its first heading error is within one frame's turn or within th
 angle; the team container always turns in place first. The first corner of a path is
 measured from the squad facing when the path was installed; both that heading and the
 splice-anchor flag are saved (land section version 10; version 12 adds the formation lead, slot and pending formation orders, LMF-01..LMF-08).
+
+Walking departures (WLPA-90/91, LR13-24/25) (legacy EAWR-13900). The debug build limits the
+effective length for a positive minimum turn fraction to `2 V |sin theta| / w`,
+where V is top speed. This shortens the length in the deviation bound without
+moving the destination. A single stride-driven walker with this minimum uses the
+same fit at admission, at a splice, during a pivot and on departure. A factor below
+the minimum requires alignment within a single turn step before walking.
+The opening ramp is exempt. On the measured long reversal the first 29 steps accelerate,
+then the next five average 0.4154 units per tick. During the moving arc the
+walker approaches that speed along its facing and keeps its full yaw budget.
+The deceleration is the full-speed stop rate times the square of the current
+speed fraction, with the fraction floored at three quarters. The debug build
+uses the retained entry speed once a stop clip starts.
+
+The original RaW 1.5.5 walker on Endor Rocks turned at about 0.468 degrees
+per tick while travelling 0.102 units per tick on a long rearward departure
+and 0.084 on a moving reversal. The latter was still moving at tick 900 and
+settled at 1210. The simulation applies the walking cap on direct turns and
+on the first leg of routed departures with a positive minimum. The routed swing
+stays on the hull through the handoff, subject to terrain and contact admission.
+On alignment with yaw to spare, the saved first-corner reference becomes the leg
+bearing. A later steering correction then sees a straight continuation even after
+restore. A replacement under a held route gets its own heading. Merging short legs and reducing
+speed for an obstructed arc remain outside this rule. The original recording
+contains positions only. The three-node reversal checks the same turn with
+a subsequent leg in a simulation snapshot. Endpoint selection and contact
+with stationary units still affect the comparison near the dwelling.
 
 All settings, quota epoch/charge, contacts, counters, roles, locks, speed limits,
 blocked terrain target and ordinary/temporary trackers are typed checkpoint

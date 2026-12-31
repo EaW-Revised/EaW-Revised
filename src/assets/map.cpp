@@ -7,11 +7,14 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <charconv>
 #include <cmath>
 #include <limits>
 #include <set>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 namespace eawr::assets {
@@ -35,15 +38,22 @@ ObjectTypeCatalog object_type_catalog(const data::Catalog& catalog) {
         // The model chain is read as the resolved effective object has it, so an
         // inherited model is found.  A failed resolution leaves every tag
         // absent rather than substituting the definition's own partial view.
-        // Three texts are read, not the object: a resolved copy of every object
+        // Four texts are read, not the object: a resolved copy of every object
         // stayed in the catalog's cache (190 to 220 MiB with a large mod).
-        constexpr std::array<std::string_view, 3> tags{"Model_Name", "Land_Model_Name", "Space_Model_Name"};
-        std::array<std::optional<std::string>, 3> texts;
+        constexpr std::array<std::string_view, 4> tags{"Model_Name", "Land_Model_Name", "Space_Model_Name",
+            "No_Reflection_Below_Detail_Level"};
+        std::array<std::optional<std::string>, 4> texts;
         if (catalog.read_texts(definition.id, data::Category::game_object, tags, texts)) {
             for (auto& text : texts) if (text && text->empty()) text.reset();
             entry.model_name = std::move(texts[0]);
             entry.land_model_name = std::move(texts[1]);
             entry.space_model_name = std::move(texts[2]);
+            if (const auto& detail = texts[3]) {
+                const std::size_t first = detail->find_first_of("0123456789");
+                const char* const end = detail->data() + detail->size();
+                std::uint32_t level{};
+                if (first != std::string::npos && std::from_chars(detail->data() + first, end, level).ec == std::errc{}) entry.mirrored_from_detail = level;
+            }
         }
         result.entries.push_back(std::move(entry));
     }
@@ -81,8 +91,14 @@ std::string_view to_string(const MapIssue issue) noexcept {
     case MapIssue::orientation_absent: return "orientation_absent";
     case MapIssue::orientation_nonfinite: return "orientation_nonfinite";
     case MapIssue::orientation_three_axis: return "orientation_three_axis";
+    case MapIssue::ai_zone_invalid: return "ai_zone_invalid";
     }
     return "unknown";
+}
+
+std::optional<std::array<std::uint32_t, 2>> ai_zone_centre_bits(const MapAiZone& zone) noexcept {
+    if (!zone.position) return std::nullopt;
+    return std::array<std::uint32_t, 2>{std::bit_cast<std::uint32_t>(zone.position->x), std::bit_cast<std::uint32_t>(zone.position->y)};
 }
 
 core::Result<Map> load_map(const vfs::Vfs& filesystem, const std::string_view path, const ObjectTypeCatalog& catalog) {

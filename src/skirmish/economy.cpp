@@ -100,8 +100,8 @@ inline constexpr std::string_view unsupported_upgrade_reason =
             && row.enabled && !row.reverse && !row.special_weapons && row.defence == Fixed{}
             && row.reveal_delta == Fixed{} && row.stealth_delta == Fixed{}
             // Exactly one held effect: the capture time (Secure Area), the deployment (LR5-10/23), the upgraded base shield
-            // (LBS-01) or the bombardment term (LC-68).
-            && ((p.current_allies == 1U && !row.planetary_bombardment
+            // (LBS-01), the bombardment term (LC-68) or the bombing run term (LC-61).
+            && ((p.current_allies == 1U && !row.planetary_bombardment && !row.bombing_runs
                     && ((row.capture_delta.raw() > -Fixed::scale && row.capture_delta.raw() < 0 && row.deploy_delta == Fixed{}
                             && !row.spares_landed_squads && !row.base_shield_upgrade)
                         || (row.capture_delta == Fixed{} && !row.base_shield_upgrade
@@ -109,7 +109,7 @@ inline constexpr std::string_view unsupported_upgrade_reason =
                                 || (row.deploy_delta == Fixed{} && row.spares_landed_squads)))
                         || (row.base_shield_upgrade && row.capture_delta == Fixed{} && row.deploy_delta == Fixed{}
                             && !row.spares_landed_squads)))
-                || (row.planetary_bombardment && !row.base_shield_upgrade && row.capture_delta == Fixed{}
+                || (row.planetary_bombardment != row.bombing_runs && !row.base_shield_upgrade && row.capture_delta == Fixed{}
                     && row.deploy_delta == Fixed{} && !row.spares_landed_squads));
     }
     if ((!p.increments_tech && p.combat_bonuses.empty()) || type.inactive_abilities.size() != p.combat_bonuses.size()
@@ -143,21 +143,35 @@ inline constexpr std::string_view unsupported_upgrade_reason =
         && card->production.battlefield_bonuses.front().capture_delta != Fixed{} && land_research_supported(*card);
 }
 
-// WBR-01, WST-03: a space purchase whose one authored node is an enabled, forward reveal multiplier.
-// A card with any second effect stays unavailable instead of being sold for a part of it.
+// A space purchase is sold for its whole effect or not at all: nothing here beside its reveal or bounty rows.
+[[nodiscard]] bool space_research_plain(const units::UnitType& type) {
+    const auto& p = type.production;
+    return p.upgrade_object && !p.level_up && !p.increments_tech && p.next_level.empty()
+        && type.lua_script.empty() && type.abilities.empty() && type.team_abilities.empty()
+        && type.special_abilities.empty() && type.team_special_abilities.empty() && type.special_unlocks.empty()
+        && !type.consume_after_special_fire && type.team_type.empty()
+        && p.income.empty() && p.income_bonuses.empty() && p.ability_enables.empty()
+        && p.combat_bonuses.empty() && p.stealth_duration_bonuses.empty() && p.retreat_prevention.empty()
+        && p.garrison_upgrades.empty();
+}
+
+// WBR-01, WST-03: the one authored node is an enabled, forward reveal multiplier.
 [[nodiscard]] bool space_reveal_supported(const units::UnitType& type) {
     const auto& p = type.production;
-    if (!p.upgrade_object || p.battlefield_bonuses.size() != 1 || type.inactive_abilities.size() != 1
-        || p.level_up || p.increments_tech || !p.next_level.empty()
-        || !type.lua_script.empty() || !type.abilities.empty() || !type.team_abilities.empty()
-        || !type.special_abilities.empty() || !type.team_special_abilities.empty() || !type.special_unlocks.empty()
-        || type.consume_after_special_fire || !type.team_type.empty()
-        || !p.income.empty() || !p.income_bonuses.empty() || !p.bounties.empty() || !p.ability_enables.empty()
-        || !p.combat_bonuses.empty() || !p.stealth_duration_bonuses.empty() || !p.retreat_prevention.empty()
-        || !p.garrison_upgrades.empty()) return false;
+    if (!space_research_plain(type) || !p.bounties.empty()
+        || p.battlefield_bonuses.size() != 1 || type.inactive_abilities.size() != 1) return false;
     const auto& row = p.battlefield_bonuses.front();
     return row.enabled && !row.reverse && !row.special_weapons && row.reveal_delta != Fixed{} && row.defence == Fixed{}
         && row.stealth_delta == Fixed{} && row.capture_delta == Fixed{} && row.deploy_delta == Fixed{};
+}
+
+// WGCH-164: every authored node is a bounty row that can pay.
+[[nodiscard]] bool space_bounty_supported(const units::UnitType& type) {
+    const auto& p = type.production;
+    return space_research_plain(type) && !p.weatherproof && p.battlefield_bonuses.empty() && !p.bounties.empty()
+        && type.inactive_abilities.size() == p.bounties.size() && type.ground_only_abilities == 0
+        && std::all_of(p.bounties.begin(), p.bounties.end(),
+            [](const auto& row) { return row.percentage > Fixed{} && !row.factions.empty(); });
 }
 
 // PU-08: canonical names allow allocation-free heterogeneous WHD-05 lookup in workers.
@@ -424,18 +438,16 @@ core::Result<tactical::PadRules> capture_rules(const tactical::TacticalSetup& se
                 "Tactical_Respawn_Time_In_Secs");
             rules.respawn.push_back({type_id(type.id), frames_of(seconds)});
         }
-        // LE-LOADER: a land build pad is a pad profile whether or not it is a CAPTURE_POINT (build menu, WBP-07 proximity radius), and on
-        // land no pad captures until the land capture service (LE-CAPTURE) runs for pads: the land step does not service them, and a
-        // capturing profile would require a declared neutral player that a land start does not always have. The space domain keeps its
-        // rule: a profile needs the capture point, and it captures. WGT-84: in a campaign space battle a build pad that is no
-        // capture point is a pad too, for its child of an earlier battle; it never changes owner by capture.
+        // LC-92: a build pad is a pad profile whether or not it is a CAPTURE_POINT (build menu, WBP-07 proximity radius); only a
+        // capture point captures. On land no pad captures until the land capture service (LE-CAPTURE) runs for pads: the land step
+        // does not service them, and a capturing profile would require a declared neutral player that a land start does not always have.
         const bool land = tables.domain == sim::tactical::BattleDomain::land;
-        const bool land_pad = land && type.build_pad && type.capture_radius && type.capture_seconds;
+        // WGT-84: campaign fixtures can also supply a pad without proximity data.
         const bool campaign_pad = !land && tables.campaign_scene && type.build_pad && !type.capture_point;
-        if ((type.capture_point && type.capture_radius && type.capture_seconds) || land_pad || campaign_pad) {
+        if (((type.capture_point || type.build_pad) && type.capture_radius && type.capture_seconds) || campaign_pad) {
             tactical::CaptureProfile profile;
             profile.type = type_id(type.id);
-            profile.captures = !land && !campaign_pad;
+            profile.captures = !land && type.capture_point;
             profile.radius = type.capture_radius.value_or(Fixed{});
             profile.transition_seconds = type.capture_seconds.value_or(Fixed{});
             // The affiliation is kept for a capture point, so the land capture service finds it ready; a pad that is not one has none.
@@ -644,6 +656,14 @@ static core::Result<tactical::EconomyRules> build_economy_rules(
     std::sort(rules.players.begin(), rules.players.end(),
         [](const tactical::EconomyPlayer& left, const tactical::EconomyPlayer& right) { return left.player < right.player; });
     if (campaign && start.setup.campaign) rules.players = start.setup.campaign->players;
+    if (!campaign && !attract) {
+        // PU-06: the bonus needs three teams that hold an account; neutral objects have none. With four or more it pays nothing.
+        std::set<tactical::TeamId> teams;
+        for (const auto& player : start.players)
+            if (std::any_of(rules.players.begin(), rules.players.end(),
+                    [&](const auto& account) { return account.player == player.player.player_id; })) teams.insert(player.player.team_id);
+        if (teams.size() >= 3) rules.losing_team_bonus = tables.constants.losing_team_bonus;
+    }
 
     const auto pad_price = [campaign](const auto& production) {
         // WBP-11/31: both debit and generic sale cost use a positive campaign price, else MP.
@@ -653,12 +673,20 @@ static core::Result<tactical::EconomyRules> build_economy_rules(
 
     if (campaign || tables.domain != tactical::BattleDomain::land || start.setup.domain != tactical::BattleDomain::land)
         placed_menus = {};
-    // Victim values exist where a source can collect them: every campaign, and a land
+    // Victim values exist where a source can collect them: every campaign, and a
     // skirmish whose content sells a bounty card (multiplayer values).
     const bool land_bounty = !campaign && tables.domain == tactical::BattleDomain::land
         && start.setup.domain == tactical::BattleDomain::land
         && std::any_of(tables.units.begin(), tables.units.end(),
             [](const units::UnitType& type) { return !type.production.bounties.empty(); });
+    // Only a card an ordinary producer sells binds its rows: a script-created one keeps its creation (SSU-03),
+    // and a lookup-only producer shapes no rule (SSU-09).
+    std::set<tactical::TypeId> space_bounties;
+    if (!campaign && tables.domain == tactical::BattleDomain::space)
+        for (const auto& type : tables.units) if (selection.keeps(type) && !tables.is_script_named(type.id))
+            for (const auto& group : type.production.buildable) for (const auto& name : group.types)
+                if (const auto* card = selection.find(name); card && space_bounty_supported(*card))
+                    space_bounties.insert(type_id(card->id));
     // WGCH-65: a negative authored override falls back to the largest category default.
     const auto victim_value = [&tables](const units::UnitType& type, const bool multiplayer) {
         auto bounty = (multiplayer ? type.bounty_mp : type.bounty_sp).value_or(Fixed::from_raw(-Fixed::scale));
@@ -682,7 +710,7 @@ static core::Result<tactical::EconomyRules> build_economy_rules(
         const auto& type = placed ? placed_menus[index - tables.units.size()] : tables.units[index];
         if (!placed && !selection.keeps(type)) continue;
         const auto& production = type.production;
-        if ((campaign || land_bounty) && !placed)
+        if ((campaign || land_bounty || !space_bounties.empty()) && !placed)
             rules.bounty_values.emplace_back(type_id(type.id),
                 victim_value(type, !campaign || tables.campaign_multiplayer));
         if (!type.company_members.empty() && !type.deployed_space_type.empty()) {
@@ -893,7 +921,25 @@ static core::Result<tactical::EconomyRules> build_economy_rules(
                     && costs.weatherproof && land_research_supported(*built);
                 const bool space_reveal = !campaign && tables.domain == tactical::BattleDomain::space
                     && space_reveal_supported(*built);
-                if (costs.upgrade_object && !mine && !space_reveal && !land_capture && !land_bounty_card && !weatherproof && !effect_free && !garrison && !costs.level_up
+                const bool space_bounty = space_bounties.contains(type_id(built->id));
+                // WBP-25: an absent source selects no stream. Add only standalone automatic
+                // skirmish cards. Mixed cards still qualify through their supported effects below.
+                const bool standalone_modifiers = costs.upgrade_object && !campaign && !costs.income_bonuses.empty()
+                    && tables.domain == tactical::BattleDomain::space && start.setup.domain == tactical::BattleDomain::space
+                    && built->lua_script.empty() && built->abilities.empty() && built->team_abilities.empty()
+                    && built->special_abilities.empty() && built->team_special_abilities.empty() && built->special_unlocks.empty()
+                    && !built->consume_after_special_fire && built->team_type.empty() && costs.income.empty()
+                    && !costs.level_up && !costs.increments_tech && costs.next_level.empty() && costs.bounties.empty()
+                    && costs.ability_enables.empty() && costs.combat_bonuses.empty() && costs.stealth_duration_bonuses.empty()
+                    && costs.battlefield_bonuses.empty() && costs.garrison_upgrades.empty() && costs.retreat_prevention.empty()
+                    && built->inactive_abilities.size() == costs.income_bonuses.size()
+                    && std::all_of(costs.income_bonuses.begin(), costs.income_bonuses.end(), [&](const auto& bonus) {
+                        return bonus.target_source.empty()
+                            && tactical::automatic_ability_style(bonus.activation_style, start.setup.domain, true);
+                    });
+                const bool unsupported = !standalone_modifiers
+                    && !mine && !space_reveal && !space_bounty && !land_capture && !land_bounty_card && !weatherproof
+                    && !effect_free && !garrison && !costs.level_up
                     && costs.combat_bonuses.empty() && costs.ability_enables.empty()
                     && !costs.increments_tech
                     && costs.stealth_duration_bonuses.empty() && (!campaign || costs.bounties.empty())
@@ -902,14 +948,16 @@ static core::Result<tactical::EconomyRules> build_economy_rules(
                     && std::none_of(costs.income_bonuses.begin(), costs.income_bonuses.end(), [&](const units::IncomeBonus& bonus) {
                         if (!tactical::automatic_ability_style(bonus.activation_style, start.setup.domain, !campaign))
                             return false;
+                        if (bonus.target_source.empty()) return false;
                         // WBP-25: the value is one type name, never split. A list such as "A,B" names no type:
                         // the original still sells the research, which then raises no stream.
-                        if (!bonus.target_source.empty() && selection.find(bonus.target_source) == nullptr) return true;
+                        if (selection.find(bonus.target_source) == nullptr) return true;
                         return std::any_of(tables.units.begin(), tables.units.end(), [&](const units::UnitType& target) {
                             return selection.keeps(target) && !target.production.income.empty()
                                 && selection.find(bonus.target_source) == &target;
                         });
-                    })) {
+                    });
+                if (costs.upgrade_object && unsupported) {
                     option.available = false;
                     // The icon must not look buyable (legacy #6809): the card shows its disabled state and why.
                     if (option.disabled_reason.empty()) option.disabled_reason = std::string(unsupported_upgrade_reason);
@@ -977,7 +1025,8 @@ static core::Result<tactical::EconomyRules> build_economy_rules(
         if (production.upgrade_object && (tables.domain != tactical::BattleDomain::land
             || (!campaign && land_candidate(type)))) {
             tactical::UpgradeProfile upgrade;
-            if (campaign || land_bounty) for (const auto& authored : production.bounties) {
+            upgrade.purchase_only_bounties = space_bounties.contains(type_id(type.id));
+            if (campaign || land_bounty || upgrade.purchase_only_bounties) for (const auto& authored : production.bounties) {
                 tactical::UpgradeProfile::Bounty bounty;
                 bounty.percentage = authored.percentage; bounty.category = authored.category; bounty.all_allies = authored.all_allies;
                 for (const auto& faction : authored.factions) bounty.factions.push_back(faction_id(faction));
@@ -991,6 +1040,10 @@ static core::Result<tactical::EconomyRules> build_economy_rules(
             if (bombard_card) {
                 upgrade.bombard_term = true;
                 upgrade.bombard_all_allies = production.battlefield_bonuses.front().all_allies;
+            } else if (tables.domain == tactical::BattleDomain::land && !production.battlefield_bonuses.empty()
+                && production.battlefield_bonuses.front().bombing_runs) {
+                upgrade.bombing_term = true;
+                upgrade.bombing_all_allies = production.battlefield_bonuses.front().all_allies;
             } else if (tables.domain == tactical::BattleDomain::land ? !production.battlefield_bonuses.empty()
                 : !campaign && space_reveal_supported(type)) {
                 const auto& authored = production.battlefield_bonuses.front();
@@ -1024,6 +1077,7 @@ static core::Result<tactical::EconomyRules> build_economy_rules(
             }
             upgrade.consume_after_special_fire = type.consume_after_special_fire;
             upgrade.consume_after_bombard = tables.domain == tactical::BattleDomain::land && type.consume_after_bombard;
+            upgrade.consume_after_bombing = tables.domain == tactical::BattleDomain::land && type.consume_after_bombing;
             if (!campaign) for (const auto& authored : production.garrison_upgrades) {
                 tactical::UpgradeProfile::GarrisonAddition addition;
                 addition.all_allies = authored.all_allies;

@@ -264,6 +264,18 @@ void append_nodes(std::vector<std::uint8_t>& bytes, const MotionState& motion) {
 
 namespace eawr::sim::tactical {
 
+std::shared_ptr<const CombatTable> TacticalSnapshot::publish_stances(
+    const CombatTable& combat, const TacticalSnapshot* previous) {
+    if (combat.campaign_relations.empty() && combat.script_stances.empty()) return {};
+    if (previous && previous->stances_ && previous->stances_->script_stances == combat.script_stances
+        && previous->stances_->campaign_relations == combat.campaign_relations) return previous->stances_;
+    // Reuse the combat resolver without retaining the live table or copying weapon profiles.
+    auto table = std::make_shared<CombatTable>();
+    table->campaign_relations = combat.campaign_relations;
+    table->script_stances = combat.script_stances;
+    return table;
+}
+
 TacticalSnapshot::TacticalSnapshot(
     const std::uint64_t completed_tick,
     std::vector<SnapshotPlayer> players,
@@ -291,8 +303,12 @@ TacticalSnapshot::TacticalSnapshot(
     std::vector<SnapshotPredictedPath> predicted_paths,
     DebugUse debug_use, std::vector<LandPassengerView> passengers, std::vector<LandBeamView> land_beams,
     std::shared_ptr<const std::vector<LandAbilityCue>> land_cues, std::vector<LandAbilityRun> land_runs,
-    SpaceMovementRules initial_movement, SpaceMovementRules movement)
-    : initial_movement_(initial_movement), movement_(movement), debug_use_(std::move(debug_use)), predicted_paths_(std::move(predicted_paths)), completed_tick_(completed_tick), players_(std::move(players)), instances_(std::move(instances)),
+    SpaceMovementRules initial_movement, SpaceMovementRules movement, std::vector<LandBaseShieldView> land_base_shields,
+    std::vector<JammingEffect> jammers,
+    std::shared_ptr<const CombatTable> stances,
+    std::vector<LandStrikeView> land_strikes)
+    : initial_movement_(initial_movement), movement_(movement), debug_use_(std::move(debug_use)), predicted_paths_(std::move(predicted_paths)), completed_tick_(completed_tick),
+      stances_(std::move(stances)), players_(std::move(players)), instances_(std::move(instances)),
       events_(std::move(events)), combat_events_(std::move(combat_events)), projectiles_(std::move(projectiles)),
       outcome_(outcome), spinning_(std::move(spinning)), squadron_targets_(std::move(squadron_targets)),
       squadrons_(std::move(squadrons)), economy_(std::move(economy)), pads_(std::move(pads)), quits_(std::move(quits)),
@@ -305,6 +321,30 @@ TacticalSnapshot::TacticalSnapshot(
     land_beams_ = std::move(land_beams);
     land_cues_ = std::move(land_cues);
     land_runs_ = std::move(land_runs);
+    // WLAB-56: reuse the projectile renderer without adding a second simulation projectile.
+    // The caster holds one blade. Its view key counts down from the opposite end to ordinary shots.
+    for (const auto& run : land_runs_) {
+        if (!run.saber || !run.saber->released) continue;
+        if (with_sabers_.empty()) with_sabers_ = projectiles_.copy();
+        auto& blade = with_sabers_.emplace_back();
+        blade.id = std::numeric_limits<std::uint64_t>::max() - run.caster;
+        blade.shooter = run.caster;
+        blade.owner = run.saber->owner;
+        blade.weapon = object_weapon;
+        blade.profile_key = ProjectileProfileKey{run.holder, object_weapon, ProjectileProfileKind::ability};
+        blade.position = run.saber->position;
+        blade.step = run.saber->bearing;
+        if (run.saber->returning) {
+            for (auto* axis : {&blade.step.x, &blade.step.y, &blade.step.z})
+                if (const auto reversed = math::negate(*axis)) *axis = reversed.value();
+        }
+    }
+    if (!with_sabers_.empty())
+        std::sort(with_sabers_.begin() + static_cast<std::ptrdiff_t>(projectiles_.size()), with_sabers_.end(),
+            [](const auto& a, const auto& b) { return a.id < b.id; });
+    land_base_shields_ = std::move(land_base_shields);
+    jammers_ = std::move(jammers);
+    land_strikes_ = std::move(land_strikes);
     garrison_timers_ = std::move(garrison_timers);
     beacons_ = std::move(beacons);
     controllers_ = std::move(controllers);
@@ -338,7 +378,7 @@ TacticalSnapshot::TacticalSnapshot(
 std::vector<BeaconState> TacticalSnapshot::visible_beacons(const PlayerId observer) const {
     std::vector<BeaconState> result;
     for (const auto& beacon : beacons_)
-        if (players_allied(players_, beacon.player, observer)) result.push_back(beacon);
+        if (relations().allied(observer, beacon.player)) result.push_back(beacon);
     return result;
 }
 
@@ -386,7 +426,7 @@ std::vector<EntityId> TacticalSnapshot::visible_entities(const PlayerId player) 
     const auto bit = std::uint64_t{1} << static_cast<unsigned>(found - players_.begin());
     for (const auto& instance : instances_) {
         // WST-13 (WSU-03): a stealth-invisible enemy fades out of the player's sight.
-        if (instance.stealth_invisible && players_hostile(players_, player, instance.owner)) continue;
+        if (instance.stealth_invisible && relations().hostile(player, instance.owner)) continue;
         if ((instance.visible_to & bit) != 0U) {
             result.push_back(instance.entity_id);
         }

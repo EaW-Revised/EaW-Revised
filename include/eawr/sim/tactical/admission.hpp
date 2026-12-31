@@ -104,6 +104,7 @@ struct CampaignReserveAdmission {
     if (payload_authority(payload) != PayloadAuthority::human_wire) return false;
     // CP-1 includes engine entry routes embedded in otherwise ordinary payloads.
     if (const auto* buy = std::get_if<BuyPayload>(&payload)) return !buy->prepaid;
+    if (const auto* pad = std::get_if<PadBuildPayload>(&payload)) return !pad->scripted; // EX-60: the unpaid form is a script's
     if (const auto* cinematic = std::get_if<RetreatCinematicPayload>(&payload)) return cinematic->frame == 0;
     if (const auto* reinforce = std::get_if<ReinforcePayload>(&payload)) {
         if (reinforce->pool_token == 0) return true;
@@ -122,6 +123,12 @@ struct CampaignReserveAdmission {
     if (const auto* switch_command = std::get_if<TacticalSuperweaponPayload>(&payload))
         return switch_command->admission == TswAdmission::player;
     return true;
+}
+
+// WGS-P07: what the engine or an object script does whoever controls the faction, apart from the AI's own orders.
+[[nodiscard]] constexpr bool engine_effect(const CommandPayload& payload) {
+    if (const auto* pad = std::get_if<PadBuildPayload>(&payload)) return pad->scripted; // EX-60
+    return payload_authority(payload) == PayloadAuthority::engine_only && !std::holds_alternative<AiReservationDebitPayload>(payload);
 }
 
 struct SeatBinding {

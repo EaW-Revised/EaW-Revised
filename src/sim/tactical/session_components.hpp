@@ -61,6 +61,13 @@ struct Waypoint {
     friend bool operator==(const Waypoint&, const Waypoint&) = default;
 };
 
+// Values 0 and 1 retain the prior one-byte checkpoint representation.
+// `flying`: the passing turn has landed; a repeated order must keep its pass (DEV-66).
+enum class FleetPacing : std::uint8_t { none, normal, passing, flying };
+[[nodiscard]] constexpr bool awaits_pacing(const FleetPacing pacing) {
+    return pacing == FleetPacing::normal || pacing == FleetPacing::passing;
+}
+
 // HCB-58/59: chronological destinations, including the current queued leg while active.
 struct WaypointRoute {
     // HCB-59: retained coordinator identity also exists without queued points.
@@ -71,7 +78,7 @@ struct WaypointRoute {
     std::optional<CommandKey> fleet{};
     math::Vec2 fleet_offset{};
     math::Fixed fleet_heading{};
-    bool fleet_pacing{}; // latched until the shared landing
+    FleetPacing fleet_pacing{}; // latched until the shared landing; `flying` until the next order
     friend bool operator==(const WaypointRoute&, const WaypointRoute&) = default;
 };
 struct Waypoints {

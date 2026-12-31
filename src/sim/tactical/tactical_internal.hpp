@@ -95,7 +95,8 @@ inline constexpr std::uint8_t opcode_script_poll_creations = 69; // TL-20: a scr
 inline constexpr std::uint8_t opcode_script_debit = 70; // WGA-100 (#10169): a script's debit: Q24 credits
 inline constexpr std::uint8_t opcode_script_force_weather = 71; // WLEN-13 Lua Force_Weather: two zero reserved words
 inline constexpr std::uint8_t opcode_script_enable_behavior = 72; // TL-29 Lua Enable_Behavior: behaviour number | state << 8, zero reserved word
-inline constexpr std::uint8_t opcode_land_strike = 74; // LC-60/LC-64: strike kind, zero reserved word, world point (73 is reserved)
+inline constexpr std::uint8_t opcode_script_pad_build = 73; // EX-60 Lua GameObject.Build on a pad no AI owns: UC type, no charge
+inline constexpr std::uint8_t opcode_land_strike = 74; // LC-60/LC-64: strike kind, zero reserved word, world point
 inline constexpr std::uint8_t max_command_opcode = opcode_land_strike;
 
 [[nodiscard]] core::Diagnostic diagnostic(

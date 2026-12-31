@@ -6,11 +6,21 @@
       "user-path": "(?i)\\b[a-z]:[\\\\/]+users[\\\\/]+(?!public\\b|default\\b|runneradmin\\b|<|%|\\$|\\{)[a-z0-9._-]+",
       "home-path": "/home/(?!runner\\b|user\\b|<|\\$)[a-z0-9._-]+",
       "binary-address": "\\b0x14[0-9A-Fa-f]{7}\\b",
+      "bare-binary-address": "(?<![\\w.])14[01][0-9a-f]{6}\\b",
       "decompiler-name": "\\b(?:FUN|DAT|LAB|PTR|thunk_FUN)_[0-9a-fA-F]{6,}\\b",
       "lan-host": "(?<![\\w-])[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\\.lan\\b",
       "ssh-key-name": "\\bid_(?:ed25519|rsa|ecdsa)_\\w+"
     },
     "allow": [
+      {
+        "path": "tests/ci/test_cleanroom_check.py",
+        "regex": "\"0x\" \\+ \"1400{6}\"",
+        "match_only": true,
+        "patterns": [
+          "bare-binary-address"
+        ],
+        "reason": "A made-up address in the test of the clean-room pattern."
+      },
       {
         "path": "tests/presentation/renderer/journal_append_tests.cpp",
         "regex": "(?i)C:[\\\\/]+Users[\\\\/]+Some Player",
@@ -866,6 +876,22 @@
         "reason": "Reviewed existing LAN field access or synthetic endpoint fixture; exact full line only."
       },
       {
+        "path": "tests/net/lan_directory_tests.cpp",
+        "sha256": "52d4e23f9d3d6f610c9c23cae39f556795921bcd76ee9f1d7d9e0a7aed8f2960",
+        "patterns": [
+          "private-ipv4"
+        ],
+        "reason": "Reviewed existing LAN field access or synthetic endpoint fixture; exact full line only."
+      },
+      {
+        "path": "tests/net/lan_directory_tests.cpp",
+        "sha256": "3c8e7feaef4e8c8265b57663b7c30100b4121962747e59acef55c398e6c931b7",
+        "patterns": [
+          "private-ipv4"
+        ],
+        "reason": "Reviewed existing LAN field access or synthetic endpoint fixture; exact full line only."
+      },
+      {
         "path": "tests/net/port_mapping_tests.cpp",
         "sha256": "72dcf2245906477c1d26ab238a1f4764c52d65b3ee2ca6cf95e3d4aba0136daa",
         "patterns": [
@@ -1439,9 +1465,9 @@
     "binary_allowlist": {
       "tests/galactic/fixtures/other-build-saves/taken-faction-before-12717.save": "9e145a62005ea6099e390ba185667f34c200b73f56f96880cf0dacaa80d58cf5",
       "tools/revised_planet_search/i_eawr_planet_finder.tga": "2ba580615e84b893b3b758937abaf87f1dd2dbd35782f8be9f907939e49f2ebf",
-      "tests/fidelity/fixtures/S-15-duel-damage.eawr-replay": "8bf1a19164333cc695cdb125c1b454725f38b46510cffb8abd60241f52a65cbf",
-      "tests/fidelity/fixtures/S-28-squadron-vs-capital.eawr-replay": "f5954307d47a9c5f200fd7c5cb5b5686355a894c1e91d12e061da7313498b140",
-      "tests/fidelity/fixtures/S-51-mc80-ion-drains-tartan.eawr-replay": "b8eeeb06d8f65e39909174aa8c382c1b606f0f8ddaca1c1c1227b95addeecc23",
+      "tests/fidelity/fixtures/S-15-duel-damage.eawr-replay": "c57dc6d4312e73231f1c35fb11ec01c53a690b6b066c4375140249de604ce927",
+      "tests/fidelity/fixtures/S-28-squadron-vs-capital.eawr-replay": "00c2bff3b86fc79f81e9c642d51496e94dcb951eaf4278cfcb64b63d922414de",
+      "tests/fidelity/fixtures/S-51-mc80-ion-drains-tartan.eawr-replay": "8b8f9f03763e270bd99a78c55754da70836501313fc205c8f4eb95156e02890d",
       "tests/fog/fixtures/fog-stub-v1-one-cell.eawr-fog": "a3f3015681fac46bb56f8fd5270c46bf29e7f090559a6d6d2f8e7c29246f9b27",
       "tests/fog/fixtures/fog-stub-v1-zero-tick.eawr-fog": "34a86fcc4b9bc2a39556d8aa249355c5df37e9955a3bda7e983c10bb5e53664b",
       "tests/fog/fixtures/fog-stub-v1.eawr-fog": "259541928e1855e91b084d6743fbde1f579851cd41b81199f440f1881c0a9c58",
@@ -1512,7 +1538,7 @@
       "tests/replay/fixtures/tactical-visibility-frame-6.eawr-replay": "8bc3d6aa2d789702fde9af586071cb36a06ff28f0d679907b3eba9219f85668a",
       "tests/replay/fixtures/tactical-visibility-frame-7.eawr-replay": "74a4215f28f015cae40e791baf58d3be76efb3ba2125ac588e57126d24d7c9c4",
       "tests/replay/fixtures/zero-tick-v1.eawr-replay": "f92cda7a6f86d6a321a1f0a8858b35318959d54b6f35a6457f353d0dbeab9345",
-      "tests/skirmish/fixtures/m2-start.eawr-replay": "d255907d9f796dfd1badcdff7e449d11e5ad43873bce687687c370d5a6c3656d",
+      "tests/skirmish/fixtures/m2-start.eawr-replay": "6166cf073c8a650ac407c053fc39a495bc81e4144427a3aabb78d456048f8c73",
       "tests/skirmish/fixtures/saves/tactical-v2-host.eawr-ckp": "5121d96eb71a668696dc6789ceec58aa751430bd3b780c33854f4aa86fcfa6d5",
       "third_party/lua/test/life.lua": "8b6d100472572d4baf4ff06901077aad24d98336cdf7500871f07a486c7a25d2",
       "tests/galactic/fixtures/control-corpus/political-conquest.eawr-gcreplay": "af1f89149f0d644baac5b0c1a652dc30259c80a0736c5499c2001fb7acbc0328",
@@ -1527,10 +1553,10 @@
       "tests/galactic/fixtures/production-corpus/queues-basic.eawr-gcreplay": "f7edc43e602f15368498e1108cbfba6730305512f04d83be101ff6146333ed25",
       "tests/galactic/fixtures/production-corpus/queues-orbit.eawr-gcreplay": "947e3c19fb862d33c581297d9777e9831bba7f265e4035a968bbc2f5ede42b91",
       "tests/galactic/fixtures/production-corpus/queues-paygo.eawr-gcreplay": "f76114b2d69be137de3a7804b695d4e50f357e332c192dd2d371d2181d8a74b9",
-      "tests/skirmish/fixtures/installed/banked-hardpoints.eawr-replay": "7b41b888db5f29853d41885ec4b6599120d274c211e1a5f03ef951e0a88bbc47",
-      "tests/skirmish/fixtures/installed/carrier-waypoints.eawr-replay": "e81f79c0d6bcaed9c8d5ee3a34706137233d3d5c6bd2abd375486c8de36afb7a",
-      "tests/skirmish/fixtures/installed/leech-shields.eawr-replay": "8a67d30fb5eb78ad313d39fd42647a75de5a47477770d82cabc0abc0a2ff72fd",
-      "tests/skirmish/fixtures/installed/special-blast.eawr-replay": "4abcf143cdf2f713f2c1945db2118cfb37f3fa398880c85371466a21ad2cea13"
+      "tests/skirmish/fixtures/installed/banked-hardpoints.eawr-replay": "54ca2cb0d17cbec292f5292ee7c88e101ae2fea286b67f78892518ace7a03ffc",
+      "tests/skirmish/fixtures/installed/carrier-waypoints.eawr-replay": "5a812a8e8bb2928ba01600b3fa1ddcc0c6fcdd6b1e5ea2c2eb1c96d6d3e9e4b8",
+      "tests/skirmish/fixtures/installed/leech-shields.eawr-replay": "f6fea49c2873b420bcb5ed608dc32f79edf5723367afa14e67434d7c6c4b110c",
+      "tests/skirmish/fixtures/installed/special-blast.eawr-replay": "b18271fd88ad4ea16c0f71329e4c74bb785698f3017490852fa90b002fa5be25"
     },
     "image_allowlist_origins": {
       "third_party/lua/doc/logo.gif": "Unmodified upstream Lua 5.0.2 distribution artwork; Lua logo from https://www.lua.org/ftp/lua-5.0.2.tar.gz (see third_party/lua/COPYRIGHT).",

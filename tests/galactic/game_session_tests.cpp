@@ -237,44 +237,6 @@ void allocator_extension() {
     expect(!tactical::parse_replay(truncated), "truncated extension/table fails closed");
 }
 
-class TestAutoResolve final : public campaign::AutoResolveModel {
-public:
-    eawr::core::Result<void> begin(const campaign::ConflictRecord& conflict) override {
-        result_ = {}; result_.conflict = conflict.id; result_.winner = conflict.invader; phase_ = 0;
-        for (const auto& force : conflict.forces) result_.forces.push_back({force.id, campaign::ForceDisposition::survived});
-        return eawr::core::Result<void>::success();
-    }
-    eawr::core::Result<std::optional<campaign::BattleResult>> step(const eawr::sim::PartitionExecutor&) override {
-        ++phase_;
-        return eawr::core::Result<std::optional<campaign::BattleResult>>::success(phase_ < 2 ? std::nullopt : std::optional(result_));
-    }
-    std::vector<std::uint8_t> encode_state() const override { return {phase_}; }
-    eawr::core::Result<void> restore(const std::span<const std::uint8_t> state) override {
-        if (state.size() != 1 || state.front() > 2) {
-            eawr::core::Diagnostic diagnostic; diagnostic.code = "EAWR-TEST-0001"; diagnostic.message = "invalid model phase";
-            return eawr::core::Result<void>::failure(diagnostic);
-        }
-        phase_ = state.front(); return eawr::core::Result<void>::success();
-    }
-private:
-    std::uint8_t phase_{};
-    campaign::BattleResult result_;
-};
-
-void auto_resolve_seam() {
-    const auto setup = eawr::campaign::build_synthetic_campaign(coop_campaign()).value();
-    const auto record = conflict_record(setup);
-    const eawr::sim::InlineExecutor executor;
-    TestAutoResolve first, resumed;
-    expect(static_cast<bool>(first.begin(record)) && static_cast<bool>(resumed.begin(record)), "test solver accepts immutable conflict input");
-    expect(!first.step(executor).value(), "auto-resolve advances in bounded service steps");
-    expect(static_cast<bool>(resumed.restore(first.encode_state())), "auto-resolve progress can be restored");
-    const auto result = first.step(executor).value();
-    expect(result == resumed.step(executor).value() && result->conflict == record.id,
-        "resumed solver returns the same typed result as tactical nesting");
-    expect(result->reserved_health.empty(), "auto-resolve result also carries no health");
-}
-
 void tactical_nesting() {
     const auto setup = eawr::campaign::build_synthetic_campaign(coop_campaign()).value();
     auto record = conflict_record(setup);
@@ -946,6 +908,154 @@ void story_event_rewards_keep_the_scripts_order() {
         wait + "Destroy_First()\n" + wait + "Give_Unit(1, 1) Story_Event(\"GO\")");
     expect(kept.outcome && kept.outcome->winner == 1,
         "WST-55: the held victory tests of an ENABLE_VICTORY see the enemy ship the script gave away before the Story_Event");
+}
+
+// WGS-136: edit the type immediately before the notice. Save at every barrier, including the interval
+// between an after-service switch and the new freestore's first call.
+void story_battle_control_switches() {
+    namespace st = galactic::story;
+    namespace foc = eawr::script::foc;
+    namespace auth = eawr::script::authoritative;
+    using Real = eawr::script::numeric::LuaNumber;
+    tactical::TacticalSetup setup;
+    setup.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 2, 2, tactical::player_flag_commandable}};
+    setup.units = {{1, 100, 2}};
+    setup.story.emplace();
+    const auto fixed = [](int value) { return math::Fixed::from_integer(value).value(); };
+    const tactical::StoryDifficulty boosted{math::Fixed::from_raw(math::Fixed::scale / 2), fixed(3), fixed(4), fixed(5), fixed(6)};
+    tactical::TacticalContent content;
+    tactical::DurabilityProfile hull;
+    hull.type_id = 100;
+    hull.max_hull = fixed(100);
+    content.durability.profiles = {hull};
+    content.economy.players = {{1, {}, 10, false, {}}, {2, {}, 10, true, {}}};
+    campaign::StoryBattleRuntime::Spec spec;
+    spec.owner = 1;
+    spec.plot = "CONTROL.XML";
+    spec.config.factions = {{"LEFT", 1}, {"RIGHT", 2}};
+    st::SubPlotDef plot;
+    plot.name = spec.plot; plot.active = true; plot.script = "ControlProbe";
+    for (const auto& [event, type] : std::map<std::string, std::string>{
+            {"CHANGE", "First"}, {"KEEP", "sEcOnD"}, {"UNKNOWN", "Missing"}, {"STOP", "Human"}, {"RETURN", "First"}}) {
+        st::EventDef row;
+        row.name = event; row.type = "STORY_AI_NOTIFICATION"; row.params[1] = {event};
+        row.reward_type = "SWITCH_CONTROL"; row.reward_params[0] = {"RIGHT"}; row.reward_params[1] = {type};
+        plot.events.push_back(row);
+    }
+    spec.subplots = {plot};
+    foc::AiSetup host;
+    host.players = {{1, "LEFT", false, false, ""}, {2, "RIGHT", false, true, "First"}};
+    host.switch_difficulty = [boosted](const foc::AiPlayer& side) {
+        return side.player_type == "SECOND" ? boosted : tactical::StoryDifficulty{};
+    };
+    foc::AiType ship; ship.name = "SHIP"; ship.type_id = 100;
+    host.content.types = {ship};
+    host.bounds = foc::AiBounds{-Real(1000), Real(1000), Real(1000), -Real(1000)};
+    host.xml = {{"data/xml/gameconstants.xml", "<Root><AI_SpaceEvaluatorRegionSize>1000</AI_SpaceEvaluatorRegionSize></Root>"},
+        {"data/xml/ai/players/first.xml", "<AIPlayerType><Name>First</Name><SpaceFreeStoreScript>One</SpaceFreeStoreScript></AIPlayerType>"},
+        {"data/xml/ai/players/second.xml", "<AIPlayerType><Name>Second</Name><SpaceFreeStoreScript>Two</SpaceFreeStoreScript></AIPlayerType>"}};
+    const std::string service = "function Base_Definitions() ServiceRate=0; UnitServiceRate=0 end\n"
+        "function main() while true do pumps=pumps+1; coroutine.yield(true) end end";
+    const std::map<std::string, std::string> modules{
+        {"Data/Scripts/Library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end"},
+        {"Data/Scripts/FreeStore/One.lua", "kind=1; pumps=0; " + service},
+        {"Data/Scripts/FreeStore/Two.lua", "kind=2; pumps=0; " + service},
+        {"Data/Scripts/Story/ControlProbe.lua", R"LUA(
+function Base_Definitions() ServiceRate=0 end
+function Story_Event_Trigger(name) end
+function main()
+    coroutine.yield(true)
+    Get_Story_Plot("CONTROL.XML").Get_Event("CHANGE").Set_Reward_Parameter(1, "Second")
+    Story_Event("CHANGE")
+    for i=1,5 do coroutine.yield(true) end
+    Story_Event("KEEP")
+    Story_Event("UNKNOWN")
+    for i=1,3 do coroutine.yield(true) end
+    Story_Event("STOP")
+    for i=1,3 do coroutine.yield(true) end
+    Story_Event("RETURN")
+    while true do coroutine.yield(true) end
+end
+)LUA"}};
+    const auto prepare = [&] {
+        auto story = campaign::StoryBattleRuntime::create(spec).value();
+        auto battle = host;
+        battle.switches_control = story->switches_control();
+        battle.story_plots = story->link();
+        battle.wrap_engine = [story](auto& child, auto inner) { return story->wrap(child, std::move(inner)); };
+        return foc::prepare_session(battle, modules).value();
+    };
+    std::vector<std::string> reference;
+    for (const unsigned workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto initial = prepare();
+        std::vector<std::string> hashes;
+        auto child = auth::ScriptedTacticalSession::create(tactical::TacticalSession::create(setup, content).value(),
+            std::move(initial.scripts)).value();
+        expect(bool(initial.bind(child)), "WGS-136: bind the story battle");
+        bool changed = false, removed = false, returned = false;
+        Real previous{};
+        for (unsigned frame = 0; frame < 24; ++frame) {
+            auto result = child.step(executor);
+            expect(bool(result), "WGS-136: step the story battle");
+            if (!result) return;
+            hashes.push_back(result.value().world.state_sha256);
+            if (workers == 1) reference.push_back(result.value().state_sha256);
+            else expect(reference.at(frame) == result.value().state_sha256, "WGS-136: equal states after reload across workers");
+            auto saved = child.save_scripts().value();
+            auto next = prepare();
+            auto& scripts = next.scripts;
+            expect(bool(scripts.load(saved.scheduler)), "WGS-136: inspect the saved controller");
+            const auto instance = foc::freestore_instance(2);
+            const auto running = scripts.instances();
+            if (!std::binary_search(running.begin(), running.end(), instance)) {
+                expect(changed && !returned, "WGS-136: only Human has no freestore");
+                removed = true;
+            } else {
+                const auto kind = scripts.read_global(instance, "kind").value();
+                const auto pumps = scripts.read_global(instance, "pumps").value();
+                if (!kind || !pumps) { expect(false, "WGS-136: the named freestore loaded"); return; }
+                const auto count = std::get<Real>(pumps->data);
+                if (std::get<Real>(kind->data) == Real(2)) {
+                    expect(!removed && (changed ? count >= previous : count == Real(0)),
+                        "WGS-136: fresh runtime type, same and unknown types preserve its service");
+                    previous = count;
+                    changed = true;
+                } else if (removed) {
+                    if (!returned) expect(count == Real(0), "WGS-136: a former controller starts fresh");
+                    returned = true;
+                }
+            }
+            expect(child.world().units().size() == 1 && child.world().units().front().owner == 2,
+                "WGS-136: controller changes keep the ship");
+            if (child.world().durability().difficulty_of(2))
+                expect(child.world().durability_state(1)->hull == fixed(50),
+                    "naming the same AI type again does not halve hull a second time");
+            if (workers == 1) continue;
+            auto world = tactical::TacticalSession::from_replay(child.record(), content).value();
+            expect(bool(world.load_checkpoint_state(child.world().save_checkpoint_state().value())), "WGS-136: restore the battle");
+            expect(world.state_sha256() == child.world().state_sha256()
+                && world.durability().difficulty == child.world().durability().difficulty
+                && world.economy().players == child.world().economy().players,
+                "load restores executed switches without rescaling saved ships or consuming a pending reward");
+            auto restored = auth::ScriptedTacticalSession::restore(std::move(world), std::move(next.scripts), saved);
+            if (!restored || !next.bind(restored.value())) { expect(false, "WGS-136: restore the switched controller"); return; }
+            child = std::move(restored).value();
+        }
+        expect(changed && previous > Real(0) && removed && returned, "WGS-136: replace, service, remove and restart the AI");
+        const auto bytes = tactical::write_replay(child.record()).value();
+        const auto log = tactical::parse_replay(bytes).value();
+        auto replay = tactical::TacticalSession::from_replay(log, content).value();
+        for (const auto& hash : hashes)
+            expect(replay.step(executor).value().state_sha256 == hash, "standalone replay matches each scripted world hash");
+        std::vector<tactical::ScriptStoryPayload> switches;
+        for (const auto& command : log.commands)
+            if (const auto* row = std::get_if<tactical::ScriptStoryPayload>(&command.payload);
+                row && row->action == tactical::StoryCommand::switch_control) switches.push_back(*row);
+        expect(switches.size() == 3 && switches[0].flag && switches[0].difficulty == boosted
+            && !switches[1].flag && switches[1].difficulty == tactical::StoryDifficulty{}
+            && switches[2].flag, "only changes produce switches, excluding the same type and an unknown type");
+    }
 }
 
 void battle_plots_keep_their_player() {
@@ -1941,7 +2051,6 @@ int case_galactic_game_session_tests() {
     routing_and_hash();
     hash_policy_on_demand();
     allocator_extension();
-    auto_resolve_seam();
     tactical_nesting();
     story_locks_reach_the_battle();
     story_retreat_blocks_reach_the_battle();
@@ -1951,6 +2060,7 @@ int case_galactic_game_session_tests() {
     story_battle_notices_survive_a_save();
     story_event_rewards_keep_the_scripts_order();
     battle_plots_keep_their_player();
+    story_battle_control_switches();
     object_script_story_events_reach_the_plot();
     battle_plot_first_service_is_the_first_tick();
     story_battle_script_reads_its_plots_flag();

@@ -78,6 +78,7 @@ CommandLayer layer_of(const CommandPayload& payload) noexcept {
                           [](const LandUnits&) { return CommandLayer::galactic; },
                           [](const SetGroundLayout&) { return CommandLayer::galactic; },
                           [](const BattleChoice&) { return CommandLayer::session; },
+                          [](const SetAutoResolve&) { return CommandLayer::session; },
                           [](const PendingBattleRetreat&) { return CommandLayer::session; },
                           [](const AutoResolveWithdraw&) { return CommandLayer::session; },
                           [](const InvasionAccept&) { return CommandLayer::session; },
@@ -142,6 +143,7 @@ std::uint16_t opcode_of(const CommandPayload& payload) noexcept {
                           [](const LandUnits&) { return galactic_opcodes::land_units; },
                           [](const SetGroundLayout&) { return galactic_opcodes::set_ground_layout; },
                           [](const BattleChoice&) { return session_opcodes::battle_choice; },
+                          [](const SetAutoResolve&) { return session_opcodes::set_auto_resolve; },
                           [](const PendingBattleRetreat&) { return session_opcodes::pending_battle_retreat; },
                           [](const AutoResolveWithdraw&) { return session_opcodes::auto_resolve_withdraw; },
                           [](const InvasionAccept&) { return session_opcodes::invasion_accept; },
@@ -200,6 +202,13 @@ std::vector<std::uint8_t> encode_payload(const CommandPayload& payload) {
                    [](const ResumeGalaxy&) {},
                    [&](const BattleSummaryAcknowledge& command) { detail::put_u64(bytes, command.conflict); },
                    [&](const BattleChoice& command) { detail::put_u64(bytes, command.conflict); detail::put_u8(bytes, command.tactical ? 1 : 0); },
+                   [&](const SetAutoResolve& command) {
+                       const auto& rule = command.selection;
+                       bytes.push_back(static_cast<std::uint8_t>(rule.solver));
+                       detail::put_u32(bytes, rule.version);
+                       detail::put_u64(bytes, rule.fingerprint);
+                       bytes.push_back(rule.difficulty_modifiers ? 1 : 0);
+                   },
                    [&](const PendingBattleRetreat& command) { detail::put_u64(bytes, command.conflict); },
                    [&](const AutoResolveWithdraw& command) { detail::put_u64(bytes, command.conflict); },
                    [&](const InvasionAccept& command) { detail::put_u64(bytes, command.conflict); },
@@ -333,6 +342,17 @@ std::optional<CommandPayload> decode_payload(
     sim::detail::Reader reader(std::span<const std::uint8_t>(bytes.data(), bytes.size()));
     switch (layer) {
     case CommandLayer::session:
+        if (opcode == session_opcodes::set_auto_resolve) {
+            SetAutoResolve command;
+            auto& rule = command.selection;
+            std::uint8_t solver{}, difficulty{};
+            if (!reader.read_u8(solver) || solver > static_cast<std::uint8_t>(AutoResolveSolverId::modern)
+                || !reader.read_u32(rule.version) || !reader.read_u64(rule.fingerprint)
+                || !reader.read_u8(difficulty) || difficulty > 1 || reader.remaining()) return std::nullopt;
+            rule.solver = static_cast<AutoResolveSolverId>(solver);
+            rule.difficulty_modifiers = difficulty != 0;
+            return CommandPayload{command};
+        }
         if (opcode == session_opcodes::pending_battle_retreat) {
             PendingBattleRetreat command;
             if (!reader.read_u64(command.conflict) || !command.conflict || reader.remaining()) return std::nullopt;

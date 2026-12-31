@@ -36,24 +36,41 @@ struct BuildRig {
     eawr::platform::ThreadWorkerAdapter executor;
     std::uint64_t sequence{};
 
-    explicit BuildRig(std::size_t workers = 1) : executor(workers) {
-        t::TacticalSetup start;
-        start.players = {{1, 1, 100, 1}, {3, 3, 300, 0}};
-        start.units = {{1, pad_type, 1}, {2, unit_type, 1}};
-        start.units[1].position.x = q(500);
+    // `strategic`: a campaign battle in which the AI keeps this galactic balance (WGA-53); none: a standalone battle.
+    static t::EconomyRules economy(const bool human, const std::optional<m::Fixed> strategic = {}) {
         t::EconomyRules rules;
-        rules.players = {{1, q(1000), 20, true}, {3, q(1000), 20}};
+        rules.players = {{1, q(1000), 20, !human}, {3, q(1000), 20}};
         rules.menus = {{pad_type, 100, {{uc_menu, t::BuildKind::structure, t::BuildQueue::units, q(100), 30, 30, 0, true}}, 0, false}};
         rules.pads.neutral = 3;
         rules.pads.capture = {{pad_type, q(100), q(1), {100, 200}, false, true, true}};
         rules.pads.construction = {{uc_menu, mine, q(100), 1, 1}, {uc_other, mine_other, q(100), 1, 1}};
         rules.pads.influence = {{pad_type, false}, {uc_menu, false}, {mine, false}};
+        rules.pad_sales = {{mine}};
+        rules.campaign = strategic.has_value();
+        rules.players.front().strategic_credits = strategic;
+        if (strategic)
+            for (auto& account : rules.players) account.credit_cap = q(5000);
+        return rules;
+    }
+    static t::DurabilityTable durability() {
         t::DurabilityTable health;
         for (const t::TypeId type : {pad_type, unit_type, uc_menu, uc_other, mine, mine_other}) {
             t::DurabilityProfile profile; profile.type_id = type; profile.max_hull = q(300);
             health.profiles.push_back(profile);
         }
-        auto made = t::TacticalSession::create(start, {}, health, {}, {}, {}, {}, {}, rules);
+        return health;
+    }
+    explicit BuildRig(std::size_t workers = 1, std::optional<m::Fixed> strategic = {}, bool human = false) : executor(workers) {
+        t::TacticalSetup start;
+        start.players = {{1, 1, 100, 1}, {3, 3, 300, 0}};
+        start.units = {{1, pad_type, 1}, {2, unit_type, 1}};
+        start.units[1].position.x = q(500);
+        auto rules = economy(human, strategic);
+        if (strategic) {
+            start.campaign.emplace().players = rules.players;
+            start.first_free_entity_id = 1000;
+        }
+        auto made = t::TacticalSession::create(start, {}, durability(), {}, {}, {}, {}, {}, std::move(rules));
         expect(made.has_value(), "EXP-E01: the build-pad fixture starts");
         if (!made) return;
         session.emplace(std::move(made).value());
@@ -66,7 +83,7 @@ struct BuildRig {
         for (const auto& type : host->setup.content.types) {
             host->types.emplace(type.type_id, &type); host->types_by_name.emplace(type.name, &type);
         }
-        host->setup.players = {{1, "EMPIRE", false, true, ""}, {3, "NEUTRAL", true, false, ""}};
+        host->setup.players = {{1, "EMPIRE", false, !human, ""}, {3, "NEUTRAL", true, false, ""}};
         for (const auto& player : host->setup.players) host->players.emplace(player.player, &player);
         refresh();
     }
@@ -91,6 +108,7 @@ struct BuildRig {
         std::vector<eawr::core::Diagnostic> errors;
         foc::tactical_ai_detail::register_globals(*scripts, host, errors);
         foc::tactical_ai_detail::register_methods(*scripts, host, errors);
+        foc::tactical_ai_detail::register_battle_object_bindings(*scripts, host, errors);
         if (!errors.empty() || !scripts->create_instance(1, "BUILD.LUA").has_value()) {
             expect(false, "EXP-E01: the bindings register");
             return std::nullopt;
@@ -221,6 +239,53 @@ void answers_match_the_simulation() {
     }
 }
 
+// #12263 (EX-60): the owner may be a human. The start is the AI's: at once, and it charges nothing; the player's own order
+// keeps its price, and no seat can send the unpaid form.
+void human_owned_pad() {
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        BuildRig rig(workers, {}, true);
+        if (!rig.session) return;
+        auto run = rig.run("result = pad.Build('UC_E')");
+        expect(run && run->diagnostics.empty() && rig.kind("result") == "true" && run->commands.size() == 1,
+            "EX-60: Build on a human player's pad answers true and stages one start");
+        if (!run || run->commands.size() != 1) return;
+        const auto order = foc::tactical_ai_detail::translate_order(run->commands.front());
+        const auto* payload = order ? std::get_if<t::PadBuildPayload>(&order.value().payload) : nullptr;
+        expect(payload && payload->type == uc_menu && order.value().issuer == 1
+            && !t::human_wire_payload(order.value().payload) && t::human_wire_payload(t::PadBuildPayload{uc_menu}),
+            "EX-60: the start is the owner's, in the form no player input can carry");
+        expect(order && t::engine_effect(order.value().payload) && !t::engine_effect(t::PadBuildPayload{uc_menu}),
+            "EX-60, WGS-P07: a campaign battle keeps the script's start for a human faction, and drops the AI's own");
+        expect(rig.deliver(*run) && rig.session->pads().at(1).under_construction != 0 && rig.credits() == q(1000),
+            "EX-60: the construction starts with the order and charges nothing");
+        for (unsigned frame = 0; frame < 40; ++frame) rig.step();
+        expect(rig.session->pads().at(1).constructed != 0, "EX-60: the structure completes");
+        const auto record = rig.session->record();
+        auto invalid = record;
+        for (auto& command : invalid.commands) if (std::holds_alternative<t::PadBuildPayload>(command.payload)) command.debug = true;
+        expect(!t::write_replay(invalid), "EX-60: a debug order cannot carry a free start");
+        const auto written = t::write_replay(record);
+        const auto parsed = written ? t::parse_replay(written.value())
+            : eawr::core::Result<t::TacticalReplay>::failure(written.error());
+        expect(parsed && parsed.value() == record, "EX-60: the script's start round-trips in the recording");
+        if (!parsed) return;
+        // The recorded start, without the script, gives the same battle.
+        auto again = t::TacticalSession::from_replay(parsed.value(), {}, BuildRig::durability(), {}, {}, {}, {}, {}, BuildRig::economy(true));
+        expect(again.has_value(), "EX-60: the recording starts a second battle");
+        if (!again) return;
+        while (again.value().completed_tick() < rig.session->completed_tick())
+            if (!again.value().step(rig.executor)) { expect(false, "EX-60: the replayed battle steps"); return; }
+        expect(again.value().state_sha256() == rig.session->state_sha256() && again.value().pads().at(1).constructed != 0
+            && again.value().ledgers().front().credits == q(1000), "EX-60: the replayed start gives the same state, free of charge");
+    }
+    BuildRig ordered(1, {}, true);
+    if (!ordered.session) return;
+    expect(ordered.session->submit({{0, 1, 0}, {1}, t::PadBuildPayload{uc_menu}}).has_value(), "WBP-09: the player's order submits");
+    ordered.step();
+    expect(ordered.session->pads().at(1).under_construction != 0 && ordered.credits() == q(900),
+        "WBP-10: the player's own order still pays the price");
+}
+
 void same_turn_debits_floor_at_zero() {
     BuildRig rig;
     if (!rig.session) return;
@@ -309,14 +374,84 @@ void refusals() {
     }
 }
 
+bool script_fault(const std::optional<auth::ServiceReport>& report) {
+    return report && report->commands.empty() && !report->diagnostics.empty() && !report->removed_instances.empty();
+}
+bool noted(const std::optional<auth::ServiceReport>& report) {
+    return report && report->commands.empty() && report->removed_instances.empty() && report->diagnostics.size() == 1
+        && report->diagnostics.front().code == auth::codes::unsupported_api;
+}
+
+// WLAI-42: the AI's sale plan takes the pad's contents and sells them.
+void sale() {
+    std::string baseline;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        BuildRig rig(workers);
+        if (!rig.session) return;
+        auto empty = rig.run("structure = pad.Get_Build_Pad_Contents()\nif structure ~= nil then structure.Sell() end");
+        expect(empty && empty->commands.empty() && empty->diagnostics.empty(), "WLAI-42: an empty pad sells nothing");
+        auto build = rig.run("pad.Build('UC_E')");
+        expect(build && rig.deliver(*build), "WLAI-42: the structure starts");
+        expect(noted(rig.run("pad.Get_Build_Pad_Contents().Sell()")), "WBP-30: an unfinished structure has no sale");
+        for (int frame = 0; frame < 40 && rig.session->pads().at(1).constructed == 0; ++frame) rig.step();
+        const auto built = rig.session->pads().at(1).constructed;
+        expect(built != 0, "WLAI-42: the structure is finished");
+        const auto before = rig.credits();
+        auto sold = rig.run("result = pad.Get_Build_Pad_Contents().Sell()\nafter = true");
+        expect(sold && sold->diagnostics.empty() && sold->commands.size() == 1 && sold->commands.front().verb == foc::verb_pad_sell
+            && rig.kind("result") == "nil" && rig.kind("after") == "true", "WLAI-42: Sell orders one sale and the script goes on");
+        expect(sold && rig.deliver(*sold) && rig.credits() == m::Fixed::from_raw(before.raw() + q(50).raw()),
+            "WBP-31: the owner gets half the structure's price");
+        expect(rig.session->pads().at(1).constructed == 0 && !rig.session->unit_state(built)
+            && rig.session->unit_state(1).has_value(), "WBP-32: the structure is gone and its pad stays free");
+        const auto hash = rig.session->state_sha256();
+        if (workers == 1) baseline = hash;
+        else expect(hash == baseline, "WBP-32: the sale is the same on 1, 2, 4 and 8 workers");
+        auto again = rig.run("pad.Build('UC_E')");
+        expect(again && rig.deliver(*again) && rig.session->pads().at(1).under_construction != 0, "WBP-32: the pad takes a new structure at once");
+    }
+    BuildRig rig;
+    if (!rig.session) return;
+    expect(noted(rig.run("ship.Sell()")), "WBP-30: an object without a tactical sale is noted and stays");
+}
+
+// WGA-54: the land funding plan's release from the saved galactic balance.
+void campaign_credit_release() {
+    BuildRig rig(1, q(300));
+    if (!rig.session) return;
+    rig.host->setup.domain = t::BattleDomain::land;
+    auto some = rig.run("player.Release_Credits_For_Tactical(120)");
+    expect(some && some->diagnostics.empty() && some->commands.size() == 1 && rig.deliver(*some) && rig.credits() == q(1120),
+        "WGA-54: the asked amount joins the battle account");
+    auto more = rig.run("player.Release_Credits_For_Tactical(500)");
+    expect(more && rig.deliver(*more) && rig.credits() == q(1300), "WGA-54: a release stops at the saved balance");
+    BuildRig all(1, q(300));
+    if (!all.session) return;
+    all.host->setup.domain = t::BattleDomain::land;
+    auto rest = all.run("player.Release_Credits_For_Tactical(-1)");
+    expect(rest && all.deliver(*rest) && all.credits() == q(1300), "WGA-54: a negative amount releases all of it");
+    expect(noted(all.run("player.Release_Credits_For_Tactical()")), "WGA-54: a call without an amount is accepted and noted");
+    expect(script_fault(all.run("player.Release_Credits_For_Tactical(1, 2)")), "WGA-54: two arguments are a script error");
+    expect(script_fault(all.run("player.Release_Credits_For_Tactical('all')")), "WGA-54: an amount that is no number is a script error");
+    all.host->setup.domain = t::BattleDomain::space;
+    expect(script_fault(all.run("player.Release_Credits_For_Tactical(1)")), "WGA-54: a space battle is a script error");
+    BuildRig skirmish;
+    if (!skirmish.session) return;
+    skirmish.host->setup.domain = t::BattleDomain::land;
+    expect(script_fault(skirmish.run("player.Release_Credits_For_Tactical(1)")), "WGA-54: an AI without a galactic AI is a script error");
+}
+
 } // namespace
 
 void object_build_contracts() {
     overloads_and_money();
     refusals();
     answers_match_the_simulation();
+    human_owned_pad();
     same_turn_debits_floor_at_zero();
     parallel_wallet_and_turn_grant();
+    sale();
+    campaign_credit_release();
     std::cout << "Object Build contracts: " << failures << " failures\n";
 }
 

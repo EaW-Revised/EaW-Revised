@@ -2,6 +2,7 @@
 
 #include "../../support/self_test.hpp"
 #include "../../support/check.hpp"
+#include "battle_memory.hpp"
 #include "render_profile.hpp"
 #include "resize_settle.hpp"
 
@@ -172,6 +173,27 @@ void resize_recovers_the_steady_level() {
     const auto stable = apply_render_state(state, requested, recovered.settings, 2560, 1440, 8 * gib, 3, 1, 8 * gib);
     check(stable.settings == requested && stable.previous_bytes == 0 && !state.recover,
         "settled applies stay at the recovered steady level");
+
+    // Another viewport goes and leaves a larger share. High would fit now, but not beside the old targets, not even
+    // through a bridge: the level that is there stays.
+    const auto high = effective_render_settings(RenderProfile::high, RenderScene::general);
+    const auto low = effective_render_settings(RenderProfile::low, RenderScene::general);
+    AaViewportState shared{};
+    const auto loading = apply_render_state(shared, high, {}, 3840, 2160, 8 * gib, 0, 3, 8 * gib);
+    check(loading.settings.msaa_samples == 4 && loading.fits, "a third of 8 GiB's allowance holds 4x at 4K");
+    const auto alone = apply_render_state(shared, high, loading.settings, 3840, 2160, 8 * gib, 1, 2, 8 * gib);
+    check(shared.steady.settings == high && alone.settings == loading.settings && !shared.recover && alone.fits,
+        "without a way up nothing is taken away");
+    const auto lowered = apply_render_state(shared, low, alone.settings, 3840, 2160, 8 * gib, 2, 2, 8 * gib);
+    check(lowered.settings == low, "a lower choice still lowers");
+    // Low with SS1.5 costs less than High without it, but the player has just turned supersampling off.
+    const auto low_ss = effective_render_settings(RenderProfile::low, RenderScene::general, {}, 1.5F);
+    AaViewportState swapped{};
+    const auto before = apply_render_state(swapped, low_ss, {}, 3840, 2160, 8 * gib, 0, 2, 8 * gib);
+    const auto after = apply_render_state(swapped, high, before.settings, 3840, 2160, 8 * gib, 1, 2, 8 * gib);
+    check(before.settings == low_ss && before.estimated_bytes < swapped.steady.estimated_bytes
+            && after.settings.supersampling == 1.0F && after.fits,
+        "a cheaper level is not kept when the player has lowered a part of it");
 }
 
 void settings_follow_the_owner_decision() {
@@ -504,12 +526,101 @@ void the_galaxy_layers_take_a_new_size_one_per_gap() {
         "a repeat on the same frame is refused; the next layer waits exactly gap_frames");
 }
 
+void battle_memory_adds_up() {
+    using namespace eawr::presentation::godot_backend;
+    constexpr std::uint64_t mib = 1024U * 1024U;
+    const auto targets = [](const RenderSettings& settings) { return battle_target_bytes(settings, 1920, 1080); };
+    const auto off = targets({0, false, 16, 1.0F});
+    check((targets({8, true, 16, 1.0F}) - off) / mib == 284, "High adds what was measured on the card (285 MiB)");
+    const auto medium = (targets({4, true, 16, 1.5F}) - off) / mib;
+    check(medium >= 430 && medium <= 444, "Medium at 1.5 times the resolution comes close to the measured 444 MiB");
+    const auto twice = (targets({8, true, 16, 2.0F}) - off) / mib;
+    check(twice >= 1290 && twice <= 1340, "High at twice the resolution comes close to the measured 1311 MiB");
+    const auto large = battle_target_bytes({8, true, 16, 1.0F}, 2560, 1600) - battle_target_bytes({0, false, 16, 1.0F}, 2560, 1600);
+    check(large / mib >= 555 && large / mib <= 570, "High on a larger screen comes close to the measured 557 MiB");
+
+    const auto lists = [](const RenderSettings& settings, const std::uint32_t width, const std::uint32_t height) {
+        return battle_light_list_bytes(battle_picture(settings, width, height));
+    };
+    check(lists({}, 32, 32) == 11520 && lists({}, 33, 32) == 2 * 11520, "a started square counts whole");
+    check((lists({4, true, 16, 1.5F}, 2560, 1600) - lists({}, 2560, 1600)) / mib == 54, "the lists grow with the drawn picture (55 MiB measured)");
+    const BattleEngineParts plain{.settings = {}, .width = 320, .height = 320};
+    const auto engine = [](BattleEngineParts parts, auto&& change) { change(parts); return battle_engine_bytes(parts); };
+    const auto base = battle_engine_bytes(plain);
+    check(base == 100 * 11520, "the light lists");
+    check(engine(plain, [](auto& p) { p.shadow_atlas = 4096; }) == base + 32 * mib
+        && engine(plain, [](auto& p) { p.shadow_atlas = 8192; }) == base + 128 * mib, "a shadow map has two bytes per pixel");
+    check(engine(plain, [](auto& p) { p.screen_copy = true; }) == base + 320 * 320 * 16, "the copy of the picture");
+    check(engine(plain, [](auto& p) { p.mirror_edge = 512; }) == base + 16 * mib, "the mirror picture of water");
+    check(engine(plain, [](auto& p) { p.ground = true; }) == base + 16 * mib, "the upload memory of a land battle");
+    check(battle_growth_bytes({.textures = 1, .models = 1, .texture_bytes = 100 * mib, .model_bytes = 60 * mib}) == 26 * mib,
+        "what still grows follows what is uploaded");
+    check(battle_growth_bytes({.textures = 1, .models = 0, .texture_bytes = 8192 * mib, .model_bytes = 0}) == 128 * mib, "and has a limit");
+
+    check(texture_card_bytes("data/art/textures/HULL.DDS", 4096) == 4096, "a DDS file is as large on the card");
+    check(texture_card_bytes("data/art/textures/hull.tga", 9000) == 16000, "a plain picture gets a fourth byte and its copies");
+    check(texture_card_bytes("dds", 9) == 16, "a short name is not a DDS file");
+    check(unread_model_card_bytes(4096) == 1024, "a model that is not read yet counts with a quarter of its file");
+    const auto mounted = with_mounted_models({.textures = 0, .models = 1, .texture_bytes = 0, .model_bytes = 500}, {"both"},
+        {{"both", 4096}, {"gone", 0}, {"turret", 4096}});
+    check(mounted.models == 2 && mounted.model_bytes == 1524, "a model that is a ship and mounted counts once, as the ship");
+    using eawr::presentation::surface_gpu_bytes;
+    check(surface_gpu_bytes(100, 300, false, true) == 100 * 44 + 600 && surface_gpu_bytes(70000, 3, true, true, true) == 70000 * 68 + 12,
+        "a model that is read counts with its vertices and indices as uploaded");
+
+    BattleMemoryNeed need;
+    need.card_bytes = 2048 * mib;
+    need.in_use_bytes = 300 * mib;
+    need.target_bytes = 150 * mib;
+    need.engine_bytes = 50 * mib;
+    need.files = {.textures = 3, .models = 2, .texture_bytes = 600 * mib, .model_bytes = 100 * mib};
+    check(need.total() == 1200 * mib, "the parts add up");
+    check(battle_memory_line(need) == "EAWR battle memory, expected (MiB): card=2048 in_use=300 reused=0 targets=150 engine=50 "
+        "textures=600 (3 files) meshes=100 (2 files) total=1200", "the log line names every part");
+    const KeptBattlePicture kept{.bytes = 120 * mib, .changes = 7};
+    check(kept.reusable(7) == 120 * mib && kept.reusable(8) == 0 && KeptBattlePicture{}.reusable(0) == 0,
+        "the buffers of the battle before are reused only while the main view has not changed");
+    need.reused_bytes = kept.reusable(7);
+    check(need.total() == 1080 * mib, "what the battle before has left is not counted twice");
+    need.reused_bytes = 400 * mib;
+    check(need.total() == 900 * mib, "and never more than what is in use");
+    need.reused_bytes = 0;
+    need.card_bytes = 0;
+    check(battle_memory_line(need).find("card=unknown") != std::string::npos, "a card that says nothing is named as such");
+
+    constexpr std::uint64_t gib = 1024 * mib;
+    check(!battle_overflow_switch() && battle_overflow_limit(battle_overflow_switch(), false) == 0,
+        "main memory holds nothing unless the option or the switch allows it");
+    check(battle_overflow_limit(std::nullopt, true) == 512 * mib, "the option allows half a GiB");
+    check(battle_overflow_limit(0, true) == 0 && battle_overflow_limit(64 * mib, false) == 64 * mib, "the switch wins over the option");
+    const auto overflow = [&](const std::uint64_t free_gib) { return battle_overflow_bytes(512 * mib, free_gib * gib); };
+    check(overflow(0) == 0 && overflow(2) == 0, "with 2 GiB free or less nothing goes there");
+    check(overflow(3) == 256 * mib && overflow(4) == 512 * mib && overflow(64) == 512 * mib && battle_overflow_bytes(0, 64 * gib) == 0,
+        "a quarter of what is free above 2 GiB, and never more than allowed");
+    const auto plan = [&](const std::uint64_t card, const std::uint64_t allowed = 0) {
+        need.card_bytes = card * mib;
+        return plan_battle_memory(need, allowed * mib);
+    };
+    check(plan(0).texture_drop == 0 && plan(0).fits_card, "a card that says nothing is left alone");
+    check(plan(2000).fits_card && plan(2000).texture_drop == 0 && plan(2000).needed_bytes == 1200 * mib,
+        "a card with room keeps everything");
+    check(plan(1340).fits_card && plan(1330).texture_drop == 1, "nine tenths of the card may be filled");
+    const auto one = plan(1000); // 900 usable; one level takes 450 off
+    check(!one.fits_card && one.texture_drop == 1 && one.needed_bytes == 750 * mib, "the textures lose one level before loading");
+    check(plan(800).texture_drop == 2 && plan(100).texture_drop == 2, "two levels at most");
+    check(plan(1000, 512).texture_drop == 0 && !plan(1000, 512).fits_card, "main memory that is allowed keeps the detail");
+    need.card_bytes = 1000 * mib;
+    check(battle_memory_line(one, need) == "EAWR battle memory, chosen (MiB): card=900 needed=1200 main_memory_allowed=0 "
+        "levels_less=1 needed_then=750 (too much for the card with full detail)", "the log says what was chosen and why");
+}
+
 int main() {
     if (!eawr::testing::support_contract_self_test()) {
         std::cerr << "FAIL: shared check/require self-test\n";
         return 1;
     }
     aa_levels_switch_and_budget();
+    battle_memory_adds_up();
     resize_recovers_the_steady_level();
     settings_follow_the_owner_decision();
     space_battle_keeps_the_profile_smaa();

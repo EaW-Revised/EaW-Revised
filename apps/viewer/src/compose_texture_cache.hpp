@@ -165,6 +165,15 @@ public:
         return assets::probe_texture(filesystem, declared); // without a line for a miss, as before
     }
 
+    // The file a translated sampler reads: what the model names for it, otherwise the default of the effect. Empty: none.
+    [[nodiscard]] static std::string shader_file(const vfs::Vfs& filesystem,
+        const std::span<const scene::TextureBinding> bindings, const std::string_view parameter, std::string_view declared) {
+        if (!parameter.empty()) for (const auto& binding : bindings) {
+            if (binding.parameter == parameter) { declared = binding.declared; break; }
+        }
+        return declared.empty() ? std::string{} : shader_path(filesystem, declared);
+    }
+
     // Keep the first choice through the entire load. A later adapter may ask for the
     // same file with a different processing policy after this sampler was planned.
     [[nodiscard]] scene::TextureProcessing shader_processing(const std::string& path) const {
@@ -180,13 +189,9 @@ public:
     // split loader's wait check. The family has already offered its own bindings.
     [[nodiscard]] std::string plan_shader_sampler(const vfs::Vfs& filesystem,
         const std::span<const scene::TextureBinding> bindings, const std::string_view parameter,
-        std::string_view declared, const std::size_t decision) {
+        const std::string_view declared, const std::size_t decision) {
         if (!prefetch_ || !for_mount(filesystem)) return {};
-        if (!parameter.empty()) for (const auto& binding : bindings) {
-            if (binding.parameter == parameter) { declared = binding.declared; break; }
-        }
-        if (declared.empty()) return {};
-        const auto path = shader_path(filesystem, declared);
+        const auto path = shader_file(filesystem, bindings, parameter, declared);
         if (path.empty()) return {};
         // A translated sampler asks for box-filtered pixels. The family's normal
         // map is identical only while renormalization is disabled. Never substitute
@@ -310,10 +315,9 @@ public:
     void set_prefetch(scene::TexturePrefetch* prefetch) noexcept { prefetch_ = prefetch; }
     [[nodiscard]] core::Result<assets::Texture> decode(const vfs::Vfs& filesystem, const std::string_view path,
         const scene::TextureProcessing processing = scene::TextureProcessing::none) const {
-        if (prefetch_ == nullptr) return load_texture_for_play(filesystem, path, processing);
-        auto decoded = prefetch_->acquire(path, processing);
-        // Fallback decodes (including cache re-reads) missed the reader's digest pass. Hash the final
-        // mip chain once while it is hot, before sharing the immutable pixels across surface uploads.
+        auto decoded = prefetch_ ? prefetch_->acquire(path, processing) : load_texture_for_play(filesystem, path, processing);
+        // GM-01: a live append or fallback decode missed the reader's digest pass. Hash once
+        // after choosing the pending chain, before sharing the immutable pixels across surfaces.
         if (decoded && !decoded.value().content_digest) {
             core::load_profile::Scope scope(core::load_profile::Phase::texture_hash);
             decoded.value().content_digest = assets::compute_texture_digest(decoded.value());

@@ -81,7 +81,7 @@ core::Result<Bytes> encode_galactic_setup(const GalacticSetupPayload& payload) {
         if (payload.extra_seats[i].player == 0 || (i > 0 && payload.extra_seats[i].peer <= payload.extra_seats[i - 1].peer))
             return refuse<Bytes>(SetupReason::options, "extra seats are one per peer, ascending, on a listed faction");
     Bytes bytes(magic.begin(), magic.end());
-    word(bytes, 11, 4); // v10: AB-45 autofire preference per player (v9 added the WST-D1 story-event flag, v8 the DEV-43 retreat rule)
+    word(bytes, 13, 4); // v13: auto-resolve rules (#3148); v12 "Always" (WAR-01), v11 grouping, v10 autofire, v9 story events, v8 retreat
     text(bytes, roster.campaign); text(bytes, roster.difficulty);
     word(bytes, roster.custom ? 1U : 0U, 1);
     word(bytes, static_cast<std::uint64_t>(roster.credits), 8);
@@ -94,6 +94,11 @@ core::Result<Bytes> encode_galactic_setup(const GalacticSetupPayload& payload) {
     word(bytes, roster.pending_retreat ? 1U : 0U, 1);
     word(bytes, roster.untagged_story_events ? 1U : 0U, 1);
     word(bytes, roster.space_fleet_grouping ? 1U : 0U, 1);
+    word(bytes, roster.auto_resolve_always ? 1U : 0U, 1);
+    word(bytes, static_cast<std::uint64_t>(roster.auto_resolve_selection.solver), 1); // v13, #3148
+    word(bytes, roster.auto_resolve_selection.version, 4);
+    word(bytes, roster.auto_resolve_selection.fingerprint, 8);
+    word(bytes, roster.auto_resolve_selection.difficulty_modifiers ? 1U : 0U, 1);
     word(bytes, payload.command_quota, 4); word(bytes, payload.byte_quota, 4);
     word(bytes, roster.players.size(), 4);
     for (const auto& player : roster.players) {
@@ -133,8 +138,8 @@ core::Result<GalacticSetupPayload> decode_galactic_setup(std::span<const std::ui
     Reader reader{input.subspan(magic.size())};
     GalacticSetupPayload payload;
     auto& roster = payload.roster;
-    std::uint64_t version{}, credits{}, start{}, maximum{}, quota_commands{}, quota_bytes{}, count{}, vote_timeout{};
-    if (!reader.word(version, 4) || version != 11 || !reader.text(roster.campaign, gc::mp_roster_max_text)
+    std::uint64_t version{}, credits{}, start{}, maximum{}, quota_commands{}, quota_bytes{}, count{}, vote_timeout{}, solver{}, solver_version{}, solver_fingerprint{};
+    if (!reader.word(version, 4) || version != 13 || !reader.text(roster.campaign, gc::mp_roster_max_text)
         || !reader.text(roster.difficulty, gc::mp_roster_max_text) || !reader.flag(roster.custom)
         || !reader.word(credits, 8) || !reader.word(start, 8) || !reader.word(maximum, 8)
         || !reader.flag(roster.allow_heroes) || !reader.word(vote_timeout, 4)
@@ -143,8 +148,15 @@ core::Result<GalacticSetupPayload> decode_galactic_setup(std::span<const std::ui
         || !reader.flag(roster.pending_retreat)
         || !reader.flag(roster.untagged_story_events)
         || !reader.flag(roster.space_fleet_grouping)
+        || !reader.flag(roster.auto_resolve_always)
+        || !reader.word(solver, 1) || solver > static_cast<std::uint64_t>(gc::AutoResolveSolverId::modern)
+        || !reader.word(solver_version, 4) || !reader.word(solver_fingerprint, 8)
+        || !reader.flag(roster.auto_resolve_selection.difficulty_modifiers)
         || !reader.word(quota_commands, 4) || !reader.word(quota_bytes, 4)
         || !reader.word(count, 4) || count > gc::galactic_max_players) return malformed();
+    roster.auto_resolve_selection.solver = static_cast<gc::AutoResolveSolverId>(solver);
+    roster.auto_resolve_selection.version = static_cast<std::uint32_t>(solver_version);
+    roster.auto_resolve_selection.fingerprint = solver_fingerprint;
     roster.credits = static_cast<std::int64_t>(credits);
     roster.starting_tech = static_cast<std::int64_t>(start);
     roster.maximum_tech = static_cast<std::int64_t>(maximum);
@@ -219,7 +231,12 @@ std::string_view galactic_setup_difference(std::span<const std::uint8_t> host, s
     if (!left || !right) return {};
     const auto& a = left.value().roster;
     const auto& b = right.value().roster;
-    // AI claims first: the tick-zero claim is derived from them, so a differing claim also moves the tick-zero claim.
+    const auto &rules = a.auto_resolve_selection, &own_rules = b.auto_resolve_selection;
+    if (rules.solver != own_rules.solver) return setup_difference_auto_resolve_solver;
+    if (rules.version != own_rules.version) return setup_difference_auto_resolve_version;
+    if (rules.fingerprint != own_rules.fingerprint) return setup_difference_auto_resolve_fingerprint;
+    if (rules.difficulty_modifiers != own_rules.difficulty_modifiers) return setup_difference_auto_resolve_difficulty;
+    // AI claims before the start state: the tick-zero claim is derived from them, so a differing claim also moves the tick-zero claim.
     if (a.players.size() == b.players.size()) {
         for (std::size_t i = 0; i < a.players.size(); ++i)
             if (a.players[i].ai_configuration != b.players[i].ai_configuration) return setup_difference_ai_configuration;
@@ -308,7 +325,8 @@ Bytes restore_proof(const SaveManifest& manifest) {
 auto file_digest(const SaveManifest& manifest) {
     return manifest.recovery ? manifest.recovery->proof[0] : decode_galactic_setup(manifest.offer.setup).value().checkpoint_digest;
 }
-core::Result<void> valid_manifest(const SaveManifest& manifest, const MessageTransport& transport, bool recovery_only) {
+core::Result<void> valid_manifest(const SaveManifest& manifest, const MessageTransport& transport, bool recovery_only,
+    const std::vector<sim::SeatId>& table_seats) {
     if (!manifest.epoch || !manifest.byte_length || manifest.byte_length > save_transfer_limit
         || manifest.peers.size() < 2 || (recovery_only ? manifest.peers.size() != 2 : manifest.peers.size() != manifest.offer.seats.size())
         || manifest.peers.front() != 0)
@@ -326,7 +344,7 @@ core::Result<void> valid_manifest(const SaveManifest& manifest, const MessageTra
         const auto& identity = *manifest.recovery;
         for (const auto seat : {identity.source, identity.target})
             if (std::none_of(manifest.offer.seats.begin(), manifest.offer.seats.end(),
-                [&](const auto& row) { return row.seat == seat; }))
+                [&](const auto& row) { return row.seat == seat; }) && std::find(table_seats.begin(), table_seats.end(), seat) == table_seats.end())
                 return core::Result<void>::failure(transfer_error("recovery_seat_binding"));
         for (const auto& digest : identity.proof)
             if (std::all_of(digest.begin(), digest.end(), [](auto byte) { return byte == 0; }))
@@ -360,6 +378,8 @@ public:
     MessageTransport* pinned_via{};   // the transport that holds a pinned link; set while any link is pinned
     std::uint64_t started{}, last_now{}, local_progress{}, high_epoch{};
     bool published{}, recovery_only{}, awaiting_restore{};
+    std::vector<sim::SeatId> table_seats; // allow_seats
+    bool unaccepted{}; // sender: the receiver has not said yes to the manifest yet
     AsyncRestore async_restore;
     std::shared_ptr<const Bytes> staged;
     std::shared_ptr<Trace> trace;
@@ -388,7 +408,6 @@ public:
         if (selected) for (const auto peer : selected->peers) if (peer != 0) ++receivers;
         return save_receiver_rate_floor(receivers);
     }
-    std::uint32_t start_rate() const { return recovery_only ? std::min(receiver_floor(), match_send_rate_start) : receiver_floor(); }
     // Puts the transport's own bounds back on a link whose transfer ended or was abandoned (the rate stays where the
     // pacer left it; a later transfer re-seeds at its start). Safe to call twice. The match pacer goes with it: it does not
     // depend on the transfer's data, and would pin the link again while the returner restores.
@@ -407,6 +426,13 @@ public:
         for (PeerIndex peer = 1; peer < released_rate.size(); ++peer)
             if (released_rate[peer]) note += (note.empty() ? "" : ",") + std::to_string(peer) + ":" + std::to_string(released_rate[peer]);
         return " released_rates=" + (note.empty() ? std::string("none") : note);
+    }
+    void finish_agreement(std::uint64_t now) {
+        const auto wire_ms = view.last_chunk_ms - view.first_chunk_ms;
+        emit("agreed", at(now) + " wire_ms=" + std::to_string(wire_ms)
+            + " restore_ms=" + std::to_string(view.restored_ms - view.last_chunk_ms) + " pumps=" + std::to_string(view.pumps)
+            + (recovery_only && wire_ms ? " Bps=" + std::to_string(view.total * 1000 / wire_ms) : "") + released_note());
+        outgoing.reset();
     }
     // Applies a pacer decision to the link and logs it (at most every 2 s per peer unless the rate moved a lot).
     void apply_pace(MessageTransport& transport, PeerIndex peer, std::uint64_t now, bool changed) {
@@ -462,21 +488,29 @@ public:
     // Fills one peer's window. Called from pump and, on the host, when an acknowledgement frees space,
     // so the next chunks leave in the same frame the acknowledgement arrived in.
     core::Result<void> send_window(MessageTransport& transport, PeerIndex peer, std::uint64_t now) {
+        if (unaccepted) return core::Result<void>::success();
         const auto sent_before = sent[peer];
         std::uint64_t held = 0;
+        bool fast_local = false;
         if (recovery_only) {   // the recovery package shares the link
             const auto stats = transport.link_stats(peer);
             if (stats && stats->queued_bytes) held = *stats->queued_bytes;
+            // A direct LAN pair need not spend most of a join climbing from the WAN seed.
+            // GNS can mark distant host candidates Fast, so require a live LAN RTT too.
+            // Keep the running game's unread window and congestion response on both paths.
+            fast_local = stats && stats->fast_local && stats->network && stats->network->ping_ms <= 5;
         }
         while (sent[peer] < view.total && window_open(peer, held)) {
             SendRateReport rate;
+            std::uint32_t start_rate{};
             if (peer < floored.size() && !floored[peer]) {
-                // Every transfer re-seeds each link at its own start (the stage-1 share), never inheriting a leftover rate.
-                floored[peer] = true; rate = transport.set_send_rate_limits(peer, start_rate(), start_rate());
+                // Every transfer re-seeds each link, never inheriting a leftover rate.
+                start_rate = recovery_only ? (fast_local ? TransferPacerConfig{}.max_rate : match_send_rate_start) : receiver_floor();
+                floored[peer] = true; rate = transport.set_send_rate_limits(peer, start_rate, start_rate);
                 if (rate.controlled) {
                     pinned_via = &transport;
-                    if (recovery_only) match_pacers[peer] = std::make_unique<MatchTransferPacer>(start_rate());
-                    else pacers[peer] = std::make_unique<TransferPacer>(start_rate());
+                    if (recovery_only) match_pacers[peer] = std::make_unique<MatchTransferPacer>(start_rate);
+                    else pacers[peer] = std::make_unique<TransferPacer>(start_rate);
                     last_pace_log[peer] = now;
                 }
             }
@@ -494,8 +528,9 @@ public:
             if (auto result = transport.send(peer, frame); !result) return refuse(transport, "chunk_send_failed");
             if (!view.timed_chunks) {
                 view.timed_chunks = true; view.first_chunk_ms = now;
-                emit("first-chunk", at(now) + " peer=" + std::to_string(peer) + " window_chunks=" + std::to_string(save_window_chunks)
-                    + " floor=" + std::to_string(start_rate()) + " rate_before=" + std::to_string(rate.before) + " rate_after=" + std::to_string(rate.after)
+                const auto window = match_pacers[peer] ? match_window_bytes : window_bytes_for(peer);
+                emit("first-chunk", at(now) + " peer=" + std::to_string(peer) + " window_chunks=" + std::to_string(window / save_chunk_bytes)
+                    + " floor=" + std::to_string(start_rate) + " rate_before=" + std::to_string(rate.before) + " rate_after=" + std::to_string(rate.after)
                     + " ping_ms=" + std::to_string(rate.ping_ms) + " controlled=" + (rate.controlled ? "yes" : "no"));
             }
             sent[peer] += length; held += length;
@@ -524,11 +559,13 @@ public:
 GalacticCheckpointTransfer::GalacticCheckpointTransfer(bool recovery_only) : impl_(std::make_unique<Impl>()) {
     impl_->recovery_only = recovery_only;
 }
+void GalacticCheckpointTransfer::allow_seats(std::vector<sim::SeatId> seats) { impl_->table_seats = std::move(seats); }
 GalacticCheckpointTransfer::~GalacticCheckpointTransfer() = default;
 GalacticCheckpointTransfer::GalacticCheckpointTransfer(GalacticCheckpointTransfer&&) noexcept = default;
 GalacticCheckpointTransfer& GalacticCheckpointTransfer::operator=(GalacticCheckpointTransfer&&) noexcept = default;
 SaveTransferView GalacticCheckpointTransfer::view() const {
     auto result = impl_->view;
+    result.reserved = impl_->incoming.capacity();
     if (impl_->selected && !result.refusal && !impl_->restored.empty())
         for (const auto peer : impl_->selected->peers)
             if (peer != 0 && !(peer < impl_->restored.size() && impl_->restored[peer])) result.unrestored.push_back(peer);
@@ -545,8 +582,8 @@ std::shared_ptr<const Bytes> GalacticCheckpointTransfer::restored_bytes() const 
 void GalacticCheckpointTransfer::detach(MessageTransport& transport) { impl_->release_floors(transport); }
 void GalacticCheckpointTransfer::reset() {
     if (impl_->pinned_via && impl_->any_pinned()) impl_->release_floors(*impl_->pinned_via);
-    const auto epoch = impl_->high_epoch; const auto recovery_only = impl_->recovery_only;
-    impl_ = std::make_unique<Impl>(); impl_->high_epoch = epoch; impl_->recovery_only = recovery_only; impl_->trace = trace_; impl_->restore_progress = restore_progress_;
+    const auto epoch = impl_->high_epoch; const auto recovery_only = impl_->recovery_only; auto table_seats = std::move(impl_->table_seats);
+    impl_ = std::make_unique<Impl>(); impl_->high_epoch = epoch; impl_->recovery_only = recovery_only; impl_->table_seats = std::move(table_seats); impl_->trace = trace_; impl_->restore_progress = restore_progress_;
 }
 void GalacticCheckpointTransfer::new_room() {
     reset();
@@ -566,18 +603,19 @@ core::Result<void> GalacticCheckpointTransfer::select(MessageTransport& transpor
         return core::Result<void>::failure(transfer_error("invalid_selection_or_stale_epoch"));
     manifest.description = sanitize_lan_menu_text(manifest.description, save_description_limit);
     manifest.date = sanitize_lan_menu_text(manifest.date, save_date_limit);
-    if (auto valid = valid_manifest(manifest, transport, impl_->recovery_only); !valid) return valid;
+    if (auto valid = valid_manifest(manifest, transport, impl_->recovery_only, impl_->table_seats); !valid) return valid;
     if (core::sha256(*bytes) != file_digest(manifest))
         return core::Result<void>::failure(transfer_error("file_digest_mismatch"));
     if (!host_pending)
         if (auto restored = restore(manifest, *bytes); !restored) return restored;
     if (impl_->selected && !impl_->view.refusal) cancel(transport, "selection_changed");
-    auto state = std::make_unique<Impl>(); state->high_epoch = manifest.epoch; state->recovery_only = impl_->recovery_only;
+    auto state = std::make_unique<Impl>(); state->high_epoch = manifest.epoch; state->recovery_only = impl_->recovery_only; state->table_seats = impl_->table_seats;
     state->trace = trace_; state->restore_progress = restore_progress_;
     state->view.epoch = manifest.epoch; state->view.total = manifest.byte_length;
     state->view.chunks = (manifest.byte_length + save_chunk_bytes - 1) / save_chunk_bytes;
     state->view.received = manifest.byte_length; state->view.restored = !host_pending;
     state->started = now; state->last_now = now; state->local_progress = now;
+    state->unaccepted = acceptance_required_ && impl_->recovery_only;
     state->sent.resize(transport.peer_count()); state->acked.resize(transport.peer_count());
     state->progress.assign(transport.peer_count(), now); state->restored.resize(transport.peer_count()); state->floored.assign(transport.peer_count(), false);
     state->pacers.resize(transport.peer_count()); state->match_pacers.resize(transport.peer_count()); state->last_pace_log.assign(transport.peer_count(), 0); state->released_rate.assign(transport.peer_count(), 0);
@@ -596,12 +634,7 @@ void GalacticCheckpointTransfer::host_restored(const std::uint64_t now) {
     state.view.agreed = std::all_of(state.selected->peers.begin(), state.selected->peers.end(),
         [&](auto peer) { return state.restored[peer]; });
     state.emit("host-restored", state.at(now));
-    if (state.view.agreed) {
-        state.emit("agreed", state.at(now) + " wire_ms=" + std::to_string(state.view.last_chunk_ms - state.view.first_chunk_ms)
-            + " restore_ms=" + std::to_string(state.view.restored_ms - state.view.last_chunk_ms) + " pumps=" + std::to_string(state.view.pumps)
-            + state.released_note());
-        state.outgoing.reset();
-    }
+    if (state.view.agreed) state.finish_agreement(now);
 }
 void GalacticCheckpointTransfer::set_restore_progress(RestoreProgress progress) {
     restore_progress_ = std::make_shared<RestoreProgress>(std::move(progress));
@@ -663,15 +696,22 @@ core::Result<void> GalacticCheckpointTransfer::receive(MessageTransport& transpo
         auto decoded = decode_setup_offer(offer);
         if (!decoded) return core::Result<void>::failure(decoded.error());
         manifest.offer = std::move(decoded).value();
-        if (auto valid = valid_manifest(manifest, transport, impl_->recovery_only); !valid) return valid;
-        auto state = std::make_unique<Impl>(); state->high_epoch = epoch; state->recovery_only = impl_->recovery_only;
+        if (auto valid = valid_manifest(manifest, transport, impl_->recovery_only, impl_->table_seats); !valid) return valid;
+        auto state = std::make_unique<Impl>(); state->high_epoch = epoch; state->recovery_only = impl_->recovery_only; state->table_seats = impl_->table_seats;
         state->trace = trace_; state->restore_progress = restore_progress_;
         state->view.epoch = epoch; state->view.total = manifest.byte_length;
         state->view.chunks = (manifest.byte_length + save_chunk_bytes - 1) / save_chunk_bytes;
         state->started = now; state->last_now = now; state->local_progress = now;
         state->selected = std::move(manifest);
-        state->incoming.reserve(static_cast<std::size_t>(state->view.total));
         impl_ = std::move(state);
+        if (accept_manifest_) {
+            if (auto accepted = accept_manifest_(*impl_->selected); !accepted) {
+                static_cast<void>(impl_->refuse(transport, "offer_refused"));
+                return accepted;
+            }
+            auto yes = transfer_frame(save_progress_kind, epoch); word(yes, 0, 8);
+            if (auto sent = transport.send(0, yes); !sent) return impl_->refuse(transport, "progress_send_failed");
+        }
         impl_->emit("manifest", impl_->at(now) + " bytes=" + std::to_string(impl_->view.total) + " chunks=" + std::to_string(impl_->view.chunks)
             + " peers=" + std::to_string(impl_->selected->peers.size()));
         return core::Result<void>::success();
@@ -701,6 +741,9 @@ core::Result<void> GalacticCheckpointTransfer::receive(MessageTransport& transpo
         const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(save_chunk_bytes, remaining));
         if (!length || in.bytes.size() != length + (final ? 32U : 0U) || (final != 0) != (length == remaining))
             return state.refuse(transport, "chunk_length_or_truncation");
+        // The declared size is only a claim until the bytes are here.
+        if (const auto needed = state.incoming.size() + length; needed > state.incoming.capacity())
+            state.incoming.reserve(static_cast<std::size_t>(std::min<std::uint64_t>(state.view.total, std::max<std::uint64_t>(2U * needed, save_window_bytes))));
         state.incoming.insert(state.incoming.end(), in.bytes.begin(), in.bytes.begin() + static_cast<std::ptrdiff_t>(length));
         state.view.received = state.incoming.size(); state.local_progress = now;
         state.note_chunk(now);
@@ -733,6 +776,12 @@ core::Result<void> GalacticCheckpointTransfer::receive(MessageTransport& transpo
     }
     if (kind == save_progress_kind && transport.self() == 0) {
         std::uint64_t offset{};
+        if (state.unaccepted) {
+            if (!in.word(offset, 8) || offset != 0 || !in.bytes.empty()) return state.refuse(transport, "invalid_acceptance");
+            state.unaccepted = false; state.progress[received.from] = now;
+            state.emit("manifest-accepted", state.at(now) + " peer=" + std::to_string(received.from));
+            return state.send_window(transport, received.from, now);
+        }
         // #8912: a restoring guest's heartbeat is the acknowledgement of the whole file plus where its restore is.
         if (in.word(offset, 8) && offset == state.view.total && state.acked[received.from] == state.view.total && in.bytes.size() == 8) {
             std::uint64_t step{}, steps{};
@@ -772,12 +821,7 @@ core::Result<void> GalacticCheckpointTransfer::receive(MessageTransport& transpo
         state.view.agreed = std::all_of(state.selected->peers.begin(), state.selected->peers.end(),
             [&](auto peer) { return state.restored[peer]; });
         state.emit("peer-restored", state.at(now) + " peer=" + std::to_string(received.from));
-        if (state.view.agreed) {
-            state.emit("agreed", state.at(now) + " wire_ms=" + std::to_string(state.view.last_chunk_ms - state.view.first_chunk_ms)
-                + " restore_ms=" + std::to_string(state.view.restored_ms - state.view.last_chunk_ms)
-                + " pumps=" + std::to_string(state.view.pumps) + state.released_note());
-            state.outgoing.reset();
-        }
+        if (state.view.agreed) state.finish_agreement(now);
         return core::Result<void>::success();
     }
     return state.refuse(transport, "unexpected_transfer_message");

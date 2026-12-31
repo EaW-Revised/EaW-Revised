@@ -1,6 +1,9 @@
 #pragma once
 
+#include "eawr/presentation/animation/animation.hpp"
+#include "eawr/presentation/particles/map_attachment_owner.hpp"
 #include "eawr/presentation/particles/render.hpp"
+#include "eawr/scene/scene.hpp"
 #include "eawr/sim/math/geometry.hpp"
 #include "eawr/sim/snapshot.hpp"
 
@@ -12,6 +15,20 @@
 #include <vector>
 
 namespace eawr::presentation::space {
+
+// Room for `wanted` values. An exact reserve would move every value again each time one is added.
+template<class Vector>
+void reserve_geometric(Vector& values, const std::size_t wanted) {
+    if (wanted > values.capacity()) values.reserve(std::max(wanted, values.capacity() * 2));
+}
+
+// The entries of one piece in a list that is ascending by entity, as the composed clip and idle lists are: a piece takes a
+// higher id than every piece before it, and a restored ship is sorted back in. A battle lists far more than 100,000.
+template<class Entry>
+[[nodiscard]] std::span<const Entry> entries_of(const std::vector<Entry>& entries, const sim::EntityId entity) {
+    const auto [first, last] = std::ranges::equal_range(entries, entity, {}, &Entry::entity);
+    return {first, last};
+}
 
 // Dense placed-ship slots, independent of sparse simulation IDs. Rebuild only when
 // composition or retirement changes the piece arrays; frame queries visit that ship alone.
@@ -212,6 +229,18 @@ template<class Visible>
     return true;
 }
 
+// The bone's model matrix includes its animated ancestors. Its skin matrix
+// would also apply the inverse bind transform, displacing a child model.
+[[nodiscard]] inline std::optional<sim::math::Mat3x4> posed_attachment_frame(
+    const sim::math::Mat3x4& owner, const std::span<const animation::BonePose> pose, const std::size_t bone) {
+    if (bone >= pose.size()) return std::nullopt;
+    const auto local = particles::fixed_model_frame(pose[bone].model_asset, scene::fixed_from_binary32);
+    if (!local) return std::nullopt;
+    const auto world = sim::math::compose(owner, *local);
+    if (!world) return std::nullopt;
+    return world.value();
+}
+
 // No renderer calls on workers. Each task reads immutable ship transforms and
 // writes only its piece's transform and byte-sized error slot. Exact Q24 is kept
 // for attachments, hardpoints, emitter anchors and pick volumes as well as hulls.
@@ -221,13 +250,22 @@ template<class Piece, class Convert>
     const std::span<Piece> pieces, const std::span<const std::size_t> listed,
     const std::span<const std::optional<sim::math::Mat3x4>> transforms,
     std::vector<std::uint8_t>& errors, const particles::StepExecutor* executor,
-    const Convert& convert) {
+    const Convert& convert, const std::span<const std::vector<animation::BonePose>> poses = {}) {
     errors.assign(listed.size(), 0);
     constexpr auto identity = sim::math::identity_matrix();
     const auto compose = [&](const std::size_t slot) {
         auto& piece = pieces[listed[slot]];
         if (!piece.live || !transforms[*piece.live]) return;
         const auto& ship = *transforms[*piece.live];
+        // A separate model's root replaces its bind placement with the animated
+        // socket in owner model space. Its own skin palette stays child-local.
+        // Restored slots with no sampled skeleton still have their original bind placement.
+        if (const auto bone = piece.attachment_bone(); bone && *piece.live < poses.size() && !poses[*piece.live].empty()) {
+            const auto placed = posed_attachment_frame(ship, poses[*piece.live], *bone);
+            if (!placed) errors[slot] = 1;
+            else piece.instance.fixed_transform = convert(*placed);
+            return;
+        }
         // Hull surfaces use the ship frame directly. Multiplying by the exact Q24 identity
         // leaves every raw component unchanged, including the translation and extrema.
         if (piece.local == identity) {

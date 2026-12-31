@@ -571,6 +571,71 @@ bool BattleEffects::update_charged_effects(const sim::tactical::TacticalSnapshot
     return true;
 }
 
+template <typename SampleOf>
+bool BattleEffects::update_jamming_effects(const sim::tactical::TacticalSnapshot& latest, const UnitLookup& units, const double presented_tick, SampleOf& sample_of) {
+    // WJM-02/ABG-16: the authored owner particle is attached at activation, follows its owner, and goes at termination.
+    const auto wanted = latest.jammers();
+    if (wanted.empty() && !had_jammers_) return true;
+    had_jammers_ = !wanted.empty();
+    // FW-32, PS-40. A unit frame alone can survive the model becoming hidden.
+    const auto visible_root = [&](const sim::EntityId entity) -> std::optional<particles::EmitterFrame> {
+        const auto* instance = space::find_instance(latest, entity);
+        const auto type = instance ? types_.find(instance->type_id) : types_.end();
+        if (type == types_.end() || !contact_bones_) return std::nullopt;
+        const auto root = contact_bones_(entity, type->second.root_bone);
+        if (!root || !root->visible) return std::nullopt;
+        return root->frame;
+    };
+    const auto frame_of = [&](const sim::EntityId owner) -> std::optional<particles::EmitterFrame> {
+        std::optional<particles::EmitterFrame> ship;
+        const auto shown = [&](const sim::EntityId entity) -> std::optional<std::array<double, 3>> {
+            const auto root = visible_root(entity);
+            if (!root) return std::nullopt;
+            if (entity == owner) ship = *root;
+            const auto unit = units(entity);
+            return unit ? std::optional{unit->position} : std::nullopt;
+        };
+        const auto at = live::jamming_position(owner, latest.squadrons(), shown);
+        if (!at) return std::nullopt;
+        if (ship) return ship;
+        particles::EmitterFrame frame;
+        frame.origin = {static_cast<float>((*at)[0]), static_cast<float>((*at)[1]), static_cast<float>((*at)[2])};
+        return frame;
+    };
+    for (auto effect = effects_.begin(); effect != effects_.end();) {
+        if (!effect->jamming || effect->detached) { ++effect; continue; }
+        const bool on = std::find(wanted.begin(), wanted.end(), *effect->jamming) != wanted.end();
+        const auto frame = on ? frame_of(effect->jamming->owner) : std::nullopt;
+        if (!frame) {
+            // A draining group would disclose the last position and overlap a new group on return.
+            static_cast<void>(registry_->release(effect->handle));
+            effect = effects_.erase(effect);
+            continue;
+        } else {
+            effect->frame = *frame;
+            if (!registry_->set_frame(effect->handle, effect->frame)) return false;
+        }
+        ++effect;
+    }
+    for (const auto& jammer : wanted) {
+        const auto& particle = jammer.particle;
+        if (particle.empty() || std::any_of(effects_.begin(), effects_.end(), [&](const auto& effect) {
+            return effect.jamming == jammer && !effect.detached;
+        })) continue;
+        const auto frame = frame_of(jammer.owner);
+        if (!frame) continue;
+        birth_ = sample_of(presented_tick);
+        const auto before = effects_.size();
+        if (!process_spawn(particle, {frame->origin.x, frame->origin.y, frame->origin.z}, frame->basis, "sensor_jamming",
+            latest.completed_tick())) return false;
+        if (effects_.size() > before) {
+            effects_.back().jamming = jammer;
+            effects_.back().lifetime = std::numeric_limits<std::uint32_t>::max();
+        }
+    }
+    return true;
+}
+
 void BattleEffects::remember_effect_units(const sim::tactical::TacticalSnapshot& latest, const UnitLookup& units) {
     // Where each unit stood the last frame the local player saw it; one that is in the session
     // but hidden now is forgotten, so what stays for a unit that left is its last visible frame.
@@ -642,17 +707,12 @@ bool BattleEffects::present_combat_effects(const platform::LiveTickEvents& recor
             bool created = false;
             if (!process_spawn(handler.heal_particle, point, basis, "heal_target", record.tick, event.target, target_bone, &created)) return false;
             ++healing_pulses_; if (created) ++healing_particles_;
-            // Every pulse shows its bolt. draw_healing_lightning drops the ended ones each frame and the list keeps its
-            // storage, so it grows only to the fleet's own peak.
-            if (!handler.heal_lightning.empty()) {
-                healing_bolts_.push_back({event.shooter, event.target, handler.heal_lightning,
-                    static_cast<double>(record.tick) - 1.0, source_bone, target_bone});
-                healing_bolts_peak_ = std::max(healing_bolts_peak_, healing_bolts_.size());
-            }
+            // WSH-08: automatic healing presents the two local effects. Lighting_Effect_Name
+            // on this handler does not connect the ships, even when it names a valid effect.
             continue;
         }
         if (event.kind == tactical::CombatEventKind::combat_modifier_applied) {
-            // Add_Combat_Modifier_To_Enemies: the status particle goes on the recipient at the detonation, on its
+            // A handed-out combat modifier: the status particle goes on the recipient at the detonation, on its
             // root bone (the original's status-particle bone list is not walked yet).
             const auto particle = combat_mod_particles_.find(event.outcome);
             const auto target = last_seen_.find(event.target);
@@ -692,11 +752,14 @@ bool BattleEffects::present_combat_effects(const platform::LiveTickEvents& recor
                 continue;
             }
             const V position = vec(event.aim);
-            // WPJ-31: a land shot that met the terrain uses its ground detonation particle, and the lifetime
-            // detonation is then suppressed. Space shots never carry this reason.
-            const bool ground = live::terminal_particle(event) == live::TerminalParticle::ground;
-            const std::string& terminal_name = ground ? look->ground_detonation : look->lifetime_detonation;
-            if (ground && terminal_name.empty()) continue;
+            // WPJ-31, LBS-05: a dome takes the shot's object detonation at the crossing.
+            // Neither surface contact creates a second particle for lifetime expiry.
+            const auto route = live::terminal_particle(event);
+            const bool ground = route == live::TerminalParticle::ground;
+            const bool dome = route == live::TerminalParticle::base_shield;
+            const std::string& terminal_name = ground ? look->ground_detonation
+                : dome ? look->detonation : look->lifetime_detonation;
+            if ((ground || dome) && terminal_name.empty()) continue;
             const auto* terminal = particle_type(terminal_name);
             if (terminal && terminal->decoration) {
                 const std::string_view culled = visibility == projectile_visibility_.end() ? "unobserved"
@@ -710,7 +773,8 @@ bool BattleEffects::present_combat_effects(const platform::LiveTickEvents& recor
             }
             bool created = false;
             if (!process_spawn(terminal_name, {position.x, position.y, position.z}, {},
-                ground ? "ground_detonation" : "lifetime_detonation", record.tick, sim::invalid_entity_id, 0, &created)) return false;
+                ground ? "ground_detonation" : dome ? "detonation" : "lifetime_detonation",
+                record.tick, sim::invalid_entity_id, 0, &created)) return false;
             // WPJ-35/37: successful service is not proof that a particle was created.
             // BA-L-01: even a non-decoration can only sound on land when the
             // projectile observer admitted the terminal through local fog.
@@ -915,9 +979,7 @@ bool BattleEffects::present_reached_effects(const std::span<const platform::Live
             if (type == types_.end()) continue;
             const auto look = type->second.weapons.find(tactical::object_weapon);
             if (look == type->second.weapons.end()) continue;
-            const auto& terminal = look->second.death_explosion.empty()
-                ? look->second.lifetime_detonation : look->second.death_explosion;
-            if (!process_spawn(terminal, position, {}, "hero_detonation", record.tick)) return false;
+            if (!process_spawn(look->second.ability_blast, position, {}, "hero_detonation", record.tick)) return false;
         }
         if (!present_combat_effects(record, bones, camera, snapshot_for)) return false;
         for (const tactical::AsteroidImpact& impact : record.asteroid_impacts) {
@@ -1024,8 +1086,8 @@ bool BattleEffects::present_reached_effects(const std::span<const platform::Live
                 continue;
             }
             if (event.kind == tactical::EventKind::unit_destroyed || event.kind == tactical::EventKind::spin_away_ended) {
-                // UA-17: on land the wreck plays its own type's explosion, at the height that type is aimed at.
-                const WreckLook* const wreck = land_ ? wreck_of(type->second, event, record.tick) : nullptr;
+                // UA-17: the wreck plays its own type's explosion, at the height that type is aimed at.
+                const WreckLook* const wreck = wreck_of(type->second, event, record.tick);
                 auto place = death.position;
                 if (wreck) place[2] += wreck->height;
                 if (!process_spawn(wreck ? wreck->start_explosion : type->second.death_explosion, place, death.basis,
@@ -1042,9 +1104,11 @@ bool BattleEffects::present_reached_effects(const std::span<const platform::Live
 
 const BattleEffects::WreckLook* BattleEffects::wreck_of(const TypeLooks& looks, const tactical::Event& event,
                                                         const std::uint64_t death_tick) const {
-    const auto clone = animation::death_clone_type(looks.death_clones, tactical::damage_kind_name(event.damage_kind),
-        death_clone_draw_ ? death_clone_draw_(event.unit, death_tick) : 0U);
-    const auto found = wrecks_.find(clone ? core::to_lower(*clone) : looks.own_wreck);
+    const auto key = animation::wreck_effect_key(looks.death_clones, looks.own_wreck,
+        tactical::damage_kind_name(event.damage_kind), death_clone_draw_ ? death_clone_draw_(event.unit, death_tick) : 0U);
+    // WLAB-70: keep the filtered own-type fallback for a projectile already spawned by the session.
+    if (!land_ && key == looks.own_wreck && looks.death_explosion.empty()) return nullptr;
+    const auto found = wrecks_.find(key);
     return found == wrecks_.end() ? nullptr : &found->second;
 }
 
@@ -1091,6 +1155,7 @@ bool BattleEffects::frame(const std::span<const platform::LiveTickEvents> reache
     if (!update_concentrate_effects(latest, units)) return false;
     if (!update_lure_effects(latest, units, presented_tick, sample_of)) return false;
     if (!update_charged_effects(latest, units, presented_tick, sample_of)) return false;
+    if (!update_jamming_effects(latest, units, presented_tick, sample_of)) return false;
     owner_abilities.finish();
     {
         FrameTimer contacts(measure_owner_ ? &owner_timings_[3] : nullptr, true);
@@ -1145,7 +1210,7 @@ bool BattleEffects::frame(const std::span<const platform::LiveTickEvents> reache
         effect.drawn = true;
         if (effect.log < spawn_log_.size()) spawn_log_[effect.log].first_age = effect.age;
     }
-    live::retain_flying_projectiles(projectile_visibility_, latest.projectiles());
+    live::retain_flying_projectiles(projectile_visibility_, presented_flights_.rows());
     return true;
 }
 

@@ -612,6 +612,7 @@ void story_invasion(const Installed& installed) {
             "WST-43 a replay lands the same transport and fires the same mission event");
         // A recording from before the answer and operation 20: its plots are asked when the replay queues the invasion.
         auto older = recording;
+        older.native_authors.clear(); // nor does it name the writers of its entries (#13296)
         std::erase_if(older.native_effects, [](const auto& effect) {
             return effect.kind == gc::NativeEffectKind::story_reward && !effect.payload.empty() && effect.payload.front() == 20; });
         std::uint64_t number{};

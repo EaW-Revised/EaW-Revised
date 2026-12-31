@@ -50,10 +50,16 @@ struct LobbyGame {
     std::uint32_t ping_ms{};
     bool passworded{};
     bool version_matches{true};
-    // Names of the players in the game, for the unique-name check.
+    // Hot join: the match has started and its host gives free seats to new players. Joining asks the host.
+    bool running{};
+    std::uint32_t free_seats{}; // running only
+    // Names of the players in the game, for the unique-name check. A running game names nobody.
     std::vector<std::string> player_names;
     // The source's id of the hosting player (0 when it has none), to find the host in players().
     std::uint64_t host{};
+
+    std::string campaign_content{};
+    bool other_mods{};
 
     [[nodiscard]] std::uint32_t taken() const noexcept { return filled ? filled : players; }
     [[nodiscard]] std::uint32_t open() const noexcept { return max_players > taken() ? max_players - taken() : 0; }
@@ -189,6 +195,7 @@ struct OnlinePasswordPrompt {
     std::string room;
     std::string error;
     bool waiting{}; // an attempt is in flight: no second submit
+    bool running{}; // a started game: the password goes with the request to its host
     friend bool operator==(const OnlinePasswordPrompt&, const OnlinePasswordPrompt&) = default;
 };
 // What a password edit sends: cut to the edit box's limit, never trimmed (spaces are part of it).
@@ -256,8 +263,9 @@ struct LobbyRowText {
     std::string ping;
 };
 [[nodiscard]] LobbyRowText lobby_row_text(const LobbyGame& game);
-// The online list's cells: the host's name takes the type column; the view draws the lock for a
-// passworded room.
+// "In progress, 2 free seats": what the widest column says first about a running game.
+[[nodiscard]] std::string running_game_text(std::uint32_t free_seats);
+// The online list's cells; the view draws the lock for a passworded room.
 [[nodiscard]] LobbyRowText online_row_text(const LobbyGame& game);
 
 // The checks Join runs on the selected game, in retail's order. `key` is the text key the chat

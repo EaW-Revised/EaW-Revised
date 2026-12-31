@@ -123,8 +123,9 @@ void WorldUiView::draw_bars(const Frame& frame, const RID canvas_item, const flo
     bar_rows_.clear();
     bar_geometry_.clear();
     bracket_flag_rows_.clear();
-    if (!frame.camera || !settings_.health_bar_scale || !settings_.min_health_bar_scale
-        || !settings_.health_bar_spacing) return;
+    const bool land = frame.live->land_terrain() != nullptr;
+    const auto scale_distance = land ? settings_.land_health_bar_scale : settings_.health_bar_scale;
+    if (!frame.camera || !scale_distance || !settings_.min_health_bar_scale || !settings_.health_bar_spacing) return;
     const auto snapshot = frame.live->battle_frame().latest;
     const auto& squadron_of = frame.live->squadron_of();
     // WU-16 (#502): the unit under the pointer (for a squadron, the craft), then the selection.
@@ -134,48 +135,34 @@ void WorldUiView::draw_bars(const Frame& frame, const RID canvas_item, const flo
         const ui::BattleUnit* unit{};
         sim::EntityId entity{};
         const ui::LandBarGroup* group{};
-        bool hovered_group{}; // an unselected land squad under the pointer
     };
     std::vector<Candidate> candidates;
     const auto& units = *frame.units;
-    const bool land = frame.live->land_terrain() != nullptr;
     const auto groups = land ? ui::land_bar_groups(units, *frame.selection) : std::vector<ui::LandBarGroup>{};
-    ui::LandBarGroup hovered_group;
-    std::optional<std::size_t> hovered_unit;
-    if (frame.hovered && *frame.hovered < units.size()) {
-        const ui::BattleUnit& unit = units[*frame.hovered];
-        // A selected land squad already has a bracket. Moving across its bodies
-        // must neither replace it with a hovered trooper nor draw both.
-        if (std::none_of(groups.begin(), groups.end(), [&](const auto& group) { return group.root == unit.entity; })) {
-            // WU-16a: pointing at any body of an unselected land squad shows the squad's one bracket.
-            if (land && unit.part != sim::invalid_entity_id && land_team_bars_.contains(unit.type)) {
-                hovered_group.root = unit.entity;
-                for (std::size_t slot = 0; slot < units.size(); ++slot)
-                    if (units[slot].entity == unit.entity && units[slot].part != sim::invalid_entity_id)
-                        hovered_group.slots.push_back(slot);
-            } else {
-                hovered_unit = *frame.hovered;
-            }
-        }
+    // WU-16a: keep the physical hit for hover. Only selection promotes it to the squad.
+    auto hovered_unit = frame.hovered;
+    if (land && hovered_unit && *hovered_unit < units.size()) {
+        const auto root = units[*hovered_unit].entity;
+        if (frame.live->snapshot_index().is_script_hidden(root)
+            || std::any_of(groups.begin(), groups.end(), [root](const auto& group) { return group.root == root; }))
+            hovered_unit.reset();
     }
     // WU-16 (#502): only these reach the bar rules; an unhovered, unselected unit shows none
     // even at critical health, and hovering a squadron's icon adds none of its craft.
     for (const auto& [slot, entity] : ui::bar_candidates(units, *frame.selection, hovered_unit))
         candidates.push_back({&units[slot], entity});
-    const auto add_group = [&](const ui::LandBarGroup& group, const bool hovered) {
-        if (frame.live->snapshot_index().is_script_hidden(group.root)) return;
+    for (const auto& group : groups) {
+        if (frame.live->snapshot_index().is_script_hidden(group.root)) continue;
         // A mixed squad can have a non-durable body first. Choose a real
         // contributor without changing the order used to average its members.
         for (const auto slot : group.slots) {
             const auto& member = units[slot];
             const auto* body = frame.live->snapshot_index().instance(member.part);
             if (!body || !body->durability || !types_.contains(body->type_id)) continue;
-            candidates.push_back({&member, member.part, &group, hovered});
+            candidates.push_back({&member, member.part, &group});
             break;
         }
-    };
-    for (const auto& group : groups) add_group(group, false);
-    if (!hovered_group.slots.empty()) add_group(hovered_group, true);
+    }
     const Vec3 up = camera_up_source(*frame.camera);
     const Vec3 eye{frame.camera->eye[0], -frame.camera->eye[2], frame.camera->eye[1]};
     for (const Candidate& candidate : candidates) {
@@ -194,21 +181,18 @@ void WorldUiView::draw_bars(const Frame& frame, const RID canvas_item, const flo
         ui::BarUnit rules;
         rules.neutral = unit.neutral;
         rules.admitted = type->second.bar_admitted;
-        rules.selected = !candidate.hovered_group
-            && (candidate.group != nullptr || (!craft && frame.selection->contains(candidate.entity)));
-        rules.hovered = candidate.hovered_group || (frame.hovered && *frame.hovered < units.size()
-            && (units[*frame.hovered].part != sim::invalid_entity_id ? units[*frame.hovered].part : units[*frame.hovered].entity)
-                == candidate.entity);
+        rules.selected = candidate.group != nullptr || (!craft && frame.selection->contains(candidate.entity));
+        rules.hovered = hovered_unit && *hovered_unit < units.size() && &units[*hovered_unit] == candidate.unit;
         // WU-17 is about fighter craft. On land every body with a shield pool shows it under the pointer.
-        const bool ground = frame.live->land_terrain() != nullptr;
-        rules.squadron_member = craft && !ground;
+        rules.squadron_member = craft && !land;
         const float max_hull = to_float(durability.max_hull);
         rules.has_health = max_hull > 0.0F;
         // WSU-52: the display health (the lesser of hull and hardpoints for a type dying with them).
         const sim::tactical::DurabilityTable* table = frame.live->world_durability();
         rules.health = rules.has_health
             ? ui::display_health(durability, table != nullptr ? table->find(instance->type_id) : nullptr) : 0.0F;
-        rules.shielded = type->second.shielded && show_shield_pool(ground, durability);
+        rules.shielded = type->second.shielded && show_shield_pool(land, durability);
+        rules.land = land;
         rules.hide_health_bar = type->second.hide_health_bar;
         Bounds bounds = world_bounds(unit.box);
         auto size = type->second.bar;
@@ -258,11 +242,7 @@ void WorldUiView::draw_bars(const Frame& frame, const RID canvas_item, const flo
         const auto delta = sub(land_team ? bounds.centre : unit.position, eye);
         const float distance = std::sqrt(delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]);
         const float native_width = ui::bar_width(size);
-        float zoom = ui::bar_scale(distance, *settings_.health_bar_scale, *settings_.min_health_bar_scale);
-        // Presentation policy: keep close land squads compact at their native
-        // reference width, respecting a larger authored minimum.
-        if (land && unit.part != sim::invalid_entity_id)
-            zoom = std::min(zoom, std::max(1.0F, *settings_.min_health_bar_scale));
+        const float zoom = ui::bar_scale(distance, *scale_distance, *settings_.min_health_bar_scale);
         const float scale = ui::bounded_bar_scale(zoom * ui_scale, native_width, frame.viewport[0]);
         const float width = native_width * scale;
         const float height = ui::bar_height * scale;
@@ -341,8 +321,7 @@ void WorldUiView::draw_bars(const Frame& frame, const RID canvas_item, const flo
                 const auto* body = frame.live->snapshot_index().instance(units[slot].part);
                 return body && body->garrison_unit;
             });
-            if (!candidate.hovered_group
-                && ui::bracket_garrison_flag_shown(marked, frame.live->is_ally_of_local(instance->owner)))
+            if (ui::bracket_garrison_flag_shown(marked, frame.live->is_ally_of_local(instance->owner)))
                 draw_garrison_flag(canvas_item, bracket_id, bracket, width,
                     team != land_team_bars_.end() ? team->second.bounds_scale : type->second.bounds_scale, ui_scale);
             bar_rows_.push_back(std::move(row));
@@ -352,7 +331,8 @@ void WorldUiView::draw_bars(const Frame& frame, const RID canvas_item, const flo
         const bool ally = frame.live->is_ally_of_local(instance->owner);
         draw_abilities(frame, canvas_item, candidate.entity, type->second, ally, bracket, false, height, ui_scale);
         // WU-39a (#6931): a marked ally's bracket carries the garrison flag, single ships included.
-        if (ui::bracket_garrison_flag_shown(instance->garrison_unit, ally))
+        const bool team_member = land && unit.part != sim::invalid_entity_id && land_team_bars_.contains(unit.type);
+        if (!team_member && ui::bracket_garrison_flag_shown(instance->garrison_unit, ally))
             draw_garrison_flag(canvas_item, candidate.entity, bracket, width, type->second.bounds_scale, ui_scale);
         // WU-45: tactical text occupies the foreground layer despite earlier submission.
         draw_group(frame, canvas_item, parent != squadron_of.end() ? parent->second : candidate.entity,
@@ -369,7 +349,7 @@ std::optional<ui::Vec3f> WorldUiView::land_anchor(const LiveSessionView& live, c
     if (!part.targetable || !part.land_bone || index.is_script_hidden(unit.entity)
         || !land_reticle_standing(unit, index.instance(host), slot))
         return std::nullopt;
-    const auto world = scene.live_hardpoint_anchor(host, slot, *part.land_bone, part.land_bind);
+    const auto world = scene.live_hardpoint_anchor(host, slot, *part.land_bone);
     if (!world) return std::nullopt;
     return ui::Vec3f{to_float(world->x), to_float(world->y), to_float(world->z)};
 }

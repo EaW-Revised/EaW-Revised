@@ -241,7 +241,7 @@ std::vector<Row> build_rows(const Input& input) {
                 row.team = seat.team;
                 row.has_team = true;
             }
-            row.ally = seat.local || (local_player != nullptr && sim::tactical::players_allied(input.players, input.local, seat.player));
+            row.ally = seat.local || (local_player != nullptr && input.players.allied(input.local, seat.player));
             row.eliminated = std::binary_search(input.eliminated.begin(), input.eliminated.end(), seat.player);
             if (input.show_allied_credits && row.ally)
                 for (const auto& ledger : input.economy)

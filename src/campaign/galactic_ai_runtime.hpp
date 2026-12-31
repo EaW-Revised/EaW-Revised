@@ -121,8 +121,8 @@ void bind_galactic_ai_actor_changes(script::foc::galactic_ai::NativeActions&,
 // Co-op on single-player rules (D5): with exactly one human seat, every peer agrees on that seat's faction as "local".
 // Multiplayer rules, or any other human count, give no shared local player.
 [[nodiscard]] std::optional<sim::galactic::PlayerId> shared_story_local_player(const CampaignSetupPlan&);
-// #7102: Player.Is_Human in the story host: the player's seat is human-controlled in the setup (fixed for the session; a later
-// SWITCH_CONTROL never changes it, WGS-136).
+// #7102: what Player.Is_Human answers at the campaign's start: the player's seat is human-controlled in the setup (SWITCH_CONTROL
+// never changes it, WGS-136). With the seat-control policy the scripts read who controls the faction now (sim::galactic::human_controls).
 [[nodiscard]] bool story_player_human(const CampaignSetupPlan&, sim::galactic::PlayerId);
 // The galactic AI's stock XML closure (script::foc::galactic_ai::required_xml) restricted to what the mounted view holds (#10403).
 [[nodiscard]] std::vector<std::string> mounted_galactic_ai_required_xml(const vfs::Vfs&);

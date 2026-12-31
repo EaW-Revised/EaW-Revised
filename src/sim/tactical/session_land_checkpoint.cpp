@@ -9,6 +9,7 @@
 #include "eawr/checkpoint/tactical.hpp"
 #include "eawr/core/object_type_crc.hpp"
 
+#include <limits>
 #include <map>
 #include <set>
 
@@ -99,7 +100,8 @@ std::vector<std::uint8_t> TacticalSession::Impl::land_bytes(const bool partition
     else for (const auto& member : moving.members) MemberFields::stride(out, member);
     for (const auto& [id, entry] : state.garrison_entries)
         if (entry.detached) for (const auto& member : entry.detached->members) MemberFields::stride(out, member);
-    out(state.force_disable_stamps, state.ability_motion, state.base_shields, state.shield_crossings, state.bombardments);
+    out(state.force_disable_stamps, state.ability_motion, state.base_shields, state.shield_crossings, state.bombardments,
+        state.bombing_runs);
     out(static_cast<std::uint64_t>(state.searches.size()));
     for (const auto& [id, search] : state.searches) out(id, LandPathService::checkpoint(search));
     // Only a map with environment records has this tail; the content identity keeps the two layouts apart.
@@ -148,6 +150,7 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
         std::vector<session_detail::LandBaseShield> base_shields;
         std::vector<session_detail::LandShieldCrossing> shield_crossings;
         std::vector<session_detail::LandBombardment> bombardments;
+        std::vector<session_detail::LandBombingRun> bombing_runs;
         in(id, version, terrain_identity, clear_bit);
         if (id != section_id || version != section_version || terrain_identity != land->occupancy.terrain().identity()
             || clear_bit != land->content.clear_bit)
@@ -157,7 +160,7 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
         for (auto& member : moving.members) MemberFields::stride(in, member);
         for (auto& [object, entry] : garrison_entries)
             if (entry.detached) for (auto& member : entry.detached->members) MemberFields::stride(in, member);
-        in(force_disable_stamps, ability_motion, base_shields, shield_crossings, bombardments);
+        in(force_disable_stamps, ability_motion, base_shields, shield_crossings, bombardments, bombing_runs);
         if (moving.tick != completed_tick) throw Invalid("land section tick disagrees with session");
         if (light != 0 && light >= land->content.lights.size()) throw Invalid("land section light disagrees with the map");
         // A transfer can nominate a contender with no installed test. Ownership is rechecked only on expiry.
@@ -178,6 +181,18 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
             || combat_state.targets.size() != moving.squads.size())
             throw Invalid("land section roster disagrees with content");
         const auto live = sorted_live();
+        for (const auto& [object, clock] : combat_state.weapon_clocks) {
+            if (!session_detail::land_live_unit(live, object) || clock.clip >= LandWeaponAnimation::count
+                || clock.outgoing >= LandWeaponAnimation::count || clock.last_shot > completed_tick
+                || clock.relax_frames > 90U + logical_frames_per_second
+                || clock.blend.raw() < 0 || clock.blend.raw() > math::Fixed::scale
+                || clock.cursor.raw() < 0 || clock.prior.raw() < 0 || clock.blend_ticks.raw() < 0
+                || clock.step.raw() < 0 || clock.prior_step.raw() < 0
+                || clock.cursor.floor_to_integer() > std::numeric_limits<std::uint32_t>::max()
+                || clock.prior.floor_to_integer() > std::numeric_limits<std::uint32_t>::max()
+                || clock.facing.raw() < -math::Fixed::scale || clock.facing.raw() > math::Fixed::scale)
+                throw Invalid("invalid land weapon clock");
+        }
         const auto alive = [&](EntityId object) {
             const auto unit = std::lower_bound(live.begin(), live.end(), object,
                 [](const auto& row, EntityId id) { return row.state.entity_id < id; });
@@ -619,7 +634,8 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
             throw Invalid("squad belongs to multiple walking formations");
         // Version 16 (G-04..G-09): an entry names a living host that accepts it and an entrant that is either a living squad
         // walking in (moving, fading) or a detached roster whose live rows are kept in the entry (inside, waiting_exit). The
-        // members of a resident entry are nested on the host, and the host's committed slots are not exceeded.
+        // members of a resident entry are nested on the host, and the host's committed slots are not exceeded. Version 62
+        // (LC-38): only a walking entry carries the tick of a failed walk, no later than the saved tick.
         {
             std::map<EntityId, std::uint64_t> used;
             std::uint64_t hidden_members = 0, carried_roots = 0;
@@ -635,7 +651,7 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
                 if (entrant == invalid_entity_id || entry.entrant != entrant || entrant == entry.host
                     || static_cast<std::uint8_t>(entry.phase) > static_cast<std::uint8_t>(session_detail::LandGarrisonPhase::waiting_exit)
                     || host_data == nullptr || !host_data->host || !host_alive || host->state.type_id != entry.host_type
-                    || entry.destroy_with_host != host_data->hovering || entry.fade_frames > session_detail::land_garrison_fade_frames)
+                    || entry.hovering_host != host_data->hovering || entry.fade_frames > session_detail::land_garrison_fade_frames)
                     throw Invalid("land garrison record disagrees with its host");
                 TypeId entrant_type{};
                 PlayerId entrant_owner{};
@@ -645,12 +661,13 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
                     const bool squad = std::any_of(moving.squads.begin(), moving.squads.end(),
                         [entrant](const auto& row) { return row.object == entrant; });
                     if (unit == live.end() || unit->state.entity_id != entrant || !squad || !entry.hidden.empty() || entry.detached
-                        || !requests.contains(entrant) || (entry.phase == session_detail::LandGarrisonPhase::moving && entry.fade_frames != 0))
+                        || !requests.contains(entrant) || (entry.phase == session_detail::LandGarrisonPhase::moving && entry.fade_frames != 0)
+                        || (entry.unplanned && (entry.phase != session_detail::LandGarrisonPhase::moving || *entry.unplanned > completed_tick)))
                         throw Invalid("land garrison walker disagrees with its squad");
                     entrant_type = unit->state.type_id; entrant_owner = unit->state.owner;
                 } else {
                     if (!entry.detached || entry.detached->squad.object != entrant || entry.detached->members.empty()
-                        || entry.hidden.size() != entry.detached->members.size() + 1U || entry.fade_frames != 0
+                        || entry.hidden.size() != entry.detached->members.size() + 1U || entry.fade_frames != 0 || entry.unplanned
                         || entry.request.entity != entrant || requests.contains(entrant) || combat_state.targets.contains(entrant))
                         throw Invalid("land garrison occupant disagrees with its roster");
                     std::vector<EntityId> expected{entrant};
@@ -833,6 +850,18 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
                     || record.shot >= std::max<std::uint32_t>(row.shots_per_salvo, 1))))
                 throw Invalid("land bombardment record disagrees with its rules");
         }
+        // LC-58..61: one record per bombing run row, in row order; only a run under way has bombers.
+        const auto& bombing = land->content.bombing;
+        if (bombing_runs.size() != bombing.players.size()) throw Invalid("land bombing run records disagree with the rules");
+        for (std::size_t index = 0; index < bombing_runs.size(); ++index) {
+            const auto& run = bombing_runs[index];
+            if (run.player != bombing.players[index].player || (run.active && run.available)
+                || (!run.active && !run.bombers.empty()) || run.bombers.size() > session_detail::land_bombers_per_run
+                || (run.active && !run.last_run_frame)
+                || std::any_of(run.bombers.begin(), run.bombers.end(), [](const auto& bomber) {
+                       return bomber.state > session_detail::LandBomberState::leaving; }))
+                throw Invalid("land bombing run record disagrees with its rules");
+        }
         auto field = LandOccupancy::from_checkpoint(land->occupancy.terrain_handle(), clear_bit, occupancy);
         // Terrain is immutable; searches below reference the new stable field, never the old host.
         if (!field) throw Invalid(field.error().message);
@@ -850,6 +879,17 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
         // A setup wrapper may have died. Reconstruct the markers from the saved links below.
         for (const auto& [id_key, binding] : land->bindings)
             restored->bindings.emplace_hint(restored->bindings.end(), id_key, std::pair{binding.first, binding.second});
+        // LC-61: each bomber of a run under way is a live object of the run's player and the row's bomber type, bound nowhere else.
+        std::size_t live_bombers = 0;
+        for (std::size_t index = 0; index < bombing_runs.size(); ++index)
+            for (const auto& bomber : bombing_runs[index].bombers) {
+                const auto* unit = session_detail::land_live_unit(live, bomber.object);
+                if (!unit || unit->state.type_id != bombing.players[index].bomber.type
+                    || unit->state.owner != bombing_runs[index].player || land->static_roots.contains(bomber.object)
+                    || !restored->bindings.emplace(bomber.object, std::pair{unit->state.type_id, unit->state.owner}).second)
+                    throw Invalid("land bomber disagrees with its run");
+                ++live_bombers;
+            }
         for (const auto& [object, pose] : land->static_roots)
             if (alive(object)) restored->static_roots.emplace(object, pose);
         for (const auto child : dynamic_children) {
@@ -942,6 +982,7 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
         restored->shield_crossings = std::move(shield_crossings);
         restored->ability_motion = std::move(ability_motion);
         restored->bombardments = std::move(bombardments);
+        restored->bombing_runs = std::move(bombing_runs);
         restored->landings = std::move(landings);
         restored->transfers = std::move(transfers);
         restored->landed = std::move(landed);
@@ -977,7 +1018,8 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
         if (in.remaining()) throw Invalid("trailing land section bytes");
         for (const auto& [lead, order] : restored->formations)
             if (!restored->searches.contains(lead)) throw Invalid("land formation order has no centre path search");
-        if (live.size() != restored->movement.members().size() + restored->movement.squads().size() + restored->static_roots.size())
+        if (live.size() != restored->movement.members().size() + restored->movement.squads().size() + restored->static_roots.size()
+                + live_bombers)
             throw Invalid("land section and child-state object counts disagree");
         // LC-71: reject a stale objective roster instead of authorizing a future test against old owners.
         const bool check_points = victory.condition == VictoryCondition::control_point_domination;

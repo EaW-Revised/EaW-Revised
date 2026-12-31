@@ -552,7 +552,7 @@ void test_paused_frame_reinforcement() {
         result.id = world->next_entity_id();
         const auto command = reinforce(451, human, 1, ship_type, point);
         if (serviced) {
-            const auto ran = world->reinforce_in_paused_frame(command);
+            const auto ran = world->execute_in_paused_frame(command);
             expect(ran && ran.value(), "TM-10a: the paused call-in runs in the paused frame");
             result.paused_state = world->state_sha256();
         } else {
@@ -573,10 +573,10 @@ void test_paused_frame_reinforcement() {
         expect(ledger(*world, human)->pool.size() == 1, "TM-10a: the ship is pooled");
         const auto before = world->state_sha256();
         const auto id = world->next_entity_id();
-        const auto stale = world->reinforce_in_paused_frame(reinforce(452, human, 1, ship_type, point));
+        const auto stale = world->execute_in_paused_frame(reinforce(452, human, 1, ship_type, point));
         expect(stale && !stale.value() && world->state_sha256() == before,
             "TM-10a: a call-in keyed to another tick than the completed one is left to submit()");
-        const auto ran = world->reinforce_in_paused_frame(reinforce(451, human, 1, ship_type, point));
+        const auto ran = world->execute_in_paused_frame(reinforce(451, human, 1, ship_type, point));
         expect(ran && ran.value(), "TM-10a: the call-in runs in the paused frame");
         expect(world->completed_tick() == 451 && world->snapshot()->completed_tick() == 451,
             "TM-10a: the paused frame completes no tick");
@@ -595,7 +595,7 @@ void test_paused_frame_reinforcement() {
         const auto at_pause = world->state_sha256();
         expect(at_pause != before, "TM-10a: the world changed");
         // Nothing moves, shoots or earns in the paused frame; asking again changes nothing but a refusal.
-        const auto again = world->reinforce_in_paused_frame(reinforce(451, human, 2, ship_type, point));
+        const auto again = world->execute_in_paused_frame(reinforce(451, human, 2, ship_type, point));
         expect(again && again.value() && world->state_sha256() == at_pause && world->snapshot()->events().back().reason
                 == tactical::RejectReason::not_in_pool,
             "TM-10a: a call-in with an empty pool is refused in the paused frame and changes nothing");
@@ -653,9 +653,145 @@ void test_paused_frame_reinforcement() {
         "TM-10a: the control (the call-in a tick later) is a different world line");
 }
 
+// TMC-08: exercise the same queue identities the strip sends back, including a save between clicks.
+static void test_paused_production() {
+    namespace cp = eawr::checkpoint;
+    constexpr tactical::TypeId level = 91;
+    auto initial = setup();
+    initial.queue_identities = true;
+    auto content = rules(1050);
+    content.income.clear();
+    for (auto& menu : content.menus) {
+        menu.options.front().build_frames = 1;
+        menu.options.back() = {upgrade_type, tactical::BuildKind::upgrade, tactical::BuildQueue::upgrades,
+            units(100), 20, 20, 0, true};
+        menu.options.push_back({level, tactical::BuildKind::upgrade, tactical::BuildQueue::units,
+            units(100), 20, 20, 0, true});
+        menu.options.back().requirements.prerequisites = {station_type};
+        menu.next_level = 41;
+    }
+    content.upgrades = {{upgrade_type, false, false, 0, {}}, {level, true, false, 0, {}}};
+    const cp::TacticalSessionFactory factory = [&](const tactical::TacticalReplay& log) {
+        return tactical::TacticalSession::from_replay(log, sensors, {}, motion(), std::nullopt, {}, {}, {}, content);
+    };
+    const auto build = cp::tactical_identities(initial.content_identity);
+    const auto seats = cp::default_seats(initial);
+    std::vector<std::string> baseline;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto made = tactical::TacticalSession::create(initial, sensors, {}, motion(), {}, {}, {}, {}, content);
+        expect(static_cast<bool>(made), "TMC-08: fixture starts");
+        if (!made) return;
+        auto& world = made.value();
+        expect(world.submit(buy(0, human, 0, human_station, ship_type))
+                && world.submit(buy(0, human, 1, human_station, squadron_type))
+                && ledger(world, human)->credits == units(1050), "ordinary purchases wait for the tick");
+        if (!world.step(executor) || !world.step(executor)) { expect(false, "ordinary purchases run"); return; }
+        std::vector<std::string> hashes;
+        std::uint64_t sequence = 2;
+        const auto run = [&](const tactical::PlayerCommand& command) {
+            const auto ran = world.execute_in_paused_frame(command);
+            expect(ran && ran.value() && world.completed_tick() == 2, "TMC-08: command executes without a tick");
+            if (!ran || !ran.value()) return false;
+            hashes.push_back(world.state_sha256());
+            const auto log = world.record();
+            const auto saved = cp::save_tactical_checkpoint(world, world.pending_commands(), seats, build);
+            expect(saved && log.paused_frame.size() == hashes.size(), "TMC-08: each click recorded once");
+            if (!saved) return false;
+            auto loaded = cp::load_tactical_checkpoint(saved.value(), build, factory, executor);
+            auto replay = factory(log);
+            expect(loaded && loaded.value().session.state_sha256() == hashes.back() && replay
+                    && replay.value().step(executor) && replay.value().step(executor)
+                    && replay.value().run_paused_frame() && replay.value().state_sha256() == hashes.back(),
+                "TMC-08: replay and restore reach each paused state");
+            return true;
+        };
+        const auto purchase = [&](const tactical::TypeId type) {
+            return run(buy(2, human, sequence++, human_station, type));
+        };
+        const auto remove = [&](const std::uint32_t queue, const std::uint64_t id) {
+            return run({{2, human, sequence++}, {}, tactical::CancelPayload{queue, 0, id}});
+        };
+        const auto ai_buy = world.execute_in_paused_frame(buy(2, ai, 0, ai_station, ship_type));
+        expect(ai_buy && !ai_buy.value(), "TMC-08: AI orders stay with their tick");
+        if (!purchase(upgrade_type)) return;
+        expect(ledger(world, human)->credits == Fixed{} && ledger(world, human)->queues[1].empty()
+                && world.snapshot()->events().back().kind == tactical::EventKind::order_rejected,
+            "TMC-08: insufficient credits");
+        if (!remove(0, 2)) return;
+        expect(ledger(world, human)->credits == units(550), "TMC-08: pre-pause entry refunded");
+        for (const auto type : {ship_type, upgrade_type, level}) {
+            if (!purchase(type)) return;
+            const auto queue = type == upgrade_type ? 1U : 0U;
+            const auto& view = world.snapshot()->economy().front();
+            expect(view.queues[queue].size() == 1 && view.queues[queue].front().entry_id != 0
+                    && view.credits == units(type == ship_type ? 50 : 450), "TMC-08: real identity and immediate debit");
+            if (view.queues[queue].empty() || !remove(queue, view.queues[queue].front().entry_id)) return;
+            expect(ledger(world, human)->queues[queue].empty() && ledger(world, human)->credits == units(550),
+                "TMC-08: exact refund within one pause");
+        }
+        if (!purchase(level) || !run(reinforce(2, human, sequence++, ship_type, at(-2000, 1000)))
+            || !purchase(upgrade_type) || !purchase(ship_type)) return;
+        expect(ledger(world, human)->pool.empty() && ledger(world, human)->queues[0].size() == 1,
+            "TMC-08: call-in and purchases share the ledger, over-budget ship refused");
+        if (ledger(world, human)->queues[0].empty() || ledger(world, human)->queues[1].empty()) {
+            expect(false, "TMC-08: both queues have a front");
+            return;
+        }
+        if (!remove(1, ledger(world, human)->queues[1].front().entry_id)) return;
+        if (!remove(0, ledger(world, human)->queues[0].front().entry_id)) return;
+        if (!purchase(level) || !purchase(level)) return;
+        const auto& queue = ledger(world, human)->queues[0];
+        if (queue.size() != 2) { expect(false, "TMC-08: two entries"); return; }
+        if (!remove(0, queue.front().entry_id)) return;
+        if (ledger(world, human)->queues[0].size() != 1) { expect(false, "TMC-08: one remaining entry"); return; }
+        const auto& next = ledger(world, human)->queues[0].front();
+        expect(next.complete_frame == 2 + next.frames, "TMC-08: new front starts with its full duration");
+        if (workers == 1) baseline = hashes;
+        expect(hashes == baseline, "TMC-08: paused states agree on 1/2/4/8 workers");
+    }
+}
+
+static void test_paused_key_order() {
+    namespace cp = eawr::checkpoint;
+    auto initial = setup();
+    initial.queue_identities = true;
+    auto economy = rules();
+    economy.players.back().ai = false;
+    const cp::TacticalSessionFactory factory = [&](const tactical::TacticalReplay& log) {
+        return tactical::TacticalSession::from_replay(log, sensors, {}, motion(), std::nullopt, {}, {}, {}, economy);
+    };
+    const auto build = cp::tactical_identities(initial.content_identity);
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto made = tactical::TacticalSession::create(initial, sensors, {}, motion(), {}, {}, {}, {}, economy);
+        if (!made) { expect(false, "two human players start"); return; }
+        auto& world = made.value();
+        const auto bought = world.execute_in_paused_frame(buy(0, ai, 9, ai_station, ship_type));
+        tactical::PlayerCommand cancel{{0, ai, 8}, {}, tactical::CancelPayload{0, 0, 1}};
+        const auto lower = world.execute_in_paused_frame(cancel);
+        const auto other = buy(0, human, 10, human_station, ship_type);
+        const auto earlier = world.execute_in_paused_frame(other);
+        expect(bought && bought.value() && lower && !lower.value() && earlier && !earlier.value(),
+            "PAUS only appends in key order within and across players");
+        cancel.key.sequence = 10;
+        if (!world.submit(cancel) || !world.submit(other)) { expect(false, "deferred orders submit with free keys"); return; }
+        const auto saved = cp::save_tactical_checkpoint(world, world.pending_commands(), cp::default_seats(initial), build);
+        if (!saved) { expect(false, "save after descending keys"); return; }
+        auto restored = cp::load_tactical_checkpoint(saved.value(), build, factory, executor);
+        expect(restored && restored.value().session.state_sha256() == world.state_sha256()
+                && restored.value().session.step(executor) && world.step(executor)
+                && restored.value().session.state_sha256() == world.state_sha256()
+                && ledger(world, ai)->queues[0].empty() && ledger(world, human)->queues[0].size() == 1,
+            "descending inputs survive restore and run once on resume");
+    }
+}
+
 // A battle saved in its paused frame (the call-in already ran, a later order still queued) loads to the same state and goes on
 // to the same hashes; a save/load/save returns the same bytes.
 void test_paused_frame_checkpoint() {
+    test_paused_production();
+    test_paused_key_order();
     namespace cp = eawr::checkpoint;
     const eawr::sim::InlineExecutor executor;
     const cp::TacticalSessionFactory factory = [](const tactical::TacticalReplay& log) {
@@ -667,7 +803,7 @@ void test_paused_frame_checkpoint() {
     expect(static_cast<bool>(world->submit(buy(0, human, 1, human_station, squadron_type))), "TM-10a: buy a second");
     step_to(*world, 451);
     expect(static_cast<bool>(world->submit(buy(451, human, 2, human_station, ship_type))), "TM-10a: an ordinary order is queued");
-    const auto ran = world->reinforce_in_paused_frame(reinforce(451, human, 3, ship_type, at(-2000, 1000)));
+    const auto ran = world->execute_in_paused_frame(reinforce(451, human, 3, ship_type, at(-2000, 1000)));
     expect(ran && ran.value(), "TM-10a: the call-in runs in the paused frame, ahead of the queued order's earlier sequence");
     const auto setup_value = setup();
     const auto build = cp::tactical_identities(setup_value.content_identity);
@@ -722,14 +858,14 @@ void test_paused_frame_widens_drop_area() {
     auto control = make();
     if (!control) return;
     expect(!control->fog_cells()->revealed(0, chained_point), "TM-10a: the point is outside the starting area");
-    const auto refused = control->reinforce_in_paused_frame(reinforce(910, human, 2, ship_type, chained_point));
+    const auto refused = control->execute_in_paused_frame(reinforce(910, human, 2, ship_type, chained_point));
     expect(refused && refused.value() && verdict(*control->snapshot()) == tactical::RejectReason::invalid_position
             && control->arrivals().empty() && control->completed_tick() == 910,
         "TM-10a: a lone far drop is refused in the paused frame");
 
     auto world = make();
     if (!world) return;
-    const auto first = world->reinforce_in_paused_frame(reinforce(910, human, 2, ship_type, first_point));
+    const auto first = world->execute_in_paused_frame(reinforce(910, human, 2, ship_type, first_point));
     expect(first && first.value() && world->arrivals().size() == 1 && world->completed_tick() == 910,
         "TM-10a: the first drop is arriving in the paused frame");
     const auto arriving = world->arrivals().begin()->first;
@@ -738,7 +874,7 @@ void test_paused_frame_widens_drop_area() {
         "TM-10a/PU-37: the enemy gets no reveal from the arrival");
     expect(instance(*world->snapshot(), arriving) != nullptr && instance(*world->snapshot(), arriving)->visible_to == 1U,
         "TM-10a/PU-37: the arriving unit stays hidden from the enemy");
-    const auto chained = world->reinforce_in_paused_frame(reinforce(910, human, 3, ship_type, chained_point));
+    const auto chained = world->execute_in_paused_frame(reinforce(910, human, 3, ship_type, chained_point));
     expect(chained && chained.value() && verdict(*world->snapshot()) == tactical::RejectReason::none && world->arrivals().size() == 2,
         "TM-10a: a second drop beyond the old edge is valid in the same paused frame");
     const auto paused_state = world->state_sha256();
@@ -808,7 +944,7 @@ void test_paused_frame_reveal_follows_story_ally() {
     expect(ledger(world, human)->pool.size() == 1, "V-04/TM-10a: the ship is pooled");
     expect(!world.fog_cells()->revealed(2, probe) && !world.fog_cells()->revealed(1, probe),
         "V-04/TM-10a: before the call-in neither the ally nor the enemy sees the drop point");
-    const auto dropped = world.reinforce_in_paused_frame(reinforce(910, human, 3, ship_type, point));
+    const auto dropped = world.execute_in_paused_frame(reinforce(910, human, 3, ship_type, point));
     expect(dropped && dropped.value() && world.arrivals().size() == 1 && world.completed_tick() == 910,
         "V-04/TM-10a: the call-in runs in the paused frame");
     expect(world.fog_cells()->revealed(0, probe) && world.fog_cells()->revealed(2, probe) && !world.fog_cells()->revealed(1, probe),
@@ -863,6 +999,98 @@ void test_live_paused_frame_reinforcement() {
     using eawr::platform::LiveSession;
     using namespace std::chrono_literals;
     const auto point = at(-2000, 1000);
+    {
+        tactical::TacticalContent content;
+        content.sensors = sensors;
+        content.motion = motion();
+        content.economy = rules();
+        tactical::TacticalReplay log;
+        log.setup = setup();
+        log.setup.queue_identities = true;
+        log.final_tick_count = 3;
+        log.commands = {{{1, human, 0}, {}, tactical::CancelPayload{0, 0, 1}}, buy(1, human, 1, human_station, ship_type)};
+        log.paused_frame = {log.commands.back().key};
+        log.searched_ticks = {{1, 0}};
+        LiveSession::Options options;
+        options.pacing = LiveSession::Pacing::driven;
+        auto viewer = LiveSession::start(log, content, options);
+        expect(bool(viewer), "viewer accepts a single paused buy");
+        if (!viewer) return;
+        viewer.value()->advance_to(3);
+        expect(viewer.value()->wait_for(3, 10s), "viewer reaches the end of the paused buy log");
+        viewer.value()->stop();
+        const auto played = viewer.value()->record();
+        const auto frame = viewer.value()->frame();
+        expect(played.paused_frame == log.paused_frame && played.searched_ticks == log.searched_ticks
+                && !frame.latest->economy().empty() && frame.latest->economy().front().queues[0].empty(),
+            "the paused buy runs before the lower-key ordinary cancel and preserves searched ticks");
+    }
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        tactical::TacticalContent content;
+        content.sensors = sensors;
+        content.motion = motion();
+        content.economy = rules();
+        content.economy.players.back().ai = false;
+        auto initial = setup();
+        initial.queue_identities = true;
+        std::atomic<std::uint64_t> next{};
+        std::atomic<bool> handed_back{};
+        std::mutex guard;
+        std::vector<tactical::PlayerCommand> pending;
+        LiveSession::Options options;
+        options.workers = workers;
+        options.pacing = LiveSession::Pacing::driven;
+        options.initially_paused = true;
+        options.reserve_issue_sequence = [&] { return next++; };
+        options.command_source = options.paused_command_source = [&](const std::uint64_t) {
+            const std::lock_guard lock(guard);
+            return std::exchange(pending, {});
+        };
+        options.paused_command_done = [&](eawr::platform::PausedCommandResult result) {
+            const std::lock_guard lock(guard);
+            pending.insert(pending.begin(), result.declined.begin(), result.declined.end());
+            if (pending.size() == 2 && result.declined.size() == 2) handed_back = true;
+        };
+        auto started = LiveSession::start(initial, content, options);
+        expect(bool(started), "mixed hand-back starts");
+        if (!started) return;
+        auto& live = *started.value();
+        live.submit({human, {human_station}, tactical::BuyPayload{ship_type}, {}});
+        live.submit({ai, {ai_station}, tactical::BuyPayload{ship_type}, {}});
+        const auto until = std::chrono::steady_clock::now() + 10s;
+        while (live.record().paused_frame.size() < 2 && std::chrono::steady_clock::now() < until)
+            std::this_thread::sleep_for(5ms);
+        expect(live.record().paused_frame.size() == 2, "player two closes the paused prefix");
+        // Player one's first and third waiting commands come from the inbox, the others
+        // from the producer. All four must wait, including across repeated producer polls.
+        live.submit({human, {human_station}, tactical::BuyPayload{ship_type}, {}});
+        {
+            const std::lock_guard lock(guard);
+            pending.push_back(buy(0, human, next++, human_station, squadron_type));
+        }
+        live.submit({human, {}, tactical::CancelPayload{0, 0, 1}, {}});
+        {
+            const std::lock_guard lock(guard);
+            pending.push_back(buy(0, human, next++, human_station, ship_type));
+        }
+        const auto deadline = std::chrono::steady_clock::now() + 10s;
+        while (!handed_back && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(5ms);
+        expect(handed_back && live.record().paused_frame.size() == 2, "both scheduler entries return to their places");
+        live.advance_to(1);
+        live.set_paused(false);
+        expect(live.wait_for(1, 10s), "mixed hand-back resumes");
+        live.stop();
+        const auto log = live.record();
+        const auto& rows = log.commands;
+        expect(live.rejected_orders().empty() && rows.size() == 6
+                && rows[1].payload == tactical::CommandPayload{tactical::BuyPayload{ship_type}}
+                && rows[2].payload == tactical::CommandPayload{tactical::BuyPayload{squadron_type}}
+                && std::holds_alternative<tactical::CancelPayload>(rows[3].payload)
+                && rows[4].payload == tactical::CommandPayload{tactical::BuyPayload{ship_type}},
+            "player one's four deferred commands retain issue order on resume");
+        const auto replayed = eawr::platform::headless_tick_hashes(log, content);
+        expect(replayed && replayed.value() == live.tick_hashes(), "mixed hand-back replays at each worker count");
+    }
     for (const bool through_source : {false, true}) {
         tactical::TacticalContent content;
         content.sensors = sensors;
@@ -879,13 +1107,15 @@ void test_live_paused_frame_reinforcement() {
                 const std::lock_guard guard(lock);
                 return std::exchange(queued, {});
             };
-            options.paused_command_done = [&](std::vector<tactical::PlayerCommand> done, std::vector<tactical::PlayerCommand> back) {
+            options.paused_command_done = [&](eawr::platform::PausedCommandResult result) {
                 const std::lock_guard guard(lock);
-                ran.insert(ran.end(), done.begin(), done.end());
-                declined.insert(declined.end(), back.begin(), back.end());
+                ran.insert(ran.end(), result.ran.begin(), result.ran.end());
+                declined.insert(declined.end(), result.declined.begin(), result.declined.end());
             };
         }
-        auto started = LiveSession::start(setup(), content, options);
+        auto initial = setup();
+        initial.queue_identities = true;
+        auto started = LiveSession::start(initial, content, options);
         expect(static_cast<bool>(started), "TP-03a: the live session starts");
         if (!started) return;
         auto& live = *started.value();
@@ -895,8 +1125,15 @@ void test_live_paused_frame_reinforcement() {
         live.set_paused(true);
         // The ship is pooled; the call-in is given while paused.
         if (through_source) {
+            live.submit(LiveOrder{human, {human_station}, tactical::BuyPayload{ship_type}, std::nullopt});
+            const auto timeout = std::chrono::steady_clock::now() + 10s;
+            while (live.record().paused_frame.empty() && std::chrono::steady_clock::now() < timeout)
+                std::this_thread::sleep_for(10ms);
+            expect(live.record().paused_frame.size() == 1, "held purchase runs before the next producer batch");
             const std::lock_guard guard(lock);
-            queued.push_back(reinforce(451, human, 1, ship_type, point));
+            // A separately seeded producer reuses the held buy's key, then supplies a lower key.
+            queued.push_back({{451, human, 1}, {}, tactical::CancelPayload{0, 0, 2}});
+            queued.push_back(reinforce(451, human, 0, ship_type, point));
         } else {
             live.submit(LiveOrder{human, {}, tactical::ReinforcePayload{ship_type, point}, std::nullopt});
         }
@@ -919,7 +1156,9 @@ void test_live_paused_frame_reinforcement() {
         expect(live.rejected_orders().empty(), "TP-03a: nothing is refused");
         if (through_source) {
             const std::lock_guard guard(lock);
-            expect(ran.size() == 1 && declined.empty() && ran.front().key.tick == 451,
+            expect(ran.size() == 2 && declined.empty() && ran.front().key.tick == 451
+                    && frame.latest->economy().front().queues[0].empty()
+                    && frame.latest->economy_cues().size() >= 2,
                 "TP-03a: the source is told the call-in ran, keyed to the completed tick");
         }
         live.advance_to(470);
@@ -928,11 +1167,25 @@ void test_live_paused_frame_reinforcement() {
         live.stop();
         expect(!live.failure(), "TP-03a: no step failed");
         const auto replay = live.record();
-        expect(replay.paused_frame.size() == 1 && replay.paused_frame.front().tick == 451,
+        expect(replay.paused_frame.size() == (through_source ? 3U : 1U) && replay.paused_frame.front().tick == 451,
             "TP-03a: the recording marks the call-in for its paused frame");
         const auto replayed = eawr::platform::headless_tick_hashes(replay, content);
         expect(replayed && replayed.value() == live.tick_hashes(),
             "TP-03a: the recording reproduces the live session's tick hashes headless");
+        LiveSession::Options playback;
+        playback.pacing = LiveSession::Pacing::driven;
+        auto viewer = LiveSession::start(replay, content, playback);
+        expect(static_cast<bool>(viewer), "TP-03a: viewer accepts paused call-ins and purchases");
+        if (!viewer) return;
+        viewer.value()->advance_to(451);
+        expect(viewer.value()->wait_for(451, 30s) && viewer.value()->record().paused_frame.empty(),
+            "TP-03a: no dangling PAUS keys before playback reaches their tick");
+        viewer.value()->advance_to(470);
+        expect(viewer.value()->wait_for(470, 30s), "TP-03a: viewer plays through pause");
+        viewer.value()->stop();
+        expect(viewer.value()->record().paused_frame == replay.paused_frame
+                && viewer.value()->tick_hashes() == live.tick_hashes(),
+            "TP-03a: viewer runs the recorded paused commands before ordinary commands");
     }
 }
 
@@ -1270,13 +1523,17 @@ void test_arrival_lane_sweep() {
     if (!statics) return;
     verdict = statics->reinforcement_point(human, squadron_type, at(-2850, 0));
     expect(verdict && !verdict.value(), "WR-28: same formation sweep still rejects a static obstruction");
-    verdict = statics->reinforcement_point(human, squadron_type, at(-2850, 70));
+    // AV-04 blends a footprint's X and Y extents by direction, so the lane tells the two teams apart only where the obstacle's 20
+    // plus the blended reach lies on either side of it: at Y 50 the narrow team clears by about 7 and the wide one overlaps by
+    // about 8. Neither the formation offset (20) nor the half width (40) blocks this lane without the other.
+    const auto lane = at(-2850, 50);
+    verdict = statics->reinforcement_point(human, squadron_type, lane);
     expect(verdict && verdict.value(), "WR-26: narrow members clear the adjacent static obstacle");
     auto wide = table;
     wide.squadrons.craft.front().arrival_extents.y = units(40);
     auto wide_world = session(rules(), wide);
     if (!wide_world) return;
-    verdict = wide_world->reinforcement_point(human, squadron_type, at(-2850, 70));
+    verdict = wide_world->reinforcement_point(human, squadron_type, lane);
     expect(verdict && !verdict.value() && !wide.footprint(craft_type),
         "WR-26: member half width plus formation offset blocks the lane without tracking the craft");
     table.footprints[0].layer = tactical::SpaceLayer::none;

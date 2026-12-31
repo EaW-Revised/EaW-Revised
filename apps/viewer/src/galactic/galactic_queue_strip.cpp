@@ -4,6 +4,7 @@
 #include "eawr/core/text.hpp"
 #include "eawr/presentation/ui/build_tray_geometry.hpp"
 #include "ui/build_queue_dial.hpp"
+#include "ui/queue_art.hpp"
 #include "ui/hud_icon_text.hpp"
 #include "ui/tactical_hud_internal.hpp"
 
@@ -243,25 +244,6 @@ std::vector<presentation::ui::ShellRect> around_places(const std::vector<tray::Q
     return areas;
 }
 
-// Every shown interface element under `node` that an icon above `edge` (global y) can lie over; `skip` is the tray's layer.
-void collect_behind(const Node& node, const Node* skip, const float edge, const Vector2 limit, std::vector<Rect2>& out) {
-    for (int index = 0; index < node.get_child_count(); ++index) {
-        const Node* child = node.get_child(index);
-        if (child == skip) continue;
-        if (const auto* control = Object::cast_to<Control>(child)) {
-            if (!control->is_visible()) continue;
-            const String kind = control->get_class();
-            const Rect2 rect = control->get_global_rect();
-            if ((kind.contains("Button") || kind.contains("Label") || kind.contains("TextureRect") || kind.contains("Panel")
-                    || kind.contains("Text") || kind.contains("NinePatch") || kind.contains("List"))
-                && rect.size.x > 2.0F && rect.size.y > 2.0F && rect.size.x <= limit.x && rect.size.y <= limit.y
-                && rect.position.y < edge - 2.0F)
-                out.push_back(rect);
-        }
-        collect_behind(*child, skip, edge, limit, out);
-    }
-}
-
 } // namespace
 
 GalacticQueueStrip::GalacticQueueStrip() = default;
@@ -272,6 +254,12 @@ void GalacticQueueStrip::clear_art() {
     if (RenderingServer* rendering = RenderingServer::get_singleton())
         for (const RID& item : items_) rendering->free_rid(item);
     items_.clear();
+}
+
+void GalacticQueueStrip::order_art() {
+    RenderingServer* rendering = RenderingServer::get_singleton();
+    for (std::size_t index = 0; index < items_.size(); ++index)
+        rendering->canvas_item_set_draw_index(items_[index], tray::layer_draw_index(index, items_.size()));
 }
 
 void GalacticQueueStrip::release() {
@@ -358,6 +346,12 @@ void GalacticQueueStrip::build(GalacticMode::State& state, Control& layer) {
                     // "+N" is not the bar's queue place: the story hears only a real stack.
                     if (!slots_[lane][index].hidden) state.raise_story_click(name);
                 });
+            slot.button->set_down_action([this, lane, index] {
+                auto& held = slots_[lane][index];
+                held.pressed = {};
+                if (held.shown)
+                    held.pressed = {planet_, held.hidden ? held.overflow.build_id : held.build_ids.back()};
+            });
             slot.button->set_action([this, lane, index] { if (state_) cancel(*state_, lane, index); });
             slot.button->set_sounds(*component, [&state](const std::string& sfx) { if (state.audio) state.audio->ui_sound(sfx); });
             root_->add_child(slot.button);
@@ -373,11 +367,27 @@ float GalacticQueueStrip::place(GalacticMode::State& state, Control& layer, cons
     // The art depends on the layout alone and the slots on what is queued, so a publication that changes neither costs a
     // comparison and nothing else.
     const ArtKey key{built_for_, state.command_bar->alternate(), state.command_bar->placement(), place.left, place.right,
-        place.edge, place.centre_gap, place.bordered, state.hud->get_size()};
+        place.edge, place.centre_gap, place.bordered, place.stacked, state.hud->get_size()};
     const bool laid_out = !art_key_ || !(*art_key_ == key);
     if (laid_out) {
+        if (art_key_ && art_key_->stacked != key.stacked) lights_.reset();
         art_key_ = key;
         arrange(state, layout, place);
+    }
+    // A ticking front changes neither the run list nor the overflow card.
+    if (row_ && !laid_out && planet_ == state.selected_planet) {
+        for (std::size_t lane = 0; lane < slots_.size(); ++lane) {
+            const auto& current = shown_queue(state, lane);
+            auto& previous = content_[lane];
+            auto& head = slots_[lane].front();
+            if (!head.shown || current.empty() || previous.empty()
+                || previous.front().build_id != current.front().build_id
+                || previous.front().progress_percent == current.front().progress_percent) continue;
+            previous.front().progress_percent = current.front().progress_percent;
+            head.front.percent = std::clamp(current.front().progress_percent, 0, 100);
+            head.dial->set_percent(*head.front.percent);
+            set_text_if_changed(*head.percent, String::num_int64(*head.front.percent) + "%");
+        }
     }
     if (row_ && (laid_out || planet_ != state.selected_planet || content_[0] != shown_queue(state, 0)
             || content_[1] != shown_queue(state, 1)))
@@ -410,13 +420,14 @@ void GalacticQueueStrip::arrange(GalacticMode::State& state, const tray::TrayLay
             : state.command_buttons.at(slot.component)->get_size().x * 0.65F;
         native = std::max(native, width);
     }
-    const auto row = tray::queue_strip_row(place.left, place.right, place.centre_gap, side_pad * ui, slot_gap * ui, native);
+    const auto row = tray::queue_strip_row(place.left, place.right, place.centre_gap, side_pad * ui, slot_gap * ui, native, place.stacked);
     if (!row) {
         for (auto& lane : slots_)
             for (auto& slot : lane) { slot.shown = false; if (slot.button) slot.button->hide(); }
         return;
     }
     centre_up_ = draw_art(state, layout, place, *row, native);
+    order_art();
     height_ = std::max(height_, centre_up_ + 0.5F * row->size + 4.0F * ui);
     row_ = *row;
 }
@@ -528,12 +539,12 @@ float GalacticQueueStrip::draw_art(GalacticMode::State& state, const tray::TrayL
                 if (tray::light_cells_hold_controls(authored, controls)) continue;
                 // Each authored cell against its own mirror image: the middle ones can be flipped to hide the joins (#10332).
                 std::vector<tray::QueueLightFit> fits(authored.size());
-                for (std::size_t index = 0; authored.size() == 5 && index < authored.size(); ++index) {
+                for (std::size_t index = 0; place.stacked && authored.size() == 5 && index < authored.size(); ++index) {
                     int width{}, height{};
                     const auto picture = light_picture(meshes, alternate, authored[index], width, height, read);
                     fits[index] = tray::queue_light_fit(picture, width, height);
                 }
-                lights.cells[lane] = tray::queue_light_sequence(authored, fits);
+                lights.cells[lane] = tray::queue_light_sequence(authored, fits, place.stacked);
                 std::vector<presentation::ui::ShellRect> areas;
                 for (const auto& cell : lights.cells[lane]) areas.push_back(cell.rect);
                 lights.rail[lane] = paint_over(meshes, alternate, areas, light_opacity, 32, read).top;
@@ -553,7 +564,7 @@ float GalacticQueueStrip::draw_art(GalacticMode::State& state, const tray::TrayL
         for (std::size_t lane = 0; lane < cells.size(); ++lane) {
             // Low art under the places of a bar with a border line is that line, which the tray itself draws (GBT-26).
             if (place.bordered && rail_[lane] < full_rail) continue;
-            for (std::size_t index = 0; index < cells[lane].size() && index < tray::queue_strip_slots; ++index) {
+            for (std::size_t index = 0; index < cells[lane].size() && index < tray::strip_slots(place.stacked); ++index) {
                 const auto& cell = cells[lane][index].rect;
                 const bool flip = cells[lane][index].mirrored;
                 const float width = cell.x1 - cell.x0, depth = cell.y1 - cell.y0;
@@ -592,12 +603,13 @@ void GalacticQueueStrip::fill(GalacticMode::State& state, const Place& place) {
         std::vector<tray::QueueKey> keys;
         keys.reserve(queue.size());
         for (const auto& item : queue) keys.push_back({item.type_id, item.builder, item.build_id});
-        const auto items = tray::queue_items(tray::queue_runs(keys));
+        const auto items = tray::queue_items(tray::queue_runs(keys, place.stacked), tray::strip_slots(place.stacked));
         for (std::size_t index = 0; index < slots_[lane].size(); ++index) {
             auto& slot = slots_[lane][index];
             // What the shadows depend on: whether there is one, its icon and where that stands.
             const bool was_shown = slot.shown;
             const auto was_hidden = slot.hidden;
+            const auto was_stacked = slot.stacked;
             const auto was_box = slot.box;
             const std::string was_icon = slot.front.icon;
             slot.shown = slot.button && index < items.size();
@@ -612,7 +624,18 @@ void GalacticQueueStrip::fill(GalacticMode::State& state, const Place& place) {
             }
             const auto& run = items[index].run;
             for (std::size_t entry = run.first; entry < run.first + run.count; ++entry) slot.build_ids.push_back(keys[entry].build_id);
-            if (!slot.hidden) slot.front = viewer::galactic::queue_component(queue[run.first], run.first, lane == 0);
+            if (slot.hidden) {
+                const auto& last = queue.back();
+                auto& overflow = slot.overflow;
+                overflow.planet = planet_;
+                overflow.build_id = last.build_id;
+                overflow.type = last.type_id;
+                overflow.price = last.price;
+                overflow.cancellable = state.galaxy && state.galaxy->local.player == last.builder;
+                overflow.counts.clear();
+                for (const auto& hidden : tray::queue_overflow_counts(keys))
+                    overflow.counts.emplace_back(hidden.type, hidden.count);
+            } else slot.front = viewer::galactic::queue_component(queue[run.first], run.first, lane == 0);
 
             const auto* component = state.command_catalog.find(slot.component);
             const auto* anchor = state.command_anchors.find(slot.component);
@@ -661,10 +684,12 @@ void GalacticQueueStrip::fill(GalacticMode::State& state, const Place& place) {
                 + Vector2(text_offset.x - icon_offset.x, icon_offset.y - text_offset.y) * ui - percent_size * 0.5F);
 
             // GBT-20: the count at the icon's top right; GBT-21: "+N" centred on its own slot.
-            String count;
-            if (slot.hidden) count = String("+") + String::num_int64(static_cast<int64_t>(slot.hidden));
-            else if (slot.stacked > 1) count = String::utf8("\xC3\x97") + String::num_int64(static_cast<int64_t>(slot.stacked));
-            set_text_if_changed(*slot.count, count);
+            if (!was_shown || was_hidden != slot.hidden || was_stacked != slot.stacked) {
+                String count;
+                if (slot.hidden) count = String("+") + String::num_int64(static_cast<int64_t>(slot.hidden));
+                else if (slot.stacked > 1) count = String::utf8("\xC3\x97") + String::num_int64(static_cast<int64_t>(slot.stacked));
+                set_text_if_changed(*slot.count, count);
+            }
             state.configure_command_bar_text(placement, *slot.count, *component, *anchor);
             slot.count->set_colour(Color(1, 1, 1, 1));
             const float text_scale = slot.hidden ? more_scale : count_scale;
@@ -689,7 +714,7 @@ void GalacticQueueStrip::fill(GalacticMode::State& state, const Place& place) {
                 slot.more_shadow->add_theme_font_override("font", font);
                 slot.more_shadow->add_theme_font_size_override("font_size", pixels);
                 slot.more_shadow->add_theme_constant_override("outline_size", std::max(2, pixels / 3));
-                slot.more_shadow->set_text(count);
+                slot.more_shadow->set_text(slot.count->get_text());
                 slot.more_shadow->set_position(slot.box.position + Vector2(0.0F, 1.0F));
                 slot.more_shadow->set_size(slot.box.size);
             }
@@ -732,15 +757,8 @@ const std::vector<std::uint8_t>* GalacticQueueStrip::icon_alpha(const Ref<Textur
     if (icon.is_null()) return nullptr;
     const std::tuple key{static_cast<std::uint64_t>(icon->get_instance_id()), width, height};
     if (const auto kept = icon_alpha_.find(key); kept != icon_alpha_.end()) return &kept->second;
-    Ref<Image> image = icon->get_image();
-    if (image.is_null()) return nullptr;
-    image = image->duplicate();
-    if (image->is_compressed()) image->decompress();
-    image->resize(width, height, Image::INTERPOLATE_BILINEAR);
-    std::vector<std::uint8_t> art(static_cast<std::size_t>(width) * static_cast<std::size_t>(height));
-    for (int y = 0; y < height; ++y)
-        for (int x = 0; x < width; ++x)
-            art[static_cast<std::size_t>(y * width + x)] = static_cast<std::uint8_t>(std::lround(image->get_pixel(x, y).a * 255.0F));
+    auto art = queue_art::read_alpha(icon, width, height);
+    if (art.empty()) return nullptr;
     return &icon_alpha_.emplace(key, std::move(art)).first->second;
 }
 
@@ -751,15 +769,16 @@ void GalacticQueueStrip::draw_shadows(GalacticMode::State& state) {
     if (!layer) return;
     if (shadows_stale_ || now - behind_msec_ >= behind_interval_msec) {
         behind_msec_ = now;
-        std::vector<Rect2> found;
+        auto& found = shadow_probe_;
+        found.clear();
         if (art_source_ != "panel") {
             const float ui = static_cast<float>(state.command_bar->placement().scale);
-            collect_behind(*state.hud, layer, layer->get_global_position().y + edge_,
+            queue_art::collect_behind(*state.hud, layer, layer->get_global_position().y + edge_,
                 Vector2(behind_max_width, behind_max_height) * ui, found);
             for (auto& rect : found) rect.position -= layer->get_global_position();
         }
         if (found != behind_) {
-            behind_ = std::move(found);
+            behind_ = found;
             shadows_stale_ = true;
         }
     }
@@ -797,29 +816,21 @@ void GalacticQueueStrip::draw_shadows(GalacticMode::State& state) {
             slot.shadow_key = std::move(key);
             const std::vector<std::uint8_t>* art = icon_alpha(icon, width, height);
             if (!art) { slot.shadow->hide(); continue; }
-            const auto alpha = tray::queue_shadow(*art, width, height, boxes);
-            const int out_width = width + 2 * tray::queue_shadow_pad, out_height = height + 2 * tray::queue_shadow_pad;
-            PackedByteArray pixels;
-            pixels.resize(static_cast<int64_t>(alpha.size()) * 4);
-            pixels.fill(0);
-            for (std::size_t index = 0; index < alpha.size(); ++index) pixels[static_cast<int64_t>(index) * 4 + 3] = alpha[index];
-            slot.shadow->set_texture(ImageTexture::create_from_image(
-                Image::create_from_data(out_width, out_height, false, Image::FORMAT_RGBA8, pixels)));
-            slot.shadow->set_size(Vector2(static_cast<float>(out_width), static_cast<float>(out_height)));
+            const auto texture = queue_art::shadow(*art, width, height, boxes);
+            slot.shadow->set_texture(texture);
+            slot.shadow->set_size(texture->get_size());
         }
     }
 }
 
 void GalacticQueueStrip::cancel(GalacticMode::State& state, const std::size_t lane, const std::size_t index) {
-    const auto& slot = slots_[lane][index];
+    auto& slot = slots_[lane][index];
+    const auto held = slot.pressed;
+    slot.pressed = {};
     if (!active_ || !slot.shown || !state.game || !state.galaxy) return;
-    // GBT-22: the target comes from the newest publication, never from what the strip last drew. GBT-21: "+N" takes the
-    // last entry of the queue as it is now, while "+N" still exists.
     const auto* queue = published_queue(state, lane);
     if (!queue) return;
-    const auto keys = keys_of(*queue);
-    const auto target = slot.hidden ? tray::queue_overflow_cancel_target(keys, state.galaxy->local.player)
-                                    : tray::queue_cancel_target(keys, slot.build_ids, state.galaxy->local.player);
+    const auto target = held.resolve(keys_of(*queue), state.selected_planet, state.galaxy->local.player);
     if (!target) return;
     const auto& entry = (*queue)[*target];
     state.submit_queue_cancel(lane == 0 ? sim::galactic::ProductionDomain::space : sim::galactic::ProductionDomain::ground,
@@ -841,7 +852,7 @@ const viewer::galactic::QueueComponent* GalacticQueueStrip::row_under(GalacticMo
             const auto* queue = published_queue(state, lane);
             if (!queue) return nullptr;
             const auto& items = shown_queue(state, lane);
-            const auto entry = tray::queue_stack_entry(keys_of(*queue), slot.build_ids);
+            const auto entry = tray::queue_stack_entry(keys_of(*queue), slot.build_ids, art_key_->stacked);
             if (!entry) return nullptr;
             const auto build_id = (*queue)[*entry].build_id;
             for (std::size_t at = 0; at < items.size(); ++at) {
@@ -856,22 +867,13 @@ const viewer::galactic::QueueComponent* GalacticQueueStrip::row_under(GalacticMo
     return nullptr;
 }
 
-std::vector<std::pair<sim::galactic::TypeId, std::size_t>> GalacticQueueStrip::overflow_under(
-    GalacticMode::State& state, const Control* control) {
-    std::vector<std::pair<sim::galactic::TypeId, std::size_t>> behind;
-    if (!control || !active_) return behind;
-    for (std::size_t lane = 0; lane < slots_.size(); ++lane) {
-        for (const auto& slot : slots_[lane]) {
-            if (slot.button != control || !slot.shown || !slot.hidden || !slot.button->is_visible_in_tree()) continue;
-            // GBT-21: what stands behind "+N" in the newest publication, the queue a right-click would cancel from.
-            const auto* queue = published_queue(state, lane);
-            if (!queue) return behind;
-            for (const auto& row : tray::queue_overflow_counts(keys_of(*queue)))
-                behind.emplace_back(static_cast<sim::galactic::TypeId>(row.type), row.count);
-            return behind;
-        }
-    }
-    return behind;
+const GalacticQueueStrip::Overflow* GalacticQueueStrip::overflow_under(const Control* control) const {
+    if (!control || !active_) return nullptr;
+    for (const auto& lane : slots_)
+        for (const auto& slot : lane)
+            if (slot.button == control && slot.shown && slot.hidden && slot.button->is_visible_in_tree())
+                return &slot.overflow;
+    return nullptr;
 }
 
 Control* GalacticQueueStrip::slot_holding(const std::uint64_t build_id) const {

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <numbers>
 #include <optional>
 #include <utility>
 
@@ -250,6 +251,37 @@ Interpolation old_interpolation(const std::uint32_t value) {
     return value==1?Interpolation::smooth:value==2?Interpolation::step:Interpolation::linear;
 }
 
+// PS-55: the file's float curves are sampled once, after size conversion.
+// At an interior key a held segment still uses its starting value.
+void cache_legacy_curve(ScalarTrack& track) {
+    const auto& keys = track.keys;
+    // Even matching nonzero values can round below a cell boundary during
+    // construction or lookup. Only an all-zero curve can bypass both here.
+    if (keys.size() < 2 || std::all_of(keys.begin(), keys.end(),
+            [](const ScalarKey& key) { return key.value == 0; })) return;
+    auto samples = std::make_shared<ScalarTrack::Samples>();
+    std::size_t next = 1;
+    for (std::size_t i = 0; i < samples->size(); ++i) {
+        const float age = static_cast<float>(i) / static_cast<float>(samples->size());
+        while (next + 1 < keys.size() && keys[next].time < age) ++next;
+        const auto& from = keys[next - 1];
+        const auto& to = keys[next];
+        const float span = to.time - from.time;
+        float value = from.value;
+        if (track.interpolation == Interpolation::linear) {
+            // Divide once, after weighting by the two time distances.
+            value = span == 0 ? to.value :
+                (from.value * (to.time - age) + to.value * (age - from.time)) / span;
+        } else if (track.interpolation == Interpolation::smooth && span != 0) {
+            const float phase = (age - from.time) / span;
+            const float weight = (1.0F - std::cos(std::numbers::pi_v<float> * phase)) * 0.5F;
+            value = from.value * (1.0F - weight) + to.value * weight;
+        }
+        (*samples)[i] = value;
+    }
+    track.samples = std::move(samples);
+}
+
 core::Result<std::vector<ScalarTrack>> parse_old_tracks(const Chunk& tracks,const std::string& path) {
     std::vector<ScalarTrack> result;
     if (!tracks.group || tracks.children.size()!=14) return core::Result<std::vector<ScalarTrack>>::failure(
@@ -280,6 +312,9 @@ core::Result<std::vector<ScalarTrack>> parse_old_tracks(const Chunk& tracks,cons
                 error(path,diagnostic_codes::invalid_value,"legacy track key contains a non-finite float",item.offset));
             track.keys.push_back({key_time,key_value});
         }
+        // The two header endpoints stay outside the ordered interior keys.
+        std::stable_sort(track.keys.begin() + 1, track.keys.end(),
+            [](const ScalarKey& a, const ScalarKey& b) { return a.time < b.time; });
         track.keys.push_back({1.0F,last_value});
         result.push_back(std::move(track));
     }
@@ -325,10 +360,12 @@ core::Result<SystemDefinition> parse_v1(const Chunk& root,const std::string& pat
     for(const auto& child:root.children){if(child.type==0x800)emitters=&child;if(child.type==2&&child.payload.size()==1)system.leave_particles=std::to_integer<std::uint8_t>(child.payload[0])!=0;}
     if(!emitters||!emitters->group)return core::Result<SystemDefinition>::failure(error(path,diagnostic_codes::structure,"legacy particle system lacks emitter group",root.offset));
     struct Pending final {std::uint32_t death=std::numeric_limits<std::uint32_t>::max();std::uint32_t life=std::numeric_limits<std::uint32_t>::max();};
+    constexpr std::size_t emitter_limit=65536;
     std::vector<Pending> dependencies;
+    std::vector<std::size_t> source_sizes;
     for(const auto& node:emitters->children){
         if(node.type!=0x700||!node.group)continue;
-        if(system.emitters.size()>=65536)return core::Result<SystemDefinition>::failure(error(path,diagnostic_codes::limit,"emitter count exceeds safety limit",node.offset));
+        if(system.emitters.size()>=emitter_limit)return core::Result<SystemDefinition>::failure(error(path,diagnostic_codes::limit,"emitter count exceeds safety limit",node.offset));
         auto emitter=default_emitter();Pending pending;
         std::vector<Mini> props;std::vector<PropertyGroup> groups;std::vector<bool> group_hollow;std::vector<ScalarTrack> tracks;
         std::vector<EmitterDefinition::LifetimeRange> scalar_ranges;
@@ -387,6 +424,9 @@ core::Result<SystemDefinition> parse_v1(const Chunk& root,const std::string& pat
         // (docs/rendering.md#v1-particle-size). Half the key is the half-extent.
         emitter.texture_size=read_u32(props,0x10,64);emitter.size_variation=read_float(props,0x12);
         for(auto& key:emitter.size.keys)key.value=key.value/2.0F;
+        cache_legacy_curve(emitter.size);
+        cache_legacy_curve(emitter.uv_index);
+        cache_legacy_curve(emitter.rotation_rate);
         emitter.color_variance=read_vec4(props,0x2c);emitter.grayscale_variance=read_bool(props,0x2d);
         emitter.random_rotation=read_bool(props,0x48);emitter.random_rotation_direction=read_bool(props,0x23);emitter.random_rotation_variation=std::fabs(read_float(props,0x17));
         emitter.initial_rotation_only=read_bool(props,0x48);emitter.rotation_variation=read_float(props,0x17);
@@ -409,37 +449,55 @@ core::Result<SystemDefinition> parse_v1(const Chunk& root,const std::string& pat
             emitter.mesh_mode=emitter.mesh_mode_raw==2?MeshSpawnMode::random_surface:
                 emitter.mesh_mode_raw==3?MeshSpawnMode::every_vertex:MeshSpawnMode::random_vertex;
         }
-        system.emitters.push_back(std::move(emitter));dependencies.push_back(pending);
+        system.emitters.push_back(std::move(emitter));dependencies.push_back(pending);source_sizes.push_back(node.payload.size());
     }
+    // PS-49: unresolved file numbers leave empty links. Count both kinds of resolved
+    // link, including a trail and a death burst pointing to the same emitter.
+    const auto count=dependencies.size();
+    std::vector<std::size_t> incoming(count);
+    for(const auto& links:dependencies)
+        for(const auto child:{links.life,links.death})if(child<count)++incoming[child];
+    std::vector<std::size_t> order;
+    for(std::size_t i=0;i<count;++i)if(!incoming[i])order.push_back(i);
+    for(std::size_t i=0;i<order.size();++i){
+        const auto& links=dependencies[order[i]];
+        for(const auto child:{links.life,links.death})
+            if(child<count&&--incoming[child]==0)order.push_back(child);
+    }
+    if(order.size()!=count)return core::Result<SystemDefinition>::failure(error(path,
+        diagnostic_codes::structure,"cyclic parent emitter link",root.offset));
+
+    // The runtime has one parent per definition. Give each additional reference
+    // its own instance, including its descendants. Keep the original file indices
+    // stable and apply death-only settings after copying the pristine definitions.
+    std::size_t extra_bytes=0;
     for(std::size_t parent=0;parent<dependencies.size();++parent){
-        const auto set=[&](const std::uint32_t child,const std::uint32_t id)->bool{
-            // PS-49: a child number no emitter carries (one past the end after an editor deletion) leaves
-            // the link empty. The rest of the file is unaffected.
-            if(child>=system.emitters.size())return true;
-            auto& target=system.emitters[child];
-            if(target.parent_emitter!=EmitterDefinition::no_parent)return false;
-            target.parent_emitter=static_cast<std::uint32_t>(parent);
-            target.spawn_on_parent_death=id==40;
-            if(target.creator_id!=35){
-                target.creator_id=id;
-                if(id==40){target.inherit_parent_velocity=false;target.bursting=true;target.spawn_interval=1.0F;
-                    // One burst on the parent's death. stop_time is one whole interval, not half: the count
-                    // is an unambiguous 1 and does not sit on lround's rounding edge (#13215).
-                    target.start_delay=0.0F;target.stop_time=target.spawn_interval;}
+        const auto links=dependencies[parent];
+        for(const bool death:{false,true}){
+            const auto child=death?links.death:links.life;
+            if(child>=count)continue;
+            std::size_t index=child;
+            if(system.emitters[child].parent_emitter!=EmitterDefinition::no_parent){
+                index=system.emitters.size();
+                if(index>=emitter_limit||source_sizes[child]>512U*1024U*1024U-extra_bytes)
+                    return core::Result<SystemDefinition>::failure(error(path,diagnostic_codes::limit,
+                        "expanded child emitter list exceeds safety limit",root.offset));
+                extra_bytes+=source_sizes[child];
+                system.emitters.push_back(system.emitters[child]);
+                dependencies.push_back(dependencies[child]);
             }
-            return true;
-        };
-        if(!set(dependencies[parent].life,39)||!set(dependencies[parent].death,40))
-            return core::Result<SystemDefinition>::failure(error(path,diagnostic_codes::structure,"duplicate parent emitter link",root.offset));
+            auto& target=system.emitters[index];
+            target.parent_emitter=static_cast<std::uint32_t>(parent);
+            target.spawn_on_parent_death=death;
+        }
     }
-    for(std::size_t child=0;child<system.emitters.size();++child){
-        std::size_t node=child;
-        for(std::size_t hops=0;hops<=system.emitters.size();++hops){
-            const auto parent=system.emitters[node].parent_emitter;
-            if(parent==EmitterDefinition::no_parent)break;
-            if(parent>=system.emitters.size()||hops==system.emitters.size())
-                return core::Result<SystemDefinition>::failure(error(path,diagnostic_codes::structure,"cyclic or invalid parent emitter link",root.offset));
-            node=parent;
+    for(auto& target:system.emitters){
+        if(target.parent_emitter==EmitterDefinition::no_parent||target.creator_id==35)continue;
+        target.creator_id=target.spawn_on_parent_death?40:39;
+        if(target.spawn_on_parent_death){
+            target.inherit_parent_velocity=false;target.bursting=true;target.spawn_interval=1.0F;
+            // Exactly one burst, away from the rounding edge (#13215).
+            target.start_delay=0.0F;target.stop_time=target.spawn_interval;
         }
     }
     return core::Result<SystemDefinition>::success(std::move(system));

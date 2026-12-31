@@ -132,8 +132,8 @@
 
 - **WTA-12** (debug build; PL-01, AI-06) A kept goal's plan is drawn from the plans that list its
   goal type in `Category` and whose goal category the template turns on. The weight is the plan's
-  recorded success rate + 1, drawn on the synchronized random stream. The plan set is the
-  `Data/Scripts/AI/SpaceMode` scripts, and the note's plan table lists the ones M2 can start.
+  recorded success rate + 1, drawn on the synchronized random stream. Both tables use the full
+  registry across all five directories. The draw keeps eligible loaded plans in that walk order.
 - **WTA-13** (debug build; PL-10, PL-11, PL-13) The plan's definitions are read: `Category`,
   `TaskForce` (teams by category or type, with minima), `IgnoreTarget`, `MagicPlan`,
   `AllowFreeStoreUnits`, `AllowEngagedUnits`, `PerFailureContrastAdjust`, `MinContrastScale` and

@@ -405,6 +405,32 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
             material = named;
         }
         land_material = tag(object.value(), "Land_Mode_Selection_Blob_Material_Name");
+        if (live.options().land) {
+            // HCB-46b: the bombing field gives the side, the orbital field the half-side.
+            const auto strike_art = [&](const char* material_tag, const char* size_tag, sim::tactical::LandStrikeKind kind) {
+                const auto named = tag(object.value(), material_tag);
+                const auto size = number(tag(object.value(), size_tag));
+                if (!size || *size <= 0.0F || named.empty()) return;
+                const auto texture = ui::selection_blob_texture(filesystem, named, "Texture_Name");
+                if (!texture) return;
+                const auto image = standalone(filesystem, *texture);
+                if (image.is_null()) return;
+                const auto mode = lower(ui::selection_blob_texture(filesystem, named, "Render_Mode").value_or("modulate"));
+                GroundRingLook look;
+                look.art = image;
+                if (mode == "modulate") look.blend = "blend_mul";
+                else if (mode == "additive") look.blend = "blend_add";
+                const bool orbital = kind == sim::tactical::LandStrikeKind::bombardment;
+                auto& art = orbital ? bombardment_art_ : bombing_art_;
+                art.side = orbital ? *size * 2.0F : *size;
+                look.tint = Color(0.0F, 1.0F, 0.0F);
+                art.valid = ground_ring_material(look);
+                look.tint = Color(1.0F, 0.0F, 0.0F);
+                art.blocked = ground_ring_material(look);
+            };
+            strike_art("Bombing_Run_Shadow_Blob_Material_Name", "Bombing_Run_Blob_Size", sim::tactical::LandStrikeKind::bombing_run);
+            strike_art("Bombardment_Shadow_Blob_Material_Name", "Bombardment_Blob_Size", sim::tactical::LandStrikeKind::bombardment);
+        }
         if (const auto tint = rgba(tag(object.value(), "Selection_Blob_RGBA"))) ring_tint_ = *tint;
     } else if (lower(faction) == "empire") {
         material = "Selection_Empire_Space";
@@ -625,7 +651,9 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
         } else {
             unresolved_.push_back("type " + type.id + ": " + core::format_diagnostic(object.error()));
         }
-        ui_type.bar = ui::bar_size(ship_class, bracket);
+        ui_type.bar = live.land_terrain()
+            ? ui::land_bar_size(type.category_mask, type.named_hero || type.generic_hero, bracket)
+            : ui::bar_size(ship_class, bracket);
         const auto* profile = combat ? combat->find(id) : nullptr;
         const sim::tactical::DurabilityProfile* health = durability != nullptr ? durability->find(id) : nullptr;
         for (std::size_t index = 0; index < type.hardpoints.size(); ++index) {
@@ -647,7 +675,6 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
             if (tables->domain == sim::tactical::BattleDomain::land) {
                 if (source.attachment.position) {
                     hardpoint.land_bone = land_reticle_bone(profile, health, index, source.attachment.owner_bone_index);
-                    hardpoint.land_bind = *source.attachment.position;
                 }
             } else if (profile != nullptr) {
                 for (const auto& point : profile->hardpoints) {

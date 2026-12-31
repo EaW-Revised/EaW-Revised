@@ -135,9 +135,10 @@ std::string fog_program_key(const std::string_view program) {
     if (const auto slash = name.find_last_of("/\\"); slash != std::string::npos) name.erase(0, slash + 1);
     if (const auto dot = name.find('.'); dot != std::string::npos) name.resize(dot);
     for (char& c : name) c = static_cast<char>(core::ascii_lower(static_cast<unsigned char>(c)));
-    // A project label for one form of a file stands for that file (CEM-17, CEM-19).
+    // A project label for one form of a file stands for that file (CEM-17, CEM-19, CEM-33).
     if (name == "meshalphascrolllit") name = "meshalphascroll";
     if (name == "meshglowbrightness") name = "meshglow";
+    if (name == "meshalphalit") name = "meshalpha";
     return name;
 }
 

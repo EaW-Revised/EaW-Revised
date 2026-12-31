@@ -54,12 +54,13 @@ Plane blur(const Plane& input, const int width, const int height, const float si
 
 } // namespace
 
-std::vector<QueueRun> queue_runs(const std::span<const QueueKey> queue) {
+std::vector<QueueRun> queue_runs(const std::span<const QueueKey> queue, const bool stacked) {
     std::vector<QueueRun> runs;
     for (std::size_t index = 0; index < queue.size(); ++index) {
-        if (!runs.empty()) {
+        if (stacked && !runs.empty()) {
             const auto& previous = queue[index - 1];
-            if (previous.type == queue[index].type && previous.builder == queue[index].builder) {
+            if (previous.type == queue[index].type && previous.builder == queue[index].builder
+                && previous.station == queue[index].station) {
                 ++runs.back().count;
                 continue;
             }
@@ -84,8 +85,8 @@ std::vector<QueueItem> queue_items(const std::span<const QueueRun> runs, const s
 }
 
 std::optional<std::size_t> queue_stack_entry(const std::span<const QueueKey> now,
-    const std::span<const std::uint64_t> shown_build_ids) {
-    for (const auto& run : queue_runs(now)) {
+    const std::span<const std::uint64_t> shown_build_ids, const bool stacked) {
+    for (const auto& run : queue_runs(now, stacked)) {
         for (std::size_t index = run.first; index < run.first + run.count; ++index) {
             if (std::find(shown_build_ids.begin(), shown_build_ids.end(), now[index].build_id) != shown_build_ids.end())
                 return run.first + run.count - 1;
@@ -95,8 +96,8 @@ std::optional<std::size_t> queue_stack_entry(const std::span<const QueueKey> now
 }
 
 std::optional<std::size_t> queue_cancel_target(const std::span<const QueueKey> now,
-    const std::span<const std::uint64_t> shown_build_ids, const std::uint64_t player) {
-    const auto entry = queue_stack_entry(now, shown_build_ids);
+    const std::span<const std::uint64_t> shown_build_ids, const std::uint64_t player, const bool stacked) {
+    const auto entry = queue_stack_entry(now, shown_build_ids, stacked);
     if (!entry || now[*entry].builder != player) return std::nullopt;
     return entry;
 }
@@ -128,8 +129,8 @@ std::optional<std::size_t> queue_overflow_cancel_target(const std::span<const Qu
 }
 
 std::optional<QueueStripRow> queue_strip_row(const float left, const float right, const float centre_gap,
-    const float side_pad, const float slot_gap, const float native) {
-    constexpr auto slots = static_cast<float>(queue_strip_slots);
+    const float side_pad, const float slot_gap, const float native, const bool stacked) {
+    const auto slots = static_cast<float>(strip_slots(stacked));
     QueueStripRow row;
     row.pitch = (right - left - 2.0F * side_pad - centre_gap) / (2.0F * slots);
     row.size = std::min(row.pitch - slot_gap, native);
@@ -137,7 +138,7 @@ std::optional<QueueStripRow> queue_strip_row(const float left, const float right
     row.scale = row.size / native;
     const float space = left + side_pad;
     const float ground = space + slots * row.pitch + centre_gap;
-    for (std::size_t index = 0; index < queue_strip_slots; ++index) {
+    for (std::size_t index = 0; index < strip_slots(stacked); ++index) {
         const float offset = (static_cast<float>(index) + 0.5F) * row.pitch;
         row.centre_x[0][index] = space + offset;
         row.centre_x[1][index] = ground + offset;
@@ -205,11 +206,11 @@ QueueLightFit queue_light_fit(const std::span<const float> rgb, const int width,
 }
 
 std::vector<QueueLightCell> queue_light_sequence(const std::span<const presentation::ui::ShellRect> authored,
-    const std::span<const QueueLightFit> fits) {
+    const std::span<const QueueLightFit> fits, const bool stacked) {
     std::vector<QueueLightCell> cells;
     const std::size_t count = authored.size();
     if (count == 0) return cells;
-    if (count == 5 && fits.size() == 5) {
+    if (stacked && count == 5 && fits.size() == 5) {
         const auto passes = [&](const std::size_t index) {
             return fits[index].shape <= queue_light_shape_limit && fits[index].shift <= queue_light_shift_limit;
         };
@@ -231,7 +232,7 @@ std::vector<QueueLightCell> queue_light_sequence(const std::span<const presentat
     }
     // The first, the middle ones in order and again from the second, then the last.
     cells.push_back({authored.front(), false});
-    for (std::size_t next = 1; cells.size() + 1 < queue_strip_slots; ++next)
+    for (std::size_t next = 1; cells.size() + 1 < strip_slots(stacked); ++next)
         cells.push_back({authored[count <= 2 ? 0 : 1 + (next - 1) % (count - 2)], false});
     cells.push_back({authored.back(), false});
     return cells;

@@ -29,6 +29,10 @@ std::vector<tray::QueueKey> xxyx() {
 }
 
 void test_only_neighbours_stack() {
+    expect(!tray::stack_queue(0) && !tray::stack_queue(5) && tray::stack_queue(6), "the loaded limit selects stacking");
+    expect(tray::queue_runs(xxyx(), false).size() == 4, "ordinary repeats keep their places");
+    const std::array<std::uint64_t, 1> first{100};
+    expect(tray::queue_cancel_target(xxyx(), first, me, false) == 0U, "plain repeats cancel independently");
     const auto runs = tray::queue_runs(xxyx());
     expect(runs == std::vector<tray::QueueRun>({{0, 2}, {2, 1}, {3, 1}}), "X, X, Y, X is three stacks: 2, 1, 1");
     expect(tray::queue_runs(std::vector<tray::QueueKey>{}).empty(), "an empty queue has no stack");
@@ -70,6 +74,9 @@ void test_stale_clicks() {
     const std::vector<tray::QueueKey> advanced{{x_wing, me, 101}, {x_wing, me, 102}};
     expect(tray::queue_cancel_target(advanced, shown, me) == 1U && advanced[1].build_id == 102,
         "after the front finished the stack's last entry is still the target");
+    expect(!tray::QueuePress{7, 100}.resolve(advanced, 7, me), "a replacement in place zero survives release");
+    expect(!tray::QueuePress{7, 101}.resolve(advanced, 8, me), "release on a different planet is ignored");
+    expect(tray::QueuePress{7, 101}.resolve(advanced, 7, me) == 0U, "a new tail cannot steal a held click");
     const std::array<std::uint64_t, 1> gone{100};
     expect(!tray::queue_cancel_target(advanced, gone, me), "a stack that is no longer queued gives no target");
     expect(!tray::queue_cancel_target(std::vector<tray::QueueKey>{}, shown, me), "an emptied queue gives no target");
@@ -99,6 +106,12 @@ std::vector<tray::QueueKey> alternating(const std::size_t count, const std::uint
 
 void test_the_plus_n_card() {
     const auto queue = alternating(12);
+    const tray::QueuePress held{7, queue.back().build_id};
+    auto refilled = queue;
+    refilled.resize(7);
+    expect(!held.resolve(refilled, 7, me), "when +N becomes a normal place its replacement survives");
+    refilled.back() = queue.back();
+    expect(held.resolve(refilled, 7, me) == 6U, "a surviving overflow target keeps its identity");
     expect(tray::queue_overflow_first(queue) == 6U, "six stacks show, +N starts at the seventh run");
     expect(!tray::queue_overflow_first(alternating(7)), "seven runs fit the seven slots: no +N");
     expect(!tray::queue_overflow_first(std::vector<tray::QueueKey>{}), "an empty queue has no +N");
@@ -127,6 +140,9 @@ void test_the_plus_n_card() {
 }
 
 void test_the_slot_places() {
+    const auto plain = tray::queue_strip_row(100.0F, 1100.0F, 60.0F, 6.0F, 5.0F, 70.0F, false);
+    expect(plain && near(plain->pitch, 92.8F) && near(plain->centre_x[1][0] - plain->centre_x[0][4], 152.8F),
+        "ten places share the width beside the handle gap");
     const auto row = tray::queue_strip_row(100.0F, 1100.0F, 60.0F, 6.0F, 5.0F, 70.0F);
     expect(row.has_value(), "a normal tray has room for the strip");
     if (!row) return;
@@ -179,6 +195,9 @@ void test_the_queue_lights() {
     const auto centre_of = [&](const tray::QueueLightCell& cell) { return 0.5F * (cell.rect.x0 + cell.rect.x1); };
     const auto check = [&](const std::array<tray::QueueLightFit, 5>& fits, const std::size_t k, const bool mirrored,
                            const char* why) {
+        const auto plain = tray::queue_light_sequence(authored, fits, false);
+        expect(plain.size() == 5 && !plain[2].mirrored && plain[2].rect.x0 == authored[2].x0,
+            "five places keep the authored lights");
         const auto cells = tray::queue_light_sequence(authored, fits);
         expect(cells.size() == 7, why);
         if (cells.size() != 7) return;

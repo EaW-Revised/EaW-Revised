@@ -1,6 +1,9 @@
 #pragma once
 
+#include "battle_memory.hpp"
+#include "eawr/core/host_probe.hpp"
 #include "eawr/presentation/godot/renderer.hpp"
+#include "settings_store.hpp"
 #include "viewer_path.hpp"
 #include "startup_trace.hpp"
 #include "viewer_log_path.hpp"
@@ -12,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <system_error>
 #include <cstdint>
@@ -60,9 +64,34 @@ public:
     // A new battle restarts the tick marks.
     void battle_started() {
         next_mark_ = 0;
+        need_.reset();
+        plan_.reset();
         memory_tick_pending_ = true;
         census_tick_pending_ = true;
     }
+    // What the battle being loaded is expected to need (#13663): one line now, and the real figures beside it later.
+    // With a plan (the rule is on) one more: what was chosen, and why.
+    void expect_battle(const BattleMemoryNeed& need, const std::optional<BattleMemoryPlan>& plan = {}) {
+        need_ = need;
+        plan_ = plan;
+        next_mark_ = 0; // a conquest starts its battles without battle_started()
+        picture_noted_ = false;
+        godot::UtilityFunctions::print(godot::String(battle_memory_line(need).c_str()));
+        if (plan) godot::UtilityFunctions::print(godot::String(battle_memory_line(*plan, need).c_str()));
+        sample("battle_expected");
+    }
+    // Noted once per battle, at its first picture. The demo battle of the menu draws the same view with settings of its own, so
+    // after it nothing is known. `changes`: RenderState::main_view_changes.
+    [[nodiscard]] bool wants_picture() const { return need_ && !picture_noted_; }
+    void picture_drawn(const std::uint64_t bytes, const std::uint64_t changes) {
+        kept_picture_ = {.bytes = bytes, .changes = changes};
+        picture_noted_ = true;
+    }
+    // Every battle of a session, right after its first picture and at whatever tick: a land battle can hold the most here, before
+    // the upload memory shrinks again.
+    void first_picture() const { print_real("first"); }
+    [[nodiscard]] std::uint64_t kept_picture(const std::uint64_t changes) const { return kept_picture_.reusable(changes); }
+    void forget_picture() { kept_picture_ = {}; }
     // Godot frees released resources a few frames later; sample again once the setup
     // screen has drawn `settle_frames` frames after the battle went.
     static constexpr std::uint32_t settle_frames = 30;
@@ -86,6 +115,8 @@ public:
         }
         while (next_mark_ < tick_marks.size() && tick >= tick_marks[next_mark_]) {
             record("battle_tick_" + std::to_string(static_cast<std::uint64_t>(tick_marks[next_mark_])), tick, false);
+            // Twice: heat effects and what flies in later make a battle grow after its first seconds.
+            if (next_mark_ <= 1) print_real(std::to_string(static_cast<std::uint64_t>(tick_marks[next_mark_])));
             ++next_mark_;
         }
     }
@@ -98,7 +129,19 @@ public:
         }
         output << "  \"gpu_memory\":{\"units\":\"bytes\",\"journal_path\":" << quoted(log_path_text_)
                << ",\"journal_failed\":" << (journal_failed ? "true" : "false") << ",\"current\":"
-               << json(Sample{"report", -1.0, GodotRenderer::gpu_memory(), 0.0, 0.0, false}) << ",\"samples\":[";
+               << json(Sample{"report", -1.0, GodotRenderer::gpu_memory(), 0.0, 0.0, false}) << ",\"expected\":";
+        if (need_) {
+            output << "{\"card_bytes\":" << need_->card_bytes << ",\"in_use_bytes\":" << need_->in_use_bytes
+                   << ",\"reused_bytes\":" << need_->reused_bytes << ",\"target_bytes\":" << need_->target_bytes << ",\"engine_bytes\":" << need_->engine_bytes << ",\"textures\":" << need_->files.textures
+                   << ",\"texture_bytes\":" << need_->files.texture_bytes << ",\"models\":" << need_->files.models
+                   << ",\"model_bytes\":" << need_->files.model_bytes << ",\"total_bytes\":" << need_->total() << '}';
+        } else output << "null";
+        output << ",\"chosen\":";
+        if (plan_) {
+            output << "{\"overflow_bytes\":" << plan_->overflow_bytes << ",\"texture_drop\":" << plan_->texture_drop
+                   << ",\"fits_card\":" << (plan_->fits_card ? "true" : "false") << ",\"needed_bytes\":" << plan_->needed_bytes << '}';
+        } else output << "null";
+        output << ",\"samples\":[";
         for (std::size_t i = 0; i < samples_.size(); ++i) output << (i ? "," : "") << json(samples_[i]);
         output << "]},\n";
     }
@@ -128,6 +171,16 @@ private:
             std::lock_guard lock(log_mutex_);
             log_failed_ = true;
         }
+    }
+
+    // The real figures beside what was expected. Read anew: past 64 samples none are added.
+    void print_real(const std::string& tick) const {
+        if (!need_) return;
+        const auto memory = GodotRenderer::gpu_memory();
+        const auto mib = [](const std::uint64_t bytes) { return std::to_string((bytes + (1U << 19U)) >> 20U); };
+        godot::UtilityFunctions::print(godot::String(("EAWR battle memory, real (MiB): tick=" + tick + " textures="
+            + mib(memory.textures.live_bytes) + " meshes=" + mib(memory.meshes.live_bytes) + " total="
+            + mib(memory.device_total) + " taken_on_card=" + mib(memory.blocks_taken) + " expected=" + mib(need_->total())).c_str()));
     }
 
     void record(std::string label, const double tick, const bool console) {
@@ -232,7 +285,10 @@ private:
                << ",\"resident_bytes\":"
                << budget.resident_bytes << ",\"mip_drop\":" << budget.drop << ",\"mip_drop_floor\":"
                << budget.minimum_drop << ",\"downsized\":" << budget.downsized << ",\"over_budget\":"
-               << budget.over_budget << ",\"rebuild_failures\":" << budget.rebuild_failures << '}';
+               << budget.over_budget << ",\"rebuild_failures\":" << budget.rebuild_failures;
+        if (budget.keeps_loaded)
+            output << ",\"overflow_bytes\":" << budget.overflow_bytes << ",\"planned_drop\":" << budget.planned_drop;
+        output << '}';
         return output.str();
     }
     [[nodiscard]] static std::string json(const Sample& sample, const bool timings = true) {
@@ -255,6 +311,10 @@ private:
     }
 
     std::vector<Sample> samples_;
+    std::optional<BattleMemoryNeed> need_;
+    std::optional<BattleMemoryPlan> plan_;
+    KeptBattlePicture kept_picture_;
+    bool picture_noted_{};
     std::size_t next_mark_{};
     std::uint32_t settle_{};
     std::string log_path_text_;
@@ -266,5 +326,28 @@ private:
     std::thread log_writer_;
 };
 inline GpuMemoryTrace gpu_memory_trace;
+
+// What main memory may hold as things are now: by the switch or the player's option, and by how much of it is free.
+[[nodiscard]] inline std::uint64_t battle_overflow_now() {
+    const auto* settings = ActiveSettings::get();
+    return battle_overflow_bytes(
+        battle_overflow_limit(battle_overflow_switch(), settings != nullptr && settings->video.system_memory_textures),
+        core::host::available_memory_bytes());
+}
+
+// Between battles (#13663): full detail again, and what main memory may hold by what is free now.
+inline void rest_battle_memory() {
+    if (GodotRenderer::memory_rule())
+        GodotRenderer::plan_battle_memory(battle_overflow_now(), 0);
+}
+
+// Held by the battle that chose: however it ends, also cancelled, refused or on the way back to the galaxy, the choice ends too.
+struct BattleMemoryHold final {
+    bool chosen{};
+    BattleMemoryHold() = default;
+    BattleMemoryHold(const BattleMemoryHold&) = delete;
+    BattleMemoryHold& operator=(const BattleMemoryHold&) = delete;
+    ~BattleMemoryHold() { if (chosen) rest_battle_memory(); }
+};
 
 } // namespace eawr::presentation::godot_backend

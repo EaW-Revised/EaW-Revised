@@ -212,6 +212,7 @@ class LauncherDialogs(unittest.TestCase):
         for name in ("EAWR_EAW_GAME_ROOT", "EAWR_GODOT_EXECUTABLE"):
             environment.pop(name, None)
         environment["EAWR_FAKE_GODOT_RECORD"] = str(p.record)
+        environment["LOCALAPPDATA"] = str(p.local)
         environment.update(env or {})
         p.record.unlink(missing_ok=True)
         process = subprocess.Popen([str(p.package / "EAWR.exe"), "--user-data", str(p.user_data), *arguments], env=environment,

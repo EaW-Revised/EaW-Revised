@@ -2,6 +2,7 @@
 
 #include "live_session_view.hpp"
 #include "battle_cursor.hpp"
+#include "station_cards.hpp"
 #include "eawr/presentation/ui/cursors.hpp"
 #include "battle_camera.hpp"
 #include "battle_scene.hpp"
@@ -113,8 +114,8 @@ public:
             }
         }
     }
-    // #84: what the player's gestures ask the unit responses for (FoC's GamePlayUI select, move and
-    // attack acknowledgements, docs/behaviour/battle-audio.md BA-20 to BA-23), oldest first. The
+    // #84: what the player's gestures ask the unit responses for (the select, move and attack
+    // acknowledgements of FoC's in-battle UI, docs/behaviour/battle-audio.md BA-20 to BA-23), oldest first. The
     // battle audio takes them after each frame.
     struct Acknowledgement final {
         enum class Kind : std::uint8_t { select, move, attack, stop, guard, select_all, select_screen };
@@ -133,6 +134,8 @@ public:
     void negative_feedback();
     [[nodiscard]] ui::SpecialWeaponButton special_weapon_button(const LiveSessionView& live) const;
     bool special_weapon_click(LiveSessionView& live);
+    [[nodiscard]] ui::SpecialWeaponButton strike_button(const LiveSessionView& live, sim::tactical::LandStrikeKind kind) const;
+    bool strike_click(LiveSessionView& live, sim::tactical::LandStrikeKind kind);
     // HCB-47: the Death Star switch. The view is the presenter's for the local player; the click sends the command and
     // queues the accepted press or the refused cue.
     [[nodiscard]] ui::SuperweaponSwitchView superweapon_switch(const LiveSessionView& live, ui::SuperweaponSwitchArt art);
@@ -166,7 +169,7 @@ public:
     [[nodiscard]] std::uint64_t hero_revision() const noexcept { return hero_revision_; }
     void hero_click(sim::EntityId hero, bool hostile, bool right, bool double_click,
                     LiveSessionView& live, BattleCamera& space);
-    // A left release on the card in `slot` (FoC's Component_Logic_Tactical_Select): Shift deselects.
+    // A left release on the card in `slot` (CARD-5): Shift deselects.
     // True when the selection changed.
     bool card_click(std::size_t slot, bool shift, const LiveSessionView& live);
     // LC-98: the click on a garrison occupant's card.
@@ -380,6 +383,7 @@ private:
     std::size_t card_slots_{};
     std::vector<ui::CardUnit> card_units_;
     const units::UnitTables* card_tables_{};
+    StationCardAffiliations station_affiliations_;
     std::map<sim::tactical::TypeId, const units::UnitType*> card_types_;
     std::function<std::string_view(const ui::CardUnit&, bool)> ability_icon_;
     std::function<void()> reinforce_key_;
@@ -463,6 +467,12 @@ private:
     // click share it; no handler or no data admits, the order stays the authority.
     [[nodiscard]] bool ability_filter_admits(sim::EntityId target, const LiveSessionView& live) const;
     std::optional<sim::EntityId> special_target_source_;
+    std::optional<sim::tactical::LandStrikeKind> strike_target_;
+    struct StrikePoint {
+        sim::math::Vec3 point;
+        bool valid{};
+    };
+    [[nodiscard]] std::optional<StrikePoint> strike_point(std::array<float, 2> at, const LiveSessionView& live) const;
     ui::SuperweaponSwitchFired ds_fired_; // HCB-47: the local lever-down latch (never cleared)
     std::uint64_t special_fires_{}, special_cancels_{}, special_invalid_{};
     // CU-12: hover and click share the current simulation's world-point admission.

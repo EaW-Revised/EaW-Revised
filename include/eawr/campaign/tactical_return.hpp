@@ -6,6 +6,9 @@
 #include "eawr/sim/galactic/session.hpp"
 #include "eawr/sim/tactical/session.hpp"
 
+#include <map>
+#include <optional>
+
 namespace eawr::campaign {
 struct TacticalReturnState {
     std::vector<sim::galactic::HeroReturnRecord> heroes;
@@ -18,6 +21,22 @@ struct TacticalReturnState {
     std::vector<PlanetUpgrade> upgrades;
     friend bool operator==(const TacticalReturnState&, const TacticalReturnState&) = default;
 };
+// Transient at the tactical barrier. Members are persistent passenger IDs in cargo order.
+struct LandCompanyStrength {
+    sim::EntityId transport{};
+    sim::galactic::PlayerId owner{};
+    sim::galactic::TypeId company{};
+    std::vector<sim::galactic::TypeId> members; // authored order, empty when excluded from regrouping
+    std::vector<sim::galactic::FleetMember> living;
+    std::vector<sim::galactic::BattleKiller> fallen;
+    sim::galactic::TypeId support{};
+};
+[[nodiscard]] std::vector<LandCompanyStrength> land_company_strengths(const ConflictRecord&,
+    const sim::galactic::GalacticSnapshot&, std::span<const sim::tactical::UnitState> survivors,
+    const std::map<sim::EntityId, sim::tactical::PlayerId>& killers,
+    const sim::tactical::CompanyReturnRules& rules = {});
+[[nodiscard]] core::Result<void> regroup_after_auto_resolve(sim::galactic::GalacticSession&,
+    sim::galactic::PlanetId, const sim::tactical::CompanyReturnRules&);
 struct TacticalReturnPlan {
     BattleResult result;
     std::vector<sim::EntityId> destroyed;
@@ -29,6 +48,13 @@ struct TacticalReturnPlan {
     std::vector<sim::galactic::FleetId> retreat_fleets;
     // WGM-55: after a story battle that neither side won, the invader's fleets leave too (retreat_player is the defender).
     std::vector<sim::galactic::FleetId> invader_retreat_fleets{};
+    // #7983: who holds the planet's orbit when a land battle's loser leaves the surface. The victor's transports land in the same
+    // return, after that departure (WGM-60), so the return reads it before they leave their fleets.
+    std::optional<sim::galactic::PlayerId> surface_orbit{};
+    // WGM-62: a played land battle that a story linked asks for an own base before an own orbit.
+    bool surface_base_first{};
+    std::vector<sim::galactic::GalacticSession::CompanyArrival> arrivals{};
+    std::vector<sim::EntityId> regroup_losses{};
 };
 struct MidBattleObject {
     sim::tactical::UnitState unit;
@@ -53,7 +79,9 @@ struct SquadronStrength {
 void refill_squadrons(std::span<SquadronStrength> squadrons, sim::math::Fixed threshold);
 // `story_victory`: the battle was decided by a story script's VICTORY reward.
 [[nodiscard]] core::Result<TacticalReturnPlan> plan_tactical_return(const ConflictRecord&,
-    BattleResult, const sim::galactic::GalacticSnapshot&, bool story_victory = false);
+    BattleResult, const sim::galactic::GalacticSnapshot&, bool story_victory = false,
+    std::span<const LandCompanyStrength> companies = {},
+    sim::math::Fixed threshold = sim::math::Fixed::from_raw(sim::math::Fixed::scale / 2));
 // WGM-55: the side the galaxy counts as beaten; the defender when a story battle's winner is neither side.
 [[nodiscard]] inline sim::galactic::PlayerId beaten_side(const ConflictRecord& conflict, const sim::galactic::PlayerId winner) {
     return winner == conflict.defender ? conflict.invader : conflict.defender;

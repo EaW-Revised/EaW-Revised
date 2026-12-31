@@ -31,6 +31,7 @@ using session_detail::invalid;
 using session_detail::ordered_births;
 using session_detail::validate_native_force;
 void GalacticSession::NativeActionShadow::Data::inherit_reads(const std::shared_ptr<const Data>& previous) {
+    orbit_conflict_pending = previous->orbit_conflict_pending;
     // This is a storage/lookup bound, not a limit on authored objects or actions.
     // Freeze only the sparse written frontier after 32 links; the replay chain
     // remains intact and preserves every immediate transaction's ordering.
@@ -208,9 +209,12 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::NativeActionShadow::Dat
         const gc_profile::CopyScope copy_scope(gc_profile::Copy::view_blockers, inherited->production()->fleet_blockers->size(), sizeof((*inherited->production()->fleet_blockers)[0]));
         for (auto& row : *changes.production->fleet_blockers)
             if (const auto at = fleet_blockers.find(row.fleet); at != fleet_blockers.end()) row.skips_space_combat = at->second;
-        for (const auto id : created_blockers)
-            if (std::none_of(changes.production->fleet_blockers->begin(), changes.production->fleet_blockers->end(), [id](const auto& row) { return row.fleet == id; }))
-                changes.production->fleet_blockers->push_back({id, false, fleet_blockers.at(id), true});
+        // In fleet order, as the live table keeps its rows.
+        for (const auto id : created_blockers) {
+            auto& rows = *changes.production->fleet_blockers;
+            const auto at = std::lower_bound(rows.begin(), rows.end(), id, [](const auto& row, auto key) { return row.fleet < key; });
+            if (at == rows.end() || at->fleet != id) rows.insert(at, {id, false, fleet_blockers.at(id), true});
+        }
     }
     if (!actor_rows.empty() && inherited->victory()) {
         const gc_profile::CopyScope copy_scope(gc_profile::Copy::view_victory, 1, sizeof(*inherited->victory()));
@@ -221,9 +225,8 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::NativeActionShadow::Dat
         }
         changes.victory = std::move(projected);
     }
-    // Immediate batches preserve their existing publication grouping: force
-    // births first, then the scalar credit/victory projection.
-    if (!accounts.empty() && victory && (immediate_batch || actor_rows.empty())) changes.victory = *victory;
+    // The actor projection above already starts from the staged credit check.
+    if (!accounts.empty() && victory && actor_rows.empty()) changes.victory = *victory;
     if (movement && movement.get() != inherited->movement()) changes.movement = movement;
     if (!events.empty()) {
         const gc_profile::CopyScope copy_scope(gc_profile::Copy::view_events, inherited->events().size(), sizeof(inherited->events()[0]));
@@ -596,6 +599,8 @@ public:
     }
     void insert(const Fleet& row) {
         auto motion = row.motion;
+        if (setup.movement && row.orbit)
+            place_fleet_in_orbit(motion, registry.get<session_detail::PlanetData>(row.orbit).position).value();
         if (setup.movement && !motion.orbit_entry) {
             std::set<FleetId> ids;
             for (const auto& fleet : data_.base->fleets()) ids.insert(fleet.id);
@@ -867,7 +872,7 @@ core::Result<void> GalacticSession::NativeActionShadow::stage_script_planet_owne
         || std::none_of(players.begin(), players.end(), [&](const auto& player) { return player.player_id == owner; }))
         return invalid<void>("a script planet owner change requires a story batch, a controlled planet and a player");
     const auto script_planet_owner_before = script_planet_owner(id).value_or(row->owner);
-    if (script_planet_owner_before == owner) return core::Result<void>::success();
+    if (same_planet_faction(players, script_planet_owner_before, owner)) return core::Result<void>::success();
     detach();
     // The commit's departure uses up one identity when the previous owner has landed forces (depart_planet_forces).
     const auto holds = [&](const auto& landed) {
@@ -913,12 +918,32 @@ core::Result<void> GalacticSession::NativeActionShadow::stage_script_planet_owne
     step.target = script_planet_owner_before; // the owner whose forces leave
     data_->script_steps.push_back(std::move(step));
     data_->script_journal_count += 2;
+    if (data_->tells_script_conquests && data_->base->player_economy()) {
+        const auto& site = *std::find_if(control->planets.begin(), control->planets.end(),
+            [&](const auto& item) { return item.planet == id; });
+        const auto& accounts = data_->base->player_economy()->players;
+        const auto key = std::pair{owner, site.type};
+        if (!site.destroyed && std::ranges::any_of(control->players, [&](const auto& p) { return p.player == owner && p.playable; })
+            && std::ranges::any_of(accounts, [&](const auto& account) { return account.player == owner; })
+            && !std::ranges::binary_search(control->captured_types, key, {},
+                [](const auto& captured) { return std::pair{captured.player, captured.type}; })
+            && data_->script_captures.insert(key).second)
+            ++data_->script_journal_count;
+    }
     ++data_->work.requests;
     return core::Result<void>::success();
 }
 std::optional<PlayerId> GalacticSession::NativeActionShadow::script_planet_owner(const PlanetId id) const {
     const auto found = data_->script_owners.find(id);
     return found == data_->script_owners.end() ? std::nullopt : std::optional(found->second);
+}
+std::optional<std::int64_t> GalacticSession::NativeActionShadow::script_starbase_level(const PlanetId id) const {
+    if (data_->player) return std::nullopt;
+    if (const auto site = data_->locations.find(id); site != data_->locations.end())
+        return site->second->production.space_level;
+    // WST-42: a change of owner clears the site even before the first local creation materialises it.
+    if (data_->script_owners.contains(id)) return 0;
+    return std::nullopt;
 }
 bool GalacticSession::NativeActionShadow::script_removed(EntityId id) const noexcept {
     if (data_->script_removed.empty() && data_->script_destroyed.empty()) return false;
@@ -984,10 +1009,15 @@ void GalacticSession::NativeActionShadow::repeat_script_planet_owner(const Plane
 }
 std::size_t GalacticSession::NativeActionShadow::script_journal_entries() const noexcept { return data_->script_journal_count; }
 std::size_t GalacticSession::NativeActionShadow::script_usage_entries() const noexcept { return data_->script_usage_count; }
-void GalacticSession::NativeActionShadow::stage_script_journal(NativeEffectKind kind, std::vector<std::uint8_t> payload) {
+bool GalacticSession::NativeActionShadow::has_script_conquests() const noexcept {
+    return data_->tells_script_conquests && !data_->script_owners.empty();
+}
+void GalacticSession::NativeActionShadow::stage_script_journal(NativeEffectKind kind, std::vector<std::uint8_t> payload,
+    CashReceipt receipt) {
     if (data_->player) return;
     detach();
     Data::ScriptStep step; step.kind = Data::ScriptStep::Kind::journal; step.effect = kind; step.payload = std::move(payload);
+    step.cash_receipt = std::move(receipt);
     data_->script_steps.push_back(std::move(step));
     ++data_->script_journal_count;
 }
@@ -1167,6 +1197,7 @@ core::Result<void> GalacticSession::NativeActionShadow::recheck_orbit(PlayerId p
         if (auto gathered = session_detail::gather_native_movement_orbit(owner, visit, id, destination,
             data_->base->completed_tick(), data_->events); !gathered) return gathered;
         data_->events.push_back({data_->base->completed_tick(), GalacticEventKind::movement_conflict, {}, id, 0, destination, GalacticRejectReason::none});
+        data_->orbit_conflict_pending = true;
         if (data_->movement_listener) data_->movement_listener(data_->events.back());
     }
     owner.finish();
@@ -1440,6 +1471,7 @@ core::Result<math::Fixed> GalacticSession::NativeActionShadow::add_credits(Playe
     detach(); ++data_->work.requests; ++data_->work.copied_accounts;
     data_->accounts[id] = balance.value();
     if (!data_->player) { Data::ScriptStep step; step.kind = Data::ScriptStep::Kind::cash; step.player = id;
+        step.delta = delta; step.factor = multiplier;
         step.actual = actual.value(); data_->script_steps.push_back(std::move(step)); }
     data_->victory = std::move(staged_victory);
     if (victory_pending) data_->events.push_back({data_->base->completed_tick(), GalacticEventKind::victory_pending, {}, id, 0,
@@ -1610,6 +1642,10 @@ core::Result<std::vector<EntityId>> GalacticSession::NativeActionShadow::create_
             return private_actor ? private_actor->current_type != 0 : bool(base.current_type(id));
         }, data_->live_object_bound);
     if (!actors) return actors;
+    // A story batch can read the prepared force before it reaches either fleet registry.
+    for (auto& fleet : made.value().fleets)
+        if (auto placed = place_fleet_in_orbit(fleet.motion, location->planet.position); !placed)
+            return core::Result<std::vector<EntityId>>::failure(placed.error());
     const auto& placement = made.value();
     auto orbit = std::make_shared<std::vector<Fleet>>(*location->orbit);
     orbit->insert(orbit->end(), placement.fleets.begin(), placement.fleets.end());

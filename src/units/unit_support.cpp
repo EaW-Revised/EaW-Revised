@@ -228,6 +228,7 @@ constexpr std::string_view land_formation_scalars[] = {
     "Max_Formation_Area", "VehicleFormationRecruitmentDistance", "InfantryFormationRecruitmentDistance",
     "BetweenFormationSpacing", "Destination_Collision_Query_Extension",
     "MinimumStoppedVsStoppedOverlapCoefficient", "CloseEnoughAngleForMoveStart", "XYExpansionDistanceLand",
+    "Base_Land_Targeting_Arc_Angle_Coefficient", "Solo_Attack_Range", "Short_Range_Attack_Formation_Coefficient",
 };
 
 // LC-102: the factor an occupant's weapon ranges grow by while it is inside a garrison structure. Land tables only; an
@@ -240,7 +241,8 @@ constexpr std::string_view land_garrison_scalars[] = {"Garrisoned_Max_Attack_Dis
 // leaves the spacing as it is.
 constexpr std::string_view land_ability_scalars[] = {"Max_Remote_Bombs_Per_Player", "Force_Ability_Disable_Time", "Spread_Out_Spacing_Coefficient", "Stealth_Detection_Time",
     // LC-110/112: how far ahead a crusher is seen coming, and the speed factor of infantry that runs from it.
-    "MinLandPredictionDistance", "Fleeing_Infantry_Speed_Bonus"};
+    "MinLandPredictionDistance", "Fleeing_Infantry_Speed_Bonus",
+    "LandPredictionTimeInterval"};
 
 // LBS-01/03: how long a lowered base shield waits before it rises again (seconds); LBS-08: the speed and damage factors of a
 // unit on the edge of an enemy dome. Land tables only; unauthored keeps the engine defaults of 10 seconds and 1.
@@ -791,6 +793,19 @@ core::Result<Fixed> bone_value(const assets::Bone& bone, const std::size_t row, 
     return core::Result<Fixed>::success(Fixed::from_raw(raw < 0 ? -steps : steps));
 }
 
+std::optional<sim::tactical::LandWeaponAnimation::Key> animation_key(const assets::AnimationSample& sample) {
+    const auto x = scene::fixed_from_binary32(sample.rotation.x), y = scene::fixed_from_binary32(sample.rotation.y);
+    const auto z = scene::fixed_from_binary32(sample.rotation.z), w = scene::fixed_from_binary32(sample.rotation.w);
+    const auto tx = scene::fixed_from_binary32(sample.translation.x), ty = scene::fixed_from_binary32(sample.translation.y);
+    const auto tz = scene::fixed_from_binary32(sample.translation.z), sx = scene::fixed_from_binary32(sample.scale.x);
+    const auto sy = scene::fixed_from_binary32(sample.scale.y), sz = scene::fixed_from_binary32(sample.scale.z);
+    if (!x || !y || !z || !w || !tx || !ty || !tz || !sx || !sy || !sz) return {};
+    const auto q = sim::math::normalize(sim::math::Quat{x.value(), y.value(), z.value(), w.value()});
+    if (!q) return {};
+    return sim::tactical::LandWeaponAnimation::Key{
+        {tx.value(), ty.value(), tz.value()}, {sx.value(), sy.value(), sz.value()}, q.value()};
+}
+
 std::optional<CollisionBounds> collision_bounds(
     const assets::Model& model, const std::vector<sim::math::Mat3x4>& frames, const bool model_box) {
     return mesh_union(model, frames, model_box ? Meshes::model_box : Meshes::collidable);
@@ -1141,6 +1156,20 @@ void load_constants(const vfs::Vfs& filesystem, const std::set<std::string>& dam
         if (node != nullptr) data::tag_trace::used(node);
         tables.constants.pay_as_you_go = node == nullptr || data::retail::boolean(node->raw_text).value_or(true);
     }
+    if (!tables.campaign_scene) {
+        // PU-06: read by skirmish and multiplayer battles only.
+        if (const auto constant = optional_constant(root, "Multiplayer_Losing_Team_Bonus_Credit_Percentage", report))
+            tables.constants.losing_team_bonus = constant->value.value_or(Fixed{});
+    }
+    if (tables.domain == sim::tactical::BattleDomain::space) { // WGT-30
+        if (const auto constant = optional_constant(root, "Tactical_Overrun_Multiple", report))
+            tables.constants.overrun_multiple = constant->value;
+        if (const auto constant = optional_constant(root, "Minimum_Tactical_Overrun_Time_In_Secs", report))
+            tables.constants.overrun_seconds = constant->value;
+        else
+            report.note("GameConstants", "Minimum_Tactical_Overrun_Time_In_Secs", {},
+                "WGM-93: no authored overrun time, using the built-in delay");
+    }
     for (const auto space_tag : combat_scalars) {
         if (space_tag == "Under_Construction_Damage_Multiplier"
             && (tables.domain != sim::tactical::BattleDomain::space
@@ -1243,8 +1272,9 @@ void load_constants(const vfs::Vfs& filesystem, const std::set<std::string>& dam
     };
     for (const auto& child : root.children) {
         // WGCH-65: preserve category mappings separately for each tactical mode.
-        if ((tables.campaign_scene || tables.domain == sim::tactical::BattleDomain::land)
-            && (iequals(child.name, "Default_Bounty_By_Category_SP") || iequals(child.name, "Default_Bounty_By_Category_MP"))) {
+        if (iequals(child.name, "Default_Bounty_By_Category_MP")
+            || ((tables.campaign_scene || tables.domain == sim::tactical::BattleDomain::land)
+                && iequals(child.name, "Default_Bounty_By_Category_SP"))) {
             data::tag_trace::used(child);
             const auto row = tokens(child.raw_text);
             if (row.size() != 2) { report.missing("GameConstants", child.name, child.raw_text, "expected category and value"); continue; }

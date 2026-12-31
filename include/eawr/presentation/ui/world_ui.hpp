@@ -193,6 +193,9 @@ template <class VertexHeight>
     }
     return sheet;
 }
+// The height difference across the part of the sheet that lies under its square: the ground between the vertices counts, so a
+// slope that only an edge of the square reaches is not missed.
+[[nodiscard]] float ground_sheet_span(const GroundSheet& sheet);
 
 // Resolve the visible second texture of a named ShadowBlobMaterials material through the VFS.
 [[nodiscard]] std::optional<std::string> selection_blob_texture(const vfs::Vfs& filesystem, std::string_view material,
@@ -207,6 +210,9 @@ template <class VertexHeight>
 // without it a fighter or bomber is small, a frigate or capital ship large, anything else medium.
 enum class BarSize : std::uint8_t { small, medium, large };
 [[nodiscard]] BarSize bar_size(std::string_view ship_class, std::optional<int> gui_bracket_size) noexcept;
+// WU-11: land uses the object's categories and hero status in place of ship class.
+[[nodiscard]] BarSize land_bar_size(std::span<const std::string> categories, bool hero,
+                                    std::optional<int> gui_bracket_size) noexcept;
 // WU-12: the bar's width and height in reference pixels (I_BAR_CONTROL_WIDE*, I_BAR_HEALTH_*).
 [[nodiscard]] float bar_width(BarSize size) noexcept;
 inline constexpr float bar_height = 2.0F;
@@ -217,7 +223,7 @@ inline constexpr float bar_height = 2.0F;
 inline constexpr float default_drag_select_distance = 100.0F;
 inline constexpr float default_drag_click_distance = 4.0F;
 struct WorldUiSettings final {
-    std::optional<float> health_bar_scale, min_health_bar_scale, health_bar_spacing, team_offset;
+    std::optional<float> health_bar_scale, land_health_bar_scale, min_health_bar_scale, health_bar_spacing, team_offset;
     std::optional<float> drag_select_distance{default_drag_select_distance}, drag_click_distance{default_drag_click_distance};
     std::vector<std::string> diagnostics;
 };
@@ -246,6 +252,7 @@ struct BarUnit {
     bool has_health{};        // a positive maximum hull
     float health{};           // the displayed hull fraction
     bool shielded{};          // SHIELDED behaviour
+    bool land{};              // WU-16a: land shields are independent of health hiding
     bool hide_health_bar{};   // GUI_Hide_Health_Bar
     bool neutral{};           // WSU-63: neutral props have no health or shield bars
     bool admitted{true};       // WSU-50: selectable/hero/special admission before bar rules

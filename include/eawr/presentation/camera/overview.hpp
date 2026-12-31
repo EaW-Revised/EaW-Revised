@@ -58,7 +58,7 @@ public:
     bool wheel(float detents, float live_distance, float distance_max, double now_seconds);
     // The overview key: off -> overview -> map -> off.
     void toggle() noexcept;
-    // Runs the click timer (Render_Service): past Tactical_Overview_Click_Time the count restarts.
+    // Runs the click timer: past Tactical_Overview_Click_Time the count restarts.
     void advance(double seconds) noexcept;
 
     [[nodiscard]] OverviewLevel level() const noexcept { return level_; }

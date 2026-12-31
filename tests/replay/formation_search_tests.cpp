@@ -126,6 +126,7 @@ void test_movement_commands() {
     check(Part::hullfactor, Fixed::scale, &Rules::parking_hull_factor, units(1));
     check(Part::turnfactor, Fixed::scale, &Rules::parking_turning_factor, units(1));
     check(Part::minturnspeed, Fixed::scale / 2, &Rules::minimum_turning_speed, decimal("0.5"));
+    check(Part::sides, Fixed::scale, &Rules::sides, units(1));
     check(Part::scatter, 4 * Fixed::scale, &Rules::scatter_factor, units(4));
     auto table = foc_table();
     const Vec2 model{units(120), units(30)};
@@ -138,7 +139,7 @@ void test_movement_commands() {
     replay.setup.debug_permitted = true;
     replay.final_tick_count = 15;
     replay.commands = {{{2, 1, 0}, {}, edit(Part::routebox, 3)}, {{4, 1, 1}, {}, edit(Part::parking, 1)},
-        {{10, 1, 2}, {}, edit(Part::reset, 0)}};
+        {{5, 1, 2}, {}, edit(Part::sides, Fixed::scale / 2)}, {{10, 1, 3}, {}, edit(Part::reset, 0)}};
     for (auto& command : replay.commands) command.debug = true;
     const auto bytes = tactical::write_replay(replay);
     expect(static_cast<bool>(bytes), "movement encodes");
@@ -158,17 +159,400 @@ void test_movement_commands() {
         if (tick == 6) {
             const auto saved = first.value().save_checkpoint_state();
             expect(saved && second.value().load_checkpoint_state(saved.value())
+                && second.value().space_movement_rules().sides == decimal("0.5")
                 && second.value().space_movement_rules().parking_room && second.value().sensors().front().half_extents == model,
                 "live route box and parking survive a save");
         }
     }
     expect(second.value().space_movement_rules() == second.value().initial_space_movement_rules()
         && second.value().sensors().front().half_extents == Vec2{}, "reset restores file geometry and setup rules");
+    // Kit.8 did not write tag 27 when parking was turned on after launch.
+    auto live = replay;
+    live.commands.resize(2);
+    auto journal = tactical::write_replay(live).value();
+    const std::array<std::uint8_t, 8> marker{27, 0, 4, 0, 15, 0, 0, 0};
+    const auto tag_at = std::search(journal.begin(), journal.end(), marker.begin(), marker.end());
+    expect(tag_at != journal.end(), "live movement in an off battle identifies the new parking rules");
+    if (tag_at != journal.end()) {
+        // Recover a value 3 battle with live edits. Once resumed, even a
+        // tick with only an ordinary move must retain the turn transition.
+        tag_at[4] = 3;
+        const auto side = tactical::parse_replay(journal).value();
+        for (const int version : {3, 10, 11, 12, 13}) {
+            auto fixture = side;
+            fixture.setup.space_fleet_grouping = version == 10 || version == 12;
+            fixture.setup.circle_parking = version == 12;
+            if (version >= 12) fixture.parking_transition = 1;
+            if (version != 3) fixture.turn_transition = 5;
+            auto current = tactical::TacticalSession::from_replay(fixture, sensors, {}, table).value();
+            for (int i = 0; i < 6; ++i) (void)current.step(executor).value();
+            if (version == 3) {
+                auto restored = tactical::TacticalSession::from_replay(fixture, sensors, {}, table).value();
+                expect(static_cast<bool>(restored.load_checkpoint_state(current.save_checkpoint_state().value())),
+                    "a value 3 battle with movement edits resumes");
+                current = std::move(restored);
+            }
+            expect(static_cast<bool>(current.submit({{7, 1, 0}, {1}, tactical::MovePayload{at(500, 0, 0)}})),
+                "submit a normal move after the transition");
+            (void)current.step(executor).value();
+            (void)current.step(executor).value();
+            const auto fragment = current.record_last_tick();
+            const auto encoded = tactical::write_replay(fragment);
+            expect(encoded && fragment.commands.size() == 1 && fragment.turn_transition == (version == 3 ? 6U : 5U)
+                && tactical::parse_replay(encoded.value()).value() == fragment, "ordinary last-tick move retains the turn transition");
+        }
+        journal.erase(tag_at, tag_at + 8);
+        journal[10] -= 8;
+        --journal[104];
+        auto legacy = tactical::parse_replay(journal);
+        expect(legacy && tactical::write_replay(legacy.value()).value() == journal, "untagged kit.8 log round trips");
+        if (legacy) {
+            auto original = tactical::TacticalSession::from_replay(legacy.value(), sensors, {}, table).value();
+            for (int i = 0; i < 6; ++i) (void)original.step(executor).value();
+            expect(original.space_movement_rules().parking_room && original.space_movement_rules().sides == units(1),
+                "untagged live enable plays with circles");
+            auto resumed = tactical::TacticalSession::from_replay(legacy.value(), sensors, {}, table).value();
+            auto early = tactical::TacticalSession::from_replay(live, sensors, {}, table).value();
+            for (int i = 0; i < 6; ++i) (void)early.step(executor).value();
+            const auto early_save = early.save_checkpoint_state().value();
+            auto untagged = tactical::TacticalSession::from_replay(legacy.value(), sensors, {}, table).value();
+            expect(untagged.load_checkpoint_state(early_save) && untagged.record() == early.record()
+                && untagged.save_checkpoint_state().value() == early_save, "the side layout bit disambiguates early untagged saves");
+            const auto state = original.save_checkpoint_state().value();
+            expect(resumed.load_checkpoint_state(state) && resumed.save_checkpoint_state().value() == state,
+                "old live movement fields restore exactly");
+            (void)resumed.step(executor).value();
+            expect(resumed.space_movement_rules().sides == initial.sides, "live-enabled save adopts side room");
+            const auto log = tactical::parse_replay(tactical::write_replay(resumed.record()).value()).value();
+            auto playback = tactical::TacticalSession::from_replay(log, sensors, {}, table).value();
+            for (int i = 0; i < 7; ++i) (void)playback.step(executor).value();
+            expect(playback.state_sha256() == resumed.state_sha256(), "live migration plays at its recorded tick");
+        }
+    }
+    replay.setup.space_fleet_grouping = true;
+    auto old = tactical::write_replay(replay);
+    if (old) {
+        const std::array<std::uint8_t, 8> tag{27, 0, 4, 0, 14, 0, 0, 0};
+        auto& data = old.value();
+        const auto at_tag = std::search(data.begin(), data.end(), tag.begin(), tag.end());
+        expect(at_tag != data.end(), "fleet turns write version fourteen");
+        if (at_tag != data.end()) {
+            at_tag[4] = 1;
+            const auto legacy = tactical::parse_replay(data);
+            expect(legacy && legacy.value().setup.circle_parking, "a circle-only fleet replay keeps circles");
+        }
+    } else expect(false, "fleet replay encodes");
     replay.commands.front().payload = edit(Part::minturnspeed, 0);
     expect(!tactical::write_replay(replay), "the journal refuses out-of-range movement values");
 }
 
+void test_fleet_replan() {
+    // At half width the first 400-unit step becomes 200, exactly the
+    // other ship's destination. Only the leading ship changes speed.
+    auto initial = setup({{1, corvette_type, 1, at(-1800, 0, 0), yaw(0), {}},
+                          {2, corvette_type, 1, at(-2000, 0, 0), yaw(0), {}},
+                          {3, frigate_type, 1, at(0, 1500, 0), yaw(0), {}}});
+    initial.space_fleet_grouping = initial.debug_permitted = true;
+    tactical::AbilityProfile boost;
+    boost.kind = tactical::AbilityKind::turbo;
+    boost.expiration_frames = 600;
+    boost.recharge_frames = 1500;
+    boost.modifiers.speed = units(2);
+    tactical::AbilityTable abilities;
+    abilities.profiles = {{corvette_type, {boost}, false}};
+    abilities.humans = abilities.autofire_defaults = {1};
+    for (const unsigned budget : {1U, 100000U}) {
+        auto table = foc_table();
+        table.avoidance->destination_search_increment = units(400);
+        table.avoidance->search_budget = budget;
+        table.avoidance->search_slice = 1;
+        table.footprints.front().hull_sweep = units(100);
+        table.footprints.front().hull_side = units(50);
+        auto& blocker = table.footprints.back();
+        blocker.layer = tactical::SpaceLayer::corvette;
+        blocker.x_extent = blocker.y_extent = units(10);
+        blocker.hull_sweep = units(40);
+        auto created = tactical::TacticalSession::create(initial, {}, {}, table, {}, {}, {}, abilities);
+        expect(static_cast<bool>(created), "fleet speed session created");
+        if (!created) return;
+        auto& session = created.value();
+        tactical::PlayerCommand sides{{0, 1, 0}, {}, tactical::BattleCheatPayload{tactical::BattleCheatKind::movement,
+            static_cast<std::uint32_t>(tactical::MovementPart::sides), Fixed::scale / 2}};
+        sides.debug = true;
+        expect(session.submit(sides)
+            && session.submit({{1, 1, 1}, {1, 2}, tactical::MovePayload{at(-100, 0, 0), false, false, units(0)}})
+            && session.submit({{12, 1, 2}, {3}, tactical::ScriptTeleportPositionPayload{at(0, 0, 0)}})
+            && session.submit({{15, 1, 3}, {1}, tactical::AbilityPayload{tactical::AbilityKind::turbo,
+                tactical::AbilityAction::activate}}), "fleet replan orders submit");
+        const eawr::sim::InlineExecutor executor;
+        bool sliced = false;
+        for (unsigned tick = 0; tick < 32; ++tick) {
+            const auto step = session.step(executor);
+            expect(static_cast<bool>(step), "speed change steps");
+            if (!step) return;
+            if (tick >= 15 && !sliced && session.sliced_searches().searches) {
+                sliced = true;
+                const auto saved = session.save_checkpoint_state();
+                expect(saved && session.load_checkpoint_state(saved.value()), "speed replan restores in flight");
+            }
+        }
+        const auto a = session.motion_state(1), b = session.motion_state(2);
+        expect(sliced == (budget == 1) && a && b && !a->nodes.empty() && !b->nodes.empty()
+            && a->start_tick > b->start_tick && near(b->target, at(-200, 0, 0), units(1))
+            && distance(a->nodes.back().position, b->nodes.back().position) >= units(100)
+            && distance(a->nodes.back().position, at(0, 0, 0)) >= units(70),
+            "speed replan keeps its fleet reservations without restarting the other ship");
+    }
+}
+
+void test_closed_fleet() {
+    // No in-bounds point clears even one full beam. The circle planner
+    // still flies to the clamped point. All repairs complete at the common landing.
+    auto table = foc_table();
+    table.avoidance->search_budget = 1;
+    table.footprints.front().hull_sweep = units(3500);
+    auto initial = setup({{1, corvette_type, 1, at(600, 0, 0), yaw(180), {}},
+                          {2, corvette_type, 1, at(900, 0, 0), yaw(180), {}},
+                          {3, corvette_type, 1, at(1200, 0, 0), yaw(180), {}}});
+    initial.space_fleet_grouping = true;
+    tactical::MapBox box;
+    box.move_bounds = tactical::MoveBounds{units(-1000), units(-200), units(1300), units(200)};
+    const eawr::sim::InlineExecutor executor;
+    std::vector<Vec3> targets;
+    for (const bool circle : {true, false}) {
+        initial.circle_parking = circle;
+        auto created = tactical::TacticalSession::create(initial, {}, {}, table, {}, {}, {}, {}, {}, box);
+        expect(static_cast<bool>(created), "closed fleet starts");
+        if (!created) return;
+        auto& session = created.value();
+        expect(static_cast<bool>(session.submit({{1, 1, 0}, {1, 2, 3},
+            tactical::MovePayload{at(-1000, 0, 0), false, false, units(180)}})), "closed fleet move submits");
+        for (unsigned tick = 0; tick < 145; ++tick) {
+            const auto step = session.step(executor);
+            expect(static_cast<bool>(step), "closed fleet advances");
+            if (!step) return;
+            if (tick == 1 + table.avoidance->search_delay && !circle) {
+                const auto saved = session.save_checkpoint_state();
+                expect(saved && session.load_checkpoint_state(saved.value()), "a closed fleet saves immediately after landing");
+            }
+        }
+        for (const auto id : {1U, 2U, 3U}) {
+            const auto path = session.motion_state(id);
+            expect(path && !path->nodes.empty() && path->start_tick == 2 + table.avoidance->search_delay,
+                "every ship moves without restarting after the retry interval");
+            if (!path || path->nodes.empty()) return;
+            if (circle) targets.push_back(path->target);
+            else expect(path->target == targets[id - 1], "closed repair uses the original full-circle destination");
+        }
+    }
+}
+
+void test_fleet_pad() {
+    // Mixed hulls, no hand-supplied places. The map forces the fleet
+    // to bend below a pad before returning to a close pair of endpoints.
+    auto table = foc_table();
+    auto& large = table.footprints.front();
+    large.hull_sweep = units(100);
+    large.hull_side = units(50);
+    auto& small = table.footprints.back();
+    small.layer = tactical::SpaceLayer::corvette;
+    small.x_extent = small.y_extent = units(28);
+    small.radius = units(40);
+    small.hull_sweep = units(80);
+    small.hull_side = units(55);
+    table.footprints.push_back({.type_id = 9001, .layer = tactical::SpaceLayer::static_object,
+        .radius = decimal("206.25"), .obstacle = true});
+    auto initial = setup({{1, corvette_type, 1, at(-1800, 0, 0), yaw(0), {}},
+                          {2, frigate_type, 1, at(-1800, 110, 0), yaw(0), {}},
+                          {3, 9001, 1, at(-600, 0, 0), yaw(0), {}}});
+    initial.space_fleet_grouping = initial.debug_permitted = true;
+    tactical::MapBox box;
+    box.move_bounds = tactical::MoveBounds{units(-5000), units(-5000), units(5000), units(120)};
+    auto created = tactical::TacticalSession::create(initial, {}, {}, table, {}, {}, {}, {}, {}, box);
+    expect(static_cast<bool>(created), "mixed pad session starts");
+    if (!created) return;
+    auto& session = created.value();
+    tactical::PlayerCommand sides{{0, 1, 0}, {}, tactical::BattleCheatPayload{tactical::BattleCheatKind::movement,
+        static_cast<std::uint32_t>(tactical::MovementPart::sides), Fixed::scale / 2}};
+    sides.debug = true;
+    expect(session.submit(sides) && session.submit({{1, 1, 1}, {1, 2}, tactical::MovePayload{at(0, 55, 0)}}),
+        "mixed pad fleet ordered");
+    const eawr::sim::InlineExecutor executor;
+    for (unsigned tick = 0; tick < 1800; ++tick) {
+        const auto step = session.step(executor);
+        expect(static_cast<bool>(step), "mixed pad move steps");
+        if (!step) return;
+    }
+    const auto a = session.unit_state(1), b = session.unit_state(2);
+    if (!a || !b) { expect(false, "both pad ships survive"); return; }
+    const auto radians = [](const auto& ship) {
+        return static_cast<double>(tactical::yaw_degrees(ship.rotation).value().raw()) / Fixed::scale * std::acos(-1.0) / 180;
+    };
+    const auto first = radians(*a), second = radians(*b);
+    const auto dx = static_cast<double>(a->position.x.raw() - b->position.x.raw()) / Fixed::scale;
+    const auto dy = static_cast<double>(a->position.y.raw() - b->position.y.raw()) / Fixed::scale;
+    bool clear = false;
+    for (const auto angle : {first, second, first + std::acos(-1.0) / 2, second + std::acos(-1.0) / 2}) {
+        const auto projection = [](double delta, double length, double beam) {
+            return length * std::abs(std::cos(delta)) + beam * std::abs(std::sin(delta));
+        };
+        clear |= std::abs(dx * std::cos(angle) + dy * std::sin(angle)) >=
+            projection(first - angle, 86, 50) + projection(second - angle, 58, 55);
+    }
+    const auto left = session.motion_state(1), right = session.motion_state(2);
+    expect(a->position.x > units(-500) && b->position.x > units(-500) && clear
+        && left && right && left->kind == tactical::MotionKind::none
+        && right->kind == tactical::MotionKind::none, "mixed hulls separate at rest beyond the pad");
+}
+
+void test_fleet_edge() {
+    // All three offsets clamp to the low edge or just inside it. The two
+    // leftmost ships would otherwise receive identical frozen destinations.
+    auto table = foc_table();
+    table.avoidance->search_slice = 1;
+    table.footprints.front().hull_sweep = units(100);
+    table.footprints.front().hull_side = units(50);
+    auto initial = setup({{1, corvette_type, 1, at(600, 0, 0), yaw(180), {}},
+                          {2, corvette_type, 1, at(900, 0, 0), yaw(180), {}},
+                          {3, corvette_type, 1, at(1200, 0, 0), yaw(180), {}}});
+    initial.space_fleet_grouping = true;
+    tactical::MapBox box;
+    box.move_bounds = tactical::MoveBounds{units(-1000), units(-3000), units(3000), units(3000)};
+    std::vector<std::string> reference;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        auto created = tactical::TacticalSession::create(initial, {}, {}, table, {}, {}, {}, {}, {}, box);
+        expect(static_cast<bool>(created), "fleet edge session starts");
+        if (!created) return;
+        auto& session = created.value();
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        expect(static_cast<bool>(session.submit({{1, 1, 0}, {1, 2, 3},
+            tactical::MovePayload{at(-1000, 0, 0), false, false, units(180)}})), "fleet edge move accepted");
+        std::vector<std::string> hashes;
+        for (unsigned tick = 0; tick < 12; ++tick) {
+            const auto step = session.step(executor);
+            expect(static_cast<bool>(step), "fleet edge move steps");
+            if (!step) return;
+            hashes.push_back(step.value().state_sha256);
+            if (tick == 2 && workers != 1) {
+                const auto saved = session.save_checkpoint_state();
+                expect(session.sliced_searches().searches == 3 && saved && session.load_checkpoint_state(saved.value()),
+                    "all three fleet searches resume before reconciliation");
+            }
+        }
+        if (workers == 1) reference = hashes;
+        else expect(hashes == reference, "restored fleet places agree on every worker count");
+        std::vector<Vec3> places;
+        for (const auto id : {1U, 2U, 3U}) {
+            const auto plan = session.motion_state(id);
+            expect(plan && !plan->nodes.empty(), "each edge ship gets an open place");
+            if (!plan || plan->nodes.empty()) continue;
+            const auto point = plan->nodes.back().position;
+            for (const auto& other : places)
+                expect(distance(point, other) >= units(130), "fleet destinations clear both beams at the edge");
+            places.push_back(point);
+        }
+    }
+}
+
+void test_pass_intervals() {
+    // At every multiple of eight frames the centres are at least eight units
+    // apart. They coincide four ticks into the first interval.
+    const auto straight = [](int x, int speed) {
+        tactical::MotionState route;
+        route.kind = tactical::MotionKind::path;
+        route.start_position = at(x, 0, 0);
+        route.start_speed = units(speed);
+        route.target = at(x + 1024 * speed, 0, 0);
+        route.nodes = {{{}, route.start_position, {}, route.start_speed},
+                       {units(1024), route.target, {}, route.start_speed}};
+        return route;
+    };
+    auto rear = straight(0, 3), front = straight(8, 1);
+    const tactical::MotionProfile limits{corvette_type, units(4), units(1), units(1), units(5), units(1)};
+    const Vec2 hull{units(1), units(1)};
+    std::vector<tactical::FleetPass> group{{1, &rear, limits, tactical::SpaceLayer::corvette, {}, hull, units(2)},
+        {2, &front, limits, tactical::SpaceLayer::corvette, {}, hull, units(2)}};
+    const eawr::sim::InlineExecutor executor;
+    tactical::FleetPassBudget budget;
+    budget.remaining = 2;
+    const auto dropped = tactical::fleet_pass(executor, group, {}, {}, &budget);
+    expect(dropped && !dropped.value() && budget.remaining == 0 && rear == straight(0, 3) && front == straight(8, 1),
+        "a tick with no work left keeps the searched paths");
+    budget = {};
+    const auto checked = tactical::fleet_pass(executor, group, {}, {}, &budget);
+    expect(checked && budget.contacts == 1, "the pass sees contact at tick four between the old samples");
+    rear = straight(0, 2);
+    rear.target = at(255, 0, 0);
+    rear.nodes = {{{}, {}, {}, units(2)}, {units(127), at(254, 0, 0), {}, units(2)},
+                  {units(128), rear.target, {}, {}}};
+    front = straight(0, 1);
+    front.start_position = at(0, -140, 0);
+    front.target = at(0, 116, 0);
+    front.start_position.x = front.target.x = decimal("252.5");
+    front.start_yaw = units(90);
+    front.nodes = {{{}, front.start_position, units(90), units(1)},
+                   {units(256), front.target, units(90), units(1)}};
+    group.front().limits.deceleration = units(2);
+    budget = {};
+    const auto waiting = tactical::fleet_pass(executor, group, {}, {}, &budget);
+    expect(waiting && budget.contacts == 1, "the waiting hull stays at x=254 when the other ship passes at tick 140");
+    const auto remaining = budget.remaining;
+    group.resize(1024);
+    const auto oversized = tactical::fleet_pass(executor, group, {}, {}, &budget);
+    expect(oversized && !oversized.value() && budget.remaining == remaining, "a 1024-ship group skips passing before scanning");
+}
+
 void test_fleet_move() {
+    test_pass_intervals();
+    test_closed_fleet();
+    {
+        // Three groups reverse together in flight. The third is cancelled
+        // while it waits for the second to begin searching.
+        tactical::TacticalReplay queued;
+        queued.setup = setup({});
+        queued.setup.space_fleet_grouping = true;
+        queued.final_tick_count = 55;
+        for (unsigned g = 0; g < 3; ++g) {
+            const int y = 1600 * static_cast<int>(g) - 1600;
+            const auto id = 2 * g + 1;
+            queued.setup.units.push_back({id, corvette_type, 1, at(0, y - 70, 0), yaw(0), {}});
+            queued.setup.units.push_back({id + 1, corvette_type, 1, at(0, y + 70, 0), yaw(0), {}});
+            queued.commands.push_back({{1, 1, g}, {id, id + 1}, tactical::MovePayload{at(2000, y, 0)}});
+        }
+        for (unsigned g = 0; g < 3; ++g)
+            queued.commands.push_back({{30, 1, g}, {2 * g + 1, 2 * g + 2},
+                tactical::MovePayload{at(-2000, 1600 * static_cast<int>(g) - 1600, 0)}});
+        queued.commands.push_back({{31, 1, 0}, {5, 6}, tactical::StopPayload{}});
+        const auto first = run(queued, 1, false);
+        if (!first) { expect(false, "waiting turns start"); return; }
+        const auto& plans = first->motion_at_40;
+        expect(plans[0] && plans[2] && plans[0]->start_tick + 1 == plans[2]->start_tick
+            && plans[0]->target.x < Fixed{} && plans[2]->target.x < Fixed{}
+            && (!plans[4] || plans[4]->kind != tactical::MotionKind::path || plans[4]->target.x >= Fixed{}),
+            "turn groups start in order and a stop replaces the last wait");
+        for (unsigned tick = 30; tick <= 32; ++tick) {
+            const auto* a = unit_of(first->units[tick - 1], 3);
+            const auto* b = unit_of(first->units[tick], 3);
+            expect(a && b && a->position.x < b->position.x, "waiting ships keep moving forward");
+        }
+        for (const auto workers : {2U, 4U, 8U}) {
+            const auto other = run(queued, workers, true);
+            expect(other && other->hashes == first->hashes, "turn queue is independent of workers and storage order");
+        }
+        auto resumed = tactical::TacticalSession::from_replay(queued, {}, {}, foc_table()).value();
+        const eawr::sim::InlineExecutor inline_executor;
+        for (unsigned tick = 0; tick < queued.final_tick_count; ++tick) {
+            const auto result = resumed.step(inline_executor);
+            expect(result && result.value().state_sha256 == first->hashes[tick], "turn wait resumes exactly");
+            if (tick == 30) {
+                const auto save = resumed.save_checkpoint_state();
+                expect(save && resumed.load_checkpoint_state(save.value()), "turn queue saves before dispatch");
+            }
+        }
+    }
+    test_fleet_pad();
+    test_fleet_replan();
+    test_fleet_edge();
     test_movement_commands();
     tactical::SpaceMovementRules rules;
     rules.formation_turns = true;
@@ -179,6 +563,87 @@ void test_fleet_move() {
         ship.occupation_radius = units(60);
         line.push_back(ship);
     }
+    {
+        // DEV-66: two columns, lanes 200 apart, ids 1-3 and 4-6 from rear to front.
+        std::vector<tactical::FormationMember> pair;
+        for (int i = 0; i < 6; ++i) {
+            auto ship = line.front();
+            ship.entity = static_cast<eawr::sim::EntityId>(i + 1);
+            ship.type_id = corvette_type;
+            ship.position = at((i % 3 - 1) * 150, i < 3 ? -100 : 100, 0);
+            pair.push_back(ship);
+        }
+        const auto places = [](const std::vector<tactical::FormationMember>& ships) {
+            std::vector<std::pair<std::int64_t, std::int64_t>> result;
+            for (const auto& ship : ships) result.emplace_back(ship.offset.x.raw(), ship.offset.y.raw());
+            std::sort(result.begin(), result.end());
+            return result;
+        };
+        const auto turn = [&](std::vector<tactical::FormationMember> ships, int degrees = 180) {
+            const auto angle = tactical::fleet_layout(ships, at(-2000, 0, 0), {}, units(degrees), rules);
+            expect(angle.has_value(), "the columns keep their formation");
+            return ships;
+        };
+        const auto along = [](const std::vector<tactical::FormationMember>& ships, std::array<int, 6> x, const char* what) {
+            bool same = ships.size() == x.size();
+            for (std::size_t i = 0; same && i < x.size(); ++i)
+                same = near(ships[i].offset.x, units(x[i]), decimal("0.01"));
+            expect(same, what);
+        };
+        constexpr std::array<int, 6> kept{-150, 0, 150, -150, 0, 150};
+        constexpr std::array<int, 6> traded{150, 0, -150, 150, 0, -150};
+        auto untyped = pair;
+        for (auto& ship : untyped) ship.type_id = {};
+        along(turn(untyped), kept, "without types every ship keeps its own place");
+        along(turn(pair), traded, "equal ships in a column trade fore and aft");
+        expect(places(turn(pair)) == places(turn(untyped)), "the exchange leaves the set of places alone");
+        along(turn(pair, 135), kept, "a wheel never exchanges places");
+        auto mixed = pair;
+        mixed[4].type_id = frigate_type;
+        along(turn(mixed), kept, "one mixed column keeps every column in place");
+        auto alone = pair;
+        alone.push_back(pair.front());
+        alone.back().entity = 7;
+        alone.back().type_id = frigate_type;
+        alone.back().position = at(0, 300, 0);
+        const auto beside = turn(alone);
+        expect(near(beside[0].offset.x, units(150), decimal("0.01")) && near(beside[3].offset.x, units(150), decimal("0.01"))
+            && near(beside[6].offset.x, units(0), decimal("0.01")), "a ship alone in its column blocks no exchange");
+        for (const int shift : {4, 8}) {
+            auto crooked = pair;
+            crooked[0].position.y = units(-100 + shift);
+            const auto turned = turn(crooked);
+            auto same = crooked;
+            for (auto& ship : same) ship.type_id = {};
+            expect(places(turned) == places(turn(same))
+                && near(turned[0].offset.x, units(shift == 4 ? 150 : -150), decimal("0.01")),
+                "a column bent by more than a quarter of a half width keeps every ship in place");
+        }
+        for (const std::size_t slow : {0U, 2U}) {
+            auto damaged = pair;
+            damaged[slow].max_speed = units(1);
+            for (std::size_t i = 0; i < damaged.size(); ++i) if (i != slow) damaged[i].max_speed = units(3);
+            // Either end: ship 0 would be sent farther by an exchange, ship 2 less far.
+            along(turn(damaged), kept, "a column with a slowed ship keeps every column in place");
+        }
+        auto west = pair;
+        const auto heading = tactical::fleet_layout(west, at(-2000, 0, 0), {}, units(180), rules);
+        const auto before = places(west);
+        auto again = west;
+        const auto repeated = tactical::fleet_layout(again, at(-3000, 0, 0), heading, units(180), rules);
+        expect(repeated && places(again) == before && again[0].offset == west[0].offset,
+            "a repeated order exchanges nothing");
+        auto tied = west;
+        for (auto& ship : tied) ship.position = at(-2000, 0, 0);
+        const auto east = tactical::fleet_layout(tied, at(2000, 0, 0), heading, units(0), rules);
+        expect(east && tied[0].offset.x < tied[1].offset.x && tied[1].offset.x < tied[2].offset.x,
+            "ships level with each other are ranked by entity id");
+        for (auto& ship : west) ship.position = tactical::fleet_destination(at(-2000, 0, 0), ship.offset, units(180));
+        west.erase(west.begin() + 1);
+        const auto back = tactical::fleet_layout(west, at(2000, 0, 0), heading, units(0), rules);
+        expect(back && near(west[0].offset.x, units(-150), decimal("0.01"))
+            && near(west[1].offset.x, units(150), decimal("0.01")), "two about-faces restore the column after a loss");
+    }
     const auto layout = [&](const Vec3 click, const std::optional<Fixed> facing, const Vec3 last) {
         auto ships = line;
         const auto angle = tactical::fleet_layout(ships, click, {}, facing, rules);
@@ -187,10 +652,36 @@ void test_fleet_move() {
     };
     layout(at(1000, 0, 0), {}, at(1000, 100, 0));
     layout(at(0, 1000, 0), {}, at(-100, 1000, 0));
-    layout(at(-1000, 0, 0), {}, at(-1000, -100, 0));
+    layout(at(-1000, 0, 0), {}, at(-1000, 100, 0));
+    for (const int side : {-1, 1}) {
+        for (const int degrees : {0, 90, 134, 135, 136, 180}) {
+            auto ships = line;
+            ships.front().position.x = units(-50);
+            ships.back().position.x = units(50);
+            const auto click = at(1000, 0, 0);
+            auto front = tactical::fleet_layout(ships, click, {}, units(side * degrees), rules);
+            const int sign = degrees > 135 ? -1 : 1;
+            expect(front && ships.back().offset == Vec2{units(50), units(sign * 100)},
+                "given facing mirrors only across the heading beyond 135 degrees");
+            ships.erase(ships.begin() + 1);
+            front = tactical::fleet_layout(ships, click, front, units(0), rules);
+            expect(front && ships.back().offset == Vec2{units(50), units(100)},
+                "survivors reverse twice without changing places");
+        }
+        auto ships = line;
+        const auto diagonal = tactical::fleet_layout(ships, at(-1000, side * 1000, 0), {}, {}, rules);
+        expect(diagonal && *diagonal == units(side * 135) && ships.back().offset.y == units(100),
+            "an exact diagonal bearing wheels");
+        std::optional<Fixed> front;
+        for (int i = 1; i <= 12; ++i) {
+            front = tactical::fleet_layout(ships, at(0, 0, 0), front, units(side * (135 * i % 360)), rules);
+            expect(front && ships.back().offset.y == units(100), "repeated 135 degree turns always wheel");
+        }
+    }
     layout(at(1000, 0, 0), units(90), at(900, 0, 0));
     layout(at(0, 50, 0), {}, at(0, 150, 0));
     rules.formation_turns = false;
+    layout(at(-1000, 0, 0), units(180), at(-1000, 100, 0));
     layout(at(0, 1000, 0), {}, at(0, 1100, 0));
     rules.formation_turns = true;
     line[1].yaw = units(120);
@@ -276,10 +767,135 @@ void test_fleet_move() {
     replay.setup = setup({{1, corvette_type, 1, at(0, -100, 0), yaw(0), {}},
                           {2, frigate_type, 1, at(0, 100, 0), yaw(0), {}}});
     replay.setup.space_fleet_grouping = true;
-    replay.final_tick_count = 1800;
-    replay.commands = {{{1, 1, 0}, {1, 2}, tactical::MovePayload{at(1000, 0, 0)}},
-                       {{2, 1, 0}, {1, 2}, tactical::MovePayload{at(1000, 1000, 0), false, true}},
-                       {{3, 1, 0}, {1, 2}, tactical::MovePayload{at(0, 1000, 0), false, true, units(180)}}};
+    replay.final_tick_count = 2400;
+    replay.commands = {{{1, 1, 0}, {1, 2}, tactical::MovePayload{at(-1000, 0, 0)}},
+                       {{2, 1, 0}, {1, 2}, tactical::MovePayload{at(-1000, 1000, 0), false, true, units(90)}},
+                       {{3, 1, 0}, {1, 2}, tactical::MovePayload{at(0, 1000, 0), false, true, units(0)}}};
+    // Value 6 was recorded before equal ships exchanged places: a column keeps every ship in its
+    // own place, also after a save. Value 14 exchanges the two ships of the column.
+    {
+        auto column = replay;
+        column.setup = setup({{1, corvette_type, 1, at(-100, 0, 0), yaw(0), {}},
+                              {2, corvette_type, 1, at(100, 0, 0), yaw(0), {}}});
+        column.setup.space_fleet_grouping = true;
+        column.commands.resize(1);
+        column.final_tick_count = 45;
+        for (const bool exchange : {false, true}) {
+            column.setup.legacy_fleet_places = !exchange;
+            const auto wire = tactical::write_replay(column).value();
+            const std::array<std::uint8_t, 8> tag{27, 0, 4, 0, static_cast<std::uint8_t>(exchange ? 14 : 6), 0, 0, 0};
+            expect(std::search(wire.begin(), wire.end(), tag.begin(), tag.end()) != wire.end(),
+                "the exchange has its own recording value");
+            const auto decoded = tactical::parse_replay(wire).value();
+            expect(decoded.setup.legacy_fleet_places == !exchange, "the recording keeps the exchange rule");
+            const auto trace = run(decoded, 1, false, table);
+            const auto rear = at(exchange ? -1100 : -900, 0, 0), front = at(exchange ? -900 : -1100, 0, 0);
+            expect(trace && trace->motion_at_40.size() >= 2 && trace->motion_at_40[0] && trace->motion_at_40[1]
+                && near(trace->motion_at_40[0]->target, rear, units(1))
+                && near(trace->motion_at_40[1]->target, front, units(1)), "only the new value exchanges the column");
+            auto source = tactical::TacticalSession::from_replay(decoded, {}, {}, table).value();
+            auto resumed = tactical::TacticalSession::from_replay(decoded, {}, {}, table).value();
+            const eawr::sim::InlineExecutor executor;
+            (void)source.step(executor).value();
+            expect(static_cast<bool>(resumed.load_checkpoint_state(source.save_checkpoint_state().value())),
+                "a column saved before its turn resumes");
+            for (unsigned tick = 1; tick < 45; ++tick) {
+                (void)source.step(executor).value();
+                (void)resumed.step(executor).value();
+            }
+            expect(resumed.state_sha256() == source.state_sha256()
+                && resumed.record().setup.legacy_fleet_places != exchange,
+                "a resumed battle keeps its exchange rule");
+        }
+    }
+    // Kit 0.3.16-preview.2.kit.8 and Preview 3 both wrote extension 27
+    // value 1. Its turn must wheel even when the new rule would mirror.
+    {
+        auto turnaround = replay;
+        turnaround.commands.resize(1);
+        turnaround.final_tick_count = 45;
+        for (const int version : {1, 2, 4, 6, 8, 10, 12, 14, 16}) {
+            const bool wheel = version <= 4;
+            turnaround.setup.circle_parking = version == 1 || version == 4 || version == 8 || version == 12
+                || version == 16;
+            turnaround.setup.legacy_fleet_wheel = version == 2 || version == 4 || version == 10 || version == 12;
+            turnaround.setup.legacy_fleet_places = version > 1 && version < 14;
+            turnaround.parking_transition = turnaround.setup.circle_parking && version != 1
+                ? std::optional<std::uint64_t>{0} : std::nullopt;
+            turnaround.turn_transition = version == 10 || version == 12 ? std::optional<std::uint64_t>{1} : std::nullopt;
+            const auto wire = tactical::write_replay(turnaround).value();
+            const auto decoded = tactical::parse_replay(wire).value();
+            expect(tactical::write_replay(decoded).value() == wire, "legacy wheel and resumed turns preserve their tags");
+            if (version == 2 || version == 4) {
+                auto source = tactical::TacticalSession::from_replay(decoded, {}, {}, table).value();
+                const eawr::sim::InlineExecutor executor;
+                (void)source.step(executor).value();
+                auto resumed = tactical::TacticalSession::from_replay(decoded, {}, {}, table).value();
+                expect(static_cast<bool>(resumed.load_checkpoint_state(source.save_checkpoint_state().value())),
+                    "a side-parking save still loads");
+                for (unsigned tick = 1; tick < 45; ++tick) (void)resumed.step(executor).value();
+                const auto journal = tactical::parse_replay(tactical::write_replay(resumed.record()).value()).value();
+                const auto resumed_trace = run(journal, 1, false, table);
+                expect(journal.turn_transition == 1 && resumed_trace && !resumed_trace->motion_at_40.empty()
+                    && resumed_trace->motion_at_40[0]
+                    && near(resumed_trace->motion_at_40[0]->target, at(-1000, -100, 0), units(1)),
+                    "a save from main mirrors the next order and records the switch");
+            }
+            const auto trace = run(decoded, 1, false, table);
+            expect(trace && trace->motion_at_40.size() >= 2 && trace->motion_at_40[0] && trace->motion_at_40[1]
+                && near(trace->motion_at_40[0]->target, at(-1000, wheel ? 100 : -100, 0), units(1))
+                && near(trace->motion_at_40[1]->target, at(-1000, wheel ? -100 : 100, 0), units(1)),
+                "legacy turns wheel and new turns mirror after the recorded transition");
+            for (const std::size_t workers : {2U, 4U, 8U}) {
+                const auto again = run(decoded, workers, true, table);
+                expect(trace && again && trace->hashes == again->hashes, "reversal playback agrees across worker counts");
+            }
+        }
+    }
+    // Before #13655 a route stored an optional CommandKey, two Q24 offsets, a Q24
+    // heading and a bool. Check that exact wire image on both sides of PC-08.
+    for (const auto resume : {2U, 10U}) {
+        auto legacy = replay;
+        legacy.setup.circle_parking = true;
+        legacy.commands.resize(1);
+        legacy.commands.front() = {{1, 1, 0}, {1, 2}, tactical::MovePayload{at(1000, 0, 0), false, false, units(0)}};
+        legacy.final_tick_count = 45;
+        auto before = tactical::TacticalSession::from_replay(legacy, {}, {}, table).value();
+        const eawr::sim::InlineExecutor inline_executor;
+        for (unsigned tick = 0; tick < resume; ++tick) expect(static_cast<bool>(before.step(inline_executor)), "legacy step");
+        auto bytes = before.save_checkpoint_state().value();
+        std::vector<std::uint8_t> route{1};
+        const auto append = [&](std::uint64_t value, unsigned size) {
+            for (unsigned i = 0; i < size; ++i) {
+                route.push_back(static_cast<std::uint8_t>(value & 255U));
+                value >>= 8U;
+            }
+        };
+        append(1, 8);
+        append(1, 4);
+        append(0, 8);
+        append(0, 8);
+        append(static_cast<std::uint64_t>(units(-100).raw()), 8);
+        append(0, 8);
+        route.push_back(resume == 2 ? 1U : 0U);
+        const auto found = std::search(bytes.begin(), bytes.end(), route.begin(), route.end());
+        expect(found != bytes.end(), "legacy route has the exact Boolean pacing byte");
+        if (found == bytes.end()) continue;
+        auto loaded = tactical::TacticalSession::from_replay(legacy, {}, {}, table).value();
+        expect(loaded.load_checkpoint_state(bytes) && loaded.save_checkpoint_state().value() == bytes,
+            "old fleet state round trips unchanged");
+        legacy.parking_transition = resume;
+        const auto uninterrupted = run(legacy, 1, false, table);
+        expect(uninterrupted.has_value(), "legacy reference with transition");
+        if (uninterrupted) for (auto tick = resume; tick < legacy.final_tick_count; ++tick) {
+            const auto step = loaded.step(inline_executor);
+            expect(step && step.value().state_sha256 == uninterrupted->hashes[tick], "legacy fleet continuation");
+        }
+        found[static_cast<std::ptrdiff_t>(route.size() - 1)] = 4;
+        const auto rejected = before.load_checkpoint_state(bytes);
+        expect(!rejected && rejected.error().message.find("invalid fleet pacing") != std::string::npos,
+            "unknown pacing fails with the field name");
+    }
     const auto reference = run(replay, 1, false, table);
     expect(reference.has_value(), "a mixed fleet flies three legs");
     if (!reference) return;
@@ -289,7 +905,7 @@ void test_fleet_move() {
         "the faster ship leaves and arrives with the slower ship");
     const auto& final_units = reference->units.back();
     expect(distance(final_units[0].position, at(0, 1100, 0)) < units(8)
-        && distance(final_units[1].position, at(0, 900, 0)) < units(8), "the last queued leg keeps the original offsets");
+        && distance(final_units[1].position, at(0, 900, 0)) < units(8), "two queued quarter turns keep the reversed offsets");
     for (const std::size_t workers : {2U, 4U, 8U}) {
         auto wider = table;
         wider.avoidance->search_slice = 100;
@@ -522,6 +1138,16 @@ void test_search_budget() {
     std::vector<std::string> restored;
     static_cast<void>(trace(table, restored));
     expect(grouped && grouped->hashes == restored, "sliced save resumes identically");
+    replay.setup.circle_parking = true;
+    std::vector<std::string> migrated;
+    static_cast<void>(trace(table, migrated));
+    replay.parking_transition = 32;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const auto again = run(replay, workers, true, table);
+        expect(again && again->hashes == migrated, "frozen circle searches survive migration on all worker counts");
+    }
+    replay.parking_transition.reset();
+    replay.setup.circle_parking = false;
     replay.setup.space_fleet_grouping = false;
     auto pair = replay;
     pair.setup.units.resize(2);
@@ -531,6 +1157,7 @@ void test_search_budget() {
     const auto off = run(pair, 1, false);
     auto alternative = foc_table();
     alternative.footprints.front().hull_sweep = units(180);
+    alternative.footprints.front().hull_side = units(180);
     const auto unchanged = run(pair, 2, true, alternative);
     expect(off && unchanged && off->hashes == unchanged->hashes, "without the rule sweep data changes no hash");
     pair.setup.space_fleet_grouping = true;

@@ -37,6 +37,27 @@ std::uint64_t physical_memory_bytes() noexcept {
     return 0;
 }
 
+std::uint64_t available_memory_bytes() noexcept {
+#ifdef _WIN32
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof(memory);
+    if (GlobalMemoryStatusEx(&memory)) return memory.ullAvailPhys;
+#elif defined(__linux__)
+    try {
+        std::ifstream in("/proc/meminfo", std::ios::binary);
+        for (std::string line; std::getline(in, line);) {
+            if (line.rfind("MemAvailable:", 0) != 0) continue;
+            std::uint64_t kib = 0;
+            for (const char c : line) if (c >= '0' && c <= '9') kib = kib * 10 + static_cast<std::uint64_t>(c - '0');
+            return kib * 1024;
+        }
+    } catch (...) {
+        return 0;
+    }
+#endif
+    return 0;
+}
+
 ProcessMemory process_memory_bytes() noexcept {
     ProcessMemory memory;
 #ifdef _WIN32

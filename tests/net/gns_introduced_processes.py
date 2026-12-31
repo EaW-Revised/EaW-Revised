@@ -50,7 +50,8 @@ def run_case(mode):
 
 
 if __name__ == "__main__":
-    for mode in (0, 1, *([2] * 10), *([3] * 5), 4):
+    # "loopback": the two plain pairs, with the machine's network cards left out (EAWR_NET_LOOPBACK=1, set by CTest).
+    for mode in (0, 1) if sys.argv[2:] == ["loopback"] else (0, 1, *([2] * 10), *([3] * 5), 4):
         result = run_case(mode)
         if result != 0:
             raise SystemExit(result)

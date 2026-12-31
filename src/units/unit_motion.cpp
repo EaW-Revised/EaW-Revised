@@ -122,7 +122,7 @@ Fixed motion_product(Fixed value, Fixed scale, const std::string& object, const 
     return Fixed::from_raw(raw);
 }
 
-// Space_Layer names (FoC's SpaceLayerType); anything else is no layer (AV-U6).
+// Space_Layer names (FoC's space layers); anything else is no layer (AV-U6).
 [[nodiscard]] tactical::SpaceLayer space_layer(const std::string& text) {
     const auto name = detail::trim(text);
     if (detail::iequals(name, "Capital")) return tactical::SpaceLayer::capital;
@@ -141,10 +141,17 @@ Fixed motion_product(Fixed value, Fixed scale, const std::string& object, const 
 // else the larger collision half extent, times Scale_Factor. AT-10: the single-axis form takes the
 // model box's other axis (bow/stern from box Y, beam from box X) where a custom value is absent.
 // DEV-66. Attached meshes already share the model origin and bind pose.
-[[nodiscard]] Fixed hull_sweep(const UnitType& unit, core::LoadNoteBuffer& notes) {
+[[nodiscard]] Fixed hull_sweep(const UnitType& unit, Fixed& side, tactical::PassingHull& hull, core::LoadNoteBuffer& notes) {
+    Fixed low_x = Fixed::from_raw(INT64_MAX), high_x = Fixed::from_raw(INT64_MIN);
+    Fixed low_y = low_x, high_y = high_x;
     Fixed farthest{};
     bool vertices = false;
     const auto visit = [&](Fixed x, Fixed y) {
+        low_x = std::min(low_x, x);
+        high_x = std::max(high_x, x);
+        low_y = std::min(low_y, y);
+        high_y = std::max(high_y, y);
+        side = std::max(side, magnitude(x));
         Fixed xx, yy, square;
         if (!sim::math::try_multiply(x, x, xx) || !sim::math::try_multiply(y, y, yy)
             || !sim::math::try_add(xx, yy, square)) farthest = Fixed::from_raw(INT64_MAX);
@@ -159,7 +166,29 @@ Fixed motion_product(Fixed value, Fixed scale, const std::string& object, const 
     if (!vertices && unit.collision) {
         const auto& box = *unit.collision;
         visit(std::max(magnitude(box.min.x), magnitude(box.max.x)), std::max(magnitude(box.min.y), magnitude(box.max.y)));
+        low_x = box.min.x;
+        high_x = box.max.x;
+        low_y = box.min.y;
+        high_y = box.max.y;
     }
+    // A ship faces model -Y and its lateral axis is +X. Keep the centre
+    // separate from the pivot. Neither the route box nor parking changes.
+    const auto scale = unit.scale_factor.value_or(Fixed::from_raw(Fixed::scale));
+    const auto scaled = [&](Fixed& value) {
+        Fixed result{};
+        if (!sim::math::try_multiply(value, scale, result)
+            || magnitude(result).raw() > tactical::max_motion_coordinate * Fixed::scale) return false;
+        value = result;
+        return true;
+    };
+    if (scaled(low_x) && scaled(high_x) && scaled(low_y) && scaled(high_y) && high_x > low_x && high_y > low_y) {
+        hull.half = {Fixed::from_raw((high_y.raw() - low_y.raw() + 1) / 2),
+                     Fixed::from_raw((high_x.raw() - low_x.raw() + 1) / 2)};
+        hull.centre = {Fixed::from_raw(-(high_y.raw() + low_y.raw()) / 2),
+                       Fixed::from_raw((high_x.raw() + low_x.raw()) / 2)};
+    }
+    side = motion_product(side, unit.scale_factor.value_or(Fixed::from_raw(Fixed::scale)), unit.id,
+        "Scale_Factor", "EAWR-LOAD-0157", notes);
     Fixed radius{};
     if (farthest.raw() == INT64_MAX || !sim::math::try_sqrt(farthest, radius)) return Fixed::from_raw(INT64_MAX);
     return motion_product(radius, unit.scale_factor.value_or(Fixed::from_raw(Fixed::scale)), unit.id,
@@ -388,8 +417,11 @@ std::optional<core::Diagnostic> append_avoidance_footprints(const UnitTables& ta
                 if (auto geometry = footprint_of(unit->id, unit->movement.space_layer, unit->scale_factor, unit->footprint, load_notes)) {
                     geometry->footprint.asteroid_damage = unit->footprint.hazard.asteroid_damage;
                     geometry->footprint.locomotor = unit->locomotion;
-                    if (!geometry->footprint.obstacle && geometry->footprint.layer != tactical::SpaceLayer::static_object)
-                        geometry->footprint.hull_sweep = hull_sweep(*unit, load_notes);
+                    if (!geometry->footprint.obstacle && geometry->footprint.layer != tactical::SpaceLayer::static_object) {
+                        tactical::PassingHull hull;
+                        geometry->footprint.hull_sweep = hull_sweep(*unit, geometry->footprint.hull_side, hull, load_notes);
+                        if (hull.half.x.raw()) table.passing_hulls.emplace(geometry->footprint.type_id, hull);
+                    }
                     if (geometry->original_extents)
                         table.original_extents.emplace(geometry->footprint.type_id, *geometry->original_extents);
                     table.footprints.push_back(geometry->footprint);
@@ -523,6 +555,63 @@ void append_squadron_motion_profiles(const UnitTables& tables, tactical::MotionT
               [](const auto& left, const auto& right) { return left.type_id < right.type_id; });
 }
 
+// FL-02, WSL-04/16a: the rows of one hangar list that launch. `flies` answers whether a type flies as a squadron.
+template <class Flies>
+std::vector<tactical::SpawnEntryProfile> spawn_entries(const ContentTypeSelection& type_selection, const Flies& flies,
+    const std::vector<SpawnEntry>& starting, const std::vector<SpawnEntry>& reserves, const bool with_reserves) {
+    std::vector<tactical::SpawnEntryProfile> result;
+    std::map<tactical::TypeId, std::int32_t> starting_counts;
+    for (const auto& entry : starting) {
+        const auto id = assets::object_type_crc(entry.squadron);
+        // WSL-04/16a: generic spawners accept ordinary ships in either tactical mode.
+        // Marker-created skirmish stations suppress garrisons on the live object instead.
+        // #5527: a spawn entry whose type is not a Squadron object is one single ship in either
+        // flight model. A FIGHTER_LOCOMOTOR type that is not a Squadron (kind craft, e.g. BFC's
+        // Raider_Corvette) has a solo squadron profile of its own, so flies() is true for
+        // it, but it still launches as a single ship placed by the free-spot search (WSL-16).
+        const auto* spawned = type_selection.find(entry.squadron);
+        const bool ship = spawned != nullptr
+            && ((spawned->kind == UnitKind::ship && !flies(id)) || (spawned->kind == UnitKind::craft && flies(id)));
+        if (!flies(id) && !ship) continue;
+        tactical::SpawnEntryProfile row;
+        row.squadron = id;
+        row.ship = ship;
+        row.arrival = ship && spawned->campaign_hyperspace;
+        // FL-22: enumerate every row, but count lookup takes the first match for its type.
+        row.starting = starting_counts.try_emplace(id, entry.count).first->second;
+        row.reserve = 0;
+        if (with_reserves) {
+            const auto reserve = std::find_if(reserves.begin(), reserves.end(), [&](const auto& candidate) {
+                return assets::object_type_crc(candidate.squadron) == id;
+            });
+            if (reserve != reserves.end()) row.reserve = reserve->count;
+        }
+        result.push_back(row);
+    }
+    return result;
+}
+
+template <class Tiers>
+const std::vector<SpawnEntry>& spawn_tier(const Tiers& tiers, const std::vector<SpawnEntry>& fallback,
+    const unsigned selected_tech) {
+    const bool authored = std::any_of(tiers.begin(), tiers.end(), [](const auto& rows) { return !rows.empty(); });
+    if (!authored) return fallback; // explicit synthetic Tech0 profiles
+    // The original has no tier above the last (#10793): a higher owner tech reads down from it.
+    for (auto tech = static_cast<int>(std::min<std::size_t>(selected_tech, tiers.size() - 1)); tech >= 0; --tech)
+        if (!tiers[static_cast<std::size_t>(tech)].empty()) return tiers[static_cast<std::size_t>(tech)];
+    static const std::vector<SpawnEntry> empty;
+    return empty;
+}
+
+// WSL-26: the registered station role is DUMMY_STAR_BASE in either behavior list; STARBASE is not a registered
+// behavior alias.
+bool star_base_role(const UnitType& unit) {
+    const auto starbase = [](const auto& names) {
+        return std::any_of(names.begin(), names.end(), [](const auto& name) { return detail::iequals(name, "DUMMY_STAR_BASE"); });
+    };
+    return starbase(unit.footprint.hazard.behavior) || starbase(unit.footprint.hazard.space_behavior);
+}
+
 void append_spawner_motion_profiles(const UnitTables& tables, tactical::MotionTable& table,
     const SpawnPolicy& spawn_policy, const bool& campaign,
     const Fixed& one, core::LoadNoteBuffer& load_notes) {
@@ -544,36 +633,8 @@ void append_spawner_motion_profiles(const UnitTables& tables, tactical::MotionTa
         tactical::SpawnerProfile spawner;
         spawner.type_id = assets::object_type_crc(unit.id);
         const auto entries = [&](const auto& starting, const auto& reserves) {
-            std::vector<tactical::SpawnEntryProfile> result;
-            std::map<tactical::TypeId, std::int32_t> starting_counts;
-            for (const auto& entry : starting) {
-                const auto id = assets::object_type_crc(entry.squadron);
-                // WSL-04/16a: generic spawners accept ordinary ships in either tactical mode.
-                // Marker-created skirmish stations suppress garrisons on the live object instead.
-                // #5527: a spawn entry whose type is not a Squadron object is one single ship in either
-                // flight model. A FIGHTER_LOCOMOTOR type that is not a Squadron (kind craft, e.g. BFC's
-                // Raider_Corvette) has a solo squadron profile of its own, so has_squadron() is true for
-                // it, but it still launches as a single ship placed by the free-spot search (WSL-16).
-                const auto* spawned = type_selection.find(entry.squadron);
-                const bool ship = spawned != nullptr
-                    && ((spawned->kind == UnitKind::ship && !has_squadron(id)) || (spawned->kind == UnitKind::craft && has_squadron(id)));
-                if (!has_squadron(id) && !ship) continue;
-                tactical::SpawnEntryProfile row;
-                row.squadron = id;
-                row.ship = ship;
-                row.arrival = ship && spawned->campaign_hyperspace;
-                // FL-22: enumerate every row, but count lookup takes the first match for its type.
-                row.starting = starting_counts.try_emplace(id, entry.count).first->second;
-                row.reserve = 0;
-                if (campaign || spawn_policy.mode == SpawnPolicy::Mode::skirmish) {
-                    const auto reserve = std::find_if(reserves.begin(), reserves.end(), [&](const auto& candidate) {
-                        return assets::object_type_crc(candidate.squadron) == id;
-                    });
-                    if (reserve != reserves.end()) row.reserve = reserve->count;
-                }
-                result.push_back(row);
-            }
-            return result;
+            return spawn_entries(type_selection, has_squadron, starting, reserves,
+                campaign || spawn_policy.mode == SpawnPolicy::Mode::skirmish);
         };
         spawner.entries = entries(unit.spawner->starting, unit.spawner->reserves);
         const auto delay = times(unit.spawner->delay_seconds.value_or(Fixed{}), Fixed::from_raw(30 * Fixed::scale),
@@ -619,30 +680,16 @@ void append_spawner_motion_profiles(const UnitTables& tables, tactical::MotionTa
             spawner.bays.push_back(bay);
         }
         spawner.mobile = unit.kind != UnitKind::station;
-        // WSL-26: the registered station role is DUMMY_STAR_BASE in either
-        // behavior list; STARBASE is not a registered behavior alias.
-        const auto starbase = [](const auto& names) {
-            return std::any_of(names.begin(), names.end(), [](const auto& name) { return detail::iequals(name, "DUMMY_STAR_BASE"); });
-        };
-        spawner.starbase = starbase(unit.footprint.hazard.behavior) || starbase(unit.footprint.hazard.space_behavior);
+        spawner.starbase = star_base_role(unit);
         const bool base_present = !spawner.entries.empty() || (spawner.starbase && !spawner.bays.empty());
         bool campaign_launches = false;
-        const auto select = [&](const auto& tiers, const auto& fallback, const unsigned selected_tech) -> const std::vector<SpawnEntry>& {
-                const bool authored = std::any_of(tiers.begin(), tiers.end(), [](const auto& rows) { return !rows.empty(); });
-                if (!authored) return fallback; // explicit synthetic Tech0 profiles
-                // The original has no tier above the last (#10793): a higher owner tech reads down from it.
-                for (auto tech = static_cast<int>(std::min<std::size_t>(selected_tech, tiers.size() - 1)); tech >= 0; --tech)
-                    if (!tiers[static_cast<std::size_t>(tech)].empty()) return tiers[static_cast<std::size_t>(tech)];
-                static const std::vector<SpawnEntry> empty;
-                return empty;
-        };
         if (spawn_policy.mode == SpawnPolicy::Mode::skirmish) {
             std::array<tactical::SpawnerProfile, 7> tiers;
             bool any = false;
             for (unsigned tech = 0; tech < 6; ++tech) {
                 tiers[tech] = spawner;
-                tiers[tech].entries = entries(select(unit.spawner->campaign_starting, unit.spawner->starting, tech),
-                    select(unit.spawner->campaign_reserves, unit.spawner->reserves, tech));
+                tiers[tech].entries = entries(spawn_tier(unit.spawner->campaign_starting, unit.spawner->starting, tech),
+                    spawn_tier(unit.spawner->campaign_reserves, unit.spawner->reserves, tech));
                 any = any || !tiers[tech].entries.empty();
             }
             tiers[6] = spawner;
@@ -652,8 +699,8 @@ void append_spawner_motion_profiles(const UnitTables& tables, tactical::MotionTa
         }
         if (campaign) for (const auto& owner : spawn_policy.owners) {
             auto selected = spawner;
-            selected.entries = entries(select(unit.spawner->campaign_starting, unit.spawner->starting, owner.tech),
-                select(unit.spawner->campaign_reserves, unit.spawner->reserves, owner.tech));
+            selected.entries = entries(spawn_tier(unit.spawner->campaign_starting, unit.spawner->starting, owner.tech),
+                spawn_tier(unit.spawner->campaign_reserves, unit.spawner->reserves, owner.tech));
             if (!selected.entries.empty() && !spawner.bays.empty()) campaign_launches = true;
             // An empty selected tier overrides a populated base profile as well.
             if (base_present || !selected.entries.empty())
@@ -683,6 +730,37 @@ void append_spawner_motion_profiles(const UnitTables& tables, tactical::MotionTa
 }
 
 } // namespace
+
+Hangar hangar_of(const ContentTypeSelection& type_selection, const UnitType& unit) {
+    Hangar out;
+    if (!unit.spawner || (unit.kind != UnitKind::ship && unit.kind != UnitKind::craft && unit.kind != UnitKind::station))
+        return out;
+    const bool bay = std::any_of(unit.hardpoints.begin(), unit.hardpoints.end(),
+        [](const Hardpoint& hardpoint) { return hardpoint.type == HardpointType::fighter_bay; });
+    if (!bay && !star_base_role(unit)) return out; // HD-13: nowhere to launch from
+    const auto craft = [](const UnitType* type) {
+        return type != nullptr && type->kind == UnitKind::craft && type->movement.max_speed && type->movement.max_rate_of_turn;
+    };
+    // The same types motion_table flies as a squadron: a craft by itself, or a squadron whose every member has flight data.
+    const auto flies = [&](const tactical::TypeId id) {
+        const auto* type = type_selection.find_by_id(id);
+        if (type == nullptr) return false;
+        if (type->kind == UnitKind::craft) return static_cast<bool>(craft(type));
+        return type->kind == UnitKind::squadron && !type->members.empty()
+            && std::all_of(type->members.begin(), type->members.end(),
+                [&](const auto& member) { return static_cast<bool>(craft(type_selection.find(member.craft))); });
+    };
+    for (unsigned tech = 0; tech < out.tiers.size(); ++tech)
+        out.tiers[tech] = spawn_entries(type_selection, flies,
+            spawn_tier(unit.spawner->campaign_starting, unit.spawner->starting, tech),
+            spawn_tier(unit.spawner->campaign_reserves, unit.spawner->reserves, tech), true);
+    Fixed frames;
+    const auto delay = unit.spawner->delay_seconds.value_or(Fixed{});
+    if (delay.raw() > 0 && sim::math::try_multiply(delay, Fixed::from_raw(tactical::logical_frames_per_second * Fixed::scale), frames))
+        out.delay_frames = static_cast<std::uint32_t>(std::min<std::int64_t>(frames.raw() / Fixed::scale,
+            std::numeric_limits<std::uint32_t>::max()));
+    return out;
+}
 
 sim::math::Vec2 scaled_route_box(const UnitType& type, core::LoadNoteBuffer* notes) {
     core::LoadNoteBuffer ignored;

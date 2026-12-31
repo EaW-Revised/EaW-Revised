@@ -279,6 +279,9 @@ bool MapMode::State::prepare_live_population(Node3D& host, const assets::Map& ma
         MenuTimeline::detail("live section battle effects");
     // #456: so do the model projectiles' slots.
     state.battle_effects = std::make_unique<BattleEffects>(host, *state.filesystem, *state.catalog);
+    state.battle_effects->set_death_clone_draw([live = state.live_session.get()](const sim::EntityId unit, const std::uint64_t tick) {
+        return live->death_clone_draw(unit, tick);
+    });
     state.battle_effects->set_workers(state.particle_workers.get());
     if (auto detail = state.battle_effects->set_particle_detail(state.live_options.particle_detail); !detail)
         return state.fail_ready(core::format_diagnostic(detail.error()));
@@ -398,6 +401,71 @@ bool MapMode::State::prepare_live_population(Node3D& host, const assets::Map& ma
     return true;
 }
 
+std::uint64_t MapMode::State::battle_picture_bytes(const RenderSettings& settings, const std::uint32_t width,
+    const std::uint32_t height) const {
+    const auto atlas = shadows ? static_cast<std::uint32_t>(shadow_settings(active_render_profile(), false).atlas_size) : 0U;
+    return battle_target_bytes(settings, width, height)
+        + battle_engine_bytes({.settings = settings, .width = width, .height = height, .shadow_atlas = atlas});
+}
+
+static void battle_picture_done() { gpu_memory_trace.first_picture(); }
+
+// Called once per battle, in the frame that draws it first.
+void MapMode::State::note_battle_picture() const {
+    auto* server = godot::RenderingServer::get_singleton();
+    const auto done = callable_mp_static(&battle_picture_done);
+    if (!server->is_connected("frame_post_draw", done))
+        server->connect("frame_post_draw", done, godot::Object::CONNECT_ONE_SHOT);
+    const auto* root = render_root();
+    if (root == nullptr) return;
+    const auto size = root->get_texture()->get_size();
+    gpu_memory_trace.picture_drawn(battle_picture_bytes(render_profile_detail::settings_of(*root),
+        static_cast<std::uint32_t>(std::max(0.0F, size.x)), static_cast<std::uint32_t>(std::max(0.0F, size.y))),
+        render_state().main_view_changes);
+}
+
+void MapMode::State::expect_battle_memory(const BattleFiles& files) {
+    watch_main_view();
+    const auto& state = render_state();
+    const auto memory = GodotRenderer::gpu_memory(true);
+    BattleMemoryNeed need;
+    // With --eawr-vram-budget off nothing is limited, so nothing is chosen either.
+    if (memory.budget.source != "off")
+        need.card_bytes = memory.budget.device_bytes != 0 ? memory.budget.device_bytes : state.memory.budget_bytes;
+    // The engine's other counter is that of the last picture drawn, and 0 before the first.
+    need.in_use_bytes = memory.blocks_used != 0 ? memory.blocks_used : memory.device_total;
+    need.files = files;
+    if (const auto* root = render_root()) {
+        const auto size = root->get_texture()->get_size();
+        const auto width = static_cast<std::uint32_t>(std::max(0.0F, size.x));
+        const auto height = static_cast<std::uint32_t>(std::max(0.0F, size.y));
+        const auto profile = state.profile.value_or(RenderProfile::retail);
+        // The limit on anti-aliasing as the battle will meet it: the planet of the loading screen is gone by then, and the card
+        // has told its size (in a run that starts with a battle it may not have yet).
+        const auto device = state.memory.device_local_bytes != 0 ? state.memory.device_local_bytes : memory.budget.device_bytes;
+        const auto views = 1U + state.extra_viewports.size() - std::min(state.extra_viewports.size(), state.loading_viewports.size());
+        const auto settings = budgeted_render_settings(effective_render_settings(profile, state.scene, state.override_aa,
+            state.supersampling), width, height, device, views, state.memory.budget_bytes).settings;
+        need.target_bytes = battle_target_bytes(settings, width, height);
+        // Not after a change of the main view, and no more than a battle with these settings leaves.
+        need.reused_bytes = std::min({gpu_memory_trace.kept_picture(state.main_view_changes),
+            battle_picture_bytes(settings, width, height), need.in_use_bytes});
+        const bool water = water_drawn == land_look::WaterLook::mirror || water_drawn == land_look::WaterLook::waves;
+        need.engine_bytes = battle_engine_bytes({.settings = settings, .width = width, .height = height,
+            .shadow_atlas = shadows ? static_cast<std::uint32_t>(shadow_settings(active_render_profile(), false).atlas_size) : 0,
+            .screen_copy = live_options.particle_detail.heat || water, .mirror_edge = water_mirror_made,
+            .ground = live_options.land});
+    }
+    need.files.texture_bytes = need.files.texture_bytes * battle_estimate_percent() / 100;
+    need.files.model_bytes = need.files.model_bytes * battle_estimate_percent() / 100;
+    need.engine_bytes += battle_growth_bytes(need.files);
+    if (!GodotRenderer::memory_rule()) return gpu_memory_trace.expect_battle(need);
+    const auto plan = plan_battle_memory(need, battle_overflow_now());
+    GodotRenderer::plan_battle_memory(plan.overflow_bytes, plan.texture_drop);
+    battle_memory.chosen = true;
+    gpu_memory_trace.expect_battle(need, plan);
+}
+
 SpacePopulateHook MapMode::State::make_population_hook() {
     State& state = *this;
     return state.space_population
@@ -420,6 +488,8 @@ SpacePopulateHook MapMode::State::make_population_hook() {
                     }
                 });
             }
+            if (live_session && !map_state->options.attract)
+                population->on_files_counted([map_state](const BattleFiles& files) { map_state->expect_battle_memory(files); });
             // MT-10. Both space entry paths have finished the backdrop (MT-09). The battle owns the
             // renderer from here, even when every effect was checked and no translator was started.
             if (map_state->shader_receipt) context.renderer.set_battle_filters(map_state->shader_receipt->filters);
@@ -434,7 +504,12 @@ SpacePopulateHook MapMode::State::make_population_hook() {
                             enqueue = context.enqueue] {
                 // Preloading is optional admission. Its failures retain the composed
                 // scene and a visible runtime fallback; they never cancel battle entry.
-                if (live_session) static_cast<void>(live_session->warm_campaign_slots(*population, *renderer));
+                if (live_session) {
+                    static_cast<void>(live_session->warm_campaign_slots(*population, *renderer));
+                    // FW-24: these props can draw immediately, including outside sensor contact.
+                    // GM-04/05: use only optional budget after the roster has been admitted.
+                    population->prewarm_map_textures(*renderer, live_session->unfogged_map_props());
+                }
                 if (emitters) {
                     core::load_profile::Scope prepare_emitters(core::load_profile::Phase::particles);
                     if (enqueue) {
@@ -483,6 +558,10 @@ SpacePopulateHook MapMode::State::make_population_hook() {
                     .message = map_state->failure, .logical_path = {}, .line = {}, .column = {}, .source_id = {}});
             }
             SpacePopulateResult result;
+            result.camera_fade = [population, live_session](GodotRenderer& renderer, const viewer::SpaceCameraFade& fade) {
+                population->apply_camera_fade(renderer, fade,
+                    live_session ? live_session->retreat_flight_slots() : std::set<std::size_t>{});
+            };
             if (context.enqueue) result.ready_instances = [population] { return population->instances(); };
             else result.instances = population->instances();
             result.tick = [population, live_session, map_state](GodotRenderer& renderer, const std::uint32_t sample) {
@@ -777,6 +856,7 @@ SpacePopulateHook MapMode::State::make_population_hook() {
                     // frame as the pre phase read it (one value per frame).
                     const auto effects_frame = [live_session, population, effects, frame_input, retiring]() -> bool {
                         const auto& in = *frame_input;
+                        effects->note_wreck_ends(live_session->wreck_ends_after(effects->wreck_ends_noted()));
                         effects->set_clones([population, retiring](const sim::EntityId unit, const std::string& bone)
                                 -> std::optional<BattleEffects::CloneBone> {
                             const auto posed = population->clone_bone_frame(unit, bone, *retiring);
@@ -1173,11 +1253,13 @@ bool MapMode::State::ready_space(Node3D& host, const assets::Map& map,
                 .session_records = std::move(session_records),
                 .battle_start = state.live_session ? state.live_session->start_data() : nullptr,
                 // The composed scene (the debug ship included) and its
-                // hardpoint states re-plan the attached effects (#136). The
-                // live session's units move: their emitters are UnitEmitters' (#394),
-                // so this static plan plans none.
-                .attached_effects = state.options.map_effects && state.catalog && !live
-                    ? std::function<bool(SpacePopulation&)>([&state, host = &host](SpacePopulation& population) {
+                // hardpoint states re-plan the attached effects (#136). In a
+                // battle the units move and their emitters are UnitEmitters' (#394):
+                // the plan holds the effects of the background objects alone (BP-75,
+                // legacy #13548). They never change, so ships that arrive plan nothing again.
+                .attached_effects = state.options.map_effects && state.catalog
+                    ? std::function<bool(SpacePopulation&)>([&state, host = &host, live, planned = false](SpacePopulation& population) mutable {
+                          if (live && std::exchange(planned, true)) return true;
                           return state.sync_space_attached(*host, population);
                       })
                     : std::function<bool(SpacePopulation&)>{},
@@ -1233,13 +1315,11 @@ bool MapMode::State::ready_space(Node3D& host, const assets::Map& map,
             }
         }
         if (state.space_population) {
-            SpacePopulation::AttachedEffects attached = state.space_attached_effects();
-            if (live) attached.cause = "--eawr-live-session: the live units' emitters follow them under unit_emitters (#394)";
-            state.space_population->set_attached_effects(std::move(attached));
+            state.space_population->set_attached_effects(state.space_attached_effects());
         }
         // Population compose re-plans over its own scene, which may admit
         // emitters (the debug ship's) this map-only plan has none of.
-        const bool attached_effects = state.populate && state.options.map_effects && state.catalog && !live;
+        const bool attached_effects = state.populate && state.options.map_effects && state.catalog;
         // #6448 J1: a new space view has no post-live camera pass installed yet (MapMode::process installs it).
         state.finalize_camera_installed = false;
         state.space = std::make_unique<SpaceEnvironment>(SpaceEnvironment::Options{
@@ -1288,6 +1368,8 @@ bool MapMode::State::ready_space(Node3D& host, const assets::Map& map,
             .effects = attached_effects ? SpaceEffectsHook{
                 .tick = [&state](const FixedCamera& camera, const std::uint32_t tick) {
                     if (!state.particles || !state.particles->has_work()) return true;
+                    // A background object that a superweapon has destroyed takes its effects with it.
+                    if (state.debris_props) state.particles->stop_attached(state.debris_props->hidden_environment_records());
                     // Sample n is n/30 s. Tactical ticks come from FD-74
                     // admission; standalone captures retain their held sample.
                     const bool admitted = state.live_session && !state.options.attract;
@@ -1322,7 +1404,9 @@ bool MapMode::State::ready_space(Node3D& host, const assets::Map& map,
                             << ", \"seed\": " << placed[index].seed
                             << ", \"capacity\": " << placed[index].capacity
                             << ", \"particles\": " << placed[index].stats.particles
-                            << ", \"particle_hash\": " << placed[index].stats.hash;
+                            << ", \"particle_hash\": " << placed[index].stats.hash
+                            << ", \"origin\": [" << placed[index].frame.origin.x << ", " << placed[index].frame.origin.y
+                            << ", " << placed[index].frame.origin.z << "]";
                         // Only a placement that has causes (a dropped effect, a skipped
                         // emitter) lists them, so the usual report keeps its shape.
                         if (!placed[index].causes.empty()) {

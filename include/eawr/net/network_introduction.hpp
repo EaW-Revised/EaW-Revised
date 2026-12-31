@@ -3,6 +3,7 @@
 #include "eawr/net/gns_room.hpp"
 #include "eawr/net/gns_signalling.hpp"
 #include "eawr/net/online_lobby.hpp"
+#include "eawr/net/seat_claim.hpp"
 #include <string_view>
 #include <utility>
 
@@ -47,6 +48,7 @@ public:
     ~NetworkOnlineLobby() override;
     std::string principal() const override;
     core::Result<OnlineRoomPage> list(std::string after = {}, std::uint32_t limit = 50) override;
+    core::Result<RunningGamePage> running(std::string after = {}) override;
     core::Result<OnlineRoomPublication> publish(OnlineRoomMetadata, std::string password = {}) override;
     core::Result<OnlineRoomPublication> publish_bridge(OnlineRoomMetadata, std::string password, std::string invitation, std::string ownership = {}) override;
     core::Result<void> heartbeat(const OnlineRoomPublication&, const OnlineRoomMetadata&) override;
@@ -133,6 +135,15 @@ public:
     core::Result<void> kick(PeerIndex slot) override;
     core::Result<void> lock() override;
     core::Result<bool> lock_roster(std::uint32_t seats, std::uint64_t revision) override;
+    // Hot join, host only (seat_claim.hpp). allow_claims turns joining on or off and says how many seats are free and what can be played; it takes
+    // effect when claims_allowed() returns the same values, and lasts for the room's life, also across a repair. Turning it
+    // off ends an open claim. Answer each notice before the relay's time runs out; every claim ends with one SeatClaimClosed.
+    core::Result<void> allow_claims(const SeatClaimSupport&, bool on, std::uint32_t free_seats, const SeatOfferList& offers);
+    std::optional<std::pair<bool, std::uint32_t>> claims_allowed() const;
+    std::optional<SeatClaimNotice> next_claim();
+    std::optional<SeatClaimClosed> next_claim_closed();
+    core::Result<void> accept_claim(std::uint32_t number, PeerIndex seat);
+    core::Result<void> refuse_claim(std::uint32_t number, SeatClaimRefusal reason = SeatClaimRefusal::refused);
     // Diagnostic snapshot only: count and latest EAWR-NET-1732/1733 renewal refusal, never credentials.
     std::pair<std::uint64_t, std::string> renewal_failure() const;
     core::Result<bool> repair_attachment(std::uint64_t epoch) override;

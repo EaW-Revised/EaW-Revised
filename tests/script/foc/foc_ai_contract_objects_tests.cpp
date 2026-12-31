@@ -677,6 +677,70 @@ void local_reveal_contracts() {
                 "V-25: " + call + " names its fault");
         }
     }
+    // V-26: Temporary_Reveal shows the same circle, holds nothing, and lets it regrow (V-15: gone 193 to 208 ticks later).
+    const auto temporary = [&](const std::string& call, const std::size_t workers) {
+        struct Run { std::vector<std::size_t> shown, others, held; std::vector<std::string> hashes, notes; } run;
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto made = t::TacticalSession::create(setup, {}, {}, {}, rules);
+        if (!made) return run;
+        auto host = ai::make_tactical_host();
+        host->world = &made.value();
+        host->view = foc::detail::build_view(made.value(), *made.value().snapshot());
+        auth::ModuleManifest manifest;
+        expect(manifest.add("STORY.LUA", "function Show(player, object) " + call + " end\n").has_value(), "V-26: module loads");
+        auth::SessionConfig config; config.tick_duration = {1, 30};
+        auto scripts = auth::ScriptScheduler::create(config, std::move(manifest));
+        if (!scripts) return run;
+        std::vector<eawr::core::Diagnostic> errors;
+        foc::tactical_ai_detail::register_globals(scripts.value(), host, errors);
+        expect(errors.empty() && scripts.value().create_instance(1, "STORY.LUA").has_value(), "V-26: binding registers");
+        auth::ScriptEvent event;
+        event.key = {1, auth::first_simulation_producer, 1, 0}; event.target = 1;
+        event.kind = auth::ScriptEvent::Kind::call; event.name = "Show";
+        event.arguments = {auth::Value{auth::Handle{foc::handle_player, 1}}, auth::Value{auth::Handle{foc::handle_game_object, 20}}};
+        expect(scripts.value().submit_event(std::move(event)).has_value(), "V-26: call queues");
+        auto linked = auth::ScriptedTacticalSession::create(std::move(made).value(), std::move(scripts).value());
+        if (!linked) return run;
+        auto& session = linked.value();
+        for (const auto verb : {foc::verb_fog_reveal, foc::verb_fog_undo_reveal})
+            expect(session.register_verb(verb, foc::tactical_ai_detail::translate_order).has_value(), "V-26: production command router");
+        for (int tick = 0; tick < 240; ++tick) {
+            host->world = &session.world();
+            host->view = foc::detail::build_view(session.world(), *session.world().snapshot());
+            const auto stepped = session.step(executor);
+            if (!stepped) { expect(false, "V-26: the world steps"); return run; }
+            for (const auto& note : stepped.value().scripts.diagnostics) run.notes.push_back(note.code + ": " + note.message);
+            const auto* fog = session.world().fog_cells();
+            const auto lit = [&](const std::size_t player) {
+                const auto cells = fog->values(player);
+                return static_cast<std::size_t>(std::count_if(cells.begin(), cells.end(), [](const auto cell) { return cell != 0; }));
+            };
+            run.shown.push_back(lit(0));
+            run.others.push_back(lit(1) + lit(2));
+            run.held.push_back(fog->local_reveal_count());
+            run.hashes.push_back(stepped.value().world.state_sha256);
+        }
+        return run;
+    };
+    const auto single = temporary("FogOfWar.Temporary_Reveal(player, object, 100)", 1);
+    expect(single.notes.empty() && single.shown.size() == 240, "V-26: the call runs without a note");
+    if (single.shown.size() == 240) {
+        expect(single.shown[0] == 0 && std::all_of(single.shown.begin() + 1, single.shown.begin() + 190, [&](const auto n) { return n == circle.size(); }),
+            "V-26: the circle around the object shows from the next tick and stays while it regrows");
+        expect(std::all_of(single.shown.begin() + 212, single.shown.end(), [](const auto n) { return n == 0; }), "V-26: it is fogged again after the regrowth");
+        expect(std::all_of(single.others.begin(), single.others.end(), [](const auto n) { return n == 0; }), "V-26: no other player sees it");
+        expect(std::all_of(single.held.begin(), single.held.end(), [](const auto n) { return n == 0; }), "V-26: no cell stays held");
+    }
+    for (const std::size_t workers : {2U, 4U, 8U})
+        expect(temporary("FogOfWar.Temporary_Reveal(player, object, 100)", workers).hashes == single.hashes, "V-26: 1/2/4/8 workers agree");
+    for (const auto& [call, note] : std::vector<std::pair<std::string, std::string>>{
+            {"FogOfWar.Temporary_Reveal(player)", "at least 2 parameters"}, {"FogOfWar.Temporary_Reveal(1, object, 5)", "expected a player"},
+            {"FogOfWar.Temporary_Reveal(player, object, 'far')", "must be a number"}, {"FogOfWar.Temporary_Reveal(player, 'nowhere', 5)", "valid position"},
+            {"FogOfWar.Temporary_Reveal(player, object)", "without a radius"}}) {
+        const auto run = temporary(call, 1);
+        expect(run.notes.size() == 1 && run.notes[0].find(note) != std::string::npos
+            && std::all_of(run.shown.begin(), run.shown.end(), [](const auto n) { return n == 0; }), "V-26: " + call + " reveals nothing and says why");
+    }
 }
 
 // legacy #6634 (HCB-75): Letter_Box_In / Letter_Box_Out of a tactical script are presentation requests. They reach the tick's

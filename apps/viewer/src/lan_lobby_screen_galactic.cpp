@@ -236,7 +236,7 @@ std::optional<std::string> EawrLanLobby::host_galactic_game(const net::GalacticL
     options.value().space_fleet_grouping = local_fleet_grouping();
     net::apply_new_room_defaults(options.value(),
         ActiveSettings::features().session_value(model::RevisedFeature::pending_battle_retreat) != 0,
-        ActiveSettings::features().session_value(model::RevisedFeature::untagged_story_events_mp) != 0);
+        ActiveSettings::features().session_value(model::RevisedFeature::untagged_story_events_mp) != 0, new_room_auto_resolve_rules());
     if (!match_->set_galactic_game(std::move(options).value())) return std::string("The campaign room could not be opened.");
     return std::nullopt;
 }
@@ -584,7 +584,8 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
     }
     if (options) {
         signature += "#" + std::to_string(options->custom) + "," + std::to_string(options->credits) + "," + std::to_string(options->starting_tech)
-            + "," + std::to_string(options->maximum_tech) + "," + std::to_string(options->allow_heroes) + "," + std::to_string(options->auto_resolve) + "," + std::to_string(options->vote_timeout) + "," + std::to_string(options->cheats_permitted) + "," + std::to_string(options->pending_retreat) + "," + std::to_string(options->space_fleet_grouping) + "," + std::to_string(options->untagged_story_events) + "," + options->difficulty;
+            + "," + std::to_string(options->maximum_tech) + "," + std::to_string(options->allow_heroes) + "," + std::to_string(options->auto_resolve) + "," + std::to_string(options->vote_timeout) + "," + std::to_string(options->cheats_permitted) + "," + std::to_string(options->pending_retreat) + "," + std::to_string(options->space_fleet_grouping) + "," + std::to_string(options->untagged_story_events) + "," + options->difficulty
+            + "," + std::to_string(static_cast<unsigned>(options->auto_resolve_selection.solver)) + "," + std::to_string(options->auto_resolve_selection.difficulty_modifiers);
     }
     impl.rows = rows;
     impl.visible_rows = shown_rows;
@@ -923,7 +924,9 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
             const String retreat_text = resolved(resources.text, "TEXT_EAWR_ALLOW_PENDING_RETREAT") + ": " + (options->pending_retreat ? "On" : "Off");
             lines.push_back(retreat_text);
             impl.retreat_line_tooltip = std::string(resolved(resources.text, "TEXT_EAWR_ALLOW_PENDING_RETREAT_TIP").utf8().get_data());
-            lines.push_back(text(std::string("Auto-resolve: ") + galactic_auto_resolve_captions[options->auto_resolve]));
+            lines.push_back(text(std::string("Auto-resolve: ") + galactic_auto_resolve_choices[galactic_auto_resolve_choice(options->auto_resolve)].caption));
+            for (const auto& line : viewer::auto_resolve_rule_lines(options->auto_resolve_selection,
+                     [&](const std::string& key) { return utf8(resolved(resources.text, key)); })) lines.push_back(text(line)); // #14110
             lines.push_back(text("Battle vote timeout: " + std::to_string(options->vote_timeout) + " s"));
             for (const auto& line : lines) {
                 list->add_item(line, Ref<Texture2D>(), false);
@@ -984,6 +987,7 @@ bool EawrLanLobby::galactic_item_selected(const int64_t index, const std::string
                 impl.galactic_options->input_delay);
             if (!fresh) { note_chat(model::ChatKind::error, fresh.error().message); break; }
             fresh.value().pending_retreat = impl.galactic_options->pending_retreat; // DEV-43: the room's rule is not a campaign choice
+            fresh.value().auto_resolve_selection = impl.galactic_options->auto_resolve_selection; // #14110: nor are the auto-resolve rules
             fresh.value().space_fleet_grouping = local_fleet_grouping();
             fresh.value().untagged_story_events = ActiveSettings::features().session_value(model::RevisedFeature::untagged_story_events_mp) != 0; // RF-07: the host's file value, not a loaded save's (#10305)
             // #8820: the room is at the seat limit (eight) from the start, LAN and online alike; the picked campaign only bounds admission.

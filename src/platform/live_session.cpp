@@ -245,6 +245,8 @@ bool LiveEventLog::presented(const tactical::Event& event) noexcept {
         || event.kind == tactical::EventKind::pad_construction_completed
         // Committed gifts notify the giving and receiving seats, including retained campaign battles.
         || (event.kind == tactical::EventKind::controller_changed && event.order == tactical::OrderKind::gift)
+        // SND-65: the audio consumer plays the local player's "victory is near" line.
+        || event.kind == tactical::EventKind::overwhelming_odds
         // WSW-33/34: the special weapon speech and pulse sounds are presented from these events.
         || event.kind == tactical::EventKind::special_weapon_fired || event.kind == tactical::EventKind::special_weapon_ready
         // TSW-15: the super weapon's speech, sounds, music, attack clip, explosion and debris props are presented from these.
@@ -252,6 +254,8 @@ bool LiveEventLog::presented(const tactical::Event& event) noexcept {
         || event.kind == tactical::EventKind::tsw_in_range || event.kind == tactical::EventKind::tsw_power_up_started
         || event.kind == tactical::EventKind::tsw_attack_started || event.kind == tactical::EventKind::tsw_target_destroyed
         || event.kind == tactical::EventKind::tsw_debris_created || event.kind == tactical::EventKind::tsw_sequence_complete
+        || (event.order == tactical::OrderKind::land_strike
+            && (event.kind == tactical::EventKind::order_accepted || event.kind == tactical::EventKind::order_rejected))
         // #7190: a refused reinforcement carries the simulation's reason for the reinforcement pane (rare, one row each).
         || (event.kind == tactical::EventKind::order_rejected && event.order == tactical::OrderKind::reinforce);
 }
@@ -420,9 +424,9 @@ public:
     Impl(std::optional<tactical::TacticalSession> session,
         std::unique_ptr<script::authoritative::ScriptedTacticalSession> scripted, const Options& options,
         std::function<core::Result<tactical::TacticalSession>()> rebuild_world, bool launch = true,
-        std::shared_ptr<const tactical::TacticalReplay> land_recording = {})
+        std::shared_ptr<const tactical::TacticalReplay> recording = {})
         : session_(std::move(session)), scripted_(std::move(scripted)), options_(options),
-          land_recording_(std::move(land_recording)),
+          recording_(std::move(recording)),
           event_log_({std::max(options.event_history, std::max<std::size_t>(options.history, 2)), options.event_bytes}),
           rebuild_world_(std::move(rebuild_world)) {
         options_.history = std::max<std::size_t>(options_.history, 2);
@@ -509,6 +513,9 @@ public:
                 return core::Result<void>::failure(std::move(error));
             }
             submission_notice_.reset();
+            order.issue_sequence.reset();
+            if (!recording_ && !order.tick && options_.reserve_issue_sequence && tactical::paused_economy_payload(order.payload))
+                order.issue_sequence = options_.reserve_issue_sequence();
             inbox_.push_back(std::move(order));
         }
         wake_.notify_all();
@@ -805,6 +812,11 @@ public:
         const tactical::OrderKind order, const std::span<const sim::EntityId> selected) const {
         const std::lock_guard lock(session_mutex_);
         return world().land_garrison_units(player, host, order, selected);
+    }
+
+    bool land_passenger_exit_open(const sim::EntityId host, const sim::EntityId occupant) const {
+        const std::lock_guard lock(session_mutex_);
+        return world().land_passenger_exit_open(host, occupant);
     }
 
     std::optional<tactical::LandGarrisonPointer> land_garrison_pointer(const tactical::PlayerId player,
@@ -1111,7 +1123,7 @@ private:
                 };
                 if (options_.pacing == Pacing::driven || holding()) {
                     if (service_driver_) wake_.wait_for(lock, std::chrono::milliseconds(2), due);
-                    // #10201: the command source is polled while paused, since a call-in given then runs at once.
+                    // #10201: the command source is polled while paused, to execute player economy commands.
                     else if (paused_ && options_.paused_command_source) wake_.wait_for(lock, std::chrono::milliseconds(16), due);
                     else wake_.wait(lock, due);
                 } else {
@@ -1153,7 +1165,7 @@ private:
             if (requested) save_now(std::move(requested));
             // Orders for a tick that already ran are refused now; the rest wait for their tick.
             submit_due(world().completed_tick(), false);
-            // #10201: a reinforcement call-in given while paused runs now, in the paused frame.
+            // #10201: a purchase, cancel or call-in given while paused runs now, in the paused frame.
             if (paused_now) service_paused_frame();
             pacing_lag_ms_ = dropped_wall_ms_ = 0.0;
             clock_reset_ = false;
@@ -1208,18 +1220,68 @@ private:
         }
     }
 
-    // Simulation thread only, while the battle is paused in a solo session: the reinforcement call-ins waiting in the command
+    // A producer can be polled after the normal inbox drain. Include orders issued before
+    // that poll, even if they arrived during the drain. Their reserved keys order the merge.
+    void collect_issued_orders(const std::vector<tactical::PlayerCommand>& sourced) {
+        if (!options_.reserve_issue_sequence || sourced.empty()) return;
+        const auto last = std::max_element(sourced.begin(), sourced.end(),
+            [](const auto& a, const auto& b) { return a.key.sequence < b.key.sequence; })->key.sequence;
+        const std::lock_guard lock(mutex_);
+        for (auto it = inbox_.begin(); it != inbox_.end();) {
+            if (!it->issue_sequence || *it->issue_sequence > last) { ++it; continue; }
+            held_.push_back(std::move(*it));
+            it = inbox_.erase(it);
+        }
+    }
+
+    // Merge only the untimed economy stream. Timed input, recordings and drivers retain
+    // their existing admission contracts. Hand-back preserves the original issue position.
+    static void visit_orders(std::vector<tactical::PlayerCommand>& sourced, std::vector<LiveOrder>& orders,
+        const auto& from_source, const auto& from_inbox) {
+        if (orders.empty() || sourced.empty()) {
+            for (auto& command : sourced) from_source(command);
+            for (auto& order : orders) from_inbox(order);
+            return;
+        }
+        std::map<tactical::PlayerId, std::size_t> cursor;
+        for (auto& command : sourced) {
+            const auto player = command.key.player_id;
+            auto& i = cursor[player];
+            for (; i < orders.size(); ++i) {
+                auto& order = orders[i];
+                if (!order.issue_sequence || order.issuer != player) continue;
+                if (*order.issue_sequence > command.key.sequence) break;
+                from_inbox(order);
+            }
+            from_source(command);
+        }
+        for (std::size_t i = 0; i < orders.size(); ++i) {
+            auto& order = orders[i];
+            if (!order.issue_sequence || i >= cursor[order.issuer]) from_inbox(order);
+        }
+    }
+
+    // Simulation thread only, while the battle is paused in a solo session: the economy commands waiting in the command
     // source and the held untimed ones run in the paused frame (#10201). Whatever the world cannot run there goes back
-    // to where it came from and runs with the next tick, as every call-in did before.
+    // to where it came from and runs with the next tick.
     void service_paused_frame() {
-        if (options_.step_driver || land_battle()) return;
+        if (options_.step_driver || land_battle() || world().initial_setup().controllers) return;
+        // The recording owns the first keys of this tick. Local input follows them at tick admission.
+        if (recording_) {
+            const auto next = std::lower_bound(recording_->commands.begin(), recording_->commands.end(), world().completed_tick(),
+                [](const auto& command, const auto tick) { return command.key.tick < tick; });
+            if (next != recording_->commands.end() && next->key.tick == world().completed_tick()) return;
+        }
         std::vector<tactical::PlayerCommand> sourced;
         if (options_.paused_command_source) sourced = options_.paused_command_source(world().completed_tick());
+        collect_issued_orders(sourced);
         std::vector<LiveOrder> orders;
         {
             const std::lock_guard lock(mutex_);
             for (auto order = held_.begin(); order != held_.end();) {
-                if (!order->tick && std::holds_alternative<tactical::ReinforcePayload>(order->payload)) {
+                if (!order->tick && tactical::paused_economy_payload(order->payload)) {
+                    // Producers without a shared allocator expose their order at each poll.
+                    if (!order->issue_sequence) order->issue_sequence = observed_issue_[order->issuer];
                     orders.push_back(std::move(*order));
                     order = held_.erase(order);
                 } else ++order;
@@ -1227,37 +1289,50 @@ private:
         }
         if (sourced.empty() && orders.empty()) return;
         const auto tick = world().completed_tick();
-        std::vector<tactical::PlayerCommand> ran, declined;
+        PausedCommandResult result;
         std::vector<LiveOrder> kept;
+        bool changed = false;
         std::vector<core::Diagnostic> refused;
         {
             const std::lock_guard lock(session_mutex_);
+            std::set<tactical::PlayerId> waiting;
             const auto attempt = [&](const tactical::PlayerCommand& command) -> std::optional<bool> {
-                auto serviced = scripted_ ? scripted_->reinforce_in_paused_frame(command) : session_->reinforce_in_paused_frame(command);
+                if (waiting.contains(command.key.player_id)) return false;
+                auto serviced = scripted_ ? scripted_->execute_in_paused_frame(command) : session_->execute_in_paused_frame(command);
                 if (!serviced) { refused.push_back(serviced.error()); return std::nullopt; }
+                if (!serviced.value()) waiting.insert(command.key.player_id);
                 return serviced.value();
             };
-            for (auto& command : sourced) {
+            visit_orders(sourced, orders, [&](auto& command) {
+                auto& observed = observed_issue_[command.key.player_id];
+                observed = std::max(observed, command.key.sequence + 1U);
                 command.key.tick = tick;
-                const auto outcome = attempt(command);
-                if (!outcome) continue;
-                if (*outcome) {
-                    auto& sequence = sequences_[command.key.player_id];
-                    sequence = std::max(sequence, command.key.sequence + 1U);
-                    ran.push_back(std::move(command));
-                } else declined.push_back(std::move(command));
-            }
-            for (auto& order : orders) {
+                // Held orders and the producer can independently pick the same number.
+                // Keep the reservation key intact and stamp the world copy at admission.
+                auto admitted = command;
+                auto& sequence = sequences_[command.key.player_id];
+                admitted.key.sequence = std::max(sequence, command.key.sequence);
+                const auto outcome = attempt(admitted);
+                if (!outcome) result.refused.push_back(std::move(command));
+                else if (*outcome) {
+                    sequence = admitted.key.sequence + 1U;
+                    result.next_sequence[command.key.player_id] = sequence;
+                    result.ran.push_back(std::move(command));
+                } else result.declined.push_back(std::move(command));
+            }, [&](LiveOrder& order) {
                 tactical::PlayerCommand command;
                 auto& sequence = sequences_[order.issuer];
                 command.key = {tick, order.issuer, sequence};
                 command.units = order.units;
                 command.payload = order.payload;
                 const auto outcome = attempt(command);
-                if (!outcome) continue;
-                if (*outcome) ++sequence;
+                if (!outcome) return;
+                if (*outcome) result.next_sequence[order.issuer] = ++sequence;
                 else kept.push_back(std::move(order));
-            }
+            });
+            // Settle reservations before production_view or a published frame can expose the new ledger.
+            changed = !result.next_sequence.empty();
+            if (options_.paused_command_done) options_.paused_command_done(std::move(result));
         }
         if (!kept.empty()) {
             const std::lock_guard lock(mutex_);
@@ -1267,10 +1342,7 @@ private:
             const std::lock_guard lock(mutex_);
             rejected_.insert(rejected_.end(), refused.begin(), refused.end());
         }
-        const bool changed = !ran.empty() || orders.size() > kept.size();
         if (changed) publish_paused_frame();
-        if (options_.paused_command_done && (!ran.empty() || !declined.empty()))
-            options_.paused_command_done(std::move(ran), std::move(declined));
     }
 
     // Simulation thread only: the paused world changed without a tick, so the newest snapshot is replaced by the world's
@@ -1296,26 +1368,33 @@ private:
 
     [[nodiscard]] bool land_battle() const { return world().initial_setup().domain == tactical::BattleDomain::land; }
 
+    // Attach PAUS only when its command enters the world, including driver and recovery installs.
+    // A partial recording must never contain a marker for a future, unsubmitted command.
+    core::Result<void> submit_world(const tactical::PlayerCommand& command) {
+        auto accepted = session_->submit(command);
+        if (accepted && recording_ && std::binary_search(recording_->paused_frame.begin(),
+                recording_->paused_frame.end(), command.key))
+            session_->mark_paused_frame(command.key);
+        return accepted;
+    }
+
     // The playback source interleaves recorded and live input. Only the recorded quit can pass
     // on playback. For live play use the selected human, independently of fog or landing visibility.
     bool land_quit_allowed(const tactical::PlayerCommand& command) const {
         if (options_.step_driver) return false;
-        if (!land_recording_) return options_.local_land_player == command.key.player_id;
-        const auto& commands = land_recording_->commands;
+        if (!recording_) return options_.local_land_player == command.key.player_id;
+        const auto& commands = recording_->commands;
         const auto found = std::lower_bound(commands.begin(), commands.end(), command.key,
             [](const auto& entry, const auto& key) { return entry.key < key; });
         return found != commands.end() && *found == command;
     }
 
-    // Submits what is due before `next_tick` runs, in the session's canonical order: when
-    // stepping, first the command source's commands with their own keys (UI-07), then the held
-    // orders for `next_tick` and the untimed ones, which take it; without stepping only held
-    // orders for executed ticks, which the session refuses. A held order takes its issuer's
-    // next sequence, one past the last it accepted from either path, only now: a preloaded
-    // later order never claims a key ahead of the issuer's earlier input.
+    // Timed orders claim their sequence only when due. For local solo input we assign
+    // world keys in merged issue order, keeping the producer keys for reservation tracking.
     void submit_due(const std::uint64_t next_tick, const bool stepping) {
         std::vector<tactical::PlayerCommand> sourced;
         if (stepping && options_.command_source) sourced = options_.command_source(next_tick);
+        if (stepping) collect_issued_orders(sourced);
         std::vector<LiveOrder> due;
         std::vector<LiveOrder> kept;
         for (auto& order : held_) {
@@ -1336,7 +1415,10 @@ private:
                 error.message = "Only the local land skirmish player can issue Quit.";
                 refused.push_back(std::move(error));
             };
-            for (const auto& command : sourced) {
+            visit_orders(sourced, due, [&](auto& command) {
+                if (!recording_ && !options_.step_driver && (options_.reserve_issue_sequence
+                    || observed_issue_.contains(command.key.player_id)))
+                    command.key.sequence = std::max(command.key.sequence, sequences_[command.key.player_id]);
                 if (std::holds_alternative<tactical::QuitPayload>(command.payload) && land_battle()
                     && !land_quit_allowed(command)) {
                     refuse_quit();
@@ -1347,17 +1429,16 @@ private:
                     input_.push_back(command);
                     auto& sequence = sequences_[command.key.player_id];
                     sequence = std::max(sequence, command.key.sequence + 1U);
-                } else if (auto submitted = session_->submit(command); !submitted) {
+                } else if (auto submitted = submit_world(command); !submitted) {
                     refused.push_back(submitted.error());
                 } else {
                     auto& sequence = sequences_[command.key.player_id];
                     sequence = std::max(sequence, command.key.sequence + 1U);
                 }
-            }
-            for (auto& order : due) {
+            }, [&](LiveOrder& order) {
                 if (std::holds_alternative<tactical::QuitPayload>(order.payload) && land_battle()) {
                     refuse_quit();
-                    continue;
+                    return;
                 }
                 tactical::PlayerCommand command;
                 auto& sequence = sequences_[order.issuer];
@@ -1369,12 +1450,12 @@ private:
                 } else if (scripted_) {
                     input_.push_back(std::move(command));
                     ++sequence;
-                } else if (auto submitted = session_->submit(command); !submitted) {
+                } else if (auto submitted = submit_world(command); !submitted) {
                     refused.push_back(submitted.error());
                 } else {
                     ++sequence;
                 }
-            }
+            });
         }
         if (!refused.empty()) {
             const std::lock_guard lock(mutex_);
@@ -1447,7 +1528,7 @@ private:
                         for (const auto& command : commands) {
                             if (scripted_) input_.push_back(command);
                             else {
-                                auto accepted = session_->submit(command);
+                                auto accepted = submit_world(command);
                                 if (!accepted) return core::Result<void>::failure(accepted.error());
                             }
                         }
@@ -1713,7 +1794,7 @@ private:
         // A headless world must not retain the live admission/presentation owner.
         // Script factories remain immutable local content and are recreated above.
         staging_options.step_driver = {}; staging_options.command_source = {};
-        auto staged = std::make_shared<Impl>(std::move(session), std::move(scripted), staging_options, rebuild_world_, false);
+        auto staged = std::make_shared<Impl>(std::move(session), std::move(scripted), staging_options, rebuild_world_, false, recording_);
         auto context = std::make_shared<LiveStepContext>();
         context->completed_tick = [staged] { return staged->world().completed_tick(); };
         context->state_hash = [staged] {
@@ -1733,7 +1814,7 @@ private:
         context->install = [staged](std::span<const tactical::PlayerCommand> commands) -> core::Result<void> {
             for (const auto& command : commands) {
                 if (staged->scripted_) staged->input_.push_back(command);
-                else if (auto accepted = staged->session_->submit(command); !accepted) return accepted;
+                else if (auto accepted = staged->submit_world(command); !accepted) return accepted;
             }
             return core::Result<void>::success();
         };
@@ -1953,7 +2034,7 @@ private:
     // A step driver with a transport behind it, serviced every 2 ms also between ticks and while held; a recorded journal
     // (step_driver taken from recorded_step_driver) is called for due ticks only.
     bool service_driver_{};
-    std::shared_ptr<const tactical::TacticalReplay> land_recording_;
+    std::shared_ptr<const tactical::TacticalReplay> recording_;
     // Guards session_ and hashes_ against record() and tick_hashes() from other threads.
     mutable std::mutex session_mutex_;
     std::vector<sim::StateHash> hashes_; // resolved by tick_hashes()
@@ -1962,6 +2043,7 @@ private:
     bool save_done_{}; // simulation thread only: Options::save_at has been handled
     SaveSink save_request_; // guarded by mutex_: a player's save the simulation thread has not taken yet
     // Simulation thread only: taken orders waiting for their tick, in arrival order.
+    std::map<tactical::PlayerId, std::uint64_t> observed_issue_;
     std::vector<LiveOrder> held_;
 
     mutable std::mutex mutex_;
@@ -2071,6 +2153,9 @@ core::Result<std::unique_ptr<LiveSession>> LiveSession::start_impl(
             // recording's future keys, just as in an ordinary live session.
             auto initial = *recording;
             initial.commands.clear();
+            // PAUS references those commands. The complete recording was validated above. Keep
+            // tick-indexed searches and object turns, then restore the markers on every rebuild.
+            initial.paused_frame.clear();
             if (setup.domain == tactical::BattleDomain::land) return tactical::TacticalSession::from_replay(initial, rules, load_notes);
             return tactical::TacticalSession::from_replay(initial,
                 rules.sensors, rules.durability, rules.motion, rules.fog, rules.combat,
@@ -2112,7 +2197,7 @@ core::Result<std::unique_ptr<LiveSession>> LiveSession::start_impl(
     }
     return StartResult::success(std::unique_ptr<LiveSession>(
         new LiveSession(std::make_unique<Impl>(std::move(session).value(), nullptr, options, rebuild_world, true,
-            setup.domain == tactical::BattleDomain::land ? recording : nullptr))));
+            recording))));
 }
 
 core::Result<std::unique_ptr<LiveSession>> LiveSession::start(
@@ -2250,6 +2335,9 @@ std::vector<std::pair<sim::EntityId, sim::EntityId>> LiveSession::land_roster() 
 std::vector<sim::EntityId> LiveSession::land_garrison_units(const tactical::PlayerId player, const sim::EntityId host,
     const tactical::OrderKind order, const std::span<const sim::EntityId> selected) const {
     return impl_->land_garrison_units(player, host, order, selected);
+}
+bool LiveSession::land_passenger_exit_open(const sim::EntityId host, const sim::EntityId occupant) const {
+    return impl_->land_passenger_exit_open(host, occupant);
 }
 std::optional<tactical::LandGarrisonPointer> LiveSession::land_garrison_pointer(const tactical::PlayerId player,
     const sim::EntityId host, const std::span<const sim::EntityId> selected) const {

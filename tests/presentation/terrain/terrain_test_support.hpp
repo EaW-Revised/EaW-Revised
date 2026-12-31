@@ -3,6 +3,7 @@
 // Private support for the terrain contract runner; definitions live in
 // terrain_tests.cpp and each test group in its own terrain_*_tests.cpp.
 
+#include "eawr/presentation/water_view.hpp"
 #include "eawr/presentation/terrain/terrain.hpp"
 
 #include <algorithm>
@@ -13,9 +14,11 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 

@@ -21,7 +21,7 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "EaW Revised"
             VALUE "FileDescription", "Empire at War Revised launcher"
-            VALUE "FileVersion", "@PROJECT_VERSION@"
+            VALUE "FileVersion", "@EAWR_LAUNCHER_VERSION@"
             VALUE "InternalName", "EAWR"
             VALUE "OriginalFilename", "EAWR.exe"
             VALUE "ProductName", "Empire at War Revised"

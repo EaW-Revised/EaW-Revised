@@ -25,6 +25,7 @@ namespace {
 constexpr std::string_view point_camera_call = "Point_Camera_At";
 constexpr std::string_view scroll_camera_call = "Scroll_Camera_To";
 constexpr std::string_view remove_all_text_call = "Remove_All_Text";
+constexpr std::string_view add_objective_call = "Add_Objective";
 
 const std::string* call_name(const script::authoritative::ScriptCommand& command) {
     if (command.verb != script::foc::verb_presentation_call || command.arguments.empty()) return nullptr;
@@ -98,7 +99,8 @@ std::vector<LivePresentationCall> calls(std::span<const script::authoritative::S
         }
         if (command.verb != script::foc::verb_presentation_call || command.arguments.empty()) continue;
         if (const auto* name = call_name(command);
-            name != nullptr && (*name == point_camera_call || *name == scroll_camera_call || *name == remove_all_text_call))
+            name != nullptr && (*name == point_camera_call || *name == scroll_camera_call || *name == remove_all_text_call
+                || *name == add_objective_call))
             continue; // a story request, or the story text's (story_battle)
         LivePresentationCall call;
         call.tick = tick;
@@ -121,6 +123,20 @@ std::vector<LiveStoryPresentationRequest> story_battle(std::span<const script::a
         // OPC-17: Remove_All_Text takes the screen text lines off in command order, between the text rewards around it.
         if (const auto* name = call_name(command); name != nullptr && *name == remove_all_text_call) {
             sink.receive({st::Player{}, st::ConsumerRequest{st::Consumer::text, std::string(remove_all_text_call), {}}});
+            continue;
+        }
+        // OPC-26: a script's own objective joins the same list as the ADD_OBJECTIVE rewards; its flag files it as battle information.
+        if (const auto* name = call_name(command); name != nullptr && *name == add_objective_call) {
+            if (command.arguments.size() != 3) continue;
+            const auto* text = std::get_if<std::string>(&command.arguments[1].data);
+            const auto* information = std::get_if<std::string>(&command.arguments[2].data);
+            if (text == nullptr || text->empty() || information == nullptr) continue;
+            st::ObjectiveReward added;
+            added.action = st::ObjectiveAction::add;
+            added.objective.text_id = *text;
+            added.objective.suggestion = *information == "1";
+            if (!goals) goals.emplace(st::Player{});
+            static_cast<void>(goals->apply(added, sink));
             continue;
         }
         if (command.verb != campaign::verb_story_presentation || command.arguments.empty()) continue;

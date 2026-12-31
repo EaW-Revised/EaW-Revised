@@ -7,6 +7,7 @@
 #include "cloud_layer_source.hpp"
 #include "distance_fog_source.hpp"
 #include "land_fog_shader.hpp"
+#include "land_layer_files.hpp"
 #include "land_look_shaders.hpp"
 #include "sky_additive.hpp"
 #include "legacy/sky_cube.hpp"
@@ -19,16 +20,15 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
+#include <charconv>
 #include <cmath>
 #include <cstring>
-#include <exception>
 #include <limits>
 #include <map>
 #include <optional>
 #include <span>
 #include <string>
-#include <thread>
+#include <system_error>
 #include <utility>
 #include <variant>
 
@@ -218,6 +218,15 @@ std::string ground_with_fogs(const GodotRenderer& renderer, std::string shader, 
     return both ? std::move(*both) : with_map_fog(std::move(shader), live);
 }
 
+std::string ground_in_mirror(std::string shader) {
+    constexpr std::string_view sight = "eawr_fog_attenuation()";
+    const std::string choice = "(CAMERA_VISIBLE_LAYERS == " + std::to_string(GodotRenderer::mirror_layer) + "u ? vec3(1.0) : " + std::string(sight) + ")";
+    // Only in the fragment stage; the text before it holds the function itself.
+    for (std::size_t at = shader.find(sight, shader.find("void fragment()")); at != std::string::npos;
+         at = shader.find(sight, at + choice.size())) shader.replace(at, sight.size(), choice);
+    return shader;
+}
+
 std::string water_with_fogs(const GodotRenderer& renderer, std::string shader, const std::string_view effect,
     const bool map_fog, const bool live) {
     // The picture of the ground that the water shows already holds the fog of war.
@@ -361,82 +370,22 @@ void light() {
 
 namespace {
 
-// The files behind `names`, each read once, up to `threads` at a time. Nothing for an empty name or a file that is not there.
-std::vector<std::optional<assets::Texture>> read_textures(const std::vector<std::string>& names, const TextureLookup& lookup, const unsigned threads) {
-    std::vector<std::optional<assets::Texture>> result(names.size());
-    std::vector<std::exception_ptr> failures(names.size());
-    std::atomic<std::size_t> next{0};
-    const auto work = [&]() noexcept {
-        for (std::size_t index = next.fetch_add(1); index < names.size(); index = next.fetch_add(1)) {
-            try {
-                if (!names[index].empty()) result[index] = lookup(names[index]);
-            } catch (...) {
-                failures[index] = std::current_exception();
-            }
-        }
-    };
-    std::vector<std::thread> helpers;
-    for (std::size_t index = 1; index < std::min<std::size_t>(std::max(1U, threads), names.size()); ++index) {
-        try {
-            helpers.emplace_back(work);
-        } catch (const std::exception&) {
-            break; // no thread, or no memory for one: the caller and the helpers that run read the rest
-        }
-    }
-    work();
-    for (std::thread& helper : helpers) helper.join();
-    for (const std::exception_ptr& failure : failures)
-        if (failure) std::rethrow_exception(failure);
-    return result;
-}
-
 // The relief textures the layers name, each file once, and the index each layer uses. A layer without one, or whose file is
 // missing, takes the flat one (GRL-03).
 std::vector<std::uint8_t> prepare_reliefs(PreparedTerrainBlend& prepared, const terrain::BlendMap& blend,
     const std::vector<assets::TerrainMaterial>& materials, const TextureLookup& lookup, const unsigned image_threads,
     const GodotRenderer::TextureArrayStorage storage) {
-    std::vector<std::string> names; // in the order of their first layer
-    std::vector<std::size_t> named; // the name of each layer
-    constexpr std::size_t none = std::numeric_limits<std::size_t>::max();
-    for (const terrain::BlendLayer& layer : blend.layers) {
-        if (layer.slot >= materials.size() || !terrain::declared(materials[layer.slot].secondary_texture)) {
-            named.push_back(none);
-            continue;
-        }
-        const std::string name = core::to_lower(*materials[layer.slot].secondary_texture);
-        const auto found = std::find(names.begin(), names.end(), name);
-        named.push_back(static_cast<std::size_t>(found - names.begin()));
-        if (found == names.end()) names.push_back(name);
-    }
-    auto files = read_textures(names, lookup, image_threads);
-    std::vector<assets::Texture> textures;
-    std::vector<std::size_t> index_of_name(names.size(), none);
-    for (std::size_t index = 0; index < files.size(); ++index) {
-        if (!files[index]) continue;
-        index_of_name[index] = textures.size();
-        textures.push_back(std::move(*files[index]));
-    }
-    std::vector<std::uint8_t> index_of;
-    std::size_t flat = none;
-    for (const std::size_t name : named) {
-        std::size_t index = name == none ? none : index_of_name[name];
-        if (index == none) {
-            ++prepared.flat_reliefs;
-            if (flat == none) {
-                auto texture = lookup("Generic_Flat_B.tga");
-                flat = textures.size();
-                textures.push_back(texture ? std::move(*texture) : flat_texture(128, 128, 255));
-            }
-            index = flat;
-        }
-        index_of.push_back(static_cast<std::uint8_t>(index));
-    }
+    LayerFiles files = layer_files(blend.layers, materials, &assets::TerrainMaterial::secondary_texture, lookup, image_threads, [&] {
+        auto texture = lookup("Generic_Flat_B.tga");
+        return texture ? std::move(*texture) : flat_texture(128, 128, 255);
+    }, Sharing::names);
+    prepared.flat_reliefs = files.missing;
     std::uint32_t largest = 4;
-    for (const assets::Texture& texture : textures) largest = std::max({largest, texture.width, texture.height});
-    prepared.reliefs = textures.size();
+    for (const assets::Texture& texture : files.textures) largest = std::max({largest, texture.width, texture.height});
+    prepared.reliefs = files.textures.size();
     prepared.relief_edge = std::min(power_of_two_at_least(largest), 1024U);
-    prepared.relief_images = GodotRenderer::prepare_texture_array(std::move(textures), prepared.relief_edge, image_threads, storage);
-    return index_of;
+    prepared.relief_images = GodotRenderer::prepare_texture_array(std::move(files.textures), prepared.relief_edge, image_threads, storage);
+    return std::move(files.index_of);
 }
 
 // One texel per grid sample for eawr_corner_normal: x and y of the normal over the sum of its parts, -1..1 as 16 bits each.
@@ -473,7 +422,8 @@ assets::Texture corner_normal_texture(const std::vector<assets::Vec3f>& normals,
 
 core::Result<PreparedTerrainBlend> prepare_terrain_blend(
     const terrain::BlendMap& blend, const std::vector<assets::TerrainMaterial>& materials, const TextureLookup& lookup,
-    const unsigned image_threads, const std::vector<assets::Vec3f>& corner_normals, const GodotRenderer::TextureArrayStorage relief_storage) {
+    const unsigned image_threads, const std::vector<assets::Vec3f>& corner_normals, const GodotRenderer::TextureArrayStorage relief_storage,
+    const GodotRenderer::TextureArrayStorage colour_storage) {
     using Result = core::Result<PreparedTerrainBlend>;
     const bool relief = !corner_normals.empty();
     const std::size_t samples = static_cast<std::size_t>(blend.width) * blend.height;
@@ -482,30 +432,22 @@ core::Result<PreparedTerrainBlend> prepare_terrain_blend(
         return Result::failure(fail("EAWR-TERRAIN-0004", "terrain blend map is empty or inconsistent").error());
     }
     PreparedTerrainBlend prepared;
-    std::vector<std::string> names;
-    for (const terrain::BlendLayer& layer : blend.layers) {
-        const bool named = layer.slot < materials.size() && terrain::declared(materials[layer.slot].primary_texture);
-        names.push_back(named ? *materials[layer.slot].primary_texture : std::string{});
-    }
-    std::vector<assets::Texture> layers;
-    layers.reserve(blend.layers.size());
+    LayerFiles files = layer_files(blend.layers, materials, &assets::TerrainMaterial::primary_texture, lookup, image_threads, [] {
+        auto grey = flat_texture(190, 190, 190);
+        grey.mips.front().bytes[3] = std::byte{0}; // the alpha is the highlight's strength
+        return grey;
+    }, Sharing::pictures);
+    prepared.unresolved_layers = files.missing;
     std::uint32_t largest = 64;
-    for (std::optional<assets::Texture>& texture : read_textures(names, lookup, image_threads)) {
-        if (!texture) {
-            ++prepared.unresolved_layers;
-            texture = flat_texture(190, 190, 190);
-            texture->mips.front().bytes[3] = std::byte{0}; // the alpha is the highlight's strength
-        } else {
-            largest = std::max({largest, texture->width, texture->height});
-        }
-        layers.push_back(std::move(*texture));
-    }
+    for (const assets::Texture& texture : files.textures) largest = std::max({largest, texture.width, texture.height});
     const std::uint32_t edge = std::min(power_of_two_at_least(largest), 1024U);
     prepared.edge = edge;
     prepared.layer_count = blend.layers.size();
+    prepared.layer_textures = files.textures.size();
     // The layer images (decompress, resize, mip chain) are the seconds of a large terrain: made here, off the renderer's thread,
     // and before the relief files are read, so the files of both are never in memory together.
-    prepared.images = GodotRenderer::prepare_texture_array(std::move(layers), edge, image_threads);
+    // Compressed they may cost what one unpacked picture per layer would cost, which is what this load took before they were shared.
+    prepared.images = GodotRenderer::prepare_texture_array(std::move(files.textures), edge, image_threads, colour_storage, blend.layers.size());
     prepared.grid = assets::Vec4f{static_cast<float>(blend.width), static_cast<float>(blend.height), blend.cell_spacing, 0.0F};
 
     // One texel per cell: its layers, lowest first; and in a second block below, the corner bits of layers 0 and 1 in
@@ -536,7 +478,7 @@ core::Result<PreparedTerrainBlend> prepare_terrain_blend(
     const std::vector<std::uint8_t> relief_of = relief
         ? prepare_reliefs(prepared, blend, materials, lookup, image_threads, relief_storage) : std::vector<std::uint8_t>{};
     // Row 0: tile size x16 and rotation as two 16-bit values; row 1: tilt as
-    // a 16-bit value; row 2: tint. Both angles are wrapped into [0, 2pi). The
+    // a 16-bit value, and which texture the layer shows; row 2: tint. Both angles are wrapped into [0, 2pi). The
     // adapter decodes them with texelFetch (eawr_u16) and rebuilds
     // terrain::retail_texgen from them.
     assets::Texture& params = prepared.params;
@@ -561,6 +503,7 @@ core::Result<PreparedTerrainBlend> prepare_terrain_blend(
         put_u16(params_mip.bytes, row0, static_cast<double>(mapping.tile_size) * 16.0);
         put_u16(params_mip.bytes, row0 + 2, wrapped(mapping.rotation) / two_pi * 65535.0);
         put_u16(params_mip.bytes, row1, wrapped(mapping.tilt) / two_pi * 65535.0);
+        params_mip.bytes[row1 + 2] = std::byte{files.index_of[layer]};
         params_mip.bytes[row1 + 3] = std::byte{255};
         const auto channel = [](const float value) {
             return std::byte{static_cast<std::uint8_t>(std::lround(std::clamp(value, 0.0F, 1.0F) * 255.0F))};
@@ -596,6 +539,7 @@ core::Result<std::vector<MaterialBinding>> register_prepared_terrain_blend(
     if (auto registered = renderer.register_prepared_texture_array("terrain-layers", prepared.images); !registered) {
         return Result::failure(registered.error());
     }
+    report.layers_compressed = GodotRenderer::texture_array_storage(*prepared.images) == GodotRenderer::TextureArrayStorage::blocks;
     prepared.images.reset(); // the engine has its own copy
     if (auto registered = renderer.register_shared_texture("terrain-cell-layers", prepared.cells); !registered) {
         return Result::failure(registered.error());
@@ -604,6 +548,7 @@ core::Result<std::vector<MaterialBinding>> register_prepared_terrain_blend(
         return Result::failure(registered.error());
     }
     report.layers = prepared.layer_count;
+    report.layer_textures = prepared.layer_textures;
     report.layer_edge = prepared.edge;
     std::vector<MaterialBinding> bindings{
         {"eawr_layers", std::string{"shared:terrain-layers"}},
@@ -636,8 +581,9 @@ core::Result<std::vector<MaterialBinding>> register_terrain_blend(
     GodotRenderer& renderer, const terrain::BlendMap& blend,
     const std::vector<assets::TerrainMaterial>& materials, const TextureLookup& lookup, const unsigned image_threads,
     TerrainBlendReport& report, const std::vector<assets::Vec3f>& corner_normals,
-    const GodotRenderer::TextureArrayStorage relief_storage, const GodotRenderer::PairRefusal refusal) {
-    auto prepared = prepare_terrain_blend(blend, materials, lookup, image_threads, corner_normals, relief_storage);
+    const GodotRenderer::TextureArrayStorage relief_storage, const GodotRenderer::PairRefusal refusal,
+    const GodotRenderer::TextureArrayStorage colour_storage) {
+    auto prepared = prepare_terrain_blend(blend, materials, lookup, image_threads, corner_normals, relief_storage, colour_storage);
     if (!prepared) return core::Result<std::vector<MaterialBinding>>::failure(prepared.error());
     return register_prepared_terrain_blend(renderer, prepared.value(), report, refusal);
 }
@@ -1035,7 +981,8 @@ core::Result<SkyComposition> compose_sky(
 }
 
 std::optional<WaterLook> parse_water_look(const std::string_view text) noexcept {
-    for (const WaterLook look : {WaterLook::standard, WaterLook::stand_in, WaterLook::none, WaterLook::soft_shore, WaterLook::waves}) {
+    for (const WaterLook look : {WaterLook::standard, WaterLook::stand_in, WaterLook::none, WaterLook::soft_shore, WaterLook::waves,
+             WaterLook::mirror}) {
         if (text == water_look_name(look)) return look;
     }
     return std::nullopt;
@@ -1047,9 +994,27 @@ std::string_view water_look_name(const WaterLook look) noexcept {
     case WaterLook::none: return "none";
     case WaterLook::soft_shore: return "0";
     case WaterLook::waves: return "1";
+    case WaterLook::mirror: return "2";
     case WaterLook::stand_in: break;
     }
     return "stand-in";
+}
+
+WaterRefusal parse_water_refusal(const std::string_view text) noexcept {
+    return text == "refused" ? WaterRefusal::picture : text == "refused-tile" ? WaterRefusal::tile
+        : text == "refused-setup" ? WaterRefusal::setup : WaterRefusal::none;
+}
+
+WaterLook drawn_water_look(const WaterLook wanted, const std::optional<terrain::WaterPlane>& plane) noexcept {
+    if (wanted != WaterLook::standard) return wanted;
+    return plane && plane->family != 2 && plane->family != 3 ? WaterLook::mirror : WaterLook::soft_shore;
+}
+
+WaterLook cheaper_water_look(const WaterLook look, const std::uint32_t family) noexcept {
+    // Lava has one program at every step, and ice one without the mirror picture.
+    if (family == 2) return WaterLook::stand_in;
+    if (look == WaterLook::mirror) return family == 3 ? WaterLook::soft_shore : WaterLook::waves;
+    return look == WaterLook::waves && family != 3 ? WaterLook::soft_shore : WaterLook::stand_in;
 }
 
 namespace {
@@ -1066,7 +1031,7 @@ struct WaterMaterial final {
 }
 
 // The material of the plane at its own steps: LWD-20 for water, LWD-21 for ice, LWD-22 for lava.
-[[nodiscard]] WaterMaterial water_material(const terrain::WaterPlane& plane, const TextureLookup& lookup, const float time,
+[[nodiscard]] WaterMaterial water_material(const terrain::WaterPlane& plane, const TextureLookup& lookup,
     const WaterLook look, const assets::Vec3f sky_colour) {
     // R-18: a texture without a name is white.
     const auto texture = [&lookup](const std::string& name) {
@@ -1075,7 +1040,8 @@ struct WaterMaterial final {
     };
     const bool lava = plane.family == 2;
     const bool ice = plane.family == 3;
-    const bool waves = !lava && !ice && look == WaterLook::waves;
+    const bool mirror = !lava && look == WaterLook::mirror;
+    const bool waves = !lava && !ice && (look == WaterLook::waves || mirror);
     const terrain::ScrollRows first = terrain::scroll_rows(plane.scrolls[0]);
     const terrain::ScrollRows second = terrain::scroll_rows(plane.scrolls[1]);
     WaterMaterial result;
@@ -1089,11 +1055,11 @@ struct WaterMaterial final {
         std::string sky(water_sky);
         result.program += sky.replace(sky.find(marker), marker.size(), legacy::sky_cube::glsl_lookup);
     }
+    if (ice || waves) result.program += mirror ? mirror_picture : no_mirror_picture;
     result.program += lava ? lava_water : ice ? ice_water : waves ? waves_water : soft_shore_water;
     result.bindings = {{"eawr_water_color", assets::Vec4f{plane.color.x, plane.color.y, plane.color.z, plane.alpha}},
         {"eawr_scroll_a_rows", rows_of(first)}, {"eawr_scroll_b_rows", rows_of(second)},
-        {"eawr_scroll_speeds", assets::Vec4f{first.per_second[0], first.per_second[1], second.per_second[0], second.per_second[1]}},
-        {"eawr_water_time", time}};
+        {"eawr_scroll_speeds", assets::Vec4f{first.per_second[0], first.per_second[1], second.per_second[0], second.per_second[1]}}};
     if (ice || waves) result.bindings.push_back({"eawr_sky_background", sky_colour});
     const auto extra = [&result, &texture](const char* name, const std::string& file) {
         result.bindings.push_back({name, std::string{"asset"}});
@@ -1119,6 +1085,7 @@ struct WaterMaterial final {
         result.bindings.push_back({"eawr_wave_speeds",
             assets::Vec4f{left.per_second[0], left.per_second[1], right.per_second[0], right.per_second[1]}});
         result.bindings.push_back({"eawr_mirror_share", plane.mirror_share});
+        result.bindings.push_back({"eawr_mirror_distortion", plane.mirror_distortion});
         result.bindings.push_back({"eawr_below_distortion", plane.below_distortion});
     } else {
         result.texture = texture(plane.base_texture);
@@ -1128,17 +1095,53 @@ struct WaterMaterial final {
 
 } // namespace
 
+std::optional<GodotRenderer::MirrorPicture> mirror_for(const vfs::Vfs& filesystem, const assets::Map& map,
+    const assets::ObjectTypeCatalog& types, const std::uint32_t edge) {
+    const auto plane = terrain::water_plane(map);
+    if (!plane || plane->family == 2 || !map.terrain || map.terrain->width < 2 || map.terrain->height < 2) return std::nullopt;
+    GodotRenderer::MirrorPicture result;
+    result.height = plane->height;
+    result.empty_places = plane->family == 3;
+    // Source (x, y) is render (x, -z).
+    for (const assets::Mesh& tile : terrain::water_model(*plane, map, false, terrain::water_tile).meshes) {
+        result.pieces.push_back({tile.bounds_min.x, -tile.bounds_max.y, tile.bounds_max.x, -tile.bounds_min.y});
+    }
+    if (result.pieces.empty()) return std::nullopt;
+    if (edge != 0) {
+        result.edge = edge;
+    } else if (const auto document = data::load_document(filesystem, "data/xml/gameconstants.xml")) {
+        const auto& children = document.value().root.children;
+        for (auto it = children.rbegin(); it != children.rend(); ++it) {
+            if (!ieq(it->name, "Water_Render_Target_Resolution")) continue;
+            data::tag_trace::used(*it);
+            const std::size_t first = it->raw_text.find_first_of("0123456789");
+            std::uint32_t value{};
+            if (first != std::string::npos && std::from_chars(it->raw_text.data() + first, it->raw_text.data() + it->raw_text.size(), value).ec
+                    == std::errc{}) result.edge = value;
+            break;
+        }
+    }
+    // The best detail level, as everywhere in our picture.
+    constexpr std::uint32_t best_detail = 4;
+    for (const assets::ObjectTypeRef& type : types.entries)
+        if (type.mirrored_from_detail && *type.mirrored_from_detail <= best_detail) result.types.insert(core::to_lower(type.logical_name));
+    return result;
+}
+
 core::Result<WaterComposition> compose_water(
     GodotRenderer& renderer, const assets::Map& map, const terrain::Mesh& mesh,
     const TextureLookup& lookup, sim::AssetId& next_asset, sim::EntityId& next_entity,
     std::vector<sim::RenderInstance>& instances, const bool lit, const float time,
     const bool diagnostic_fog, const std::optional<assets::Vec3f> live_fog, const lighting::EffectCloudReaders* clouds,
-    const WaterLook wanted, const assets::Vec3f sky_colour) {
+    const WaterLook wanted, const assets::Vec3f sky_colour, const WaterRefusal check) {
     using Result = core::Result<WaterComposition>;
     const bool fog = diagnostic_fog || live_fog.has_value();
     WaterComposition result;
     result.plane = terrain::water_plane(map);
-    WaterLook look = wanted != WaterLook::standard ? wanted : WaterLook::soft_shore;
+    WaterLook look = drawn_water_look(wanted, result.plane);
+    // What the renderer holds of the plane's step that is tried: all of it goes back when a later part of the step is refused.
+    std::vector<sim::AssetId> tried;
+    bool refuse_setup = false;
     // R-FOG-09: `effect` picks the distance fog's curve; empty (a track) keeps the program out of that fog.
     const auto upload = [&](const assets::Model& model, const assets::Texture& texture, std::string program,
                             const std::string_view effect, std::vector<MaterialBinding> bindings,
@@ -1153,9 +1156,14 @@ core::Result<WaterComposition> compose_water(
             .pass_name = {},
             .bindings = std::move(bindings),
         };
-        material.bindings.push_back({"eawr_diffuse", std::string{"asset"}});
+        if (std::none_of(material.bindings.begin(), material.bindings.end(),
+                [](const MaterialBinding& binding) { return binding.name == "eawr_diffuse"; })) {
+            material.bindings.push_back({"eawr_diffuse", std::string{"asset"}});
+        }
         if (live_fog) material.bindings.push_back({"eawr_land_fog_rgb", *live_fog});
         if (auto uploaded = renderer.upload(next_asset, model, texture, material, textures); !uploaded) return uploaded;
+        tried.push_back(next_asset);
+        if (refuse_setup) return fail("water_check", "refused after the upload, for a check");
         if (fog) {
             if (auto declared = renderer.declare_fog_consumer(next_asset); !declared) return declared;
         }
@@ -1170,24 +1178,59 @@ core::Result<WaterComposition> compose_water(
         // MCL-08: before the fog, reflections and tint included.
         if (auto darkened = cloud_layer_source::clouded(program, cloud_layer_source::Terms::lit_colour)) program = std::move(*darkened);
     };
-    if (result.plane && look != WaterLook::stand_in && look != WaterLook::none) {
+    // A refused program (a mod's texture, cloud or fog step) must not end the load: the next cheaper step takes its place, and
+    // the even sheet below comes last.
+    bool waves_shared = false;
+    while (result.plane && look != WaterLook::stand_in && look != WaterLook::none) {
         // In the blended pass like the stand-in, ice and lava too (opacity 1): the order with silhouettes, tracks and units stays.
-        const assets::Model model = terrain::water_model(*result.plane, map);
-        if (!model.meshes.empty()) {
-            WaterMaterial water = water_material(*result.plane, lookup, time, look, sky_colour);
-            shaded_by_clouds(water.program);
-            const sim::AssetId asset = next_asset;
-            if (auto uploaded = upload(model, water.texture, std::move(water.program), water_effect(result.plane->family),
-                    std::move(water.bindings), water_priority, water.textures); !uploaded) {
-                // A refused program (a mod's texture, cloud or fog step) must not end the load: the even sheet takes its place.
-                result.refused = core::format_diagnostic(uploaded.error());
-                look = WaterLook::stand_in;
-                next_asset = asset + 1;
-            } else {
-                result.clock_asset = asset;
-                result.plane_drawn = true;
+        // Waves read the picture already drawn. The engine copies it once in a frame that draws such a material and not at all in
+        // another, so the waves are cut into tiles with bounds of their own; the other looks stay one object.
+        const bool tiled = (look == WaterLook::waves || look == WaterLook::mirror) && result.plane->family != 2 && result.plane->family != 3;
+        assets::Model model = terrain::water_model(*result.plane, map, false, tiled ? terrain::water_tile : terrain::water_block);
+        if (model.meshes.empty()) break;
+        WaterMaterial water = water_material(*result.plane, lookup, look, sky_colour);
+        shaded_by_clouds(water.program);
+        renderer.set_water_time(time);
+        std::vector<assets::Model> pieces;
+        core::Result<void> uploaded = core::Result<void>::success();
+        if (tiled) {
+            // One texture for all tiles, and for both steps with waves.
+            if (!waves_shared) uploaded = renderer.register_shared_texture("water-waves", water.texture);
+            waves_shared = static_cast<bool>(uploaded);
+            water.texture = flat_texture(255, 255, 255);
+            water.bindings.push_back({"eawr_diffuse", std::string{"shared:water-waves"}});
+            for (assets::Mesh& tile : model.meshes) {
+                pieces.push_back({});
+                pieces.back().source = model.source;
+                pieces.back().meshes.push_back(std::move(tile));
             }
+        } else {
+            pieces.push_back(std::move(model));
         }
+        const std::size_t before = instances.size();
+        tried.clear();
+        for (std::size_t index = 0; uploaded && index < pieces.size(); ++index) {
+            const bool checked = look == WaterLook::mirror && index == 1;
+            refuse_setup = checked && check == WaterRefusal::setup;
+            const sim::AssetId asset = next_asset;
+            uploaded = checked && check == WaterRefusal::tile ? fail("water_check", "refused before the upload, for a check")
+                : upload(pieces[index], water.texture, water.program, water_effect(result.plane->family),
+                    water.bindings, water_priority, water.textures);
+            next_asset = asset + 1;
+        }
+        refuse_setup = false;
+        if (!uploaded) {
+            // No submission shows these any more, and at step 2 their materials read a mirror picture that is about to go.
+            for (const sim::AssetId asset : tried) static_cast<void>(renderer.release(asset));
+            if (result.refused.empty()) result.refused = "step " + std::string(water_look_name(look)) + ": " + core::format_diagnostic(uploaded.error());
+            look = cheaper_water_look(look, result.plane->family);
+            instances.resize(before);
+            continue;
+        }
+        result.moving = true;
+        result.plane_pieces = pieces.size();
+        result.plane_drawn = true;
+        break;
     }
     result.look = look;
     if (result.plane && look == WaterLook::stand_in) {
@@ -1234,6 +1277,7 @@ core::Result<WaterComposition> compose_water(
                     {{"eawr_water_color", color}}, water_priority); !uploaded) {
                 return Result::failure(uploaded.error());
             }
+            result.plane_pieces = 1;
             result.plane_drawn = true;
         }
     }
@@ -1271,9 +1315,10 @@ core::Result<WaterComposition> compose_water(
     }
     if (result.plane_drawn || result.rivers_drawn != 0) {
         result.status = "approximate";
-        result.cause = (result.refused.empty() ? std::string{} : "the plane's own program was refused (" + result.refused + "); ")
-            + std::string(result.clock_asset
-            ? "the plane draws a cheaper step of the original's rules, without a mirror picture; "
+        result.cause = (result.refused.empty() ? std::string{} : "a program of the plane was refused (" + result.refused + "); ")
+            + std::string(result.moving
+            ? look == WaterLook::mirror && result.plane->family != 2 ? "the plane draws the original's rules with a mirror picture; "
+            : "the plane draws a cheaper step of the original's rules, without a mirror picture; "
             : "no TerrainWater technique is translated: the plane uses the header colour and alpha; ")
             + "terrain tracks use their authored strip, opacity and flow under the map's lights";
     } else {

@@ -698,7 +698,56 @@ void test_skirmish_state_checkpoint_union() {
     }
 }
 
+void test_circle_checkpoint() {
+    const auto factory = battle_factory();
+    auto replay = battle_replay();
+    replay.commands.clear();
+    const auto build = checkpoint::tactical_identities(replay.setup.content_identity);
+    const auto seats = checkpoint::default_seats(replay.setup);
+    // 838300bc45, idle tick zero. No wait, search or overrides. The only grouped
+    // additions to the common fields are domain bit 22, FGRP and tag 27 value 1.
+    const auto plain = factory(replay).value();
+    const auto common = plain.save_checkpoint_state().value();
+    const auto header = tactical::write_replay(replay).value();
+    for (bool grouped : {false, true}) {
+        auto state = common;
+        auto wire = header;
+        if (grouped) {
+            state[2] |= 64;
+            wire[8] = 4;
+            wire[10] = 116;
+            wire.insert(wire.begin() + 104, {1, 0, 0, 0, 27, 0, 4, 0, 1, 0, 0, 0});
+        }
+        const auto decoded = tactical::parse_replay(wire);
+        expect(static_cast<bool>(decoded), "kit.8 setup parses");
+        if (!decoded) continue;
+        auto source = factory(decoded.value()).value();
+        expect(source.load_checkpoint_state(state) && source.save_checkpoint_state().value() == state,
+            "kit.8 child state recaptures exactly");
+        const auto bytes = checkpoint::save_tactical_checkpoint(source, {}, seats, build).value();
+        std::string baseline;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            const eawr::platform::ThreadWorkerAdapter pool(workers);
+            auto first = checkpoint::load_tactical_checkpoint(bytes, build, factory, pool).value();
+            (void)first.session.step(pool).value();
+            expect(first.session.space_movement_rules().parking_room == grouped
+                && first.session.space_movement_rules().sides == tactical::SpaceMovementRules{}.sides,
+                "first step adopts side room without changing the toggle");
+            const auto again = checkpoint::save_tactical_checkpoint(first.session, {}, seats, build).value();
+            auto second = checkpoint::load_tactical_checkpoint(again, build, factory, pool).value();
+            (void)second.session.step(pool).value();
+            auto recorded = tactical::parse_replay(tactical::write_replay(second.session.record()).value()).value();
+            auto playback = factory(recorded).value();
+            for (int i = 0; i < 2; ++i) (void)playback.step(pool).value();
+            expect(playback.state_sha256() == second.session.state_sha256(), "resumed recording reproduces the transition");
+            if (workers == 1) baseline = second.session.state_sha256();
+            expect(second.session.state_sha256() == baseline, "kit.8 continuation agrees on all worker counts");
+        }
+    }
+}
+
 void test_tactical_round_trip_and_refusals() {
+    test_circle_checkpoint();
     const auto replay = battle_replay();
     const auto factory = battle_factory();
     const auto build = checkpoint::tactical_identities(replay.setup.content_identity);

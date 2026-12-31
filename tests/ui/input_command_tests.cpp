@@ -828,6 +828,42 @@ void paused_reservation_contracts() {
     auto option_of = [&](sim::EntityId, tactical::TypeId) { return &option; };
     ui::TacticalIntent buy; buy.verb = ui::TacticalVerb::buy; buy.units = {1}; buy.type = 11;
     ui::TacticalIntent drop; drop.verb = ui::TacticalVerb::reinforce; drop.type = 11;
+    {
+        ui::CommandScheduler paused(local_player);
+        paused.present_snapshot(5);
+        ui::TacticalIntent move;
+        move.verb = ui::TacticalVerb::move;
+        move.units = {1};
+        move.destination = point(2, 3);
+        ui::TacticalIntent cancel_entry;
+        cancel_entry.verb = ui::TacticalVerb::cancel;
+        cancel_entry.queue_entry_id = 7;
+        expect(paused.issue(move) && paused.issue(buy) && paused.issue(cancel_entry) && paused.issue(drop),
+            "TMC-08: movement and economy commands enter the same scheduler");
+        const auto batch = paused.take_paused_economy(5);
+        expect(batch.size() == 3 && std::holds_alternative<tactical::BuyPayload>(batch[0].payload)
+                && std::holds_alternative<tactical::CancelPayload>(batch[1].payload)
+                && std::holds_alternative<tactical::ReinforcePayload>(batch[2].payload),
+            "TMC-08: paused economy commands keep issue order");
+        paused.settle_paused_economy(batch, {});
+        const auto resumed = paused.take(5);
+        expect(paused.reservations().empty() && resumed.size() == 1 && !batch.empty()
+                && resumed.front().key.sequence > batch.back().key.sequence,
+            "TMC-08: no duplicate preview and the earlier move remains admissible");
+    }
+    {
+        ui::CommandScheduler paused(local_player);
+        paused.present_snapshot(5);
+        expect(bool(paused.issue(buy)), "a purchase races a held command");
+        paused.settle_paused_economy({}, {}, {}, 1);
+        const auto batch = paused.take_paused_economy(5);
+        const auto pending = paused.reservations();
+        expect(batch.size() == 1 && batch.front().key.sequence >= 1 && pending.size() == 1
+                && pending.front().sequence == batch.front().key.sequence,
+            "a held command advances queued producer keys and their reservations together");
+        paused.settle_paused_economy({}, {}, batch);
+        expect(paused.reservations().empty() && paused.pending() == 0, "a refusal retires the rekeyed reservation");
+    }
     const std::vector<ui::PendingCommand> rows{{5, 0, buy}, {5, 1, drop}};
     const auto billed_later = ui::pending_economy(ledger, rows, option_of, std::nullopt, true);
     expect(billed_later.credits == ledger.credits && billed_later.queues[0].size() == 1

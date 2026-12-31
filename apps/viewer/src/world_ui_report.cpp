@@ -144,6 +144,9 @@ void WorldUiView::write_report(std::ostream& output) const {
     else output << "null";
     output << ", \"area_preview_on_ground\": " << (area_preview_side_drawn_ && area_ground_.on_instance ? "true" : "false")
            << ", \"area_preview_height_span\": " << (area_preview_side_drawn_ && area_ground_.on_instance ? area_ground_.height_span : 0.0F);
+    if (strike_preview_valid_)
+        output << ", \"strike_preview\": {\"valid\": " << (*strike_preview_valid_ ? "true" : "false")
+               << ", \"side\": " << strike_preview_side_ << "}";
     // Current drawn hit rectangles only. Flash-only markers are not targets.
     output << ", \"reticle_hits\": [";
     for (std::size_t i = 0; i < reticle_rects_.size(); ++i) {

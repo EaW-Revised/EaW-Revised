@@ -85,6 +85,9 @@ struct LanPresence {
     bool passworded{};
     // True once the host left the staging for the battle: the game is no longer joinable.
     bool locked{};
+    // Hot join, with `locked`: a running campaign whose host gives this many free seats to new players. The name is then not a player's.
+    std::string content{}; // running campaigns only, same ID as the host door
+    std::uint32_t free_seats{};
 
     friend bool operator==(const LanPresence&, const LanPresence&) = default;
 };
@@ -135,6 +138,8 @@ struct LanHostedGame {
     bool passworded{};
     bool version_matches{true};
     bool locked{};
+    std::string content{}; // running campaigns only, same ID as the host door
+    std::uint32_t free_seats{}; // locked only
     std::vector<std::string> player_names;
 };
 

@@ -73,6 +73,7 @@ namespace live_session_detail {
 
 namespace {
 
+// <tick>:<bombardment|bombing_run>:<player>@<x>,<y>,<z> (land support),
 // <tick>:<move|face|stop>:<unit>[@<x>,<y>,<z>], <tick>:damage:<unit>@<amount>[,<hardpoint>],
 // <tick>:attack:<unit>@<target unit>, <tick>:<attack_move|guard>:<unit>@<x>,<y>,<z> or
 // @<target unit> (#452: a point, or the unit to approach or guard), or
@@ -130,7 +131,11 @@ namespace {
         order.point = {values[0], values[1], values[2]};
         return order;
     }
-    if (kind == "move") order.kind = tactical::OrderKind::move;
+    if (kind == "bombardment" || kind == "bombing_run") {
+        if (!order.more.empty() || *unit > std::numeric_limits<tactical::PlayerId>::max()) return std::nullopt;
+        order.kind = tactical::OrderKind::land_strike;
+        order.strike = kind == "bombardment" ? tactical::LandStrikeKind::bombardment : tactical::LandStrikeKind::bombing_run;
+    } else if (kind == "move") order.kind = tactical::OrderKind::move;
     else if (kind == "face") order.kind = tactical::OrderKind::face;
     else if (kind == "stop") order.kind = tactical::OrderKind::stop;
     else if (kind == "damage") order.kind = tactical::OrderKind::damage;
@@ -341,7 +346,8 @@ namespace {
         const bool production = hud == "b_reinforcement" || hud == "r_close" ||
                                 (hud.size() == 6 && hud.substr(0, 2) == "r_" && digits(hud.substr(2))) ||
                                 (hud.size() == 8 && hud.substr(0, 6) == "tqueue" && digits(hud.substr(6)));
-        const bool special = hud == "special_weapon" || hud == "movie_camera" || hud == "b_camera_t"
+        const bool special = hud == "special_weapon" || hud == "bombing_run" || hud == "pb_switch" || hud == "bombardment"
+            || hud == "movie_camera" || hud == "b_camera_t"
             || hud == "beacon" || hud == "b_special_weapon2" || hud == "retreat" || hud == "b_retreat"
             || hud == "deathstar_switch" || hud == "sl_switch";
         // #3925: the options button and the in-game menu's controls (its Options, Back, Quit Game, Resume
@@ -620,6 +626,7 @@ bool LiveSessionView::parse_argument(const std::string_view name, const std::opt
             error = "--eawr-live-order expects <tick>:<move|face>:<unit>@<x>,<y>,<z>, <tick>:stop:<unit>, "
                     "<tick>:damage:<unit>@<amount>[,<hardpoint>], <tick>:attack:<unit>@<target unit> or "
                     "<tick>:ability:<unit>@<ABILITY>[,on|off|autofire|manual[,<target unit>]], "
+                    "<tick>:<bombardment|bombing_run>:<player>@<x>,<y>,<z>, "
                     "<tick>:buy:<player>@<TYPE> or <tick>:reinforce:<player>@<TYPE>,<x>,<y>,<z>";
         } else {
             options.orders.push_back(*order);
@@ -636,7 +643,7 @@ bool LiveSessionView::parse_argument(const std::string_view name, const std::opt
                     "<tick>:window:<exit|enter>, "
                     "<tick>:mdrag:<dx>,<dy> or <tick>:mclick:centre, each with optional +ctrl, "
                     "or <tick>:wheel:<in|out>[@cursor], or <tick>:<click|rclick|hover|press|release>:hud=<pause|fast_forward|resume|quit|"
-                    "b_reinforcement|r_close|r_RRCC|tqueueNN|attack|attack_move|move|waypoint|stop|guard|gift|gift_to_N|special_weapon|deathstar_switch|sl_switch|retreat|options|menu_options|menu_back|menu_quit|menu_resume|menu_yes|menu_no|menu_save|menu_save_first|"
+                    "b_reinforcement|r_close|r_RRCC|tqueueNN|attack|attack_move|move|waypoint|stop|guard|gift|gift_to_N|special_weapon|bombing_run|bombardment|pb_switch|deathstar_switch|sl_switch|retreat|options|menu_options|menu_back|menu_quit|menu_resume|menu_yes|menu_no|menu_save|menu_save_first|"
                     "menu_save_button|menu_load|menu_load_first|menu_load_button>; "
                     "f<frame> in place of <tick> fires on that frame after the warm-up";
         } else {

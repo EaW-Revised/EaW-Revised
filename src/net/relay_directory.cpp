@@ -77,7 +77,11 @@ Directory::Room* Directory::owned(const std::string& room, const std::string& cr
 std::optional<Directory::ScopeInfo> Directory::scope_info(const std::string& room, const std::string& credential, const std::string& principal) {
     const auto* found = owned(room, credential, principal);
     if (!found || found->scope_closed || found->scope_locked || found->row.metadata.closed || found->row.metadata.starting) return {};
-    return ScopeInfo{found->row.metadata.capacity, found->row.passworded, found->bridge_bound};
+    return ScopeInfo{found->row.metadata.capacity, found->row.passworded, found->bridge_bound, found->password};
+}
+std::optional<OnlineRoomMetadata> Directory::listing(const std::string& room) const {
+    const auto found = rooms_.find(room);
+    return found == rooms_.end() ? std::nullopt : std::optional(found->second.row.metadata);
 }
 void Directory::scope_state(const std::string& room, bool locked, bool closed) {
     const auto found = rooms_.find(room);
@@ -86,6 +90,7 @@ void Directory::scope_state(const std::string& room, bool locked, bool closed) {
     if (closed) { found->second.scope_closed = true; found->second.row.metadata.closed = true; }
 }
 bool Directory::hash_allowed(const std::string& prefix, Time now) {
+    if (!budgets_ || !budgets_->find(prefix)) return false;
     hashes_.refresh(now);
     auto& local = budgets_->at(prefix).directory_hashes; local.refresh(now);
     if (local.operations >= 4 || hashes_.operations >= 128) return false;
@@ -162,7 +167,7 @@ Bytes Directory::request(std::uint64_t client, const std::string& prefix, const 
             if (pending && !completed) { *pending = PasswordHashInput{password, salt.value()}; return {}; }
             auto hashed = completed ? completed->value : password_hash(password, salt.value());
             if (!hashed) return refusal(1550);
-            room.salt = std::move(salt).value(); room.password_hash = std::move(hashed).value();
+            room.password = {std::move(salt).value(), std::move(hashed).value()};
         }
         room.row = {room_id.value(), std::move(info), !password.empty()};
         room.prefix = prefix; room.principal = who->second; room.ownership = ownership.value(); room.expires = now + std::chrono::seconds(30);
@@ -226,11 +231,11 @@ Bytes Directory::request(std::uint64_t client, const std::string& prefix, const 
                 if (room.passwords.operations >= 30 || !hash_allowed(prefix, now)) return refusal(1547);
                 ++room.passwords.operations;
             }
-            if (pending && !completed) { *pending = PasswordHashInput{password, room.salt}; return {}; }
-            if (completed && completed->salt != room.salt) return refusal(1544);
-            auto hashed = completed ? completed->value : password_hash(password, room.salt);
+            if (pending && !completed) { *pending = PasswordHashInput{password, room.password.salt}; return {}; }
+            if (completed && completed->salt != room.password.salt) return refusal(1544);
+            auto hashed = completed ? completed->value : password_hash(password, room.password.salt);
             if (!hashed) return refusal(1550);
-            if (!hashed || !secret_equal(hashed.value(), room.password_hash)) { budgets.failed_guess(prefix, now, false); return refusal(1546); }
+            if (!hashed || !secret_equal(hashed.value(), room.password.hash)) { budgets.failed_guess(prefix, now, false); return refusal(1546); }
         }
         const bool scoped = scope_ && scope_->has_scope(room_id);
         if (!scoped && room.row.metadata.occupancy >= room.row.metadata.capacity) return refusal(1545);

@@ -4,6 +4,7 @@
 #include "combat_internal.hpp"
 #include "eawr/sim/math/trig.hpp"
 #include "session_impl.hpp"
+#include "session_land_chase.hpp"
 #include "session_land_hunt.hpp"
 #include "session_land_garrison.hpp"
 #include "session_land_formation.hpp"
@@ -93,7 +94,7 @@ inline bool TacticalSession::Impl::land_control_admit(std::vector<LiveUnit>& liv
         const auto row = land->content.cables.find(source.state.type_id);
         const auto target = session_detail::vehicle_target(*land, live, use.target);
         if (row == land->content.cables.end() || use.position || !target.body || !target.root || !target.body->durability
-            || !players_hostile(snapshot_players, source.state.owner, target.body->state.owner)) return false;
+            || !is_hostile_to(source.state.owner, target.body->state.owner)) return false;
         const auto& rule = row->second;
         if (!std::binary_search(rule.targets.begin(), rule.targets.end(), target.body->state.type_id)
             || !session_detail::control_range(source, *target.body, rule.minimum, rule.maximum)) return false;
@@ -109,7 +110,7 @@ inline bool TacticalSession::Impl::land_control_admit(std::vector<LiveUnit>& liv
         return rules.conversion_blasts.contains(source.state.type_id);
     if (use.ability == AbilityKind::targeted_hack || use.ability == AbilityKind::tactical_bribe) {
         const auto* target = session_detail::land_live_unit(live, use.target);
-        if (!target || use.position || !players_hostile(snapshot_players, source.state.owner, target->state.owner)) return false;
+        if (!target || use.position || !is_hostile_to(source.state.owner, target->state.owner)) return false;
         const auto* root = session_detail::control_root(*land, live, use.target);
         if (!root || session_detail::control_occupied(*land, live, root)) return false;
         if (use.ability == AbilityKind::targeted_hack) {
@@ -138,7 +139,7 @@ inline bool TacticalSession::Impl::land_control_admit(std::vector<LiveUnit>& liv
     const auto& rule = found->second;
     const auto target = session_detail::vehicle_target(*land, live, use.target);
     if (!target.body || !target.root || target.body->state.owner != target.root->state.owner
-        || !players_hostile(snapshot_players, source.state.owner, target.body->state.owner)
+        || !is_hostile_to(source.state.owner, target.body->state.owner)
         || !target.body->state.contained.empty() || !target.body->durability || target.body->durability->hull.raw() <= 0
         || !std::binary_search(rule.targets.begin(), rule.targets.end(), target.body->state.type_id)) return false;
     const auto clone = land->content.captured_vehicles.find(target.body->state.type_id);
@@ -197,7 +198,7 @@ inline void TacticalSession::Impl::land_control_apply(std::vector<LiveUnit>& liv
             if (visited[member.squad]) continue;
             visited[member.squad] = true;
             const auto* target = session_detail::land_live_unit(live, member.object);
-            if (!target || !players_hostile(snapshot_players, source.state.owner, target->state.owner)) continue;
+            if (!target || !is_hostile_to(source.state.owner, target->state.owner)) continue;
             const auto* profile = combat.find(target->state.type_id);
             if (!(profile && (profile->category_bits & rule.categories))
                 && !std::binary_search(rule.targets.begin(), rule.targets.end(), target->state.type_id)) continue;
@@ -208,8 +209,7 @@ inline void TacticalSession::Impl::land_control_apply(std::vector<LiveUnit>& liv
                 || !math::try_length(delta, distance) || distance > rule.maximum
                 || !math::try_divide(distance, rule.maximum, ratio)) continue;
             const auto root = land->movement.squads()[member.squad].object;
-            const auto arrival = completed_tick + (static_cast<std::uint64_t>(ratio.raw()) * rule.travel
-                + math::Fixed::scale - 1) / math::Fixed::scale;
+            const auto arrival = completed_tick + rule.arrival_delay(ratio);
             land->ongoing_effects.emplace_back(session_detail::LandConfusion{source.state.entity_id,
                 root, member.object, arrival, arrival + rule.duration, false});
         }
@@ -247,7 +247,7 @@ inline void TacticalSession::Impl::land_control_apply(std::vector<LiveUnit>& liv
         // WLAB-25/27, LR11-14: resolve the caster-centred detonation in stable roster order.
         const auto& blast = land->content.conversion_blasts.at(source.state.type_id);
         for (const auto& target : live) {
-            if (!players_hostile(snapshot_players, source.state.owner, target.state.owner)) continue;
+            if (!is_hostile_to(source.state.owner, target.state.owner)) continue;
             const auto* profile = combat.find(target.state.type_id);
             if (!profile || !profile->living_projectile_collision || !(profile->category_bits & blast.categories)
                 || !session_detail::control_range(source, target, {}, blast.radius)) continue;
@@ -311,7 +311,7 @@ inline void TacticalSession::Impl::land_owner_changed(UnitState before, const Un
 inline void TacticalSession::Impl::land_transfer(std::vector<LiveUnit>& live, const LiveUnit& source,
     EntityId target, bool change_type, bool blast) {
     auto* root = session_detail::control_root(*land, live, target);
-    if (!root || !players_hostile(snapshot_players, source.state.owner, root->state.owner)
+    if (!root || !is_hostile_to(source.state.owner, root->state.owner)
         || session_detail::control_occupied(*land, live, root)) return;
     const auto id = root->state.entity_id;
     const auto transfer = [&](LiveUnit& object) {
@@ -333,6 +333,7 @@ inline void TacticalSession::Impl::land_transfer(std::vector<LiveUnit>& live, co
         state.controller_seat = source.state.controller_seat;
         state.purchase_token = 0; // WLAI-24: a token counts purchases of the former owner only
         state.order = {};
+        session_detail::land_forget_bribe(abilities, object); // an order of the former owner
         if (object.combat) {
             object.combat->attack_target = invalid_entity_id;
             object.combat->direct = false;
@@ -347,8 +348,8 @@ inline void TacticalSession::Impl::land_transfer(std::vector<LiveUnit>& live, co
             PlayerCommand unload;
             unload.units = {state.entity_id};
             static_cast<void>(session_detail::admit_land_unload(*land, live, state.owner, unload,
-                LandUnloadPayload{invalid_entity_id, true}, snapshot_players, completed_tick));
-            session_detail::land_garrison_owner_changed(*land, live, state.entity_id, state.owner, snapshot_players, completed_tick);
+                LandUnloadPayload{invalid_entity_id, true}, snapshot_players, combat, completed_tick));
+            session_detail::land_garrison_owner_changed(*land, live, state.entity_id, state.owner, snapshot_players, combat, completed_tick);
         }
         for (auto& entry : land->ongoing_effects) {
             auto* prior = std::get_if<session_detail::LandConversion>(&entry);
@@ -455,9 +456,10 @@ inline void TacticalSession::Impl::land_keep_deployment(std::vector<LiveUnit>& l
 }
 
 namespace session_detail {
-// A forced walk (WLAB-53, LR11-41): replaces the squad's order with a move the game itself chose.
+// A forced walk (WLAB-53, LR11-41): replaces the squad's order with a move the game itself chose. A boarding walk (LC-38) names
+// its host's position as the destination, as the garrison order does, and places no formation box.
 inline bool send_land_squad(LandSession& land, std::vector<LiveUnit>& live, const std::size_t index, const math::Vec2 end,
-    const std::uint64_t now) {
+    const std::uint64_t now, const std::optional<math::Vec3>& boarding = std::nullopt) {
     const auto squad = land.movement.squads()[index];
     auto* root = land_live_unit(live, squad.object);
     const auto held = land.requests.find(squad.object);
@@ -465,7 +467,7 @@ inline bool send_land_squad(LandSession& land, std::vector<LiveUnit>& live, cons
     auto request = held->second;
     request.start = squad.position;
     request.end = end;
-    if (!place_land_move(land, request, squad.generic_team, false)) return false;
+    if (!place_land_move(land, request, squad.generic_team || boarding, false)) return false;
     release_land_formation_member(land, squad.object);
     static_cast<void>(land.movement.drop_order(index));
     static_cast<void>(land.movement.set_formation(index, 0, {}));
@@ -475,7 +477,7 @@ inline bool send_land_squad(LandSession& land, std::vector<LiveUnit>& live, cons
     root->state.order = {};
     root->state.order.kind = OrderKind::move;
     root->state.order.issued_tick = now;
-    root->state.order.destination = {request.end.x, request.end.y, {}};
+    root->state.order.destination = boarding ? *boarding : math::Vec3{request.end.x, request.end.y, {}};
     for (const auto& member : land.movement.members()) if (member.squad == index)
         if (auto* child = land_live_unit(live, member.object)) child->state.order = root->state.order;
     return true;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "galactic_lan_match.hpp"
+#include "galactic_seat_door.hpp"
 #include "eawr/net/galactic_lobby.hpp"
 #include "eawr/net/lobby_session.hpp"
 #include "eawr/platform/live_game_session.hpp"
@@ -19,6 +20,7 @@ struct GalacticLaunch {
     net::LobbySnapshot roster;
     std::uint32_t seat{};
     std::shared_ptr<GalacticLanMatch> match;
+    std::shared_ptr<GalacticSeatDoor> door; // the host only: who asks to join the running game
     std::shared_ptr<const campaign::CampaignSetupPlan> plan;
     std::shared_ptr<platform::PreparedLiveAgreement> owner;
     // #6012: the campaign a save of this game records; a save made on this start path has no prepared campaign to read it from.

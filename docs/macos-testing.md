@@ -281,6 +281,7 @@ The hosted job requires every skipped test to print a reason ("skipped: ..."). T
 - `net_gns_dependency_smoke`
 - `net_gns_desync_contracts`
 - `net_gns_hash_interval_wan`
+- `net_gns_introduced_loopback`
 - `net_gns_introduced_paths`
 - `net_gns_lobby_retry`
 - `net_gns_lockstep_contracts`

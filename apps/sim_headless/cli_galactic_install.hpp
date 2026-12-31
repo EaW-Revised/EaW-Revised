@@ -23,6 +23,10 @@ struct InstalledCampaignRequest {
     std::uint64_t live_battle_limit{}; // with live: session ticks one child battle may run before the run fails (0 = any)
     bool live_ai{}; // install the native AI for the live run
     bool lobby_prepare{}; // measure the production two-seat lobby preparation, without starting gameplay
+    // #3148: write the auto-resolve profile of every type and what building them costs, then stop. The campaign may be
+    // "auto": the one with the most planets.
+    std::string auto_resolve_report;
+    std::string auto_resolve_pairs; // attacker:target names, comma separated, printed both ways in that report
     std::string perception_trace; // --live-perception: root equation whose failed leaves are printed
     std::uint64_t goals_every{}; // with live_ai: note the native AI's goals every this many ticks (0 = off)
     bool fingerprint{}; // with live: note a SHA-256 of the live run's end state (#6933); off by default

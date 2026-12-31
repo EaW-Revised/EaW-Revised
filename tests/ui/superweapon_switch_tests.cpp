@@ -403,6 +403,36 @@ void sink_round_trip() {
         "HCB-47: an opponent sees the switch, and a click does nothing");
 }
 
+void land_support_clicks() {
+    ui::CommandScheduler scheduler(local, 40, 7);
+    scheduler.present_snapshot(6);
+    ui::TacticalIntent request;
+    request.verb = ui::TacticalVerb::land_strike;
+    request.destination = {math::Fixed::from_raw(320), math::Fixed::from_raw(970), math::Fixed::from_raw(3)};
+    request.units = {object};
+    expect(!scheduler.issue(request), "HCB-46b: support cannot order the selected units");
+    request.units.clear();
+    for (const auto kind : {tactical::LandStrikeKind::bombing_run, tactical::LandStrikeKind::bombardment}) {
+        request.strike = kind;
+        expect(static_cast<bool>(scheduler.issue(request)), "HCB-46b: the two support actions reserve independently");
+        expect(!scheduler.issue(request), "HCB-46b: repeat click before commit cannot fire twice");
+    }
+    const auto commands = scheduler.take(7);
+    expect(commands.size() == 2, "HCB-46b: both requests arrive");
+    for (std::size_t i = 0; i < commands.size(); ++i) {
+        const auto kind = i == 0 ? tactical::LandStrikeKind::bombing_run : tactical::LandStrikeKind::bombardment;
+        const auto& command = commands[i];
+        expect(command.units.empty() && command.key.player_id == local && command.key.tick == 7
+                && command.payload == tactical::CommandPayload{tactical::LandStrikePayload{kind, request.destination}},
+            "HCB-46b: support carries the issuing player and full terrain point without units");
+    }
+    tactical::LandBaseShieldView shield{object, local, {}, math::Fixed::from_raw(100), true, false};
+    expect(shield.covers({{}, {}, math::Fixed::from_raw(99)}) && !shield.covers({{}, {}, math::Fixed::from_raw(100)}),
+        "HCB-46b: a friendly raised shield blocks the interior, excluding the exact 3D boundary");
+    shield.up = false;
+    expect(!shield.covers({}), "HCB-46b: a lowered shield leaves its centre clear");
+}
+
 // HCB-47: the whole lever panel takes the pointer, at every placement. The panel is the shell's mesh slot and the drawn art;
 // a point anywhere on either (and on the rim around them) is inside the hit rect once it is placed on the screen.
 void hit_rect_covers_the_panel() {
@@ -433,6 +463,7 @@ void hit_rect_covers_the_panel() {
 } // namespace
 
 int main() {
+    land_support_clicks();
     hit_rect_covers_the_panel();
     table();
     fired_latch_and_animation();

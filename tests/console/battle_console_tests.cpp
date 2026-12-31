@@ -131,8 +131,10 @@ int main() {
         BattleFacts facts;
         link.facts(facts);
         facts.movement_rules.keep_formation = true;
+        facts.movement_rules.sides = Fixed::from_raw(Fixed::scale / 2);
         const auto printed = execute_battle_line("movement", facts);
         check(!printed.refused && printed.commands.empty() && printed.listing.find("formation on *") != std::string::npos
+            && printed.listing.find("sides 0.5 *") != std::string::npos
             && printed.listing.find("groupdodge on *") == std::string::npos, "movement marks only changed rules");
         const auto result = execute_battle_line("movement minturnspeed 0.125", facts);
         check(result.commands.size() == 1 && result.commands.front().debug
@@ -140,10 +142,11 @@ int main() {
             "movement journals raw Q24");
         check(execute_battle_line("movement reset", facts).commands.size() == 1
             && execute_battle_line("movement routebox missing_only", facts).commands.size() == 1, "reset and route box");
-        for (auto line : {"movement parking 2", "movement scatter 101", "movement hullfactor 10.1",
+        for (auto line : {"movement sides 0.49", "movement sides 1.01", "movement parking 2", "movement scatter 101", "movement hullfactor 10.1",
             "movement minturnspeed 0.04", "movement routebox bogus", "movement reset on", "movement turnfactor -1"})
             check(execute_battle_line(line, facts).refused, "invalid movement command refused");
-        check(session.completion("movement routebox mi", host).matches.size() == 1
+        check(session.completion("movement si", host).matches.size() == 1
+            && session.completion("movement routebox mi", host).matches.size() == 1
             && session.completion("movement parking ", host).matches.size() == 2, "movement offers relevant choices");
         facts.multiplayer = true;
         check(execute_battle_line("movement reset", facts).refused, "guest cannot reset movement");

@@ -332,6 +332,14 @@ bool ScriptedTacticalSession::supports_battle_ai(const tactical::PlayerId player
     return impl_->engine && impl_->engine->supports_battle_ai(player);
 }
 
+core::Result<bool> ScriptedTacticalSession::execute_in_paused_frame(const tactical::PlayerCommand& command) {
+    if (impl_->failure) return core::Result<bool>::failure(*impl_->failure);
+    if (impl_->pending_native) return core::Result<bool>::success(false);
+    auto ran = impl_->world.execute_in_paused_frame(command);
+    if (ran && ran.value()) impl_->accepted(command.key);
+    return ran;
+}
+
 core::Result<bool> ScriptedTacticalSession::reinforce_in_paused_frame(const tactical::PlayerCommand& command) {
     if (impl_->failure) return core::Result<bool>::failure(*impl_->failure);
     if (impl_->pending_native) return core::Result<bool>::success(false);

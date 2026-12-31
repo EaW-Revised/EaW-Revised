@@ -280,6 +280,31 @@ void unit_rules() {
 void match_rules() {
     using eawr::net::MatchTransferPacer;
     constexpr std::uint32_t start = 512U * 1024U;
+    // A TURN join starts with no data in flight. At 150 ms, just 75 ms of traffic
+    // has been acknowledged. Later the ping repeatedly moves from 18 to 28 ms.
+    {
+        constexpr auto seed = 256U * 1024U;
+        MatchTransferPacer pacer(seed);
+        std::uint64_t delivered{};
+        bool cut = false;
+        for (std::uint64_t now = 0; now <= 10000; now += 25) {
+            if (now > 75) delivered += pacer.rate() / 40;
+            const auto ping = now / 500 % 3 == 1 ? 28U : 18U;
+            pacer.observe({delivered, 150000, 6000, ping}, now);
+            cut = cut || pacer.rate() < seed;
+        }
+        expect(!cut && pacer.rate() > seed, "first flight and TURN jitter do not pin a newcomer to the minimum");
+    }
+    // A late ACK can hide half the traffic for 150 ms, but a real delivery deficit still cuts the rate.
+    {
+        MatchTransferPacer pacer(start);
+        pacer.observe({0, 1000000, 10000, 25}, 0);
+        pacer.observe({0, 1000000, 10000, 25}, 100);
+        pacer.observe({40000, 1000000, 10000, 25}, 250);
+        expect(pacer.rate() == start, "one short reading does not collapse the send rate");
+        pacer.observe({80000, 1000000, 10000, 25}, 400);
+        expect(pacer.rate() < start && pacer.last_action() == PacerAction::cut, "sustained underdelivery with flat ping still backs off");
+    }
     // Everything arrives and the ping stays: the rate climbs to the maximum and never passes it.
     {
         MatchTransferPacer pacer(start);

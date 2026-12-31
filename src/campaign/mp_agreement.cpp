@@ -1,4 +1,5 @@
 #include "eawr/campaign/mp_agreement.hpp"
+#include "eawr/campaign/auto_resolve_solver.hpp"
 
 #include "eawr/campaign/live_setup.hpp"
 #include "eawr/campaign/mp_lobby_catalog.hpp"
@@ -110,6 +111,20 @@ core::Result<Derived> derive_local(const MpLocalContent& local, const gc::MpRost
     options.pending_retreat_allowed = roster.pending_retreat; // DEV-43: the host's retreat rule
     options.untagged_story_events = roster.untagged_story_events; // WST-D1: the host's story-event rule
     options.space_fleet_grouping = roster.space_fleet_grouping;
+    options.auto_resolve_always = roster.auto_resolve_always; // WAR-01: the host's auto-resolve choice
+    // #3148: the host's auto-resolve rules. A peer that cannot run exactly them refuses and names what differs.
+    {
+        const auto& wanted = roster.auto_resolve_selection;
+        if (!find_auto_resolve_solver(wanted.solver))
+            return refuse<Derived>("auto_resolve_solver_mismatch: " + gc::auto_resolve_selection_refusal(wanted));
+        if (wanted.version != find_auto_resolve_solver(wanted.solver)->version())
+            return refuse<Derived>("auto_resolve_version_mismatch: " + gc::auto_resolve_selection_refusal(wanted));
+        const auto fingerprint = wanted.solver == gc::AutoResolveSolverId::modern && local.auto_resolve_fingerprint
+            ? local.auto_resolve_fingerprint() : 0;
+        if (wanted.fingerprint != fingerprint)
+            return refuse<Derived>("auto_resolve_fingerprint_mismatch: RevisedAutoResolve.xml differs");
+        options.auto_resolve_selection = wanted;
+    }
     if (roster.custom) options.custom = CampaignCustomOptions{roster.credits, roster.starting_tech, roster.maximum_tech, roster.allow_heroes};
     for (const auto& player : roster.players) {
         // RGC-126: an authored default name is the HOST's resolved value in the agreed roster; a peer never resolves its own
@@ -187,6 +202,9 @@ core::Result<Derived> derive_local(const MpLocalContent& local, const gc::MpRost
         if (saved_setup.value().pending_retreat_allowed != roster.pending_retreat) return refuse<Derived>("saved_retreat_rule_mismatch");
         if (saved_setup.value().untagged_story_events != roster.untagged_story_events) return refuse<Derived>("saved_story_event_rule_mismatch");
         if (saved_setup.value().space_fleet_grouping != roster.space_fleet_grouping) return refuse<Derived>("saved_grouping_rule_mismatch");
+        // WAR-01: and the auto-resolve choice (a save made before it was applied asked, whatever its room showed).
+        if (saved_setup.value().auto_resolve_always != roster.auto_resolve_always) return refuse<Derived>("saved_auto_resolve_mismatch");
+        if (saved_setup.value().auto_resolve_selection != roster.auto_resolve_selection) return refuse<Derived>("saved_auto_resolve_rules_mismatch");
         const auto identities = checkpoint::game_identities(out.plan->galaxy());
         if (!saved_setup.value().uses_network_transport()
             || saved_setup.value().seed != out.plan->galaxy().seed
@@ -344,6 +362,7 @@ Digest content_digest(std::string_view tag, std::string_view text) {
     out.text(text);
     return out.digest();
 }
+Digest ai_data_digest(std::string_view xml_digest) { return content_digest("eawr-gc-ai-data-v1", xml_digest); }
 core::Result<void> fill_ai_claims(const MpLocalContent& local, gc::MpRoster& draft) {
     using Result = core::Result<void>;
     std::set<gc::PlayerId> human_players;
@@ -385,7 +404,7 @@ MpAgreement agreement_from_derived(const MpLocalContent& local, const gc::MpRost
         domain(mp_domains::content, setup.content_identity),
         domain(mp_domains::map, map_digest(setup)),
         domain(mp_domains::story, story_digest(local, *campaign)),
-        domain(mp_domains::ai_data, content_digest("eawr-gc-ai-data-v1", local.xml_digest)),
+        domain(mp_domains::ai_data, ai_data_digest(local.xml_digest)),
         domain(mp_domains::ai_controllers, controllers.digest()),
         domain(mp_domains::resolver, resolver_digest(local, *campaign)),
         domain(mp_domains::rules, rules_digest(local, value.plan->rules_flavour())),
@@ -405,6 +424,11 @@ MpAgreement agreement_from_derived(const MpLocalContent& local, const gc::MpRost
 }
 } // namespace
 
+std::string mp_content_id(std::string_view xml_digest) {
+    std::string text;
+    for (const auto byte : ai_data_digest(xml_digest)) for (const auto part : {static_cast<unsigned>(byte) >> 4U, byte & 15U}) text += "0123456789abcdef"[part];
+    return text;
+}
 core::Result<std::vector<sim::IdentityDomain>> prepared_mp_domains(const MpAgreement& agreement) {
     using Result = core::Result<std::vector<sim::IdentityDomain>>;
     if (!agreement.session || agreement.resume || agreement.session->completed_tick() != 0)

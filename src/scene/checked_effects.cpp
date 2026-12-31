@@ -1,4 +1,5 @@
 #include "eawr/scene/checked_effects.hpp"
+#include "scene_internal.hpp"
 
 #include "eawr/assets/effect_file.hpp"
 #include "eawr/assets/effect_name.hpp"
@@ -99,6 +100,30 @@ static bool never_prepared(const std::string_view shader) noexcept {
     return std::any_of(names.begin(), names.end(), [shader](const std::string_view name) { return assets::same_effect(shader, name); });
 }
 
+// SAC-13 looks at the winning file, even when a mod overrides the game's copy.
+static bool is_game_copy(const vfs::AssetRecord& copy) noexcept {
+    return game_layer(copy.layer_id);
+}
+
+enum class ModelMarker { present, absent, unreadable };
+
+static ModelMarker model_marker(const vfs::Vfs& filesystem, const vfs::AssetRecord& file) {
+    const auto bytes = effect_bytes(filesystem, file);
+    if (!bytes) return ModelMarker::unreadable;
+    const auto effect = assets::read_compiled_effect(*bytes);
+    if (!effect) return ModelMarker::unreadable;
+    return assets::prepares_models(effect.value()) ? ModelMarker::present : ModelMarker::absent;
+}
+
+std::string unmarked_game_effect(const vfs::Vfs& filesystem, const std::string_view shader) {
+    if (never_prepared(shader)) return {};
+    const auto file = assets::find_effect_file(filesystem, shader);
+    if (!file) return {};
+    const auto copies = filesystem.candidates(file->canonical_path);
+    if (!copies || !std::any_of(copies.value().begin(), copies.value().end(), is_game_copy)) return {};
+    return model_marker(filesystem, *file) == ModelMarker::absent ? file->canonical_path : std::string{};
+}
+
 EffectSurvey survey_effects(const vfs::Vfs& filesystem) {
     EffectSurvey result;
     const auto files = filesystem.enumerate(assets::effect_folder);
@@ -135,13 +160,10 @@ EffectSurvey survey_effects(const vfs::Vfs& filesystem) {
         } else if (route == ShaderRoute::unhandled && modded && !never_prepared(shader)) {
             // An effect only a mod has is there for its models. One the game has too may be one the engine keeps for itself.
             const auto copies = filesystem.candidates(file.canonical_path);
-            bool usable = copies && std::none_of(copies.value().begin(), copies.value().end(),
-                [](const vfs::AssetRecord& copy) { return game_layer(copy.layer_id); });
+            bool usable = copies && std::none_of(copies.value().begin(), copies.value().end(), is_game_copy);
             if (!usable) {
                 ++result.files_read;
-                const auto bytes = effect_bytes(filesystem, file);
-                const auto effect = assets::read_compiled_effect(bytes ? std::span<const std::byte>(*bytes) : std::span<const std::byte>{});
-                usable = effect && assets::prepares_models(effect.value());
+                usable = model_marker(filesystem, file) == ModelMarker::present;
             }
             if (usable) result.gaps.push_back(file.canonical_path);
         }

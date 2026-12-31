@@ -88,8 +88,8 @@ bool BroadcastLobbySource::pump() { return broadcaster_->pump(net::LanClock::now
 std::vector<model::LobbyGame> BroadcastLobbySource::games() const {
     std::vector<model::LobbyGame> listed;
     for (const net::LanHostedGame& hosted : broadcaster_->directory().games()) {
-        if (hosted.locked) continue;
         model::LobbyGame game;
+        game.running = hosted.locked; game.free_seats = hosted.free_seats; game.campaign_content = hosted.content;
         game.name = hosted.name;
         game.map = hosted.map;
         game.game_type = hosted.game_type;

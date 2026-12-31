@@ -80,6 +80,8 @@ struct VideoSettings final {
     int particle_threads{}; // 0 selects the existing automatic rule.
     int simulation_threads{}; // 0 selects the existing automatic rule.
     bool depth_prepass{true}; // Read once before renderer startup.
+    // Up to 512 MiB of a battle may lie in main memory when the card is full, to keep texture detail (#13761). Read as a battle loads.
+    bool system_memory_textures{false};
     bool vsync{true}; // ST-V5: owner-requested FIFO default; stored choices stay unchanged.
     // ST-P2: owner-requested render limit; 0 is Off, -1 follows the display.
     int frame_rate_limit{120};
@@ -226,6 +228,7 @@ struct GameplaySettings final {
     bool simplified_faction_colours{false};
     bool abilities_autofire{true};
     bool ask_auto_resolve{false};
+    bool modern_auto_resolve{}, auto_resolve_difficulty{true};
     bool pending_retreat_button{eawr::campaign::pending_retreat_default_on}; // DEV-43: the Retreat button on the solo battle prompt (a multiplayer room has its own rule).
 
     [[nodiscard]] double scroll_speed() const noexcept;

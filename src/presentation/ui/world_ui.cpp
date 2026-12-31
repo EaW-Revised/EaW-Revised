@@ -107,6 +107,41 @@ std::optional<GroundCells> ground_overlay_cells(const std::array<float, 2> centr
     return cells;
 }
 
+float ground_sheet_span(const GroundSheet& sheet) {
+    using Corner = std::array<float, 3>; // u, v, height
+    float lowest = std::numeric_limits<float>::max(), highest = std::numeric_limits<float>::lowest();
+    std::vector<Corner> shape, kept;
+    for (std::size_t first = 0; first + 2 < sheet.indices.size(); first += 3) {
+        shape.clear();
+        for (std::size_t n = first; n < first + 3; ++n) {
+            const auto vertex = sheet.indices[n];
+            shape.push_back({sheet.uvs[vertex][0], sheet.uvs[vertex][1], sheet.positions[vertex][1]});
+        }
+        // Cut the triangle at the four edges of the square; it is flat, so the corners left hold its extremes.
+        for (const std::size_t axis : {std::size_t{0}, std::size_t{1}}) {
+            for (const float edge : {0.0F, 1.0F}) {
+                const auto depth = [&](const Corner& at) { return edge == 0.0F ? at[axis] : 1.0F - at[axis]; };
+                kept.clear();
+                for (std::size_t n = 0; n < shape.size(); ++n) {
+                    const Corner& from = shape[n];
+                    const Corner& to = shape[(n + 1) % shape.size()];
+                    const float a = depth(from), b = depth(to);
+                    if (a >= 0.0F) kept.push_back(from);
+                    if ((a >= 0.0F) == (b >= 0.0F)) continue;
+                    const float t = a / (a - b);
+                    kept.push_back({from[0] + t * (to[0] - from[0]), from[1] + t * (to[1] - from[1]), from[2] + t * (to[2] - from[2])});
+                }
+                shape.swap(kept);
+            }
+        }
+        for (const Corner& corner : shape) {
+            lowest = std::min(lowest, corner[2]);
+            highest = std::max(highest, corner[2]);
+        }
+    }
+    return highest < lowest ? 0.0F : highest - lowest;
+}
+
 std::optional<std::string> selection_blob_texture(const vfs::Vfs& filesystem, const std::string_view material,
     const std::string_view texture_tag) {
     if (material.empty()) return std::nullopt;
@@ -151,6 +186,18 @@ BarSize bar_size(const std::string_view ship_class, const std::optional<int> gui
     return BarSize::medium;
 }
 
+BarSize land_bar_size(const std::span<const std::string> categories, const bool hero,
+                      const std::optional<int> gui_bracket_size) noexcept {
+    if (gui_bracket_size && *gui_bracket_size >= 0 && *gui_bracket_size <= 2)
+        return bar_size({}, gui_bracket_size);
+    const auto has = [&](const std::string_view category) {
+        return std::any_of(categories.begin(), categories.end(), [&](const auto& name) { return core::iequals(name, category); });
+    };
+    if (has("Infantry")) return BarSize::small;
+    if (has("Vehicle")) return BarSize::medium;
+    return hero ? BarSize::small : BarSize::large;
+}
+
 float bar_width(const BarSize size) noexcept {
     switch (size) {
     case BarSize::small: return 34.0F;
@@ -169,6 +216,7 @@ WorldUiSettings world_ui_settings(const vfs::Vfs& filesystem) {
     }
     for (const auto& [tag, destination] : std::array{
         std::pair{"Health_Bar_Scale", &result.health_bar_scale},
+        std::pair{"Land_Health_Bar_Scale", &result.land_health_bar_scale},
         std::pair{"Min_Health_Bar_Scale", &result.min_health_bar_scale},
         std::pair{"Health_Bar_Spacing", &result.health_bar_spacing},
         std::pair{"Team_Healthbar_Offset", &result.team_offset},
@@ -233,10 +281,10 @@ BarVisibility bar_visibility(const BarUnit& unit) noexcept {
     const bool selected = unit.selected && !unit.squadron_member;
     const bool shown = !unit.selected && (unit.hovered || (unit.health > 0.0F && unit.health < 0.1F));
     if (unit.fogged || (!selected && !shown)) return {};
-    // WU-11, WU-17: the bars of GUI_Hide_Health_Bar types and of squadron craft are hidden; the health bar
-    // comes back while the unit is shown by the pointer, the shield bar does not.
+    // WU-16a, WU-17: only an unselected unit can reveal hidden health under the pointer.
+    // On land a shield pool remains visible independently of GUI_Hide_Health_Bar.
     const bool hide = unit.hide_health_bar || unit.squadron_member;
-    return {unit.has_health && !(hide && !shown), unit.shielded && !hide};
+    return {unit.has_health && (!hide || shown), unit.shielded && (unit.land || !hide)};
 }
 
 bool bar_candidate(const bool hovered, const bool selected) noexcept {

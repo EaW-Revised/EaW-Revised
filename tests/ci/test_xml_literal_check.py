@@ -215,6 +215,16 @@ class LiteralGateTests(unittest.TestCase):
                 self.assertEqual(len(repo.check()), 0 if backed else 1)
                 self.assertEqual(len(Repo(marker.split('; load:')[0] + '\n' + body).check()), 0 if backed else 1)
 
+    def test_optional_constant_needs_a_diagnostic_on_absence(self):
+        marker = 'double d{300.0}; // xml-fallback: Volume_Saturation_Distance; load: src/loader.cpp#load\n'
+        for missing, backed in (('else report.note("missing");', True), ('', False)):
+            with self.subTest(missing=missing):
+                repo = Repo(marker)
+                body = ('void load() { if (auto c = optional_constant(root, "Volume_Saturation_Distance", report)) '
+                        'use(c); ' + missing + ' }\n')
+                (repo.root / 'src/loader.cpp').write_text(body, encoding='utf-8')
+                self.assertEqual(len(repo.check()), 0 if backed else 1)
+
     def test_every_shipped_fallback_marker_is_backed(self):
         tags = gate.load_tags(ROOT)
         checked = 0

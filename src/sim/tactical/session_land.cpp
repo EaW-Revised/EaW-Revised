@@ -632,8 +632,14 @@ core::Result<void> TacticalSession::Impl::spawn_land_company(const LandTerrain& 
             wrapper.combat.reset(); wrapper.durability.reset();
             live.push_back(std::move(wrapper));
         }
-        std::vector<std::uint32_t> masks;
-        Fixed largest, area;
+        // WLPA-84/95: a placement search may move a soldier off its planned spot. Its
+        // actual offset determines row order, never the size of the container's box.
+        // Rope drops and transport exits have their own recovery slots.
+        const bool displaced = container_layout && !filter.ropes && !unload && !filter.join_squad
+            && std::any_of(group.members.begin(), group.members.end(), [&](const auto index) {
+                return members[index].position != spawn_at[index].position;
+            });
+        std::vector<LandRowsInput> rows;
         for (const auto index : group.members) {
             auto& member = members[index];
             member.squad = index_of_squad;
@@ -648,10 +654,20 @@ core::Result<void> TacticalSession::Impl::spawn_land_company(const LandTerrain& 
                 || !math::try_multiply(delta.x, direction.sine, b)
                 || !math::try_subtract(a, b, member.slot.y)) return invalid("land member slot overflow");
             if (filter.ropes && container_layout) member.slot = spawn_at[index].local;
+            if (displaced) rows.push_back({member.object, member.slot.x, member.slot.y, member.hard_x, member.hard_y, member.gap});
+        }
+        if (displaced) {
+            const auto slots = land_rows_layout(rows);
+            if (!slots) return invalid("land spawn rows overflow");
+            for (std::size_t k = 0; k < group.members.size(); ++k) members[group.members[k]].slot = (*slots)[k];
+        }
+        std::vector<std::uint32_t> masks;
+        Fixed largest, area;
+        for (const auto index : group.members) {
+            auto& member = members[index];
             if (at_transport[index]) member.position = transport;
             // WLPA-30: measure the ideal formation's rear in its local forward axis.
-            // Slots are immutable after creation; facing rotates the same ideal box.
-            Fixed rear;
+            Fixed rear, a;
             if (!math::try_subtract(Fixed{}, member.slot.x, rear)) return invalid("land formation rear extent overflow");
             squad.rear_extent = std::max(squad.rear_extent, rear);
             auto state = entry; state.entity_id = member.object; state.type_id = binding->members[index].type;
@@ -990,14 +1006,19 @@ bool LandSession::shield_stowed(const UnitState& unit) const {
         [](const auto& member, EntityId id) { return member.object < id; });
     return body == members.end() || body->object != unit.entity_id || body->state != LandWalkState::deployed;
 }
-// LC-31/WLAB-90: an attack order switches independent, single-body artillery whose one bound gun fires deployed only.
-// Mounts that fire packed (the SPMA-T's small guns, not bound yet) do not change that.
+// LC-31/WLAB-90: an attack order switches independent, single-body artillery whose body gun fires deployed only and is
+// its only gun that fires deployed. Mounts that fire packed (the SPMA-T's small guns) do not change that.
 bool LandSession::order_artillery(const LandMovingSquad& squad, TypeId type, const CombatTable& combat) const {
     if (squad.has_formation || squad.generic_team || !content.combat_deployment(type) || !content.auto_deploys(type)) return false;
     const auto& policy = content.fire_deployments.at(type);
     if (policy.body.mobile || !policy.body.deployed) return false;
     const auto* gun = combat.find(type);
-    return gun && gun->weapons.size() == 1 && gun->weapons.front().hardpoint == object_weapon;
+    const auto body = [](const WeaponProfile& weapon) { return weapon.hardpoint == object_weapon; };
+    const auto body_or_packed = [&](const WeaponProfile& weapon) {
+        return body(weapon) || weapon.hardpoint >= policy.mounts.size() || !policy.mounts[weapon.hardpoint].deployed;
+    };
+    return gun && std::any_of(gun->weapons.begin(), gun->weapons.end(), body)
+        && std::all_of(gun->weapons.begin(), gun->weapons.end(), body_or_packed);
 }
 
 bool land_refresh_pads(LandSession& land, const std::map<EntityId, PadState>& pad_states, std::span<const LiveUnit> live) {
@@ -1143,8 +1164,6 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
         core::tick_profile::Scope phase("land-serial-prepare");
         return sorted_live();
     }();
-    if (auto served = session_detail::land_duel_prefix(*this, *land, live, executor); !served)
-        return core::Result<TacticalTick>::failure(served.error());
     if (auto served = service_weaken(live, tick, executor); !served)
         return core::Result<TacticalTick>::failure(served.error());
     std::vector<std::pair<EntityId, math::Vec3>> starts;
@@ -1214,6 +1233,9 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
         if (wrapper != squads.end()) world.value().teams.emplace_back(target, std::move(roster));
         return world;
     };
+    std::map<EntityId, session_detail::LandAttackApproach> approaches;
+    // WLAB-69: the bribes that waited for their credits before this tick's orders.
+    const auto waiting_bribes = land_waiting_bribes(live);
     for (auto command = pending.begin(); command != pending.end() && command->first.tick == tick;) {
         // WBF-48: notify in journal order. The player remains active through this frame.
         const auto issuer = command->first.player_id;
@@ -1463,7 +1485,7 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                     "land squad is jumping; it takes no order until it has landed", {}, core::Severity::warning));
             bool refused_spawn = false;
             auto accepted = session_detail::admit_land_garrison(*land, live, command->first.player_id, command->second, *garrison,
-                snapshot_players, tick, refused_spawn);
+                snapshot_players, combat, tick, refused_spawn);
             if (refused_spawn) {
                 diagnostics.push_back(detail::diagnostic(diagnostic_codes::command_rejected,
                     land_console_refusal_prefix(command->first.player_id) + "console-spawned units cannot enter a garrison or host one",
@@ -1482,7 +1504,7 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
             command->second.payload = MovePayload{host->state.position};
             garrison_move = true;
         } else if (const auto* unload = std::get_if<LandUnloadPayload>(&original.payload)) {
-            if (session_detail::admit_land_unload(*land, live, command->first.player_id, command->second, *unload, snapshot_players,
+            if (session_detail::admit_land_unload(*land, live, command->first.player_id, command->second, *unload, snapshot_players, combat,
                     tick) == 0)
                 diagnostics.push_back(detail::diagnostic(diagnostic_codes::command_rejected,
                     "land unload needs an owned host, or an ally's with an own squad inside"));
@@ -1607,7 +1629,7 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                     }
                 }
                 if (target == live.end() || target->state.entity_id != attack->target
-                    || !players_hostile(snapshot_players, unit->state.owner, target->state.owner)
+                    || !is_hostile_to(unit->state.owner, target->state.owner)
                     || !target_admitted) {
                     diagnostics.push_back(detail::diagnostic(diagnostic_codes::command_rejected,
                         "land attack requires a living hostile member, structure or squad"));
@@ -1664,8 +1686,14 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                 const auto boarding = garrison_move ? land->garrison_entries.find(id) : land->garrison_entries.end();
                 if (boarding != land->garrison_entries.end()) {
                     if (const auto door = session_detail::land_garrison_entrance(*land, live, boarding->second)) request.end = *door;
+                    // LC-38: an entrance with no reachable spot keeps the order and the squad's earlier walk; the garrison
+                    // service tries the walk again.
+                    if (!session_detail::place_land_move(*land, request, true, packing)) {
+                        boarding->second.unplanned = tick;
+                        continue;
+                    }
                 }
-                if (airborne) {
+                else if (airborne) {
                     // LR6-18. Ground reachability and occupation do not snap the flight goal.
                     request.start = aircraft->position;
                     if (!land->occupancy.terrain().height_at(request.end.x, request.end.y)) {
@@ -1673,7 +1701,9 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                             "flight destination is outside the map"));
                         continue;
                     }
-                } else if (!place_move(request, squad->generic_team || garrison_move, packing)) continue;
+                }
+                // A boarding walk places no formation box round the host it is walking into.
+                else if (!place_move(request, squad->generic_team || garrison_move, packing)) continue;
             }
             // WLPA-105: a squad that a contact route holds keeps walking it when the new order goes to the same end. Its new
             // order path goes under the route once the search ends.
@@ -1689,18 +1719,27 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                 if (launcher->second->state != (packs ? LandWalkState::undeploying : LandWalkState::deploying)) continue;
             }
             if (launcher != artillery.end()) replace_entry();
+            // WLAB-35: a Stop can leave the ability on without keeping the gun on its mark.
+            const auto pending_mark = stop ? session_detail::land_pending_mark(*this, *land, live, index) : std::nullopt;
+            const auto pivot = pending_mark
+                ? land->movement.finish_turn_step(index, Fixed::from_ratio(1, logical_frames_per_second).value())
+                : LandMovement::PivotStop::none;
+            const bool committed = pending_mark && (unit->state.order.kind == OrderKind::stop
+                ? unit->state.order.destination == *pending_mark : pivot == LandMovement::PivotStop::committed);
             // A refused replacement leaves the current tracker and any pending search intact.
             if (anchor) land->movement.cut_splice_anchor(index, *anchor);
             // The order is accepted for this squad: it leaves any formation whose centre path is still being searched
             // (but not the orders this command just planned).
             session_detail::release_land_formation_member(*land, id, group_leads);
             land->searches.erase(id);
-            if (!anchor && !under_route && !land->movement.drop_order(index, move != nullptr, airborne))
+            if (!anchor && !under_route && pivot == LandMovement::PivotStop::none
+                && !land->movement.drop_order(index, move != nullptr, airborne))
                 return core::Result<TacticalTick>::failure(
                     detail::diagnostic(diagnostic_codes::invalid_command, "land stop rejected"));
             // A new order replaces a held destination without restarting the exit clock.
             const auto start = exiting ? unit->state.order.issued_tick : tick;
             const bool replacing_attack = unit->state.order.kind == OrderKind::attack;
+            approaches.erase(id);
             unit->state.order = Order{};
             unit->state.order.issued_tick = start;
             if (move) {
@@ -1762,16 +1801,19 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                 unit->state.order.kind = OrderKind::attack;
                 unit->state.order.target = attack->target;
                 unit->state.order.hardpoint = attack->hardpoint;
+                if (command->second.units.size() > 1 && land->content.formation.attack_authored && !squad->generic_team)
+                    approaches.emplace(id, session_detail::LandAttackApproach{executed.size(), index});
             } else {
                 static_cast<void>(land->movement.set_formation(index, 0, {}));
                 unit->state.order.kind = OrderKind::stop;
+                if (pending_mark) unit->state.order.destination = committed ? *pending_mark : unit->state.position;
             }
             // Move releases the target. Stop ends a directed attack but leaves a
             // passive contact alone. Neither restarts the LC-30 opportunity clock.
             const bool release_target = move || replacing_attack;
             if (!packing && attack) land->combat_state.targets[id] = {attack->target, tick};
             else if (!packing && release_target) land->combat_state.targets[id].first = invalid_entity_id;
-            session_detail::land_forget_mines(abilities, *unit);
+            session_detail::land_forget_waiting(abilities, *unit);
             // Commands are sparse ordered commits. The ordinary member target/fire service is partitioned.
             for (const auto& member : land->movement.members()) if (member.squad == index) {
                 const auto child = std::lower_bound(live.begin(), live.end(), member.object,
@@ -1802,7 +1844,7 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                     }
                 }
                 child->state.order = unit->state.order;
-                session_detail::land_forget_mines(abilities, *child);
+                session_detail::land_forget_waiting(abilities, *child);
                 if (child->abilities) {
                     const auto* profile = abilities.find(child->state.type_id);
                     const auto area = profile ? ability_slot(*profile, AbilityKind::barrage) : std::nullopt;
@@ -1813,7 +1855,7 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                             static_cast<void>(deactivate_ability(row, slot, tick, AbilityEndCause::new_order,
                                 land_recharge(live, *child, row)));
                         }
-                        slot.position.reset();
+                        if (!pending_mark) slot.position.reset();
                     }
                 }
                 if (attack && !land->held_by_attack(member.object)) {
@@ -1919,6 +1961,11 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
         executed.push_back(original);
         command = pending.erase(command);
     }
+    // LR1-01/02: commands see existing locks. New clashes see the targets
+    // left by those commands, before autonomous actions or locomotion.
+    if (auto served = session_detail::land_duel_prefix(*this, *land, live, executor); !served)
+        return core::Result<TacticalTick>::failure(served.error());
+    land_bribe_retry(live, waiting_bribes, prior.objects_off, pending_ability_projectiles);
     if (!prior.cease_fire) land_ability_autofire(live, prior.objects_off, pending_ability_projectiles);
     if (hunt_due) {
         if (auto hunted = session_detail::land_hunt_service(*this, *land, live, executor); !hunted)
@@ -1928,8 +1975,9 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
     {
         // LC-29: an ordered target the guns cannot reach yet is walked to; a squad in reach holds and fires.
         core::tick_profile::Scope phase("land-attack-chase");
-        auto chase = session_detail::land_chase_plan(*this, *land, live);
+        auto chase = session_detail::land_chase_plan(*this, *land, live, approaches);
         if (!chase) return core::Result<TacticalTick>::failure(chase.error());
+        if (!approaches.empty()) session_detail::begin_land_attack_formations(*land, approaches);
         using ChaseKind = session_detail::LandChaseAction::Kind;
         land->body_aims.clear();
         for (const auto& action : chase.value()) {
@@ -1945,6 +1993,13 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                 continue;
             }
             const auto id = land->movement.squads()[index].object;
+            if (action.kind == ChaseKind::walk) {
+                const auto entry = approaches.find(id);
+                if (entry != approaches.end() && entry->second.grouped) continue;
+            }
+            // A retry replaces a path. A Stop here would also tear down a neighbour's detour.
+            const bool retry = action.kind == ChaseKind::approach;
+            if (retry) land->movement.settle(index, true);
             const auto position = land->movement.squads()[index].position;
             const bool generic_team = land->movement.squads()[index].generic_team;
             auto* root = session_detail::land_live_unit(live, id);
@@ -2005,7 +2060,12 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                 land->requests[id] = request;
                 continue;
             }
-            if (action.kind == ChaseKind::walk || action.kind == ChaseKind::restart
+            if (retry) {
+                // The target arc already checked the zone and neighbouring boxes. Ordinary
+                // Move placement can displace this point back outside the weapon's reach.
+                request.start = position;
+                request.end = action.goal;
+            } else if (action.kind == ChaseKind::walk || action.kind == ChaseKind::restart
                 || action.kind == ChaseKind::leave || action.kind == ChaseKind::crush) {
                 request.start = position;
                 request.end = action.goal;
@@ -2042,7 +2102,8 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                 const auto members = land->movement.members();
                 const auto member = std::find_if(members.begin(), members.end(), [index](const auto& row) { return row.squad == index; });
                 const auto* body = member == members.end() ? nullptr : session_detail::land_live_unit(live, member->object);
-                if (body != nullptr && detail::land_throws_grenades(combat.find(body->state.type_id))) {
+                if (body != nullptr && detail::body_weapon(combat.find(body->state.type_id),
+                        land->alternate_projectile(body->state.entity_id)).is_grenade()) {
                     if (const auto end = land->movement.brake(index)) {
                         static_cast<void>(land->movement.set_formation(index, 0, {}));
                         request.end = *end;
@@ -2051,7 +2112,7 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                     }
                 }
             }
-            static_cast<void>(land->movement.drop_order(index));
+            static_cast<void>(land->movement.drop_order(index, retry));
             if (action.kind == ChaseKind::stop) continue;
             static_cast<void>(land->movement.set_formation(index, 0, {}));
             land->requests[id] = request;
@@ -2377,7 +2438,7 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
         if (aim_headings.empty()) aim_headings.resize(members.size());
         aim_headings[static_cast<std::size_t>(body - members.begin())] = heading.value();
     }
-    // WLAB-67/68: a hacker and a repairer keep facing their target; their company's heading would turn them back.
+    // WLAB-67/68: a hacker and a repairer keep facing their target, also when it moves or their place lies elsewhere.
     const auto face_on = [&](const EntityId caster, const EntityId victim) {
         const auto* target = session_detail::land_live_unit(live, victim);
         const auto members = land->movement.members();
@@ -2474,12 +2535,15 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
         const auto squads = land->movement.squads();
         land->contact_sides.assign(squads.size(), -1);
         land->contact_team_gaps.assign(squads.size(), Fixed{});
+        land->contact_team_intervals.assign(squads.size(), Fixed{});
         for (std::size_t i = 0; i < squads.size(); ++i) {
             if (squads[i].has_formation && !squads[i].generic_team) {
                 const auto root = land->bindings.find(squads[i].object);
                 const auto company = root == land->bindings.end() ? land->content.companies.end()
                     : std::find_if(land->content.companies.begin(), land->content.companies.end(),
                         [&](const auto& item) { return item.type == root->second.first; });
+                if (company != land->content.companies.end())
+                    land->contact_team_intervals[i] = company->company.team_prediction_interval.value_or(Fixed{});
                 if (company != land->content.companies.end()
                     && !math::try_multiply(company->company.team_formation_spacing.value_or(Fixed{}),
                         Fixed::from_raw(land_formation_spacing_scale * Fixed::scale), land->contact_team_gaps[i]))
@@ -2503,8 +2567,17 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                 runners.push_back(player.player_id);
         std::sort(runners.begin(), runners.end());
         std::vector<LandMovement::CrushPolicy> policy(members.size());
+        land->push_predictions.assign(members.size(), land->content.push_prediction);
         for (std::size_t i = 0; i < members.size(); ++i) {
             const auto* unit = session_detail::land_live_unit(live, members[i].object);
+            const auto& squad = land->movement.squads()[members[i].squad];
+            auto interval = land->contact_team_intervals[members[i].squad];
+            if (unit && (!squad.has_formation || squad.generic_team)) {
+                const auto found = land->content.prediction_intervals.find(unit->state.type_id);
+                if (found != land->content.prediction_intervals.end()) interval = found->second;
+            }
+            auto& prediction = land->push_predictions[i];
+            prediction.seconds = std::max(prediction.seconds, interval);
             const auto* type = unit ? combat.find_target_type(unit->state.type_id) : nullptr;
             if (!type) continue;
             const bool scatters = std::binary_search(runners.begin(), runners.end(), unit->state.owner);
@@ -2573,7 +2646,8 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
     // LR1-03/D5: a late contact path may affect the next ordinary invocation, never a second move here.
     auto contacts = [&] {
         core::tick_profile::Scope phase("land-contacts");
-        return land->movement.service_contacts(land->occupancy, executor, tick, land->contact_sides, land->contact_team_gaps);
+        return land->movement.service_contacts(land->occupancy, executor, tick, land->contact_sides,
+            land->contact_team_gaps, land->push_predictions);
     }();
     if (!contacts) return core::Result<TacticalTick>::failure(contacts.error());
     {
@@ -2602,6 +2676,11 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
             std::sort(transferring.begin(), transferring.end());
         }
         const auto grounded = [&](EntityId id) { return std::binary_search(transferring.begin(), transferring.end(), id); };
+        // LC-60: a bomber keeps the pose its run gives it; it is neither a member nor a squad.
+        std::vector<EntityId> flying;
+        for (const auto& run : land->bombing_runs)
+            for (const auto& bomber : run.bombers) if (bomber.object != invalid_entity_id) flying.push_back(bomber.object);
+        std::sort(flying.begin(), flying.end());
         std::array<std::uint8_t, tick_partition_count> publication_errors{};
         std::array<std::vector<EntityId>, tick_partition_count> released_moves;
         // LR5-22: the landing vulnerability ends before this frame's combat.
@@ -2611,7 +2690,8 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                 expire_landing(live[i]);
                 auto& state = live[i].state;
                 // Static roots keep their authored pose and skip both movement lookups.
-                if (land->static_roots.contains(state.entity_id)) continue;
+                if (land->static_roots.contains(state.entity_id)
+                    || std::binary_search(flying.begin(), flying.end(), state.entity_id)) continue;
                 const auto member = std::lower_bound(members.begin(), members.end(), state.entity_id,
                     [](const auto& row, EntityId id) { return row.object < id; });
                 Vec2 position;
@@ -2715,7 +2795,8 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
     // WLAB-16 (#7084): the jet-pack flights take the published pose of their units before combat reads it.
     land_jump_service(live);
     // LBS-02: shield state is set from the committed owners and hulls before combat and the bombing checks read it.
-    land_base_shield_service(live);
+    if (auto shielded = land_base_shield_service(live, executor); !shielded)
+        return core::Result<TacticalTick>::failure(shielded.error());
     // LBS-07: the units on a dome's edge, from the shield states just set, before combat reads their factors.
     land_shield_crossing_service(live);
     Tick phases(session, this, executor, prior);
@@ -2764,10 +2845,10 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
     if (auto healed = service_healing(live, arrivals, tick, executor, combat_events); !healed)
         return core::Result<TacticalTick>::failure(healed.error());
     const auto force_sight_players = land_channel_service(live);
-    // LC-66: the bombardment fires after the frame's combat, before the economy (the original's frame order); its shots
-    // start flight on the next service, like the ability projectiles.
-    std::vector<PlayerId> spent_bombardments;
-    if (auto struck = land_strike_service(live, pending_ability_projectiles, spent_bombardments); !struck)
+    // LC-60, LC-66: the bombing runs and then the bombardment run after the frame's combat, before the economy (the original's
+    // frame order); their shots start flight on the next service, like the ability projectiles.
+    std::vector<std::pair<PlayerId, LandStrikeKind>> spent_strikes;
+    if (auto struck = land_strike_service(live, pending_ability_projectiles, spent_strikes); !struck)
         return core::Result<TacticalTick>::failure(struck.error());
     // The newly ordered projectiles start flight on the next service. The reveal
     // circle can mark this tick even for a projectile with a zero lifetime.
@@ -2795,12 +2876,12 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
     const bool previously_held = held_speed();
     if (auto serviced = phases.land_economy(live, economy_commands, unloaded, events, diagnostics); !serviced)
         return core::Result<TacticalTick>::failure(serviced.error());
-    land_strike_spend(spent_bombardments);
+    land_strike_spend(spent_strikes);
     // Both scripted transfers in combat and pad captures in economy follow the entrant poll.
     if (!land->garrison_entries.empty()) {
         for (const auto& event : events)
             if (event.kind == EventKind::object_owner_changed || event.kind == EventKind::pad_captured)
-                session_detail::land_garrison_owner_changed(*land, live, event.unit, event.player, snapshot_players, tick);
+                session_detail::land_garrison_owner_changed(*land, live, event.unit, event.player, snapshot_players, combat, tick);
     }
     if (departure) phases.land_stage_quit(departure->first, departure->second);
     if (auto garrisons = phases.land_free_garrisons(live); !garrisons)
@@ -2869,6 +2950,7 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
         if (auto speed = refresh_land_bonus_speed(live, executor); !speed)
             return core::Result<TacticalTick>::failure(speed.error());
     }
+    phases.judge_lost_structures(live); // PU-06: what fell after the economy counts from the next frame on
     phases.land_commit_victory(events);
     if (fog) {
         // LC-87: the shared fog service on the tick's final positions: the grids due this tick are serviced, then
@@ -2937,6 +3019,11 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
     }
     {
         core::tick_profile::Scope rebuild_phase("land-rebuild");
+        // LC-57: sales and linked removals postdate combat. Checkpoint only the
+        // clocks of the final roster, including on ticks that skipped combat.
+        std::erase_if(land->combat_state.weapon_clocks, [&](const auto& row) {
+            return !session_detail::land_live_unit(live, row.first);
+        });
         rebuild(live, false);
     }
     note_debug_results(tick, events); // DC-7 #8374: the cheat announcements follow the tick's own result

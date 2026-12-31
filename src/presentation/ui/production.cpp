@@ -1,4 +1,7 @@
 #include "eawr/presentation/ui/production.hpp"
+#include "eawr/presentation/ui/build_tray_queue.hpp"
+
+#include "eawr/core/object_type_crc.hpp"
 
 #include <algorithm>
 #include <map>
@@ -56,6 +59,19 @@ namespace tactical = sim::tactical;
 }
 
 } // namespace
+
+bool station_card_affiliated(std::string_view affiliation, const sim::tactical::FactionId buyer) noexcept {
+    constexpr std::string_view separators = ", \t\r\n";
+    for (;;) {
+        const auto start = affiliation.find_first_not_of(separators);
+        if (start == std::string_view::npos) return false;
+        affiliation.remove_prefix(start);
+        const auto end = affiliation.find_first_of(separators);
+        if (core::object_type_crc(affiliation.substr(0, end)) == buyer) return true;
+        if (end == std::string_view::npos) return false;
+        affiliation.remove_prefix(end);
+    }
+}
 
 std::vector<BuildButton> layout_build_buttons(const tactical::StationMenu& menu, const sim::math::Fixed credits,
     const std::array<std::size_t, tactical::build_queue_count>& queue_sizes, const std::size_t max_queue,
@@ -148,20 +164,41 @@ void update_pad_buttons(std::vector<BuildButton>& buttons, const tactical::Stati
 }
 
 std::vector<QueueSlot> layout_build_queue(
-    const std::array<std::vector<tactical::QueueEntry>, tactical::build_queue_count>& queues, const std::uint64_t frame) {
+    const std::array<std::vector<tactical::QueueEntry>, tactical::build_queue_count>& queues, const std::uint64_t frame,
+    const std::size_t maximum) {
     std::vector<QueueSlot> slots;
     for (std::size_t queue = 0; queue < queues.size(); ++queue) {
         const auto kind = static_cast<tactical::BuildQueue>(queue);
         const auto& entries = queues[queue];
-        for (std::size_t index = 0; index < entries.size(); ++index) {
-            const auto component = queue_component(kind, index);
+        const bool stacked = build_tray::stack_queue(maximum);
+        std::vector<build_tray::QueueKey> keys;
+        keys.reserve(entries.size());
+        for (const auto& entry : entries)
+            keys.push_back({entry.type, entry.controller_seat.value, entry.entry_id, entry.station});
+        auto runs = build_tray::queue_runs(keys, stacked);
+        if (!stacked && runs.size() > queue_slot_count) runs.resize(queue_slot_count);
+        const auto items = build_tray::queue_items(runs, queue_slot_count);
+        for (std::size_t place = 0; place < items.size(); ++place) {
+            const auto& item = items[place];
+            const auto index = item.hidden ? entries.size() - 1 : item.run.first;
+            // Reservations still occupy places, but only confirmed purchases have a refund and cancel identity.
+            const auto first = item.hidden ? std::size_t{} : index;
+            auto end = item.hidden ? entries.size() : index + item.run.count;
+            while (end > first && !entries[end - 1].entry_id) --end;
+            const auto* target = end > first ? &entries[end - 1] : nullptr;
+            const auto component = queue_component(kind, place);
             if (!component) break;
             QueueSlot slot;
             slot.component = *component;
             slot.queue = kind;
             slot.index = index;
-            slot.type = entries[index].type;
-            slot.entry_id = entries[index].entry_id;
+            slot.type = item.hidden && target ? target->type : entries[index].type;
+            if (target) {
+                slot.entry_id = target->entry_id;
+                slot.refund = target->paid.trunc_to_integer();
+            }
+            slot.count = item.run.count;
+            slot.hidden = item.hidden;
             if (index == 0) {
                 // PU-64: the front's fraction of its build frames done; "%d%%" truncates.
                 const auto& front = entries[index];
