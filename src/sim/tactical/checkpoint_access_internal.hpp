@@ -76,7 +76,7 @@ struct Access {
             std::set<EntityId> found;
             std::vector<std::uint32_t> depth(v.nodes_.size());
             for (std::size_t i = 0; i < v.nodes_.size(); ++i) {
-                const auto& node = v.nodes_[i];
+                auto& node = v.nodes_[i];
                 for (const auto child : node.child) {
                     if (child < -1 || (child >= 0 && (static_cast<std::size_t>(child) <= i
                         || static_cast<std::size_t>(child) >= v.nodes_.size()
@@ -92,10 +92,15 @@ struct Access {
                     depth[i] = depth[static_cast<std::size_t>(node.parent)] + 1U;
                     if (depth[i] > 17U) throw Invalid("collection tree exceeds CO-09 split depth");
                 }
-                for (const auto id : node.links) {
-                    const auto* link = v.links_.find(id);
+                node.link_boxes.clear();
+                node.link_boxes.reserve(node.links.size());
+                for (std::size_t slot = 0; slot < node.links.size(); ++slot) {
+                    const auto id = node.links[slot];
+                    auto* link = v.links_.find(id);
                     if (id == invalid_entity_id || !found.insert(id).second || link == nullptr
                         || link->node != static_cast<std::int32_t>(i)) throw Invalid("collection tree link disagrees with node");
+                    link->slot = static_cast<std::uint32_t>(slot);
+                    node.link_boxes.push_back(link->bounds);
                 }
             }
             if (found.size() != v.links_.size()) throw Invalid("collection tree has detached links");

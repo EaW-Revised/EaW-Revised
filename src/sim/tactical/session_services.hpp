@@ -52,6 +52,11 @@ void apply_squadron_order(SquadronState& state, const CommandPayload& payload, c
 [[nodiscard]] core::Result<void> ensure_view(Tracking& tracking, const MotionTable& table,
     const UnitStage& staged, const std::array<bool, 4>& rebuilt, const std::size_t index);
 
+// Updates one unit's leaves in an already-built view whose start_frame matches `use_fresh`;
+// resets the cached view if the unit is not present (e.g. newly spawned) or suspended.
+[[nodiscard]] core::Result<void> update_view_unit(Tracking& tracking, const MotionTable& table,
+    const std::size_t index, const EntityId unit_id, const LiveUnit& unit, const bool use_fresh);
+
 [[nodiscard]] core::Result<void> ensure_statics(
     Tracking& tracking, const MotionTable& table, const UnitStage& staged);
 

@@ -1516,6 +1516,34 @@ void test_range_query_endpoints() {
 
 using namespace combat_test_support;
 
+void test_combat_unit_lookup() {
+    using Id = eawr::sim::EntityId;
+    constexpr auto last = std::numeric_limits<Id>::max();
+    tactical::detail::CombatWorld world;
+    expect(world.find(1) == nullptr, "empty combat world");
+    // Every casualty pattern in a short run, including gaps at either end.
+    for (const Id origin : {Id{17}, last - 7}) {
+        for (unsigned mask = 1; mask < 256; ++mask) {
+            world.units.clear();
+            for (unsigned i = 0; i < 8; ++i) {
+                if ((mask & (1U << i)) != 0) world.units.emplace_back().id = origin + i;
+            }
+            for (unsigned i = 0; i < 8; ++i) {
+                const auto id = origin + i;
+                const auto match = std::find_if(world.units.begin(), world.units.end(),
+                    [id](const auto& row) { return row.id == id; });
+                expect(world.find(id) == (match == world.units.end() ? nullptr : &*match),
+                    "combat lookup preserves exact identity across roster gaps");
+            }
+        }
+    }
+    world.units.clear();
+    world.units.emplace_back().id = 1;
+    world.units.emplace_back().id = last;
+    expect(!world.find(0) && !world.find(last - 1) && world.find(last) == &world.units.back(),
+        "widely separated IDs do not require a dense allocation");
+}
+
 void test_membership_index() {
     tactical::detail::CombatWorld world;
     world.teams = {{10, {11, 12}}, {20, {21}}};
@@ -1550,6 +1578,14 @@ void test_space_team_index() {
         }
     };
     compare();
+    reference.units = world.units;
+    tactical::CombatRandom frozen(2, 3, 4, 5), scanned(2, 3, 4, 5);
+    for (const EntityId id : {10U, 20U, 30U, 21U, 10U, 10U, 20U}) {
+        const auto* a = world.random_member(world.find(id), frozen);
+        const auto* b = reference.random_member(reference.find(id), scanned);
+        expect((a ? a->id : invalid_entity_id) == (b ? b->id : invalid_entity_id) && frozen.draws() == scanned.draws(),
+            "WWP-19: frozen roster picks preserve team order, empty teams and keyed draw count");
+    }
     const std::map<EntityId, EntityId> partial{{12, 20}, {19, 10}};
     world.craft_containers = reference.craft_containers = &partial;
     compare();
@@ -2062,6 +2098,7 @@ int main(int argc, char** argv) {
     test_manual_rocket_mode();
     test_validation();
     test_range_query_endpoints();
+    test_combat_unit_lookup();
     test_membership_index();
     test_space_team_index();
     test_member_held_identity();

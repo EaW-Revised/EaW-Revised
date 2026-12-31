@@ -8,6 +8,7 @@
 #include "../math/wide.hpp"
 #include "../replay_internal.hpp"
 #include "combat_internal.hpp"
+#include "entity_lookup.hpp"
 #include "blast_internal.hpp"
 #include "fighters_internal.hpp"
 #include "motion_internal.hpp"
@@ -406,30 +407,27 @@ core::Result<detail::CombatWorld> TacticalSession::Impl::combat_world(std::vecto
         if (!cloaked) return core::Result<detail::CombatWorld>::failure(cloaked.error());
         for (std::size_t slot = 0; slot < world.teams.size(); ++slot) {
             const auto container = world.teams[slot].first;
-            const auto found = std::lower_bound(world.units.begin(), world.units.end(), container,
-                [](const detail::CombatUnit& unit, const EntityId id) { return unit.id < id; });
-            if (found == world.units.end() || found->id != container) continue;
+            auto* found = detail::find_entity(world.units, container, [](const auto& row) { return row.id; });
+            if (found == nullptr) continue;
             found->stealth_on = (team_stealth[slot] & 1U) != 0;
             found->stealth_invisible = (team_stealth[slot] & 2U) != 0;
         }
         // AB-66 (#561): the craft of a squadron whose ION_CANNON_SHOT is on hold every other shot.
         const auto live = [&](const EntityId id) -> const LiveUnit* {
-            const auto found = std::lower_bound(units.begin(), units.end(), id,
-                [](const LiveUnit& unit, const EntityId value) { return unit.state.entity_id < value; });
-            return found != units.end() && found->state.entity_id == id ? &*found : nullptr;
+            return detail::find_entity(units, id, [](const LiveUnit& unit) { return unit.state.entity_id; });
         };
         for (const auto& [container, members] : world.teams) {
             const auto* owner = live(container);
             const auto* slot = owner != nullptr ? ion_slot(*owner) : nullptr;
             if (slot == nullptr || !slot->active) continue;
+            const auto* target = live(slot->target);
             for (const auto member : members) {
                 const auto* craft = live(member);
-                auto entry = std::lower_bound(world.units.begin(), world.units.end(), member,
-                    [](const detail::CombatUnit& unit, const EntityId value) { return unit.id < value; });
-                if (craft == nullptr || entry == world.units.end() || entry->id != member) continue;
+                if (craft == nullptr) continue;
+                // Filled from the same live rows, in slot order.
+                auto* entry = &world.units[static_cast<std::size_t>(craft - units.data())];
                 const auto* own = ion_slot(*craft);
                 entry->ion_held = true;
-                const auto* target = live(slot->target);
                 entry->ion_armed = own != nullptr && own->active && !(owner->nebula && owner->nebula->present)
                     && !(target != nullptr && target->nebula && target->nebula->present);
                 entry->ion_target = slot->target;
@@ -442,15 +440,18 @@ core::Result<detail::CombatWorld> TacticalSession::Impl::combat_world(std::vecto
             const auto range = partition_range(partition, world.units.size());
             for (auto index = range.begin; index < range.end; ++index) {
                 auto& entry = world.units[index];
+                const auto* member = &units[index];
                 const auto* holder = live(world.container_of(entry.id));
-                if (!holder || !lucky_slot(*holder)) holder = live(entry.id);
                 const auto* lock = holder ? lucky_slot(*holder) : nullptr;
+                if (!lock) {
+                    holder = member;
+                    lock = lucky_slot(*member);
+                }
                 if (!lock || !lock->active) continue;
                 entry.lucky_holder_type = holder->state.type_id;
                 entry.lucky_held = entry.ion_held = true;
                 const auto* target = live(lock->target);
-                const auto* member = live(entry.id);
-                entry.ion_armed = member && lucky_slot(*member) && target && lucky_target_valid(*holder, *target);
+                entry.ion_armed = lucky_slot(*member) && target && lucky_target_valid(*holder, *target);
                 entry.ion_target = lock->target;
                 entry.ion_target_hardpoint = lock->target_hardpoint;
             }

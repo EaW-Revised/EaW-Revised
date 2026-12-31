@@ -20,16 +20,14 @@ using namespace fighters_detail;
 
 namespace detail {
 
-core::Result<SquadronTargetCommit> commit_squadron_target(const CombatWorld& world,
-    const CombatUnit& unit, CombatState scanned, CombatState& member,
+core::Result<SquadronTargetCommit> commit_squadron_target_scan(const CombatWorld& world,
+    const CombatUnit& unit, const TargetScan& scanned, const EntityId selected, CombatState& member,
     const std::span<CombatState* const> roster, SquadronState& team,
     const Vec3 team_position, const Fixed divert, const Vec3 anchor,
     const FormationAttackContext& formation, const bool same_cell, const bool scanning) {
     SquadronTargetCommit result;
     const auto previous = member.attack_target;
-    member = std::move(scanned);
-    const auto parent = world.container_of(member.attack_target);
-    const auto selected = parent != invalid_entity_id ? parent : member.attack_target;
+    scanned.apply_to(member);
     if (!scanning) {
         // Held, not found: the tail below retains or clears the member's own target.
     } else if (selected != invalid_entity_id) {
@@ -110,6 +108,19 @@ core::Result<SquadronTargetCommit> commit_squadron_target(const CombatWorld& wor
     auto tail = finish_squadron_target(world, unit, member, formation, destination, same_cell);
     if (!tail) return core::Result<SquadronTargetCommit>::failure(tail.error());
     return core::Result<SquadronTargetCommit>::success(result);
+}
+
+core::Result<SquadronTargetCommit> commit_squadron_target(const CombatWorld& world,
+    const CombatUnit& unit, CombatState scanned, CombatState& member,
+    const std::span<CombatState* const> roster, SquadronState& team,
+    const Vec3 team_position, const Fixed divert, const Vec3 anchor,
+    const FormationAttackContext& formation, const bool same_cell, const bool scanning) {
+    const auto scan = TargetScan::from(scanned);
+    member.weapons = std::move(scanned.weapons);
+    const auto parent = world.container_of(scan.attack_target);
+    const auto selected = parent != invalid_entity_id ? parent : scan.attack_target;
+    return commit_squadron_target_scan(world, unit, scan, selected, member, roster, team,
+        team_position, divert, anchor, formation, same_cell, scanning);
 }
 
 namespace {

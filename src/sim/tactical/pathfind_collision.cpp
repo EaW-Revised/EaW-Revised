@@ -57,6 +57,7 @@ std::uint8_t context_filter(Calc& calc, Work& work, Boxes& boxes, const Collisio
     query.ignore_group = ignore_group;
     const auto layer = dynamic_layer_index(footprint.layer);
     const TrackingLayerView* view = layer ? world.layers[*layer] : nullptr;
+    const std::uint8_t fast_filter = filter;
     const auto open = [&](const Vec2 point) {
         if (parking) {
             for (const auto& [other, room] : placed)
@@ -66,11 +67,12 @@ std::uint8_t context_filter(Calc& calc, Work& work, Boxes& boxes, const Collisio
         query.end = point;
         const auto mark = work.now();
         ++work.stats.queries;
-        std::uint8_t hits = view != nullptr ? find_in_layer(calc, *view, world.interval, query, boxes, work.stats, facing_of(query)) : 0;
+        std::uint8_t hits = view != nullptr
+            ? find_in_layer(calc, *view, world.interval, query, boxes, work.stats, facing_of(query), fast_filter) : 0;
         if ((hits & filter) == 0 && world.statics != nullptr) {
             hits = static_cast<std::uint8_t>(hits
                 | detect(calc, *world.statics, boxes.statics(calc, *world.statics), boxes, query, point, point, Fixed{},
-                    Fixed{}, work.stats, facing_of(query)));
+                    Fixed{}, work.stats, facing_of(query), fast_filter));
         }
         work.stats.query_ticks += work.now() - mark;
         return (hits & filter) == 0;
@@ -150,21 +152,22 @@ core::Result<std::uint8_t> find_dual_collision(
 }
 
 core::Result<std::uint8_t> pathfind_detail::find_dual_collision(Boxes& boxes,
-    const CollisionWorld& world, const SpaceLayer layer, const LinearQuery& query, const Fixed static_bonus) {
+    const CollisionWorld& world, const SpaceLayer layer, const LinearQuery& query, const Fixed static_bonus,
+    const std::uint8_t early_filter) {
     Calc calc;
     PathSearchStats stats;
     std::uint8_t hits = 0;
     if (const auto index = dynamic_layer_index(layer)) {
         if (const auto* view = world.layers[*index]; view != nullptr) {
-            hits = find_in_layer(calc, *view, world.interval, query, boxes, stats, facing_of(query));
+            hits = find_in_layer(calc, *view, world.interval, query, boxes, stats, facing_of(query), early_filter);
         }
     }
-    if (world.statics != nullptr) {
+    if (world.statics != nullptr && (early_filter == 0 || (hits & early_filter) == 0)) {
         LinearQuery widened = query;
         widened.y_extent = calc.add(widened.y_extent, static_bonus);
         hits = static_cast<std::uint8_t>(
             hits | detect(calc, *world.statics, boxes.statics(calc, *world.statics), boxes, widened, widened.start,
-                widened.end, Fixed{}, Fixed{}, stats, facing_of(widened)));
+                widened.end, Fixed{}, Fixed{}, stats, facing_of(widened), early_filter));
     }
     if (!calc.ok()) return core::Result<std::uint8_t>::failure(calc.error("collision query"));
     return core::Result<std::uint8_t>::success(hits);
@@ -174,13 +177,21 @@ core::Result<Vec2> nearest_open_position(const AvoidanceRules& rules, const Foot
     const CollisionWorld& world, const EntityId entity, const std::uint64_t tick, const Vec2 position,
     const Vec2 destination, const std::span<const EntityId> ignore_group, const std::uint8_t filter,
     const std::span<const std::pair<math::Vec3, Fixed>> placed) {
+    Boxes boxes;
+    return pathfind_detail::nearest_open_position(
+        boxes, rules, footprint, world, entity, tick, position, destination, ignore_group, filter, placed);
+}
+
+core::Result<Vec2> pathfind_detail::nearest_open_position(Boxes& boxes, const AvoidanceRules& rules,
+    const Footprint& footprint, const CollisionWorld& world, const EntityId entity, const std::uint64_t tick,
+    const Vec2 position, const Vec2 destination, const std::span<const EntityId> ignore_group,
+    const std::uint8_t filter, const std::span<const std::pair<math::Vec3, Fixed>> placed) {
     Calc calc;
     if (tick > max_ticks) return core::Result<Vec2>::success(destination);
     Work work;
     work.stats.entity = entity;
     work.stats.slot = true;
     const auto began = work.now();
-    Boxes boxes;
     const Vec2 open = open_position(calc, work, boxes, rules, footprint, world, entity, whole(static_cast<std::int64_t>(tick)),
         position, destination, ignore_group, filter, placed);
     work.stats.total_ticks = work.now() - began;

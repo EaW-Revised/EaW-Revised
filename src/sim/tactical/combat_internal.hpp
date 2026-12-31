@@ -322,7 +322,34 @@ struct FormationAttackContext {
 // Clear only its target fields, and only after all fallible reach arithmetic succeeds.
 [[nodiscard]] core::Result<void> finish_squadron_target(const CombatWorld& world, const CombatUnit& unit,
     CombatState& state, const FormationAttackContext& formation, EntityId formation_target, bool same_cell);
+// Scalar targeting fields of CombatState without copying CombatState::weapons.
+struct TargetScan {
+    EntityId attack_target{};
+    bool direct{};
+    std::uint32_t attack_hardpoint{no_hardpoint};
+    std::uint64_t next_scan_frame{};
+    EntityId handed_target{};
+    std::uint32_t handed_hardpoint{no_hardpoint};
+    bool formationless{};
+
+    [[nodiscard]] static TargetScan from(const CombatState& state) noexcept {
+        return {state.attack_target, state.direct, state.attack_hardpoint, state.next_scan_frame,
+            state.handed_target, state.handed_hardpoint, state.formationless};
+    }
+    void apply_to(CombatState& state) const noexcept {
+        state.attack_target = attack_target;
+        state.direct = direct;
+        state.attack_hardpoint = attack_hardpoint;
+        state.next_scan_frame = next_scan_frame;
+        state.handed_target = handed_target;
+        state.handed_hardpoint = handed_hardpoint;
+        state.formationless = formationless;
+    }
+};
+
 [[nodiscard]] CombatState target_combat(const CombatWorld& world, const CombatUnit& unit, math::Fixed divert,
+    EntityId formation_target, math::Vec3 diversion_anchor, const FormationAttackContext* formation = nullptr);
+[[nodiscard]] TargetScan target_combat_scan(const CombatWorld& world, const CombatUnit& unit, math::Fixed divert,
     EntityId formation_target, math::Vec3 diversion_anchor, const FormationAttackContext* formation = nullptr);
 // WTA-29: notification already normalizes the attacker and admits UNIT_AI. No scan, draw,
 // turn, shot or movement destination; formed teams supply WMV-17's diversion context.

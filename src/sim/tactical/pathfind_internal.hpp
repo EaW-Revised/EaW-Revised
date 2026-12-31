@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <span>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -148,14 +149,26 @@ struct Box {
 }
 
 // The broad phase of one window (or the static layer), #520: its leaves' prefilter rectangles
-// and, for a window of many leaves, a grid of 1024-unit cells listing the leaves whose
-// rectangle meets each cell. A leaf whose rectangle meets a query's meets one of the query's
-// cells, so the grid's candidates hold every leaf the prefilter keeps.
+// and, for a window of many leaves, a grid listing the leaves whose rectangle meets each cell.
+// A leaf whose rectangle meets a query's meets one of the query's cells, so the grid's
+// candidates hold every leaf the prefilter keeps.
+struct CellBucket {
+    std::uint64_t key{};
+    std::uint32_t begin{};
+    std::uint32_t count{};
+    bool used{};
+};
+
 struct BoxIndex {
     Fixed largest_room{};
     std::vector<Box> boxes;
-    std::vector<std::pair<std::uint64_t, std::uint32_t>> cells; // (cell, leaf), ascending; empty: no grid
-    std::vector<std::uint32_t> wide;                            // leaves over too many cells, always candidates
+    // Compact windows use a direct offset table. Sparse windows keep the hashed directory.
+    std::vector<std::uint32_t> offsets;
+    std::int64_t origin_x{}, origin_y{}, width{}, height{};
+    std::vector<CellBucket> buckets;
+    std::size_t bucket_mask{};
+    std::vector<std::uint32_t> leaves;   // flat CSR leaf indices referenced by buckets
+    std::vector<std::uint32_t> wide;     // leaves over too many cells, always candidates
 };
 
 
@@ -163,9 +176,9 @@ class Boxes final {
 public:
     [[nodiscard]] const BoxIndex& window(Calc& calc, const TrackingLayerView& layer, const std::size_t index);
     [[nodiscard]] const BoxIndex& statics(Calc& calc, const std::vector<TrackedLeaf>& leaves);
-    // The leaves of `index` whose rectangle may meet the rectangle [low, high], ascending; valid
+    // The leaves of `index` whose rectangle may meet the rectangle [low, high], in cell traversal order; valid
     // until the next call.
-    [[nodiscard]] const std::vector<std::uint32_t>& candidates(const BoxIndex& index, const Fixed low_x, const Fixed high_x,
+    [[nodiscard]] std::span<const std::uint32_t> candidates(const BoxIndex& index, const Fixed low_x, const Fixed high_x,
         const Fixed low_y, const Fixed high_y);
 
 private:
@@ -175,11 +188,17 @@ private:
     const std::vector<TrackedLeaf>* statics_of_{};
     BoxIndex statics_;
     std::vector<std::uint32_t> candidates_;
+    std::vector<std::uint32_t> seen_stamp_;
+    std::uint32_t stamp_{};
 };
 
 // Reuse the indexes only while the collision world and its tracking views are unchanged.
 [[nodiscard]] core::Result<std::uint8_t> find_dual_collision(Boxes& boxes, const CollisionWorld& world,
-    SpaceLayer layer, const LinearQuery& query, Fixed static_bonus);
+    SpaceLayer layer, const LinearQuery& query, Fixed static_bonus, std::uint8_t early_filter = 0);
+[[nodiscard]] core::Result<Vec2> nearest_open_position(Boxes& boxes, const AvoidanceRules& rules,
+    const Footprint& footprint, const CollisionWorld& world, EntityId entity, std::uint64_t tick, Vec2 position,
+    Vec2 destination, std::span<const EntityId> ignore_group, std::uint8_t filter,
+    std::span<const std::pair<math::Vec3, Fixed>> placed = {});
 [[nodiscard]] core::Result<std::uint8_t> movement_collision_filter(Boxes& boxes, const CollisionWorld& world,
     const Footprint& footprint, EntityId entity, std::uint64_t tick, Vec3 position, Vec3 destination, bool through_hazards);
 
@@ -240,7 +259,7 @@ template <typename Facing>
 template <typename Facing>
 [[nodiscard]] std::uint8_t detect(Calc& calc, const std::vector<TrackedLeaf>& leaves, const BoxIndex& index,
     Boxes& boxes, const LinearQuery& query, const Vec2 from, const Vec2 to, const Fixed window_start,
-    const Fixed window_end, PathSearchStats& stats, Facing&& facing) {
+    const Fixed window_end, PathSearchStats& stats, Facing&& facing, const std::uint8_t early_filter = 0) {
     ++stats.windows;
     const Fixed query_reach = std::max(query.x_extent, query.y_extent);
     const Fixed broad = query.parking ? calc.add(query_reach, index.largest_room) : query_reach;
@@ -252,24 +271,46 @@ template <typename Facing>
     Fixed t0{};
     Fixed t1 = whole(1);
     std::uint8_t hits = 0;
-    // The grid's candidates in leaf order: the leaves the rectangle prefilter can keep.
+    const bool has_ignore_group = !query.ignore_group.empty();
+    const bool stationary_query = from == to;
+    // The grid's candidates: the leaves the rectangle prefilter can keep.
     for (const std::uint32_t candidate : boxes.candidates(index, low_x, high_x, low_y, high_y)) {
         const auto& leaf = leaves[candidate];
-        if (leaf.entity == query.ignore
-            || std::binary_search(query.ignore_group.begin(), query.ignore_group.end(), leaf.entity)) {
-            continue;
+        if (early_filter != 0) {
+            const Box& box = index.boxes[candidate];
+            if (box.high_x < low_x || box.low_x > high_x || box.high_y < low_y || box.low_y > high_y) continue;
+            if ((hits & leaf.collision) == leaf.collision) continue;
+            if (leaf.entity == query.ignore
+                || (has_ignore_group && std::binary_search(query.ignore_group.begin(), query.ignore_group.end(), leaf.entity))) {
+                continue;
+            }
+            ++stats.leaves;
+            if (query.parking && leaf.parking_room.raw() > 0) {
+                const auto sum = calc.add(query_reach, leaf.parking_room);
+                const auto delta = minus(calc, from, leaf.start);
+                if (calc.abs(delta.x) < sum && calc.abs(delta.y) < sum && calc.length(delta.x, delta.y) < sum) {
+                    hits = static_cast<std::uint8_t>(hits | leaf.collision);
+                    if ((hits & early_filter) != 0) return hits;
+                }
+                continue;
+            }
+        } else {
+            if (leaf.entity == query.ignore
+                || (has_ignore_group && std::binary_search(query.ignore_group.begin(), query.ignore_group.end(), leaf.entity))) {
+                continue;
+            }
+            ++stats.leaves;
+            if (query.parking && leaf.parking_room.raw() > 0) {
+                const auto sum = calc.add(query_reach, leaf.parking_room);
+                const auto delta = minus(calc, from, leaf.start);
+                if (calc.abs(delta.x) < sum && calc.abs(delta.y) < sum && calc.length(delta.x, delta.y) < sum)
+                    hits = static_cast<std::uint8_t>(hits | leaf.collision);
+                continue;
+            }
+            // The tree's rectangle prefilter; with reach >= every blended reach it never drops a hit.
+            const Box& box = index.boxes[candidate];
+            if (box.high_x < low_x || box.low_x > high_x || box.high_y < low_y || box.low_y > high_y) continue;
         }
-        ++stats.leaves;
-        if (query.parking && leaf.parking_room.raw() > 0) {
-            const auto sum = calc.add(query_reach, leaf.parking_room);
-            const auto delta = minus(calc, from, leaf.start);
-            if (calc.abs(delta.x) < sum && calc.abs(delta.y) < sum && calc.length(delta.x, delta.y) < sum)
-                hits = static_cast<std::uint8_t>(hits | leaf.collision);
-            continue;
-        }
-        // The tree's rectangle prefilter; with reach >= every blended reach it never drops a hit.
-        const Box& box = index.boxes[candidate];
-        if (box.high_x < low_x || box.low_x > high_x || box.high_y < low_y || box.low_y > high_y) continue;
         ++stats.narrow;
         if (!timed && window_end != window_start) {
             const Fixed span = calc.sub(window_end, window_start);
@@ -277,16 +318,35 @@ template <typename Facing>
             t1 = clamp01(calc.div(calc.sub(query.end_frame, window_start), span));
         }
         timed = true;
+        if (stationary_query && leaf.start == leaf.end) {
+            const Vec2 relative = minus(calc, from, leaf.start);
+            const Fixed dist_sq = calc.dot(relative.x, relative.y, relative.x, relative.y);
+            const Fixed limit = calc.add(calc.add(query_reach, std::max(leaf.x_extent, leaf.y_extent)), whole(1));
+            if (dist_sq > calc.mul(limit, limit)) continue;
+            const Vec2& query_facing = facing();
+            const Vec2 dir0 = unit(calc, minus(calc, leaf.start, from));
+            const Fixed reach0 = calc.add(reach(calc, dir0, query_facing, query.x_extent, query.y_extent),
+                reach(calc, dir0, leaf.facing, leaf.x_extent, leaf.y_extent));
+            const Fixed c = calc.sub(dist_sq, calc.mul(reach0, reach0));
+            if (c.raw() <= 0) {
+                hits = static_cast<std::uint8_t>(hits | leaf.collision);
+                if (early_filter != 0 && (hits & early_filter) != 0) return hits;
+            }
+            continue;
+        }
         const Vec2 p0 = lerp(calc, leaf.start, leaf.end, t0);
         const Vec2 p1 = lerp(calc, leaf.start, leaf.end, t1);
-        if (linear_intersection(calc, query, leaf, from, to, p0, p1, facing)) hits = static_cast<std::uint8_t>(hits | leaf.collision);
+        if (linear_intersection(calc, query, leaf, from, to, p0, p1, facing)) {
+            hits = static_cast<std::uint8_t>(hits | leaf.collision);
+            if (early_filter != 0 && (hits & early_filter) != 0) return hits;
+        }
     }
     return hits;
 }
 
 template <typename Facing>
 [[nodiscard]] std::uint8_t find_in_layer(Calc& calc, const TrackingLayerView& layer, const std::uint32_t interval,
-    const LinearQuery& query, Boxes& boxes, PathSearchStats& stats, Facing&& facing) {
+    const LinearQuery& query, Boxes& boxes, PathSearchStats& stats, Facing&& facing, const std::uint8_t early_filter = 0) {
     if (layer.windows.empty() || query.end_frame < query.start_frame) return 0;
     const Fixed first = whole(static_cast<std::int64_t>(layer.start_frame));
     const Fixed offset = calc.sub(query.start_frame, first);
@@ -316,7 +376,7 @@ template <typename Facing>
             }
         }
         const auto hits = detect(calc, layer.windows[index], boxes.window(calc, layer, index), boxes, query, from, to,
-            window_start, window_end, stats, facing);
+            window_start, window_end, stats, facing, early_filter);
         if (hits != 0) return hits;
         // The next window starts one frame after this one's end (research E71-21).
         from_frame = calc.add(to_frame, whole(1));

@@ -755,6 +755,9 @@ core::Result<std::optional<Fixed>> segment_enters_box(
         if (second < first) std::swap(first, second);
         enter = std::max(enter, first);
         leave = std::min(leave, second);
+        if (!q.error && (enter > leave || leave.raw() < 0 || enter.raw() > one_raw)) {
+            return core::Result<std::optional<Fixed>>::success(std::nullopt);
+        }
     }
     if (q.error) return core::Result<std::optional<Fixed>>::failure(*q.error);
     if (enter > leave || leave.raw() < 0 || enter.raw() > one_raw) {

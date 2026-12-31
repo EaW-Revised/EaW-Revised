@@ -42,7 +42,7 @@ Finder::Step Finder::begin(const Config& config, const Fixed weight, std::vector
         components_.clear();
         records_.clear();
         open_.clear();
-        Component origin{{start_.x, start_.y}, clamp180(start_yaw_), now_, start_speed_, op_none, -1, {}};
+        Component origin{{start_.x, start_.y}, clamp180(start_yaw_), now_, start_speed_, op_none, -1, {}, start};
         origin.distance = distance3(origin.position);
         components_.push_back(origin);
         open_.insert({0, Fixed{}, Fixed{}});
@@ -59,7 +59,7 @@ Finder::Step Finder::resume(Fixed& farthest, std::vector<PathNode>& nodes, const
             const Header header = open_.extract();
             const Component parent = components_[static_cast<std::size_t>(header.component)];
             work_.stats.set_ticks += work_.now() - mark;
-            const Signature here = cell_for(parent, parent.op);
+            const Signature here = parent.sig;
             if (reached(here, parent.op)) {
                 build_final(header.component, nodes);
                 return calc_.ok() ? Step::found : Step::failed;
@@ -69,6 +69,12 @@ Finder::Step Finder::resume(Fixed& farthest, std::vector<PathNode>& nodes, const
             work_.stats.set_ticks += work_.now() - mark;
             const auto h = heading_of(parent.facing);
             const bool two = config_.straight_cap.raw() > 0;
+            bool parent_beyond_near = false;
+            if (config_.cull_bounded && layer_) {
+                const Fixed from_start = calc_.length(calc_.length(calc_.sub(parent.position.x, start_.x),
+                    calc_.sub(parent.position.y, start_.y)), start_.z);
+                parent_beyond_near = near_threshold_ < from_start;
+            }
             for (int op = op_forward; op <= last_op_ && calc_.ok(); ++op) {
                 Component child;
                 if (!expand(op, parent, h, child)) continue;
@@ -86,8 +92,9 @@ Finder::Step Finder::resume(Fixed& farthest, std::vector<PathNode>& nodes, const
                 const bool prune = two ? op != op_end && op != op_match && op != op_full_speed && !is_emergency(op)
                                        : culls(op);
                 if (record != nullptr && record->closed && prune) continue;
-                // the remaining-estimate distance (AV-12), which an arc's cost also reads (#520: once).
-                child.distance = distance3(child.position);
+                // Only arc ops read child.distance inside linear_cost; defer sqrt for all other ops until accepted.
+                const bool arc_op = op == op_left || op == op_right;
+                if (arc_op) child.distance = distance3(child.position);
                 LinearQuery query;
                 query.start = parent.position;
                 query.start_frame = parent.frame;
@@ -114,7 +121,7 @@ Finder::Step Finder::resume(Fixed& farthest, std::vector<PathNode>& nodes, const
                         query.end = {node.position.x, node.position.y};
                         query.end_frame = node.frame;
                         auto part = calc_.sub(query.end_frame, query.start_frame);
-                        if (!linear_cost(part, op, query, parent.velocity, child.distance, query_facing)) {
+                        if (!linear_cost(part, op, query, parent.velocity, child.distance, parent_beyond_near, query_facing)) {
                             clear = false;
                             break;
                         }
@@ -123,13 +130,14 @@ Finder::Step Finder::resume(Fixed& farthest, std::vector<PathNode>& nodes, const
                         query.start = query.end;
                     }
                     if (!clear) continue;
-                } else if (!linear_cost(cost, op, query, parent.velocity, child.distance, query_facing)) continue;
+                } else if (!linear_cost(cost, op, query, parent.velocity, child.distance, parent_beyond_near, query_facing)) continue;
                 const Fixed path_cost = calc_.add(cost, header.path_cost);
                 const bool counts = !(config_.only_finish_on_end && cell.x == end_signature_.x && cell.y == end_signature_.y);
                 if (record != nullptr) {
                     if (record->cost <= path_cost && prune) continue;
                     if (counts) record->cost = path_cost;
                 }
+                if (!arc_op) child.distance = distance3(child.position);
                 // The remaining estimate (AV-12): straight distance over the maximum speed.
                 Fixed estimate = calc_.div(child.distance, two ? config_.straight_cap : config_.max_speed);
                 if (two && child.distance.raw() && op != op_match) {
@@ -147,6 +155,7 @@ Finder::Step Finder::resume(Fixed& farthest, std::vector<PathNode>& nodes, const
                 const Fixed w = config_.distance_cutoff <= reach_distance ? whole(1) : weight_;
                 child.op = op;
                 child.previous = header.component;
+                child.sig = cell;
                 const Fixed total = calc_.add(path_cost, calc_.mul(calc_.mul(w, config_.estimate_weight), estimate));
                 mark = work_.now();
                 components_.push_back(child);
@@ -184,6 +193,7 @@ void Finder::initialize() {
         x_advance_ = calc_.mul(chord, calc_.cos_deg(half_theta));
         y_advance_ = calc_.abs(calc_.mul(chord, calc_.sin_deg(half_theta)));
         slow_speed_ = calc_.mul(vmax, rules_.wait_speed);
+        near_threshold_ = calc_.add(turn_radius_, calc_.mul(config_.radius, rules_.occupation_radius));
         emergency_left_ = Fixed{};
         emergency_right_ = Fixed{};
         if (!layer_ || !calc_.ok()) return;
@@ -191,6 +201,7 @@ void Finder::initialize() {
         const Fixed ray = calc_.add(turn_radius_, calc_.div(calc_.abs(calc_.sub(calc_.mul(vmax, vmax),
             calc_.mul(start_speed_, start_speed_))), calc_.mul(whole(2), limits_.acceleration)));
         const Fixed ray_frames = calc_.div(ray, vmax);
+        const std::uint8_t probe_early = config_.mask;
         const auto probe = [&](const Fixed direction) {
             for (Fixed angle{}; calc_.abs(angle) < probe_limit && calc_.ok();
                 angle = direction.raw() > 0 ? calc_.add(angle, probe_step) : calc_.sub(angle, probe_step)) {
@@ -204,7 +215,7 @@ void Finder::initialize() {
                 query.x_extent = footprint_.x_extent;
                 query.y_extent = footprint_.y_extent;
                 query.ignore = entity_;
-                if ((dual_layer(query, facing_of(query)) & config_.mask) == 0) return angle;
+                if ((dual_layer(query, facing_of(query), probe_early) & config_.mask) == 0) return angle;
             }
             return Fixed{};
         };

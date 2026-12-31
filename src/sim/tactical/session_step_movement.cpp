@@ -1,4 +1,5 @@
 #include "eawr/core/load_profile.hpp"
+#include "entity_lookup.hpp"
 #include "eawr/core/tick_profile.hpp"
 #include "eawr/sim/tactical/session.hpp"
 
@@ -147,7 +148,7 @@ core::Result<void> session_detail::Tick::prepare_squadron_frames(detail::MapStag
             frame.base_max_speed = frame.leader == invalid_entity_id ? view->profile->max_speed
                 : std::min(frame.base_max_speed, view->profile->max_speed);
             if (frame.leader == invalid_entity_id) frame.leader = member; // FM-10: the first live craft leads
-            craft_squadron.emplace(member, squadron.container);
+            craft_squadron.try_emplace(craft_squadron.end(), member, squadron.container);
         }
         const auto* leader = craft_view(frame.leader);
         if (state.formation && state.formation->base_target != invalid_entity_id
@@ -198,7 +199,7 @@ core::Result<void> session_detail::Tick::prepare_squadron_frames(detail::MapStag
                     [&](const SquadronFlight& other) { return other.same(*flight); }))) {
                 auto flown = hold_before_return(squadron.container, state, frame, *leader);
                 if (!flown) return flown;
-                squadron_frames.emplace(squadron.container, frame);
+                squadron_frames.emplace_hint(squadron_frames.end(), squadron.container, std::move(frame));
                 continue;
             }
             let_go(squadron.container, state);
@@ -306,7 +307,34 @@ core::Result<void> session_detail::Tick::prepare_squadron_frames(detail::MapStag
             && frame.profile != nullptr) {
             frame.scans = within_range(leader->position, state.anchor, frame.profile->guard_chase_range, RangeMetric::planar);
         }
-        squadron_frames.emplace(squadron.container, frame);
+        squadron_frames.emplace_hint(squadron_frames.end(), squadron.container, std::move(frame));
+    }
+    auto& craft_views = craft_prep_.value().craft_views.value();
+    auto& craft_frames = craft_prep_.value().craft_frames;
+    auto& craft_containers = craft_prep_.value().craft_containers;
+    auto& unit_frames = craft_prep_.value().unit_frames;
+    auto& unit_containers = craft_prep_.value().unit_containers;
+    craft_frames.assign(craft_views.size(), nullptr);
+    craft_containers.assign(craft_views.size(), invalid_entity_id);
+    unit_frames.assign(moving.size(), nullptr);
+    unit_containers.assign(moving.size(), invalid_entity_id);
+    for (const auto& [container, frame] : squadron_frames) {
+        for (const auto member : frame.live_roster) {
+            const auto* view = craft_view(member);
+            if (view == nullptr || view->profile == nullptr) continue;
+            const auto cidx = static_cast<std::size_t>(view - craft_views.data());
+            if (craft_frames[cidx] == nullptr) {
+                craft_frames[cidx] = &frame;
+                craft_containers[cidx] = container;
+            }
+            if (const auto* unit = live_unit(moving, member)) {
+                const auto uidx = static_cast<std::size_t>(unit - moving.data());
+                if (unit_frames[uidx] == nullptr) {
+                    unit_frames[uidx] = &frame;
+                    unit_containers[uidx] = container;
+                }
+            }
+        }
     }
     return core::Result<void>::success();
 }
@@ -438,8 +466,74 @@ core::Result<void> session_detail::Tick::prepare_dogfight_cells(std::map<EntityI
     // WU-25): serial in ascending container ID, the service order, since a squadron's cell and a
     // retaliation change what the squadrons after it see. O(squadrons) per frame with a short scan
     // of the joined squadrons each.
+    std::vector<std::pair<CombatCell, std::uint32_t>> joined_cells;
+    const auto add_joined_cell = [&](const CombatCell cell) {
+        for (auto& [c, count] : joined_cells) {
+            if (c == cell) { ++count; return; }
+        }
+        joined_cells.emplace_back(cell, 1U);
+    };
+    const auto remove_joined_cell = [&](const CombatCell cell) {
+        for (std::size_t i = 0; i < joined_cells.size(); ++i) {
+            if (joined_cells[i].first == cell) {
+                if (--joined_cells[i].second == 0U) {
+                    joined_cells[i] = joined_cells.back();
+                    joined_cells.pop_back();
+                }
+                return;
+            }
+        }
+    };
+    for (const auto& [other_id, other_state] : minds) {
+        static_cast<void>(other_id);
+        if (other_state.joined && other_state.cell) add_joined_cell(*other_state.cell);
+    }
+    const auto fast_search_cell = [&](const math::Vec3& target) {
+        const CombatCell centre = combat_cell_of(target, impl_->map_box);
+        const auto is_joined = [&](const CombatCell cell) {
+            for (const auto& [c, count] : joined_cells) {
+                if (c == cell && count > 0U) return true;
+            }
+            return false;
+        };
+        CombatCell best_cell = centre;
+        std::optional<math::detail::UInt192> best;
+        for (std::int32_t y = centre.y - 1; y <= centre.y + 1; ++y) {
+            for (std::int32_t x = centre.x - 1; x <= centre.x + 1; ++x) {
+                const CombatCell cell{x, y};
+                math::detail::UInt192 score = math::detail::from_u64(0);
+                if (!is_joined(cell)) {
+                    const auto point = combat_cell_point(cell, math::Fixed{}, impl_->map_box);
+                    const auto dx = math::detail::unsigned_magnitude(point.x.raw() - target.x.raw());
+                    const auto dy = math::detail::unsigned_magnitude(point.y.raw() - target.y.raw());
+                    score = math::detail::multiply_u64(dx, dx);
+                    static_cast<void>(math::detail::add_magnitude(score, math::detail::multiply_u64(dy, dy)));
+                }
+                if (!best || math::detail::compare(score, *best) < 0) {
+                    best = score;
+                    best_cell = cell;
+                }
+            }
+        }
+        return best_cell;
+    };
+    static_cast<void>(search_cell);
     for (auto& [container, frame] : squadron_frames) {
         auto& state = minds.at(container);
+        const bool had_joined = state.joined && state.cell.has_value();
+        const CombatCell prev_cell = had_joined ? *state.cell : CombatCell{};
+        struct JoinedSync {
+            const SquadronState& st;
+            bool was;
+            CombatCell prev;
+            const decltype(add_joined_cell)& add;
+            const decltype(remove_joined_cell)& remove;
+            ~JoinedSync() {
+                const bool now = st.joined && st.cell.has_value();
+                if (was && (!now || !(*st.cell == prev))) remove(prev);
+                if (now && (!was || !(*st.cell == prev))) add(*st.cell);
+            }
+        } sync_joined{state, had_joined, prev_cell, add_joined_cell, remove_joined_cell};
         const auto* leader = craft_view(frame.leader);
         const bool waited = state.formation && state.formation->wait;
         // FD-09: a dead target gives way to the first enemy squadron joined in the recorded cell,
@@ -537,7 +631,7 @@ core::Result<void> session_detail::Tick::prepare_dogfight_cells(std::map<EntityI
         }
         if (!theirs->second.cell) {
             // FD-02: the target records no cell: record the searched one without joining it.
-            state.cell = search_cell(target->state.position);
+            state.cell = fast_search_cell(target->state.position);
             state.joined = false;
             frame.dogfight = DogfightFlight::find_cell;
             continue;
@@ -558,11 +652,11 @@ core::Result<void> session_detail::Tick::prepare_dogfight_cells(std::map<EntityI
         const auto* lucky = their_container ? impl_->lucky_slot(*their_container) : nullptr;
         if (lucky && lucky->active) continue;
         bool near = false;
-        for (const auto& squadron : impl_->squadrons) {
-            if (squadron.container != container) continue;
-            for (const auto member : squadron.members) {
-                const auto* view = craft_view(member);
-                near = near || (view != nullptr && within_combat_cell_reach(view->position, cell, impl_->map_box));
+        for (const auto member : frame.live_roster) {
+            const auto* view = craft_view(member);
+            if (view != nullptr && within_combat_cell_reach(view->position, cell, impl_->map_box)) {
+                near = true;
+                break;
             }
         }
         if (near && other.mode != SquadronMode::move && squadron_of(other.target) == invalid_entity_id) {
@@ -591,10 +685,10 @@ core::Result<void> session_detail::Tick::prepare_chase_pairs(std::vector<CraftVi
     // run out and restarts both timers, so a craft is chased by one other at a time and a chased
     // craft neither chases nor is taken for ten seconds.
     const auto frame_number = tick + 1;
-    const auto squadron_frame_of = [&](const EntityId craft) -> const SquadronFrame* {
-        const auto squadron = craft_squadron.find(craft);
-        return squadron != craft_squadron.end() ? &squadron_frames.at(squadron->second) : nullptr;
-    };
+    const auto& craft_frames = craft_prep_.value().craft_frames;
+    const auto& craft_containers = craft_prep_.value().craft_containers;
+    static_cast<void>(craft_squadron);
+    static_cast<void>(squadron_frames);
     std::vector<std::size_t> scanners;
     for (std::size_t index = 0; index < craft_views.size(); ++index) {
         auto& flight = craft_views[index].state;
@@ -606,7 +700,7 @@ core::Result<void> session_detail::Tick::prepare_chase_pairs(std::vector<CraftVi
             && (craft_view(flight.chase) == nullptr || !hostile_units(craft_views[index].id, flight.chase))) {
             flight.chase = invalid_entity_id;
         }
-        const auto* frame = squadron_frame_of(craft_views[index].id);
+        const auto* frame = craft_frames[index];
         if (frame != nullptr && frame->dogfight == DogfightFlight::cell && flight.chase_until == 0
             && within_combat_cell_reach(craft_views[index].position, frame->cell, impl_->map_box)) {
             scanners.push_back(index);
@@ -637,9 +731,10 @@ core::Result<void> session_detail::Tick::prepare_chase_pairs(std::vector<CraftVi
             const auto range = partition_range(partition, scanners.size());
             for (auto index = range.begin; index < range.end; ++index) {
                 candidates[index].clear();
-                const auto& self = craft_views[scanners[index]];
-                const auto& cell = squadron_frame_of(self.id)->cell;
-                const auto own = craft_squadron.at(self.id);
+                const auto cidx = scanners[index];
+                const auto& self = craft_views[cidx];
+                const auto& cell = craft_frames[cidx]->cell;
+                const auto own = craft_containers[cidx];
                 const auto own_team = team_of(own);
                 if (!own_team) continue;
                 for (const auto* view : chase_index.query(self, cell, *own_team, scratch)) {
@@ -692,10 +787,15 @@ core::Result<void> session_detail::Tick::prepare_craft() {
     auto& minds = craft_prep_.value().minds.emplace(impl_->minds);
     auto& craft_views = craft_prep_.value().craft_views.emplace();
     craft_views.reserve(impl_->crafts.size());
+    auto trig_it = impl_->craft_trig.begin();
     for (auto& craft : gathered_crafts) {
         if (!craft) continue;
         // Scratch map insertion is ordered and serial; later craft partitions own one cache each.
-        craft->trig_cache = &impl_->craft_trig.try_emplace(craft->id).first->second;
+        while (trig_it != impl_->craft_trig.end() && trig_it->first < craft->id) ++trig_it;
+        if (trig_it == impl_->craft_trig.end() || trig_it->first != craft->id) {
+            trig_it = impl_->craft_trig.emplace_hint(trig_it, craft->id, math::TrigCache{});
+        }
+        craft->trig_cache = &trig_it->second;
         craft_views.push_back(*craft);
     }
     mark("craft_views_minds", false);
@@ -709,14 +809,22 @@ core::Result<void> session_detail::Tick::prepare_craft() {
     if (auto result = prepare_formation_lanes(moving, squadron_frames, squadron_table); !result) return result;
     // #457: the squadron behind a target: the target itself when it is a team container, else
     // the squadron of a craft (FO-04). Zero for any other unit.
+    // FO-04: only teams missing a frame need the fallback membership scan.
+    // A ship target is usually a miss. Avoid walking every active squadron for it.
+    std::vector<const Squadron*> without_frames;
+    if (squadron_frames.size() != impl_->squadrons.size()) {
+        for (const auto& squadron : impl_->squadrons)
+            if (!squadron_frames.contains(squadron.container)) without_frames.push_back(&squadron);
+    }
     const auto squadron_of = [&](const EntityId target) -> EntityId {
         if (target == invalid_entity_id) return invalid_entity_id;
-        for (const auto& squadron : impl_->squadrons) {
-            if (squadron.container == target
-                || std::binary_search(squadron.members.begin(), squadron.members.end(), target)) {
-                return squadron.container;
-            }
-        }
+        if (squadron_frames.contains(target)) return target;
+        if (const auto own = craft_squadron.find(target); own != craft_squadron.end()) return own->second;
+        for (const auto* squadron : without_frames)
+            if (squadron->container == target) return target;
+        for (const auto* squadron : without_frames)
+            if (std::binary_search(squadron->members.begin(), squadron->members.end(), target))
+                return squadron->container;
         return invalid_entity_id;
     };
     const auto team_of = [&](const EntityId id) -> std::optional<TeamId> {
@@ -761,12 +869,14 @@ core::Result<void> session_detail::Tick::prepare_craft() {
     // WSQ-15, WWP-21 (#739): the target's soft radius as the combat world gives it: a squadron's
     // team container in a formation has its ideal team box's radius; anything else, craft and
     // unformed containers included, its type's.
+    std::vector<std::optional<TypeId>> roster_types; // serial cell commit scratch
     const auto target_soft_radius = [&](const EntityId id, const LiveUnit& target) -> core::Result<math::Fixed> {
         if (const auto team = squadron_frames.find(id); team != squadron_frames.end() && team->second.state->formation
             && team->second.profile != nullptr) {
             const auto& roster = team->second.live_roster;
             if (!(roster.size() == 1 && roster.front() == id)) {
-                std::vector<std::optional<TypeId>> types;
+                auto& types = roster_types;
+                types.clear();
                 types.reserve(roster.size());
                 for (const auto member : roster) {
                     const auto* unit = live_unit(moving, member);
@@ -816,7 +926,10 @@ core::Result<void> session_detail::Tick::movement() {
     const auto& starts = gather_.value().starts.value();
     const auto& craft_views = craft_prep_.value().craft_views.value();
     const auto& squadron_frames = craft_prep_.value().squadron_frames.value();
-    const auto& craft_squadron = craft_prep_.value().craft_squadron.value();
+    const auto& unit_frames = craft_prep_.value().unit_frames;
+    const auto& unit_containers = craft_prep_.value().unit_containers;
+    const bool has_arrivals = !impl_->arrivals.empty();
+    const bool has_departures = !impl_->departures.empty();
     // FD-10: the ships and static objects craft steer around, ascending ID, at the start of the frame.
     auto& obstacles = impl_->craft_obstacles;
     obstacles.clear();
@@ -880,35 +993,38 @@ core::Result<void> session_detail::Tick::movement() {
                 unit.arrival_vulnerable_until.reset();
             }
             // #530 PU-35: an arriving unit flies its arrival lane, not its locomotor.
-            if (const auto arriving = impl_->arrivals.find(unit.state.entity_id); arriving != impl_->arrivals.end()) {
-                auto next = arriving->second;
-                // OA-05: a held arrival (not a scripted one) keeps its frame until the release.
-                if (next.scripted || !impl_->arrivals_held()) {
-                    advance_arrival(next);
-                    next.frame = std::min(next.frame, arrival_frames);
-                }
-                auto placed = arrival_position(next);
-                if (!placed) {
-                    move_errors[index] = detail::diagnostic(diagnostic_codes::worker_failure,
-                        "tick " + std::to_string(tick) + " unit " + std::to_string(unit.state.entity_id) + ": "
-                            + placed.error().message);
+            if (has_arrivals) {
+                if (const auto arriving = impl_->arrivals.find(unit.state.entity_id); arriving != impl_->arrivals.end()) {
+                    auto next = arriving->second;
+                    // OA-05: a held arrival (not a scripted one) keeps its frame until the release.
+                    if (next.scripted || !impl_->arrivals_held()) {
+                        advance_arrival(next);
+                        next.frame = std::min(next.frame, arrival_frames);
+                    }
+                    auto placed = arrival_position(next);
+                    if (!placed) {
+                        move_errors[index] = detail::diagnostic(diagnostic_codes::worker_failure,
+                            "tick " + std::to_string(tick) + " unit " + std::to_string(unit.state.entity_id) + ": "
+                                + placed.error().message);
+                        continue;
+                    }
+                    unit.state.position = placed.value();
                     continue;
                 }
-                unit.state.position = placed.value();
-                continue;
             }
             // TL-22: a departing unit flies straight on along its facing, at its faction's step.
-            if (impl_->departures.contains(unit.state.entity_id)) {
+            if (has_departures && impl_->departures.contains(unit.state.entity_id)) {
                 if (auto flown = impl_->departure_step(unit.state); flown) unit.state.position = flown.value();
                 else move_errors[index] = detail::diagnostic(diagnostic_codes::worker_failure,
                     "tick " + std::to_string(tick) + " unit " + std::to_string(unit.state.entity_id) + ": " + flown.error().message);
                 unit.speed = {};
                 continue;
             }
-            const auto squadron = craft_squadron.find(unit.state.entity_id);
+            const auto* const unit_frame = index < unit_frames.size() ? unit_frames[index] : nullptr;
+            const auto unit_container = unit_frame != nullptr ? unit_containers[index] : invalid_entity_id;
             // WR-90: hold craft throughout the countdown, preserving any turn planned at the click.
-            if (squadron != craft_squadron.end() && impl_->retreat_state.phase == RetreatPhase::countdown
-                && impl_->retreat_holds(squadron->second)) {
+            if (unit_frame != nullptr && impl_->retreat_state.phase == RetreatPhase::countdown
+                && impl_->retreat_holds(unit_container)) {
                 const auto* self = craft_view(unit.state.entity_id);
                 if (unit.motion && unit.motion->kind == MotionKind::turn && self != nullptr && self->profile != nullptr) {
                     const auto craft_profile = craft_turn_profile(*self->profile);
@@ -961,9 +1077,9 @@ core::Result<void> session_detail::Tick::movement() {
                 unit.speed = math::Fixed{};
                 continue;
             }
-            if (squadron != craft_squadron.end()) {
+            if (unit_frame != nullptr) {
                 // FM-01: a squadron craft flies by the fighter locomotor from the copied inputs.
-                const auto& frame = squadron_frames.at(squadron->second);
+                const auto& frame = *unit_frame;
                 CraftFrame inputs;
                 inputs.self = craft_view(unit.state.entity_id);
                 inputs.leader = craft_view(frame.leader);
@@ -1097,8 +1213,8 @@ core::Result<void> session_detail::Tick::open_staging() {
 
 core::Result<void> session_detail::Tick::commit_moves() {
     const auto& moving = gather_.value().moving.value();
-    const auto& squadron_frames = craft_prep_.value().squadron_frames.value();
-    const auto& craft_squadron = craft_prep_.value().craft_squadron.value();
+    const auto& unit_frames = craft_prep_.value().unit_frames;
+    const auto& unit_containers = craft_prep_.value().unit_containers;
     const auto& craft_steps = movement_.value().craft_steps.value();
     auto& crafts = staging_.value().crafts.value();
     // DG-26: the defense each craft's locomotor set this frame, read by this frame's hits.
@@ -1107,14 +1223,14 @@ core::Result<void> session_detail::Tick::commit_moves() {
     // WU-25 (presentation, not hashed): the squadrons whose leader closes on its target (FA-01).
     auto& closing_squadrons = moved_.value().closing_squadrons.emplace();
     mark("commit_moves", true);
+    auto craft_cursor = crafts.mutable_begin();
     for (std::size_t index = 0; index < moving.size(); ++index) {
         if (craft_steps[index]) {
-            crafts.assign(moving[index].state.entity_id, craft_steps[index]->state);
+            crafts.assign_ordered(craft_cursor, moving[index].state.entity_id, craft_steps[index]->state);
             if (craft_steps[index]->closing) {
-                const auto squadron = craft_squadron.find(moving[index].state.entity_id);
-                if (squadron != craft_squadron.end()
-                    && squadron_frames.at(squadron->second).leader == moving[index].state.entity_id) {
-                    closing_squadrons.insert(squadron->second);
+                const auto* frame = index < unit_frames.size() ? unit_frames[index] : nullptr;
+                if (frame != nullptr && frame->leader == moving[index].state.entity_id) {
+                    closing_squadrons.insert(unit_containers[index]);
                 }
             }
             if (craft_steps[index]->defense.raw() != 0) {
@@ -1135,17 +1251,13 @@ math::Vec3 session_detail::Tick::roster_offset(const SquadronFrame& frame, const
 }
 
 LiveUnit* session_detail::Tick::live_unit(std::vector<LiveUnit>& units, const EntityId id) {
-        const auto found = std::lower_bound(units.begin(), units.end(), id,
-            [](const LiveUnit& unit, const EntityId value) { return unit.state.entity_id < value; });
-        return found != units.end() && found->state.entity_id == id ? &*found : nullptr;
+    return detail::find_entity(units, id, [](const LiveUnit& row) { return row.state.entity_id; });
 }
 
 const CraftView* session_detail::Tick::craft_view(const EntityId id) {
     const auto& craft_views = craft_prep_.value().craft_views.value();
 
-        const auto found = std::lower_bound(craft_views.begin(), craft_views.end(), id,
-            [](const CraftView& view, const EntityId value) { return view.id < value; });
-        return found != craft_views.end() && found->id == id ? &*found : nullptr;
+    return detail::find_entity(craft_views, id, [](const CraftView& row) { return row.id; });
 }
 
 void session_detail::Tick::claim_idle(const EntityId container, SquadronState& state, const math::Vec3& desired) {
@@ -1306,9 +1418,7 @@ void session_detail::Tick::escort_context(detail::FormationAttackContext& format
 }
 
 const LiveUnit* session_detail::Tick::live_unit(const std::vector<LiveUnit>& units, const EntityId id) {
-        const auto found = std::lower_bound(units.begin(), units.end(), id,
-            [](const LiveUnit& unit, const EntityId value) { return unit.state.entity_id < value; });
-        return found != units.end() && found->state.entity_id == id ? &*found : nullptr;
+    return detail::find_entity(units, id, [](const LiveUnit& row) { return row.state.entity_id; });
 }
 
 } // namespace eawr::sim::tactical

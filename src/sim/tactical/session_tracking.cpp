@@ -103,6 +103,11 @@ namespace session_detail {
     TrackingLayerView view;
     view.start_frame = rebuilt[index] ? tracking.frame : tracking.current_start[index];
     view.windows.resize(tracking.windows);
+    const std::size_t hint = std::max<std::size_t>(16, staged.size() / 8);
+    for (auto& w : view.windows) w.reserve(hint);
+    const auto same_pred = [](const Prediction& a, const Prediction& b) noexcept {
+        return a.position == b.position && a.yaw == b.yaw;
+    };
     for (const auto& [id, unit] : staged) {
         if (tracking.suspended.contains(id)) continue;
         const auto* footprint = held_footprint(table, unit.state.type_id);
@@ -116,15 +121,84 @@ namespace session_detail {
         auto yaw = yaw_degrees(unit.state.rotation);
         if (!yaw) return core::Result<void>::failure(yaw.error());
         const Prediction still{unit.state.position, yaw.value()};
-        for (std::uint32_t window = 0; window < tracking.windows; ++window) {
-            const auto& from = samples != nullptr ? (*samples)[window] : still;
-            const auto& to = samples != nullptr ? (*samples)[window + 1U] : still;
-            auto leaf = tracking_leaf(id, *footprint, from, to);
+        if (samples == nullptr) {
+            if (tracking.windows == 0) continue;
+            auto leaf = tracking_leaf(id, *footprint, still, still);
             if (!leaf) return core::Result<void>::failure(leaf.error());
-            view.windows[window].push_back(leaf.value());
+            const TrackedLeaf value = leaf.value();
+            for (std::uint32_t window = 0; window < tracking.windows; ++window)
+                view.windows[window].push_back(value);
+            continue;
+        }
+        TrackedLeaf last_leaf{};
+        for (std::uint32_t window = 0; window < tracking.windows; ++window) {
+            const auto& from = (*samples)[window];
+            const auto& to = (*samples)[window + 1U];
+            if (window == 0 || !same_pred(from, (*samples)[window - 1U]) || !same_pred(to, (*samples)[window])) {
+                auto leaf = tracking_leaf(id, *footprint, from, to);
+                if (!leaf) return core::Result<void>::failure(leaf.error());
+                last_leaf = leaf.value();
+            }
+            view.windows[window].push_back(last_leaf);
         }
     }
     tracking.views[index] = std::move(view);
+    return core::Result<void>::success();
+}
+
+[[nodiscard]] core::Result<void> update_view_unit(Tracking& tracking, const MotionTable& table,
+    const std::size_t index, const EntityId unit_id, const LiveUnit& unit, const bool use_fresh) {
+    if (!tracking.views[index]) return core::Result<void>::success();
+    auto& view = *tracking.views[index];
+    const auto expected_start = use_fresh ? tracking.frame : tracking.current_start[index];
+    if (view.start_frame != expected_start || tracking.suspended.contains(unit_id) || view.windows.empty()) {
+        tracking.views[index].reset();
+        return core::Result<void>::success();
+    }
+    const auto* footprint = tracked_footprint(table, unit.state.type_id);
+    if (footprint == nullptr || dynamic_layer_index(footprint->layer) != index) {
+        tracking.views[index].reset();
+        return core::Result<void>::success();
+    }
+    const auto& first = view.windows[0];
+    const auto found_leaf = std::lower_bound(first.begin(), first.end(), unit_id,
+        [](const TrackedLeaf& leaf, const EntityId id) { return leaf.entity < id; });
+    if (found_leaf == first.end() || found_leaf->entity != unit_id) {
+        tracking.views[index].reset();
+        return core::Result<void>::success();
+    }
+    const auto pos = static_cast<std::size_t>(found_leaf - first.begin());
+    const std::vector<Prediction>* samples = nullptr;
+    if (const auto found = tracking.samples.find(unit_id); found != tracking.samples.end()) {
+        const bool fresh = use_fresh && !found->second.fresh.empty();
+        samples = fresh ? &found->second.fresh : &found->second.current;
+        if (samples->empty()) samples = nullptr;
+    }
+    auto yaw = yaw_degrees(unit.state.rotation);
+    if (!yaw) return core::Result<void>::failure(yaw.error());
+    const Prediction still{unit.state.position, yaw.value()};
+    const auto same_pred = [](const Prediction& a, const Prediction& b) noexcept {
+        return a.position == b.position && a.yaw == b.yaw;
+    };
+    if (samples == nullptr) {
+        auto leaf = tracking_leaf(unit_id, *footprint, still, still);
+        if (!leaf) return core::Result<void>::failure(leaf.error());
+        const TrackedLeaf value = leaf.value();
+        for (std::uint32_t window = 0; window < tracking.windows; ++window)
+            view.windows[window][pos] = value;
+        return core::Result<void>::success();
+    }
+    TrackedLeaf last_leaf{};
+    for (std::uint32_t window = 0; window < tracking.windows; ++window) {
+        const auto& from = (*samples)[window];
+        const auto& to = (*samples)[window + 1U];
+        if (window == 0 || !same_pred(from, (*samples)[window - 1U]) || !same_pred(to, (*samples)[window])) {
+            auto leaf = tracking_leaf(unit_id, *footprint, from, to);
+            if (!leaf) return core::Result<void>::failure(leaf.error());
+            last_leaf = leaf.value();
+        }
+        view.windows[window][pos] = last_leaf;
+    }
     return core::Result<void>::success();
 }
 
@@ -307,9 +381,9 @@ core::Result<MotionProfile> TacticalSession::Impl::limits_of(const LiveUnit& uni
             factor = max_speed_factor(*health_profile(unit), durability.rules, *unit.durability);
         }
         // AB-24: an active ability's speed multiplier scales them the same way.
-        const auto speed = ability_factor(unit, AbilityModifier::speed);
-        if (speed.raw() != math::Fixed::scale) {
-            auto scaled = math::multiply(factor, speed);
+        const auto ability_speed = ability_factor(unit, AbilityModifier::speed);
+        if (ability_speed.raw() != math::Fixed::scale) {
+            auto scaled = math::multiply(factor, ability_speed);
             if (!scaled) return core::Result<MotionProfile>::failure(scaled.error());
             factor = scaled.value();
         }

@@ -1,4 +1,5 @@
 #include "combat_algorithms.hpp"
+#include "entity_lookup.hpp"
 #include "orders_internal.hpp"
 #include "rocket_internal.hpp"
 
@@ -23,7 +24,14 @@ bool players_allied(const std::span<const SnapshotPlayer> players, const PlayerI
 }
 
 bool players_hostile(const std::span<const SnapshotPlayer> players, const PlayerId owner, const PlayerId target) noexcept {
+    if (owner == target) return false;
     const auto find = [&](const PlayerId id) -> const SnapshotPlayer* {
+        if (players.size() <= 8) {
+            for (const auto& player : players) {
+                if (player.player_id == id) return &player;
+            }
+            return nullptr;
+        }
         const auto entry = std::lower_bound(players.begin(), players.end(), id,
             [](const SnapshotPlayer& player, const PlayerId value) { return player.player_id < value; });
         return entry != players.end() && entry->player_id == id ? &*entry : nullptr;
@@ -359,9 +367,7 @@ core::Result<math::Fixed> land_approach_distance(const CombatTable* table, const
 }
 
 const CombatUnit* CombatWorld::find(const EntityId id) const noexcept {
-    const auto found = std::lower_bound(
-        units.begin(), units.end(), id, [](const CombatUnit& unit, const EntityId value) { return unit.id < value; });
-    return found != units.end() && found->id == id ? &*found : nullptr;
+    return detail::find_entity(units, id, [](const CombatUnit& row) { return row.id; });
 }
 
 void CombatWorld::rebuild_teams(const std::span<const Squadron> squadrons, const BattleDomain domain) {
@@ -387,6 +393,7 @@ void CombatWorld::rebuild_teams(const std::span<const Squadron> squadrons, const
 }
 
 EntityId CombatWorld::container_of(const EntityId unit) const noexcept {
+    if (unit == invalid_entity_id) return invalid_entity_id;
     if (craft_containers != nullptr) {
         const auto found = craft_containers->find(unit);
         if (found != craft_containers->end()) return found->second;
@@ -440,6 +447,12 @@ const CombatUnit* CombatWorld::random_member(const CombatUnit* target, CombatRan
     const auto team = std::lower_bound(teams.begin(), teams.end(), target->id,
         [](const std::pair<EntityId, std::vector<EntityId>>& entry, const EntityId value) { return entry.first < value; });
     if (team == teams.end() || team->first != target->id) return target;
+    // WWP-19: frozen space teams already contain just the live members, in draw order.
+    // Avoid rebuilding that list for each hardpoint. Other rosters can contain absent IDs.
+    if (!unit_team_slots.empty()) {
+        if (team->second.empty()) return nullptr;
+        return find(team->second[random.uniform(0, static_cast<std::uint32_t>(team->second.size() - 1))]);
+    }
     std::vector<const CombatUnit*> live;
     live.reserve(team->second.size());
     for (const auto member : team->second) {
@@ -487,10 +500,11 @@ std::optional<math::Fixed> target_priority(const CombatWorld& world, const Comba
 
 bool target_type_admissible(const CombatWorld& world, const CombatUnit& target) noexcept {
     if (target.profile == nullptr) return false;
+    // WCC-25: only a type that would fail admission needs the team exception.
+    if (target.profile->living_projectile_collision && target.profile->valid_target) return true;
     const auto team = std::lower_bound(world.teams.begin(), world.teams.end(), target.id,
         [](const auto& entry, const EntityId id) { return entry.first < id; });
-    if (team != world.teams.end() && team->first == target.id) return true;
-    return target.profile->living_projectile_collision && target.profile->valid_target;
+    return team != world.teams.end() && team->first == target.id;
 }
 
 std::optional<math::Fixed> diversion_range(const FormationAttackContext& formation,
@@ -508,11 +522,13 @@ std::optional<math::Fixed> diversion_range(const FormationAttackContext& formati
 core::Result<bool> formation_can_attack(const CombatWorld& world, const CombatUnit& target,
     const math::Fixed base_divert, const math::Vec3 anchor, const FormationAttackContext& formation) {
     if (!formation.present || !formation.allows_divert) return core::Result<bool>::success(false);
+    // WMV-17: an unbounded diversion needs neither a team lookup nor damage history.
+    if (formation.unbounded) return core::Result<bool>::success(true);
     const auto parent = world.container_of(target.id);
     const auto range = diversion_range(formation, parent != invalid_entity_id ? parent : target.id, base_divert);
-    if (!formation.unbounded && !range) return core::Result<bool>::success(false);
-    const auto divert = range.value_or(base_divert);
-    if (formation.unbounded || within_range(anchor, target.position, divert, RangeMetric::planar))
+    if (!range) return core::Result<bool>::success(false);
+    const auto divert = *range;
+    if (within_range(anchor, target.position, divert, RangeMetric::planar))
         return core::Result<bool>::success(true);
     const auto* leader = formation.leader;
     if (leader == nullptr || leader->profile == nullptr || !leader->attack_distance())
@@ -555,6 +571,11 @@ core::Result<void> finish_squadron_target(const CombatWorld& world, const Combat
 
 namespace combat_detail {
 
+UnitCombat::UnitCombat(const CombatWorld& world, const CombatUnit& unit, TargetOnly)
+        : world_(world), unit_(unit), profile_(*unit.profile), charged_blast_(unit.charged_blast) {
+    TargetScan::from(*unit.combat).apply_to(state_);
+}
+
 CombatState UnitCombat::target_state(const math::Fixed divert, const EntityId formation_target,
     const math::Vec3 diversion_anchor, const FormationAttackContext* formation) {
     formation_context_ = formation;
@@ -572,6 +593,21 @@ CombatState UnitCombat::target_state(const math::Fixed divert, const EntityId fo
     }
     ship_target();
     return std::move(state_);
+}
+
+TargetScan UnitCombat::target_scan(const math::Fixed divert, const EntityId formation_target,
+    const math::Vec3 diversion_anchor, const FormationAttackContext* formation) {
+    formation_context_ = formation;
+    scan_divert_ = formation == nullptr || (formation->present && formation->allows_divert) ? divert : math::Fixed{};
+    diversion_anchor_ = diversion_anchor;
+    formation_target_ = formation_target;
+    if (!state_.direct && formation != nullptr && formation->present && unit_.attack_distance()
+        && !adopt_attack_target(formation->base_attack_target, formation->base_attack_hardpoint)) {
+        assert(!error_ && "formation adoption range arithmetic failed");
+        return TargetScan::from(*unit_.combat);
+    }
+    ship_target();
+    return TargetScan::from(state_);
 }
 
 void UnitCombat::point_object_turret_target(const BattleDomain domain) {
@@ -769,20 +805,165 @@ core::Result<CombatState> UnitCombat::retaliation_state(const CombatUnit& attack
         const CombatUnit* found = nullptr;
         std::optional<math::Fixed> carried;
         static thread_local std::vector<EntityId> found_ids; // one worker's query memory; the scan never nests
+        if (domain != BattleDomain::space) {
+            for (std::size_t visit = 0; visit < count; ++visit) {
+                const auto& player = world_.players[index];
+                index = (index + 1U) % count;
+                if (!world_.hostile(unit_.owner, player.player_id)) continue;
+                const CombatUnit* best = nullptr;
+                bool stop = false;
+                world_.candidates(unit_.position, range, player.player_id, found_ids);
+                for (const auto id : found_ids) {
+                    const auto* candidate = world_.find(id);
+                    if (candidate == nullptr || candidate->opportunity_fire_prevented) continue; // POF-02
+                    const auto suitability = ship_suitable(*candidate, domain);
+                    if (!suitability.suitable || !better(*candidate, suitability.priority, best, carried)) continue;
+                    best = candidate;
+                    carried = suitability.priority;
+                    if (candidate->id == state_.attack_target && carried->raw() == one_raw) {
+                        stop = true;
+                        break;
+                    }
+                }
+                if (best != nullptr) found = best;
+                if (stop) break;
+            }
+            return {found, carried};
+        }
+        // Space-domain fast path: hoist per-scanner invariants (armed weapons, priority set,
+        // object-weapon flag) and test cheap priority/damage/distance ordering before expensive
+        // attack-reach and formation-diversion geometry.
+        bool any_up_weapon = false;
+        bool any_unrestricted_up_weapon = false;
+        bool has_object_weapon = false;
+        for (const auto& weapon : profile_.weapons) {
+            if (weapon.hardpoint == object_weapon && unit_.deployment_allows(weapon)) has_object_weapon = true;
+            if (weapon_up(weapon)) {
+                any_up_weapon = true;
+                if (weapon.category_restrictions == 0U) any_unrestricted_up_weapon = true;
+            }
+        }
+        if (!any_up_weapon) return {nullptr, std::nullopt};
+        const auto resolved_set_index = unit_.priority_override ? unit_.priority_override : profile_.priority_set;
+        const PrioritySet* const priority_set = (resolved_set_index && world_.table != nullptr)
+            ? &world_.table->priority_sets[*resolved_set_index] : nullptr;
+        bool has_last_prio = false;
+        TypeId last_prio_type{};
+        std::optional<math::Fixed> last_prio_val;
+        const auto fast_priority = [&](const CombatUnit& target) -> std::optional<math::Fixed> {
+            if (priority_set == nullptr) return math::Fixed::from_raw(one_raw);
+            if (has_last_prio && target.type_id == last_prio_type) return last_prio_val;
+            const auto found_row = std::lower_bound(priority_set->rows.begin(), priority_set->rows.end(), target.type_id,
+                [](const PriorityRow& row, const TypeId id) { return row.type_id < id; });
+            last_prio_type = target.type_id;
+            last_prio_val = found_row != priority_set->rows.end() && found_row->type_id == target.type_id
+                ? found_row->priority : priority_set->unlisted;
+            has_last_prio = true;
+            return last_prio_val;
+        };
+        const auto armed_for = [&](const CombatUnit& target) -> bool {
+            if (any_unrestricted_up_weapon) return true;
+            for (const auto& weapon : profile_.weapons) {
+                if (weapon_up(weapon) && !restricted(weapon, target)) return true;
+            }
+            return false;
+        };
+        const bool has_attack_dist = unit_.attack_distance().has_value();
+        const bool formation_allows_divert = diversion_anchor_ && has_attack_dist && formation_context_ != nullptr
+            && formation_context_->present && formation_context_->allows_divert;
+        const bool raw_divert = diversion_anchor_ && has_attack_dist && formation_context_ == nullptr;
+        const bool check_formation_held = (formation_context_ == nullptr || formation_context_->present)
+            && formation_target_ != invalid_entity_id;
+        const bool check_own_held = (formation_context_ == nullptr || !formation_context_->present);
+        const auto in_space_reach = [&](const CombatUnit& target) -> bool {
+            if (unit_.immobile) return in_immobile_reach(target);
+            if ((check_own_held && target.id == state_.attack_target)
+                || (check_formation_held && target.id == formation_target_)
+                || in_attack_range(target)) {
+                return true;
+            }
+            if (formation_allows_divert) {
+                return take(formation_can_attack(world_, target, scan_divert_, *diversion_anchor_, *formation_context_));
+            }
+            if (raw_divert) {
+                const auto reach = take(math::add(*unit_.targeting_range(), scan_divert_));
+                return within_range(*diversion_anchor_, target.position, reach, RangeMetric::planar)
+                    || within_range(*diversion_anchor_, target.position,
+                        take(math::add(member_attack_reach(target, *diversion_anchor_), scan_divert_)), RangeMetric::planar);
+            }
+            return false;
+        };
         for (std::size_t visit = 0; visit < count; ++visit) {
             const auto& player = world_.players[index];
             index = (index + 1U) % count;
             if (!world_.hostile(unit_.owner, player.player_id)) continue;
             const CombatUnit* best = nullptr;
+            bool best_damaged = false;
+            bool best_damaged_ready = false;
+            bool best_dist_ready = false;
+            math::detail::UInt192 best_dist_sq{};
             bool stop = false;
             world_.candidates(unit_.position, range, player.player_id, found_ids);
             for (const auto id : found_ids) {
                 const auto* candidate = world_.find(id);
                 if (candidate == nullptr || candidate->opportunity_fire_prevented) continue; // POF-02
-                const auto suitability = ship_suitable(*candidate, domain);
-                if (!suitability.suitable || !better(*candidate, suitability.priority, best, carried)) continue;
+                if (candidate->profile == nullptr || (candidate->owner != player.player_id && !hostile(*candidate))
+                    || !visible_to_me(*candidate)) continue;
+                if (candidate->in_limbo || (candidate->durability && candidate->durability->hull.raw() <= 0)
+                    || (candidate->profile->special_weapon && !candidate->profile->star_base)
+                    || !target_type_admissible(world_, *candidate)) continue;
+                if (!armed_for(*candidate)) continue;
+                const auto cand_priority = fast_priority(*candidate);
+                if (!cand_priority) continue;
+                bool cand_damaged = false;
+                bool cand_damaged_computed = false;
+                bool cand_dist_ready = false;
+                math::detail::UInt192 cand_dist_sq{};
+                if (best != nullptr && carried) {
+                    if (state_.direct && best->id == state_.attack_target) continue;
+                    if (!best_damaged_ready) {
+                        best_damaged = damaged(*best);
+                        best_damaged_ready = true;
+                    }
+                    cand_damaged = damaged(*candidate);
+                    cand_damaged_computed = true;
+                    if (best_damaged != cand_damaged) {
+                        if (best_damaged) continue;
+                    } else if (!(*carried > *cand_priority)) {
+                        bool decided = false;
+                        bool wins = false;
+                        if (has_object_weapon) {
+                            for (const auto& weapon : profile_.weapons) {
+                                if (weapon.hardpoint != object_weapon || !unit_.deployment_allows(weapon)) continue;
+                                const bool current_hit = !restricted(weapon, *best) && land_turret_bears(weapon, *best);
+                                const bool cand_hit = !restricted(weapon, *candidate) && land_turret_bears(weapon, *candidate);
+                                if (current_hit != cand_hit) {
+                                    decided = true;
+                                    wins = !current_hit;
+                                    break;
+                                }
+                            }
+                        }
+                        if (decided) {
+                            if (!wins) continue;
+                        } else {
+                            if (!best_dist_ready) {
+                                best_dist_sq = squared(unit_.position, best->position, RangeMetric::planar);
+                                best_dist_ready = true;
+                            }
+                            cand_dist_sq = squared(unit_.position, candidate->position, RangeMetric::planar);
+                            cand_dist_ready = true;
+                            if (math::detail::compare(cand_dist_sq, best_dist_sq) >= 0) continue;
+                        }
+                    }
+                }
+                if (!in_space_reach(*candidate)) continue;
                 best = candidate;
-                carried = suitability.priority;
+                carried = cand_priority;
+                best_damaged_ready = cand_damaged_computed;
+                if (cand_damaged_computed) best_damaged = cand_damaged;
+                best_dist_ready = cand_dist_ready;
+                if (cand_dist_ready) best_dist_sq = cand_dist_sq;
                 if (candidate->id == state_.attack_target && carried->raw() == one_raw) {
                     stop = true;
                     break;
@@ -954,6 +1135,15 @@ CombatState target_combat(const CombatWorld& world, const CombatUnit& unit, cons
     const EntityId formation_target, const math::Vec3 diversion_anchor, const FormationAttackContext* formation) {
     if (unit.profile == nullptr || unit.combat == nullptr) return unit.combat != nullptr ? *unit.combat : CombatState{};
     return combat_detail::UnitCombat(world, unit).target_state(divert, formation_target, diversion_anchor, formation);
+}
+
+TargetScan target_combat_scan(const CombatWorld& world, const CombatUnit& unit, const math::Fixed divert,
+    const EntityId formation_target, const math::Vec3 diversion_anchor, const FormationAttackContext* formation) {
+    if (unit.profile == nullptr || unit.combat == nullptr) {
+        return unit.combat != nullptr ? TargetScan::from(*unit.combat) : TargetScan{};
+    }
+    return combat_detail::UnitCombat(world, unit, combat_detail::UnitCombat::TargetOnly{})
+        .target_scan(divert, formation_target, diversion_anchor, formation);
 }
 
 core::Result<CombatState> retaliate_combat(const CombatWorld& world, const CombatUnit& unit,

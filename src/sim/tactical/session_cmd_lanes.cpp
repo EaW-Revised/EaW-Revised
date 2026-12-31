@@ -51,9 +51,9 @@ core::Result<void> session_detail::Tick::PlanLanes::submit(const EntityId unit_i
     auto& tracking = phase.tracked_.value().tracking.value();
     core::tick_profile::Scope submit_scope("serial.commands.submit");
     if (phase.impl_->motion.special_submit(live.state.type_id)) return core::Result<void>::success(); // AV-24
+    const bool was_rebuilt = rebuilt[layer];
     rebuilt[layer] = true;
     if (!tracking) return core::Result<void>::success();
-    tracking->views[layer].reset();
     tracking->samples.erase(unit_id);
     if (live.motion->kind != MotionKind::none) {
         const auto yaw = yaw_degrees(live.state.rotation);
@@ -66,6 +66,10 @@ core::Result<void> session_detail::Tick::PlanLanes::submit(const EntityId unit_i
         samples.fresh = std::move(fresh).value();
         tracking->samples.emplace(unit_id, std::move(samples));
     }
+    if (was_rebuilt && tracking->views[layer]) {
+        return update_view_unit(*tracking, phase.impl_->motion, layer, unit_id, live, true);
+    }
+    tracking->views[layer].reset();
     return core::Result<void>::success();
 }
 
@@ -75,6 +79,7 @@ core::Result<void> session_detail::Tick::PlanLanes::submit(const EntityId unit_i
 // depends on the slice size) changes only what a later search reads before the landing.
 core::Result<void> session_detail::Tick::PlanLanes::publish(const EntityId unit_id, const LiveUnit& live, const Impl::SlicedSearch& search) {
     const auto& frame = phase.tracked_.value().frame.value();
+    auto& rebuilt = phase.tracked_.value().rebuilt.value();
     auto& tracking = phase.tracked_.value().tracking.value();
     const auto& table = phase.impl_->motion;
     core::tick_profile::Scope publish_scope("serial.commands.publish");
@@ -82,7 +87,6 @@ core::Result<void> session_detail::Tick::PlanLanes::publish(const EntityId unit_
     const auto* footprint = held_footprint(table, live.state.type_id);
     const auto layer = footprint != nullptr ? dynamic_layer_index(footprint->layer) : std::nullopt;
     if (!layer) return core::Result<void>::success();
-    tracking->views[*layer].reset();
     tracking->samples.erase(unit_id);
     const auto yaw = yaw_degrees(live.state.rotation);
     if (!yaw) return core::Result<void>::failure(yaw.error());
@@ -102,6 +106,9 @@ core::Result<void> session_detail::Tick::PlanLanes::publish(const EntityId unit_
         samples.fresh = std::move(fresh).value();
     }
     tracking->samples.emplace(unit_id, std::move(samples));
+    if (tracking->views[*layer]) {
+        return update_view_unit(*tracking, table, *layer, unit_id, live, rebuilt[*layer]);
+    }
     return core::Result<void>::success();
 }
 

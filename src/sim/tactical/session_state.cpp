@@ -832,9 +832,9 @@ void TacticalSession::Impl::DisabledReveals::add(const LiveUnit& unit) {
         switched.emplace_back(unit.state.entity_id, unit.script_view->reveal_disable_count);
 }
 
-void TacticalSession::Impl::DisabledReveals::close(const std::map<EntityId, ArrivalState>& arrivals) {
+void TacticalSession::Impl::DisabledReveals::close(const std::map<EntityId, ArrivalState>& active_arrivals) {
     std::sort(switched.begin(), switched.end());
-    for (const auto& [id, arrival] : arrivals) {
+    for (const auto& [id, arrival] : active_arrivals) {
         if (arrival.frame >= arrival_reveal_frame) continue;
         // TL-29: a script's "on" took the arrival's own disable: the unit reveals from where it is.
         const auto script = std::lower_bound(switched.begin(), switched.end(), std::pair{id, std::numeric_limits<std::int32_t>::min()});
@@ -1102,18 +1102,32 @@ auto canonical_map_ranges(const Map& values) {
 } // namespace
 
 std::vector<std::uint8_t> TacticalSession::Impl::canonical_bytes(const PartitionExecutor& executor) const {
-    std::vector<std::pair<EntityId, entt::entity>> order;
-    std::vector<LiveUnit> units;
+    auto& scratch = canonical_scratch;
+    auto& order = scratch.order;
+    auto& units = scratch.units;
     {
         core::tick_profile::Scope record_profile_scope("serial.tactical.finish.records");
         order.assign(handles.begin(), handles.end());
         units.resize(order.size());
     }
-    std::array<std::vector<std::uint8_t>, tick_partition_count> local_units;
-    // Land sessions retain the per-partition unit buffers so a tick does not reallocate them.
-    auto& encoded_units = land ? land->unit_parts : local_units;
+    // Land sessions retain land->unit_parts; space sessions reuse canonical_scratch.unit_parts.
+    auto& encoded_units = land ? land->unit_parts : scratch.unit_parts;
     std::array<CanonicalCounts, tick_partition_count> sparse_counts;
     CanonicalEncoding encoding;
+    encoding.crafts = std::move(scratch.crafts);
+    encoding.minds = std::move(scratch.minds);
+    encoding.projectiles = std::move(scratch.projectiles);
+    encoding.abilities = std::move(scratch.abilities);
+    encoding.trees = std::move(scratch.trees);
+    encoding.projectile_trees = std::move(scratch.projectile_trees);
+    const auto restore_scratch = [&] {
+        scratch.crafts = std::move(encoding.crafts);
+        scratch.minds = std::move(encoding.minds);
+        scratch.projectiles = std::move(encoding.projectiles);
+        scratch.abilities = std::move(encoding.abilities);
+        scratch.trees = std::move(encoding.trees);
+        scratch.projectile_trees = std::move(encoding.projectile_trees);
+    };
     auto& craft_parts = encoding.crafts;
     auto& mind_parts = encoding.minds;
     auto& projectile_parts = encoding.projectiles;
@@ -1131,11 +1145,17 @@ std::vector<std::uint8_t> TacticalSession::Impl::canonical_bytes(const Partition
             const auto range = partition_range(partition, units.size());
             auto& bytes = encoded_units[partition];
             bytes.clear();
+            craft_parts[partition].clear();
+            mind_parts[partition].clear();
+            projectile_parts[partition].clear();
+            ability_parts[partition].clear();
+            tree_parts[partition].clear();
+            projectile_tree_parts[partition].clear();
             bytes.reserve((range.end - range.begin) * (detail::unit_record_size + detail::order_record_size));
             for (auto index = range.begin; index < range.end; ++index) {
                 // Includes component copying and encoding; never a simulation input.
                 core::tick_profile::JobScope canonical_job("job.canonical-unit", 0);
-                units[index] = live_at(order[index].first, order[index].second);
+                units[index] = live_at(order[index].first, order[index].second, &units[index]);
                 canonical_job.identify(units[index].state.entity_id, units[index].state.type_id);
                 append_canonical_unit(bytes, units[index]);
                 sparse_counts[partition].add(units[index]);
@@ -1166,9 +1186,14 @@ std::vector<std::uint8_t> TacticalSession::Impl::canonical_bytes(const Partition
     // This phase only accelerates publication of an already committed tick. A
     // failed read-only worker pass must not leave that tick without its hash and
     // snapshot; discard its partial buffers and use the existing serial encoder.
-    if (!prepared) return canonical_bytes();
+    if (!prepared) {
+        restore_scratch();
+        return canonical_bytes();
+    }
     for (const auto& part : sparse_counts) encoding.counts.add(part);
-    return canonical_bytes(units, encoded_units, &encoding);
+    auto out = canonical_bytes(units, encoded_units, &encoding);
+    restore_scratch();
+    return out;
 }
 
 std::vector<std::uint8_t> TacticalSession::Impl::canonical_bytes() const {

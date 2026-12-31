@@ -211,14 +211,15 @@ bool destroyed_on(const CombatUnit& target, const TargetHardpoint& hardpoint) {
 const TargetHardpoint* nearest_hardpoint(const CombatUnit& target, const math::Vec3& reference) {
     if (target.profile == nullptr) return nullptr;
     const TargetHardpoint* nearest = nullptr;
-    math::Vec3 nearest_point{};
+    math::detail::UInt192 nearest_distance{};
     for (const auto& hardpoint : target.profile->hardpoints) {
         if (!hardpoint.targetable || destroyed_on(target, hardpoint)) continue;
         auto point = math::transform_point(target.transform, hardpoint.position);
         if (!point) continue;
-        if (nearest == nullptr || UnitCombat::closer(reference, point.value(), nearest_point)) {
+        const auto distance = UnitCombat::squared(reference, point.value(), RangeMetric::spatial);
+        if (nearest == nullptr || math::detail::compare(distance, nearest_distance) < 0) {
             nearest = &hardpoint;
-            nearest_point = point.value();
+            nearest_distance = distance;
         }
     }
     return nearest;
@@ -252,7 +253,8 @@ const TargetHardpoint* best_hardpoint(
         if (destroyed_on(target, hardpoint)) continue;
         const auto rank = hardpoint.type < set.hardpoint_ranks.size() ? set.hardpoint_ranks[hardpoint.type]
                                                                      : std::optional<math::Fixed>{set.unlisted};
-        if (!rank) continue; // Hard_Point_Exclusions
+        // A lower priority cannot win, even at zero distance. Equal ranks still use exact distance.
+        if (!rank || (best != nullptr && *rank > best_rank)) continue;
         auto point = math::transform_point(target.transform, hardpoint.position);
         if (!point) continue;
         if (best == nullptr || *rank < best_rank
@@ -714,8 +716,11 @@ void UnitCombat::hardpoint_turret(const std::uint32_t slot) {
 
 UnitCombat::AimScan UnitCombat::aim_scan(const WeaponProfile& weapon, const math::Vec3& midpoint) {
     AimScan scan{midpoint, this->fire_reach(weapon)};
-    scan.parent_projectile = std::any_of(profile_.weapons.begin(), profile_.weapons.end(),
-        [](const WeaponProfile& entry) { return entry.hardpoint == object_weapon && entry.shot.has_value(); });
+    if (!parent_projectile_) {
+        parent_projectile_ = std::any_of(profile_.weapons.begin(), profile_.weapons.end(),
+            [](const WeaponProfile& entry) { return entry.hardpoint == object_weapon && entry.shot.has_value(); });
+    }
+    scan.parent_projectile = *parent_projectile_;
     if (weapon.hardpoint == object_weapon || (!weapon.requires_manual_target && weapon.manual_turret_required)) return scan;
     // pointable() admits |yaw| <= cone / 720 turns. Its angle and the sine below are each good to a few raw units of a
     // turn: eight more keep every admitted point inside the planes.
@@ -931,7 +936,7 @@ bool UnitCombat::parts_out_of_aim(const AimScan& scan, const CombatUnit& target,
 void UnitCombat::face_target() {
         if (!unit_.can_turn) return;
         const bool destination_turn = unit_.facing_destination.has_value();
-        const auto* target = world_.resolve_target(world_.find(state_.attack_target), unit_.position);
+        const auto* target = resolved_from_hull(state_.attack_target);
         // A-05: a scanned (not player-ordered) target turns a unit with hardpoints only when
         // Auto_Rotate_For_Space_Targeting is set; FoC ships it false.
         const bool scan_turn_allowed = world_.table != nullptr && world_.table->auto_rotate_for_targeting;

@@ -45,6 +45,7 @@ struct Component {
     int op{op_none};
     int previous{-1};
     Fixed distance; // to the target (the remaining-estimate distance, AV-12), kept for the children
+    Signature sig{};
 };
 
 struct Header {
@@ -205,7 +206,7 @@ public:
     // The collision bits of a query in the unit's layer and the static layer (the two-layer collision check);
     // `facing()` gives the query's facing.
     template <typename Facing>
-    [[nodiscard]] std::uint8_t dual_layer(const LinearQuery& query, Facing&& facing) {
+    [[nodiscard]] std::uint8_t dual_layer(const LinearQuery& query, Facing&& facing, const std::uint8_t early_filter = 0) {
         if (!layer_) return 0;
         const auto mark = work_.now();
         ++work_.stats.queries;
@@ -214,16 +215,17 @@ public:
             if (world_.ignore_fleet_in_transit) {
                 auto crossing = query;
                 crossing.ignore_group = world_.fleet;
-                hits = find_in_layer(calc_, *view, world_.interval, crossing, boxes_, work_.stats, facing);
-            } else hits = find_in_layer(calc_, *view, world_.interval, query, boxes_, work_.stats, facing);
+                hits = find_in_layer(calc_, *view, world_.interval, crossing, boxes_, work_.stats, facing, early_filter);
+            } else hits = find_in_layer(calc_, *view, world_.interval, query, boxes_, work_.stats, facing, early_filter);
         }
-        if ((config_.mask & 0x3e) != 0 && world_.statics != nullptr) {
+        if ((early_filter == 0 || (hits & early_filter) == 0)
+            && (config_.mask & 0x3e) != 0 && world_.statics != nullptr) {
             // The static layer's one window; its objects never move, so its frames do not matter.
             LinearQuery widened = query;
             widened.y_extent = calc_.add(widened.y_extent, rules_.static_obstacle_bonus);
             hits = static_cast<std::uint8_t>(hits
                 | detect(calc_, *world_.statics, boxes_.statics(calc_, *world_.statics), boxes_, widened, widened.start,
-                    widened.end, Fixed{}, Fixed{}, work_.stats, facing));
+                    widened.end, Fixed{}, Fixed{}, work_.stats, facing, early_filter));
         }
         work_.stats.query_ticks += work_.now() - mark;
         return hits;
@@ -279,10 +281,10 @@ private:
     bool match(const Component& parent, const motion_detail::Heading& h, Component& child);
 
     // Compute_Linear_Expansion_Cost (research E71-06) with the map-edge rule (AV-22). `distance`
-    // is the step end's distance to the target.
+    // is the step end's distance to the target (read only for op_left/op_right).
     template <typename Facing>
     bool linear_cost(Fixed& cost, const int op, const LinearQuery& query, const Fixed parent_velocity,
-        const Fixed distance, Facing&& facing) {
+        const Fixed distance, const bool parent_beyond_near, Facing&& facing) {
         if (!on_map(query.end.x, query.end.y, world_.map_bounds)) {
             // AV-22: away from the search's start, or as an end leg, a step off the map is dropped when the search
             // starts and ends on it; otherwise it costs OffMapCostPenalty times more.
@@ -317,19 +319,18 @@ private:
             break;
         }
         if (!layer_) return true;
-        const std::uint8_t hits = collision_check(query, op, parent_velocity, facing);
+        const bool drops_non_moving = parent_beyond_near || is_unbounded(op);
+        // Stop as soon as the collision outcome (reject or penalty) is mathematically determined.
+        const std::uint8_t early_filter = drops_non_moving
+            ? static_cast<std::uint8_t>(config_.mask & ~collision_moving)
+            : static_cast<std::uint8_t>(config_.mask | (config_.penalize_filtered ? 0x1c : 0));
+        const std::uint8_t hits = collision_check(query, op, parent_velocity, facing, early_filter);
         const Fixed penalty = calc_.div(rules_.min_obstacle_cost, rules_.path_cost_coefficient);
         if ((hits & config_.mask) == 0) {
             if (config_.penalize_filtered && (hits & 0x1c) != 0) cost = calc_.mul(cost, penalty);
             return true;
         }
-        if ((hits & static_cast<std::uint8_t>(~collision_moving)) != 0) {
-            // Near the start a blocked step only costs more; beyond it, or an end leg, is dropped.
-            const Fixed near = calc_.add(turn_radius_, calc_.mul(config_.radius, rules_.occupation_radius));
-            const Fixed from_start = calc_.length(calc_.length(calc_.sub(query.start.x, start_.x),
-                calc_.sub(query.start.y, start_.y)), start_.z);
-            if ((near < from_start && config_.cull_bounded) || is_unbounded(op)) return false;
-        }
+        if ((hits & static_cast<std::uint8_t>(~collision_moving)) != 0 && drops_non_moving) return false;
         cost = calc_.mul(cost, penalty);
         return true;
     }
@@ -337,25 +338,26 @@ private:
     // The collision check: an end leg is split into its constant-speed and braking parts, both
     // with the whole leg's facing.
     template <typename Facing>
-    std::uint8_t collision_check(const LinearQuery& query, const int op, const Fixed v, Facing&& facing) {
-        if (config_.straight_cap.raw() || op != op_end || !(brake_margin < v)) return dual_layer(query, facing);
+    std::uint8_t collision_check(const LinearQuery& query, const int op, const Fixed v, Facing&& facing,
+        const std::uint8_t early_filter = 0) {
+        if (config_.straight_cap.raw() || op != op_end || !(brake_margin < v)) return dual_layer(query, facing, early_filter);
         const Fixed braking = calc_.div(calc_.mul(v, v), calc_.mul(whole(2), limits_.deceleration));
         const Fixed leg = calc_.length(calc_.sub(query.end.x, query.start.x), calc_.sub(query.end.y, query.start.y));
-        if (!(braking < leg)) return dual_layer(query, facing);
+        if (!(braking < leg)) return dual_layer(query, facing, early_filter);
         const Vec2 direction = unit(calc_, minus(calc_, query.end, query.start));
         const Fixed cruise = calc_.sub(leg, braking);
         const Vec2 split{calc_.add(query.start.x, calc_.mul(direction.x, cruise)),
             calc_.add(query.start.y, calc_.mul(direction.y, cruise))};
         const Fixed split_frame = calc_.add(query.start_frame, calc_.div(cruise, v));
-        if (!(split_frame < query.end_frame)) return dual_layer(query, facing);
+        if (!(split_frame < query.end_frame)) return dual_layer(query, facing, early_filter);
         LinearQuery first = query;
         first.end = split;
         first.end_frame = split_frame;
-        if (const auto hits = dual_layer(first, facing); hits != 0) return hits;
+        if (const auto hits = dual_layer(first, facing, early_filter); hits != 0) return hits;
         LinearQuery second = query;
         second.start = split;
         second.start_frame = split_frame;
-        return dual_layer(second, facing);
+        return dual_layer(second, facing, early_filter);
     }
 
     // Build_Final_Path (research E71-10): one node per component; an emergency turn stops the
@@ -386,6 +388,7 @@ private:
     Fixed x_advance_;
     Fixed y_advance_;
     Fixed slow_speed_;
+    Fixed near_threshold_;
     Fixed emergency_left_;
     Fixed emergency_right_;
     Signature end_signature_;

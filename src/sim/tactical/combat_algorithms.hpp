@@ -25,7 +25,9 @@ constexpr std::int64_t one_raw = math::Fixed::scale;
 // the step; the rules never reach one for bounded content and positions.
 class UnitCombat final {
 public:
+    struct TargetOnly {};
     UnitCombat(const CombatWorld& world, const CombatUnit& unit);
+    UnitCombat(const CombatWorld& world, const CombatUnit& unit, TargetOnly);
 
     core::Result<CombatStep> run(BattleDomain domain = BattleDomain::space);
     core::Result<CombatStep> fire_planetary(const CombatUnit& target);
@@ -54,6 +56,8 @@ public:
     math::Vec3 object_turret_muzzle(const WeaponProfile& weapon, const WeaponState::TurretState& state,
         math::Vec3 muzzle, bool direction = false);
     [[nodiscard]] CombatState target_state(math::Fixed divert, EntityId formation_target,
+        math::Vec3 diversion_anchor, const FormationAttackContext* formation);
+    [[nodiscard]] TargetScan target_scan(math::Fixed divert, EntityId formation_target,
         math::Vec3 diversion_anchor, const FormationAttackContext* formation);
     [[nodiscard]] core::Result<CombatState> retaliation_state(const CombatUnit& attacker,
         math::Fixed divert, math::Vec3 anchor, const FormationAttackContext* formation);
@@ -227,7 +231,11 @@ public:
     class Opportunity final : public OpportunityWorld {
     public:
         Opportunity(UnitCombat& owner, const std::uint32_t slot, CombatRandom& random)
-            : owner_(owner), slot_(slot), random_(random) {}
+            : owner_(owner), slot_(slot), random_(random) {
+            const auto set_index = owner_.unit_.priority_override ? owner_.unit_.priority_override : owner_.profile_.priority_set;
+            priority_set_ = (set_index && owner_.world_.table != nullptr)
+                ? &owner_.world_.table->priority_sets[*set_index] : nullptr;
+        }
 
         [[nodiscard]] std::size_t player_count() const override { return owner_.world_.players.size(); }
         [[nodiscard]] PlayerRelation relation(const std::size_t index) const override {
@@ -242,30 +250,52 @@ public:
             const auto& weapon = owner_.profile_.weapons[slot_];
             // R-07: box of half extent 1.1 x range on every axis, one player's objects.
             const auto half = math::Fixed::from_raw(owner_.fire_reach(weapon).raw() * 11 / 10);
+            const auto player_id = owner_.world_.players[index].player_id;
+            hostile_player_id_ = owner_.world_.hostile(owner_.unit_.owner, player_id)
+                ? std::optional<PlayerId>{player_id} : std::nullopt;
             static thread_local std::vector<EntityId> ids; // one worker's query memory; the scan never nests
-            owner_.world_.candidates(owner_.unit_.position, half, owner_.world_.players[index].player_id, ids);
+            if (!owner_.opp_cache_valid_ || owner_.opp_cache_player_ != player_id || owner_.opp_cache_half_ != half) {
+                owner_.world_.candidates(owner_.unit_.position, half, player_id, ids);
+                owner_.opp_cache_valid_ = true;
+                owner_.opp_cache_player_ = player_id;
+                owner_.opp_cache_half_ = half;
+            }
             return ids;
         }
         [[nodiscard]] OpportunityCandidate candidate(const EntityId id) const override {
             OpportunityCandidate candidate;
             candidate.id = id;
             const auto* target = owner_.world_.find(id);
-            candidate.suitable = target != nullptr && target->profile != nullptr
-                && target->profile->valid_target // R-08: valid-type admission precedes turret pointing
-                && owner_.hostile(*target) && owner_.visible_to_me(*target);
+            last_target_ = target;
+            if (target == nullptr || target->profile == nullptr) return candidate;
+            candidate.suitable = target->profile->valid_target // R-08: valid-type admission precedes turret pointing
+                && ((hostile_player_id_ && target->owner == *hostile_player_id_) || owner_.hostile(*target))
+                && owner_.visible_to_me(*target);
             // R-08: pads can be hostile and visible while living projectiles cannot hit
             // them. Reject them before priority and aim so they cannot retain the weapon.
-            candidate.eligible = target != nullptr && target->profile != nullptr
-                && target->profile->living_projectile_collision
+            candidate.eligible = target->profile->living_projectile_collision
                 && !owner_.restricted(owner_.profile_.weapons[slot_], *target);
             if (!candidate.suitable || !candidate.eligible) return candidate;
-            candidate.priority = owner_.priority(*target);
+            if (priority_set_ == nullptr) {
+                candidate.priority = math::Fixed::from_raw(one_raw);
+            } else if (has_last_prio_ && target->type_id == last_prio_type_) {
+                candidate.priority = last_prio_val_;
+            } else {
+                const auto found = std::lower_bound(priority_set_->rows.begin(), priority_set_->rows.end(), target->type_id,
+                    [](const PriorityRow& row, const TypeId type) { return row.type_id < type; });
+                last_prio_type_ = target->type_id;
+                last_prio_val_ = found != priority_set_->rows.end() && found->type_id == target->type_id
+                    ? found->priority : priority_set_->unlisted;
+                has_last_prio_ = true;
+                candidate.priority = last_prio_val_;
+            }
             candidate.opportunity_fire_disabled = target->opportunity_fire_prevented; // R-08, POF-02
             return candidate;
         }
         [[nodiscard]] bool aim_acceptable(const OpportunityCandidate& candidate) override {
             const auto& weapon = owner_.profile_.weapons[slot_];
-            const auto* target = owner_.world_.find(candidate.id);
+            const auto* target = (last_target_ != nullptr && last_target_->id == candidate.id)
+                ? last_target_ : owner_.world_.find(candidate.id);
             if (target == nullptr) return false;
             if (!scan_) {
                 // WDP-05: the same posed bones the shot leaves from, so a bone the clip has brought into reach admits the target.
@@ -284,6 +314,12 @@ public:
         UnitCombat& owner_;
         std::uint32_t slot_;
         CombatRandom& random_;
+        const PrioritySet* priority_set_{};
+        std::optional<PlayerId> hostile_player_id_{};
+        mutable const CombatUnit* last_target_{};
+        mutable TypeId last_prio_type_{};
+        mutable bool has_last_prio_{};
+        mutable std::optional<math::Fixed> last_prio_val_{};
         std::optional<AimScan> scan_{}; // the unit stands while it searches, so one serves every candidate
     };
 
@@ -384,6 +420,23 @@ private:
     std::vector<ManualFire> manual_fired_;
     std::vector<ManualFeedback> manual_feedback_;
     std::optional<core::Diagnostic> error_;
+    // FO-04: hull-centred scans share one immutable world and origin for this unit's turn.
+    // Muzzle-relative and random-member attempts still resolve separately (WWP-19/49).
+    EntityId resolved_id_{invalid_entity_id};
+    const CombatUnit* resolved_{};
+    [[nodiscard]] const CombatUnit* resolved_from_hull(const EntityId id) {
+        if (id == invalid_entity_id) return nullptr;
+        if (id != resolved_id_) {
+            resolved_ = world_.resolve_target(world_.find(id), unit_.position);
+            resolved_id_ = id;
+        }
+        return resolved_;
+    }
+    std::optional<bool> parent_projectile_;
+    // Single-unit opportunity candidate cache shared across equal-range hardpoints in one run().
+    bool opp_cache_valid_{};
+    PlayerId opp_cache_player_{};
+    math::Fixed opp_cache_half_{};
 };
 
 

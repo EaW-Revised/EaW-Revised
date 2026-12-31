@@ -1,7 +1,9 @@
 #include "eawr/sim/tactical/formation.hpp"
 
 #include "eawr/sim/math/math.hpp"
+#include "../math/wide.hpp"
 #include "motion_internal.hpp"
+#include "pathfind_internal.hpp"
 
 #include <algorithm>
 #include <array>
@@ -56,21 +58,34 @@ struct Mapped {
     Vec3 destination{};
 };
 
+[[nodiscard]] bool closer_than(Calc& calc, const Vec3 a, const Vec3 b, const Fixed limit) {
+    const auto limit_raw = limit.raw();
+    if (limit_raw <= 0) return false;
+    const auto limit_u = static_cast<std::uint64_t>(limit_raw);
+    if (math::detail::unsigned_magnitude(a.x.raw() - b.x.raw()) >= limit_u
+        || math::detail::unsigned_magnitude(a.y.raw() - b.y.raw()) >= limit_u
+        || math::detail::unsigned_magnitude(a.z.raw() - b.z.raw()) >= limit_u) {
+        return false;
+    }
+    return length3(calc, minus3(calc, a, b)) < limit;
+}
+
 // The debug build's nearest open position search for a slot (FM-05, research E344-05,
 // E344-06, E266-01): the plain move's search (AV-19) with the layer's group ignored. FoC tests
 // the mapped slots against `point` itself, not against the ring point, so a point closer to a
 // mapped slot than the two occupation radii rejects every ring and is kept (FM-05a).
-[[nodiscard]] Vec3 nearest_open(Calc& calc, const FormationMember& member, const Vec3 point, const CollisionWorld& world,
-    const std::uint64_t frame, std::span<const EntityId> bucket_ids, const std::vector<std::pair<Vec3, Fixed>>& placed,
-    const AvoidanceRules& rules, std::optional<core::Diagnostic>& failure, const std::uint8_t filter) {
+[[nodiscard]] Vec3 nearest_open(Calc& calc, pathfind_detail::Boxes& boxes, const FormationMember& member,
+    const Vec3 point, const CollisionWorld& world, const std::uint64_t frame, std::span<const EntityId> bucket_ids,
+    const std::vector<std::pair<Vec3, Fixed>>& placed, const AvoidanceRules& rules,
+    std::optional<core::Diagnostic>& failure, const std::uint8_t filter) {
     if (!member.parking) for (const auto& [other, other_radius] : placed) {
-        if (length3(calc, minus3(calc, point, other)) < calc.add(member.occupation_radius, other_radius)) return point;
+        if (closer_than(calc, point, other, calc.add(member.occupation_radius, other_radius))) return point;
     }
     Footprint footprint;
     footprint.layer = member.layer;
     footprint.radius = member.soft_radius;
     if (member.parking) footprint.parking_room = member.occupation_radius;
-    const auto open = nearest_open_position(rules, footprint, world, member.entity, frame,
+    const auto open = pathfind_detail::nearest_open_position(boxes, rules, footprint, world, member.entity, frame,
         {member.position.x, member.position.y}, {point.x, point.y}, bucket_ids, filter, placed);
     if (!open) {
         failure = open.error();
@@ -82,7 +97,8 @@ struct Mapped {
 // The search along a slot's ray (FM-05, research E344-06): the first free point on the ray from
 // `anchor` along `d`, one step of max(50, r / 4) at a time, 30 points at most; else the open
 // position nearest the anchor.
-[[nodiscard]] Vec3 along_line(Calc& calc, const FormationMember& member, const Vec3 anchor, const Vec2 d,
+[[nodiscard]] Vec3 along_line(Calc& calc, pathfind_detail::Boxes& boxes,
+    const FormationMember& member, const Vec3 anchor, const Vec2 d,
     const std::vector<std::pair<Vec3, Fixed>>& placed, const CollisionWorld& world, const std::uint64_t frame,
     std::span<const EntityId> bucket_ids, const AvoidanceRules& rules, std::optional<core::Diagnostic>& failure,
     const std::uint8_t filter) {
@@ -91,32 +107,41 @@ struct Mapped {
     const Vec3 advance{calc.mul(d.x, step), calc.mul(d.y, step), Fixed{}};
     Vec3 point = anchor;
     for (std::uint32_t candidate = 0; candidate < line_candidates && calc.ok(); ++candidate) {
-        LinearQuery query;
-        query.start = {point.x, point.y};
-        query.end = query.start;
-        query.start_frame = whole(static_cast<std::int64_t>(frame));
-        query.end_frame = probe_end;
-        query.facing = {whole(1), Fixed{}};
-        query.x_extent = r;
-        query.y_extent = r;
-        query.ignore_group = bucket_ids;
-        query.parking = member.parking;
-        const auto hits = find_dual_collision(world, member.layer, query, rules.static_obstacle_bonus);
-        if (!hits) {
-            failure = hits.error();
-            return anchor;
-        }
-        // FM-05: a point off the map is not free either (MV-52).
-        bool free = (hits.value() & filter) == 0 && on_map(point.x, point.y, world.map_bounds);
+        // FM-05: a point off the map or within an already-placed slot's occupation sum is not free (MV-52).
+        bool free = on_map(point.x, point.y, world.map_bounds);
         for (const auto& [other, other_radius] : placed) {
             if (!free) break;
-            const auto delta = minus3(calc, point, other);
-            free = (member.parking ? calc.length(delta.x, delta.y) : length3(calc, delta)) >= calc.add(r, other_radius);
+            const Fixed limit = calc.add(r, other_radius);
+            if (member.parking) {
+                const auto delta = minus3(calc, point, other);
+                free = calc.abs(delta.x) >= limit || calc.abs(delta.y) >= limit || calc.length(delta.x, delta.y) >= limit;
+            } else {
+                free = !closer_than(calc, point, other, limit);
+            }
+        }
+        if (free) {
+            LinearQuery query;
+            query.start = {point.x, point.y};
+            query.end = query.start;
+            query.start_frame = whole(static_cast<std::int64_t>(frame));
+            query.end_frame = probe_end;
+            query.facing = {whole(1), Fixed{}};
+            query.x_extent = r;
+            query.y_extent = r;
+            query.ignore_group = bucket_ids;
+            query.parking = member.parking;
+            const auto hits = pathfind_detail::find_dual_collision(
+                boxes, world, member.layer, query, rules.static_obstacle_bonus, filter);
+            if (!hits) {
+                failure = hits.error();
+                return anchor;
+            }
+            free = (hits.value() & filter) == 0;
         }
         if (free) return point;
         point = {calc.add(point.x, advance.x), calc.add(point.y, advance.y), point.z};
     }
-    return nearest_open(calc, member, anchor, world, frame, bucket_ids, placed, rules, failure, filter);
+    return nearest_open(calc, boxes, member, anchor, world, frame, bucket_ids, placed, rules, failure, filter);
 }
 
 } // namespace
@@ -309,13 +334,16 @@ core::Result<std::vector<FormationSlot>> map_group_move(const std::span<const Fo
     std::vector<Fixed> to_target(members.size());
     std::vector<Fixed> times(members.size());
     std::vector<std::uint8_t> filters(members.size(), collision_all);
+    // FM-05: every slot probes the same immutable tracking views. Reuse their
+    // spatial indexes until this group is mapped, before any paths are submitted.
+    pathfind_detail::Boxes boxes;
     Fixed slowest{};
     for (std::size_t index = 0; index < members.size(); ++index) {
         // FM-09a: a ship with no speed gets no formation and no time; the others still map.
         if (members[index].max_speed.raw() <= 0) continue;
         Footprint footprint;
         footprint.asteroid_damage = members[index].asteroid_damage;
-        const auto filter = movement_collision_filter(world, footprint, members[index].entity, frame,
+        const auto filter = pathfind_detail::movement_collision_filter(boxes, world, footprint, members[index].entity, frame,
             members[index].position, target, members[index].through_hazards);
         if (!filter) return Slots::failure(filter.error());
         filters[index] = filter.value();
@@ -374,12 +402,13 @@ core::Result<std::vector<FormationSlot>> map_group_move(const std::span<const Fo
                         calc.add(target.y, calc.mul(d->y, member.occupation_radius)), target.z};
                 }
                 // The later slots line up from the target shifted as the first slot was.
-                slot = nearest_open(calc, member, base, world, frame, bucket_ids, placed, rules, failure, filters[bucket[order]]);
+                slot = nearest_open(calc, boxes, member, base, world, frame, bucket_ids, placed, rules, failure, filters[bucket[order]]);
                 if (failure) return Slots::failure(*failure);
                 anchor = {calc.add(target.x, calc.sub(slot.x, base.x)), calc.add(target.y, calc.sub(slot.y, base.y)),
                     calc.add(target.z, calc.sub(slot.z, base.z))};
             } else {
-                slot = along_line(calc, member, anchor, *d, placed, world, frame, bucket_ids, rules, failure, filters[bucket[order]]);
+                slot = along_line(calc, boxes, member, anchor, *d, placed, world, frame, bucket_ids, rules, failure,
+                    filters[bucket[order]]);
                 if (failure) return Slots::failure(*failure);
             }
             destination[bucket[order]] = slot;

@@ -139,6 +139,38 @@ void test_validation() {
     return {id, start, end, {units(1), Fixed{}}, x, y, std::max(x, y), collision};
 }
 
+// AV-03/04: compare both cell directories with independent plain scans. Include
+// negative boundaries, shared cells, a wide leaf and queries outside the indexed area.
+void test_collision_directories() {
+    for (const auto outlier : {512, 50000}) {
+        std::vector<tactical::TrackedLeaf> leaves;
+        for (int i = -6; i <= 6; ++i) {
+            const auto position = at2(i * 128, (i % 3) * 256);
+            leaves.push_back(leaf(static_cast<eawr::sim::EntityId>(i + 7), position, position,
+                units(40), units(125), i % 2 ? tactical::collision_field : tactical::collision_static));
+        }
+        leaves.push_back(leaf(14, at2(outlier, 0), at2(outlier, 0), units(8), units(8), tactical::collision_storm));
+        leaves.push_back(leaf(15, at2(0, 0), at2(0, 0), units(1152), units(1152), tactical::collision_nebula));
+        for (const int x : {-3000, -768, -513, -512, -1, 0, 256, 511, 512, outlier}) {
+            for (const int radius : {1, 160, 1100}) {
+                tactical::LinearQuery query;
+                query.start = query.end = at2(x, 0);
+                query.x_extent = query.y_extent = units(radius);
+                query.facing = at2(1, 0);
+                query.ignore = 7;
+                std::uint8_t expected = 0;
+                for (const auto& item : leaves) {
+                    const auto hit = tactical::find_static_collision({item}, query);
+                    if (hit) expected |= hit.value();
+                    else expect(false, "single-leaf reference succeeds");
+                }
+                const auto actual = tactical::find_static_collision(leaves, query);
+                expect(actual && actual.value() == expected, "indexed collisions match the plain scan");
+            }
+        }
+    }
+}
+
 // AV-03, AV-04: windows, clipping, the footprint projection and the ignored searcher.
 void test_collision() {
     tactical::TrackingLayerView layer;
@@ -1845,6 +1877,7 @@ int main(const int argc, char** argv) {
     test_nebula_service();
     test_ion_storm_service();
     test_nebula_storm_pair();
+    test_collision_directories();
     test_collision();
     test_open_space();
     test_static_layer();

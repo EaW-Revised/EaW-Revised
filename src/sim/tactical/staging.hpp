@@ -34,14 +34,41 @@ public:
     [[nodiscard]] bool empty() const { return values_.empty(); }
     [[nodiscard]] std::size_t size() const { return values_.size(); }
     [[nodiscard]] const T& read(EntityId id) const { return values_.at(id); }
-    [[nodiscard]] T& at(EntityId id) { save(id); return values_.at(id); }
+    [[nodiscard]] T& at(EntityId id) {
+        auto& value = values_.at(id);
+        if (undo_.try_emplace(id, value).second) ++copied_;
+        return value;
+    }
     [[nodiscard]] T& operator[](EntityId id) { save(id); return values_[id]; }
     void assign(EntityId id, T value) {
         const auto found = values_.find(id);
-        if (found != values_.end() && found->second == value) return;
-        save(id);
-        values_.insert_or_assign(id, std::move(value));
+        if (found != values_.end()) {
+            if (found->second == value) return;
+            if (undo_.try_emplace(id, found->second).second) ++copied_;
+            found->second = std::move(value);
+            return;
+        }
+        undo_.try_emplace(id, std::nullopt);
+        values_.emplace(id, std::move(value));
     }
+    // Monotonic ascending-ID variant: advances a caller-held cursor instead of re-searching `values_`.
+    void assign_ordered(typename std::map<EntityId, T>::iterator& cursor, EntityId id, T value) {
+        while (cursor != values_.end() && cursor->first < id) ++cursor;
+        if (cursor != values_.end() && cursor->first == id) {
+            if (cursor->second == value) return;
+            if (undo_.empty() || undo_.rbegin()->first < id) {
+                undo_.emplace_hint(undo_.end(), id, cursor->second);
+                ++copied_;
+            } else if (undo_.try_emplace(id, cursor->second).second) {
+                ++copied_;
+            }
+            cursor->second = std::move(value);
+            return;
+        }
+        undo_.try_emplace(id, std::nullopt);
+        cursor = values_.emplace_hint(cursor, id, std::move(value));
+    }
+    [[nodiscard]] typename std::map<EntityId, T>::iterator mutable_begin() { return values_.begin(); }
     template <typename U>
     void emplace(EntityId id, U&& value) {
         if (values_.contains(id)) return;

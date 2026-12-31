@@ -114,51 +114,26 @@ private:
     core::Result<void> prepare_targets();
     core::Result<void> hull_service();
     core::Result<void> targets();
+    // Scalar weapon-target overrides saved at each craft's commit turn (FS-42/FD-69)
+    // without copying CombatState::weapons.
+    using WeaponTargetInput = SessionStoreRegistry::TargetsScratch::WeaponTargetInput;
     core::Result<void> commit_weapon_targets(std::vector<LiveUnit>& moving,
         std::vector<std::optional<detail::CombatStep>>& combat_steps,
-        std::vector<std::optional<CombatState>>& weapon_inputs);
+        const std::vector<WeaponTargetInput>& weapon_inputs);
+    using SquadronSlot = SessionStoreRegistry::TargetsScratch::SquadronSlot;
     core::Result<void> prepare_weapon_targets(std::vector<LiveUnit>& moving,
         const std::map<EntityId, ArrivalState>& arrivals, const std::map<EntityId, EntityId>& craft_squadron,
-        std::vector<std::optional<CombatState>>& weapon_inputs, std::vector<bool>& weapon_idle,
+        std::span<const SquadronSlot> squadron_slots, std::span<const std::uint32_t> unit_squadron_slot,
+        const std::vector<WeaponTargetInput>& weapon_inputs, const std::vector<bool>& weapon_idle,
         std::map<EntityId, std::pair<std::size_t, EntityId>>& acquired, detail::MapStage<SquadronState>& minds,
         const detail::CombatWorld& view, std::vector<std::optional<detail::CombatStep>>& combat_steps,
         std::vector<std::optional<core::Diagnostic>>& combat_errors);
     // What a squadron's craft search with: the team's part, read once when the searches fall due.
-    struct TeamSearch {
-        bool enabled{};       // the team scans this frame
-        bool player_attack{}; // WSQ-41/47: the craft take the team's ordered target
-        bool approach{};
-        EntityId target{};
-        std::uint32_t target_hardpoint{no_hardpoint};
-        EntityId destination{}; // the formation's attack target
-        detail::FormationAttackContext formation;
-        math::Fixed divert{};
-        math::Vec3 anchor{};
-    };
-    struct MemberSearch {
-        bool present{};
-        bool searched{}; // `scanned` answers `team` and `before`
-        // The craft's own fields a share writes.
-        struct PriorTarget {
-            EntityId attack_target{};
-            bool direct{};
-            std::uint32_t attack_hardpoint{no_hardpoint};
-        } before;
-        TeamSearch team;
-        CombatState scanned;
-        void due(const TeamSearch& inputs, const CombatState& own) {
-            before = {own.attack_target, own.direct, own.attack_hardpoint};
-            team = inputs;
-            searched = false;
-        }
-        [[nodiscard]] bool stale(const CombatState& own, const EntityId destination) const {
-            return own.attack_target != before.attack_target || own.direct != before.direct
-                || own.attack_hardpoint != before.attack_hardpoint || team.destination != destination;
-        }
-    };
+    using TeamSearch = SessionStoreRegistry::TargetsScratch::TeamSearch;
+    using MemberSearch = SessionStoreRegistry::TargetsScratch::MemberSearch;
     [[nodiscard]] TeamSearch team_search(EntityId id, const SquadronFrame& frame, const SquadronState& state,
         const std::vector<LiveUnit>& moving, const detail::CombatWorld& view,
-        const std::map<EntityId, std::vector<const DurabilityState*>>& team_records) const;
+        std::span<const DurabilityState* const> records) const;
     static void search_member_target(const detail::CombatWorld& view, const detail::CombatUnit& craft,
         const CombatState& own, MemberSearch& search);
     core::Result<void> refresh_target_inputs(std::vector<LiveUnit>& moving,
@@ -535,6 +510,10 @@ private:
         std::optional<std::vector<CraftView>> craft_views;
         std::optional<std::map<EntityId, SquadronFrame>> squadron_frames;
         std::optional<std::map<EntityId, EntityId>> craft_squadron;
+        std::vector<const SquadronFrame*> craft_frames;
+        std::vector<EntityId> craft_containers;
+        std::vector<const SquadronFrame*> unit_frames;
+        std::vector<EntityId> unit_containers;
         std::optional<std::uint64_t> dogfight_cone_tests;
     };
     std::optional<CraftPrep> craft_prep_;

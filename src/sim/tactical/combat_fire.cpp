@@ -81,7 +81,7 @@ core::Result<CombatStep> UnitCombat::run(const BattleDomain domain) {
         if (state_.attack_hardpoint != no_hardpoint) {
             const bool kept = keeps_hardpoint() && !state_.direct && !unit_.target_prepared;
             const auto* ordered = (state_.direct || unit_.target_prepared || kept) && state_.attack_target != invalid_entity_id
-                ? world_.resolve_target(world_.find(state_.attack_target), unit_.position)
+                ? resolved_from_hull(state_.attack_target)
                 : nullptr;
             if (ordered == nullptr
                 || (kept ? surviving_hardpoint(*ordered, state_.attack_hardpoint)
@@ -686,7 +686,7 @@ void UnitCombat::service_weapon(const std::uint32_t slot) {
             attack = handed;
         }
         if (attack != invalid_entity_id) {
-            const auto* target = world_.resolve_target(world_.find(attack), unit_.position);
+            const auto* target = resolved_from_hull(attack);
             if (target == nullptr || restricted(weapon, *target)) return;
         }
         if (attack == invalid_entity_id && !weapon.opportunity_when_idle && !forced) return;

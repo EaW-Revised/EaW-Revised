@@ -301,20 +301,33 @@ core::Result<std::optional<std::pair<math::Vec3, math::Vec3>>> clip_model_look(
 }
 
 // Trees built by collision_mesh halve a uint32 triangle count at every split, so
-// at most 32 sibling nodes are pending. Keep projectile traversal storage unchanged.
+// at most 32 sibling nodes are pending. Use inline storage with a rare heap overflow fallback.
 class ModelStack final {
 public:
-    void assign(std::size_t, std::uint32_t root) { size_ = 1; values_[0] = root; }
-    [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
-    [[nodiscard]] std::uint32_t back() const { return values_[size_ - 1]; }
-    void pop_back() { --size_; }
-    void push_back(std::uint32_t value) { values_[size_++] = value; }
+    void assign(std::size_t, std::uint32_t root) {
+        overflow_.clear();
+        size_ = 1;
+        values_[0] = root;
+    }
+    [[nodiscard]] bool empty() const noexcept { return size_ == 0 && overflow_.empty(); }
+    [[nodiscard]] std::uint32_t back() const {
+        return !overflow_.empty() ? overflow_.back() : values_[size_ - 1];
+    }
+    void pop_back() {
+        if (!overflow_.empty()) overflow_.pop_back();
+        else --size_;
+    }
+    void push_back(std::uint32_t value) {
+        if (overflow_.empty() && size_ < capacity) values_[size_++] = value;
+        else overflow_.push_back(value);
+    }
 private:
     // One pending sibling per halving split, plus the current node (collision_mesh).
     static constexpr std::size_t capacity = 64;
     static_assert(capacity >= std::numeric_limits<std::uint32_t>::digits + 1);
     std::array<std::uint32_t, capacity> values_; // written by assign/push before it is read
     std::size_t size_{};
+    std::vector<std::uint32_t> overflow_;
 };
 
 // DG-36: preserve the complete original query kernel for all existing admitted content.
@@ -367,7 +380,7 @@ core::Result<std::optional<MeshHit>> constant_grid_segment_hits(std::span<const 
     const auto delta = minus(end, start);
     std::optional<Fraction> best;
     std::size_t best_mesh = 0;
-    std::conditional_t<Model, ModelStack, std::vector<std::uint32_t>> stack;
+    ModelStack stack;
     for (std::size_t index = 0; index < meshes.size(); ++index) {
         const auto& mesh = meshes[index];
         if (mesh.nodes.empty() || !enabled(index)) continue;
@@ -443,7 +456,7 @@ core::Result<std::optional<MeshHit>> adaptive_grid_segment_hits(std::span<const 
     bool within = false;
     std::optional<Fraction> best;
     std::size_t best_mesh = 0;
-    std::conditional_t<Model, ModelStack, std::vector<std::uint32_t>> stack;
+    ModelStack stack;
     for (std::size_t index = 0; index < meshes.size(); ++index) {
         const auto& mesh = meshes[index];
         if (mesh.nodes.empty() || !enabled(index)) continue;

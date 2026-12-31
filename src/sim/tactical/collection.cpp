@@ -1,4 +1,5 @@
 #include "collection.hpp"
+#include "entity_lookup.hpp"
 
 #include "../replay_internal.hpp"
 #include "../math/wide.hpp"
@@ -74,6 +75,15 @@ void append_box(std::vector<std::uint8_t>& bytes, const CullBox& box) {
 // segment before multiplying: every retained numerator is between zero and its denominator.
 // Unsigned subtraction also covers coordinates on opposite sides of the signed range.
 [[nodiscard]] bool ray_meets(const CullBox& box, const math::Vec3& from, const math::Vec3& to) noexcept {
+    // Fast 3-axis AABB reject before any 128-bit slab arithmetic.
+    if ((from.x.raw() < to.x.raw() ? to.x.raw() : from.x.raw()) < box.min.x.raw()
+        || (from.x.raw() < to.x.raw() ? from.x.raw() : to.x.raw()) > box.max.x.raw()
+        || (from.y.raw() < to.y.raw() ? to.y.raw() : from.y.raw()) < box.min.y.raw()
+        || (from.y.raw() < to.y.raw() ? from.y.raw() : to.y.raw()) > box.max.y.raw()
+        || (from.z.raw() < to.z.raw() ? to.z.raw() : from.z.raw()) < box.min.z.raw()
+        || (from.z.raw() < to.z.raw() ? from.z.raw() : to.z.raw()) > box.max.z.raw()) {
+        return false;
+    }
     struct Fraction { std::uint64_t numerator; std::uint64_t denominator; };
     const auto less = [](const Fraction a, const Fraction b) {
         std::uint64_t lh{}, ll{}, rh{}, rl{};
@@ -110,15 +120,28 @@ void append_box(std::vector<std::uint8_t>& bytes, const CullBox& box) {
 } // namespace
 
 CollectionTree::Link* CollectionTree::Links::find(const EntityId id) noexcept {
-    const auto found = std::lower_bound(entries_.begin(), entries_.end(), id,
-        [](const Entry& entry, const EntityId value) { return entry.id < value; });
-    return found != entries_.end() && found->id == id ? &found->link : nullptr;
+    auto* entry = find_entity(entries_, id, [](const Entry& item) { return item.id; });
+    return entry != nullptr ? &entry->link : nullptr;
+}
+
+CollectionTree::Link* CollectionTree::Links::find_ordered(const EntityId id, std::size_t& cursor) noexcept {
+    const auto count = entries_.size();
+    auto* data = entries_.data();
+    if (cursor < count && data[cursor].id <= id) {
+        while (cursor < count && data[cursor].id < id) ++cursor;
+        if (cursor < count && data[cursor].id == id) return &data[cursor++].link;
+    }
+    auto* entry = find_entity(entries_, id, [](const Entry& item) { return item.id; });
+    if (entry != nullptr) {
+        cursor = static_cast<std::size_t>(entry - data) + 1;
+        return &entry->link;
+    }
+    return nullptr;
 }
 
 const CollectionTree::Link* CollectionTree::Links::find(const EntityId id) const noexcept {
-    const auto found = std::lower_bound(entries_.begin(), entries_.end(), id,
-        [](const Entry& entry, const EntityId value) { return entry.id < value; });
-    return found != entries_.end() && found->id == id ? &found->link : nullptr;
+    const auto* entry = find_entity(entries_, id, [](const Entry& item) { return item.id; });
+    return entry != nullptr ? &entry->link : nullptr;
 }
 
 const CollectionTree::Link& CollectionTree::Links::at(const EntityId id) const {
@@ -154,21 +177,64 @@ const CullBox* CollectionTree::bounds(const EntityId id) const noexcept {
     return link != nullptr ? &link->bounds : nullptr;
 }
 
-void CollectionTree::attach(const std::int32_t node, const EntityId id) {
-    auto& link = links_.at(id);
+void CollectionTree::attach_link(const std::int32_t node, const EntityId id, Link& link) {
     auto& target = nodes_[static_cast<std::size_t>(node)];
     target.box = merged(target.box, link.bounds);
+    link.slot = static_cast<std::uint32_t>(target.links.size());
     target.links.push_back(id);
+    target.link_boxes.push_back(link.bounds);
     link.node = node;
 }
 
+void CollectionTree::attach(const std::int32_t node, const EntityId id) {
+    attach_link(node, id, links_.at(id));
+}
+
 // CO-06: the last link takes the leaving link's slot.
+void CollectionTree::detach_link(const std::int32_t node, const EntityId id, const Link& link) {
+    auto& target = nodes_[static_cast<std::size_t>(node)];
+    auto& links = target.links;
+    auto& boxes = target.link_boxes;
+    std::size_t index = links.size();
+    if (link.slot < links.size() && links[link.slot] == id) {
+        index = link.slot;
+    } else {
+        const auto found = std::find(links.begin(), links.end(), id);
+        if (found == links.end()) return;
+        index = static_cast<std::size_t>(found - links.begin());
+    }
+    const auto last = links.size() - 1;
+    if (index != last) {
+        const EntityId swapped = links[last];
+        links[index] = swapped;
+        boxes[index] = boxes[last];
+        if (auto* swapped_link = links_.find(swapped)) swapped_link->slot = static_cast<std::uint32_t>(index);
+    }
+    links.pop_back();
+    boxes.pop_back();
+}
+
 void CollectionTree::detach(const std::int32_t node, const EntityId id) {
-    auto& links = nodes_[static_cast<std::size_t>(node)].links;
+    const auto* link = links_.find(id);
+    if (link != nullptr) {
+        detach_link(node, id, *link);
+        return;
+    }
+    auto& target = nodes_[static_cast<std::size_t>(node)];
+    auto& links = target.links;
+    auto& boxes = target.link_boxes;
     const auto found = std::find(links.begin(), links.end(), id);
     if (found == links.end()) return;
-    *found = links.back();
+    const auto index = static_cast<std::size_t>(found - links.begin());
+    const auto last = links.size() - 1;
+    if (index != last) {
+        const EntityId swapped = links[last];
+        links[index] = swapped;
+        boxes[index] = boxes[last];
+        if (auto* swapped_link = links_.find(swapped)) swapped_link->slot = static_cast<std::uint32_t>(index);
+    }
     links.pop_back();
+    boxes.pop_back();
 }
 
 // CO-04: the first node, searching the first child's subtree, then the second's, then the node
@@ -199,19 +265,32 @@ void CollectionTree::remove(const EntityId id) {
 
 // CO-05: a box that leaves its node's box climbs to the first ancestor holding it (or the root)
 // and joins the end of that node's links.
-void CollectionTree::moved(const EntityId id, const CullBox& bounds) {
-    auto& link = links_.at(id);
+void CollectionTree::moved_link(const EntityId id, Link& link, const CullBox& bounds) {
     link.bounds = bounds;
     auto node = link.node;
-    if (inside(nodes_[static_cast<std::size_t>(node)].box, bounds)) return;
+    auto& current = nodes_[static_cast<std::size_t>(node)];
+    if (inside(current.box, bounds)) {
+        current.link_boxes[link.slot] = bounds;
+        return;
+    }
     ++moved_;
     if (links_.size() < moved_ * 5) need_rebuild_ = true;
-    detach(node, id);
+    detach_link(node, id, link);
     while (nodes_[static_cast<std::size_t>(node)].parent >= 0) {
         node = nodes_[static_cast<std::size_t>(node)].parent;
         if (inside(nodes_[static_cast<std::size_t>(node)].box, bounds)) break;
     }
-    attach(node, id);
+    attach_link(node, id, link);
+}
+
+void CollectionTree::moved(const EntityId id, const CullBox& bounds) {
+    moved_link(id, links_.at(id), bounds);
+}
+
+void CollectionTree::moved_ordered(const EntityId id, const CullBox& bounds, std::size_t& cursor) {
+    auto* link = links_.find_ordered(id, cursor);
+    if (link == nullptr) throw std::out_of_range("collection tree link");
+    moved_link(id, *link, bounds);
 }
 
 void CollectionTree::service(const std::uint64_t frame) {
@@ -254,6 +333,15 @@ void CollectionTree::rebuild() {
     for (auto& entry : links_) entry.link.node = 0;
     if (!nodes_[0].links.empty()) subdivide(0, nodes_[0].box, 0);
     nodes_[0].links.insert(nodes_[0].links.end(), big.begin(), big.end());
+    auto& root_node = nodes_[0];
+    root_node.link_boxes.clear();
+    root_node.link_boxes.reserve(root_node.links.size());
+    for (std::size_t slot = 0; slot < root_node.links.size(); ++slot) {
+        auto& link = links_.at(root_node.links[slot]);
+        link.node = 0;
+        link.slot = static_cast<std::uint32_t>(slot);
+        root_node.link_boxes.push_back(link.bounds);
+    }
     for (auto& node : nodes_) node.box = expanded(node.box);
     moved_ = 0;
     need_rebuild_ = false;
@@ -274,6 +362,7 @@ void CollectionTree::subdivide(const std::int32_t node, const CullBox& split_box
     }
     auto links = std::move(nodes_[static_cast<std::size_t>(node)].links);
     nodes_[static_cast<std::size_t>(node)].links.clear();
+    nodes_[static_cast<std::size_t>(node)].link_boxes.clear();
     const auto key = [&](const EntityId id) {
         const auto& box = links_.at(id).bounds;
         return axis_of(box.min, axis) + axis_of(box.max, axis); // twice the centre
@@ -326,8 +415,15 @@ void CollectionTree::collect_node(
             return;
         }
     }
-    for (const auto id : current.links) {
-        if (all || !apart(query, links_.at(id).bounds)) out.push_back(id);
+    if (all) {
+        out.insert(out.end(), current.links.begin(), current.links.end());
+    } else {
+        const auto count = current.links.size();
+        const auto* ids = current.links.data();
+        const auto* boxes = current.link_boxes.data();
+        for (std::size_t i = 0; i < count; ++i) {
+            if (!apart(query, boxes[i])) out.push_back(ids[i]);
+        }
     }
     for (const auto child : current.child) {
         if (child >= 0) collect_node(child, query, all, out);
@@ -351,8 +447,11 @@ void CollectionTree::ray_node(const std::int32_t node, const math::Vec3& from, c
     std::vector<EntityId>& out) const {
     const auto& current = nodes_[static_cast<std::size_t>(node)];
     if (!ray_meets(current.box, from, to)) return;
-    for (const auto id : current.links) {
-        if (ray_meets(links_.at(id).bounds, from, to)) out.push_back(id);
+    const auto count = current.links.size();
+    const auto* ids = current.links.data();
+    const auto* boxes = current.link_boxes.data();
+    for (std::size_t i = 0; i < count; ++i) {
+        if (ray_meets(boxes[i], from, to)) out.push_back(ids[i]);
     }
     for (const auto child : current.child) {
         if (child >= 0) ray_node(child, from, to, out);
@@ -376,9 +475,9 @@ void CollectionTree::append_state(std::vector<std::uint8_t>& bytes) const {
         sim::detail::append_i64(bytes, node.child[0]);
         sim::detail::append_i64(bytes, node.child[1]);
         sim::detail::append_u64(bytes, node.links.size());
-        for (const auto id : node.links) {
-            sim::detail::append_u64(bytes, id);
-            append_box(bytes, links_.at(id).bounds);
+        for (std::size_t i = 0; i < node.links.size(); ++i) {
+            sim::detail::append_u64(bytes, node.links[i]);
+            append_box(bytes, node.link_boxes[i]);
         }
     }
 }
@@ -441,29 +540,73 @@ void CollectionTrees::update(const std::vector<Member>& members, const std::span
     const std::uint64_t frame, CollectionTrees* const spare) {
     // A list that does not pair up with the members is never trusted: the serial update classifies them itself.
     if (changes.size() != members.size()) return update(members, frame);
-    // Units gone, or now owned by another player, leave their tree first, in ascending ID.
-    std::vector<EntityId> gone;
-    auto next = members.begin();
-    for (const auto& [id, owner] : *owners_) {
-        while (next != members.end() && next->id < id) ++next;
-        if (next == members.end() || next->id != id || next->owner != owner) gone.push_back(id);
+    // Steady-tick fast path: if every member has unique ascending IDs, none entered (every member
+    // already exists in *owners_ with the exact same owner), and counts match, then *owners_ and
+    // members are identical sets and no unit left — skip the O(N) std::map scan.
+    bool steady_roster = members.size() == owners_->size();
+    if (steady_roster) {
+        for (std::size_t i = 0; i < members.size(); ++i) {
+            if (changes[i] == Change::enter || (i > 0 && members[i].id <= members[i - 1].id)) {
+                steady_roster = false;
+                break;
+            }
+        }
     }
     const auto edit_owners = [&]() -> std::map<EntityId, PlayerId>& {
         if (owners_.use_count() != 1) owners_ = std::make_shared<std::map<EntityId, PlayerId>>(*owners_);
         return *owners_;
     };
-    for (const auto id : gone) {
-        const auto owner = owners_->at(id);
-        edit(owner, spare).remove(id);
-        edit_owners().erase(id);
+    if (!steady_roster) {
+        // Units gone, or now owned by another player, leave their tree first, in ascending ID.
+        std::vector<EntityId> gone;
+        auto next = members.begin();
+        for (const auto& [id, owner] : *owners_) {
+            while (next != members.end() && next->id < id) ++next;
+            if (next == members.end() || next->id != id || next->owner != owner) gone.push_back(id);
+        }
+        for (const auto id : gone) {
+            const auto owner = owners_->at(id);
+            edit(owner, spare).remove(id);
+            edit_owners().erase(id);
+        }
     }
+    struct OwnerCursor {
+        PlayerId owner{};
+        CollectionTree* tree{};
+        std::size_t cursor{};
+    };
+    std::array<OwnerCursor, 8> owner_cache{};
+    std::size_t owner_cache_size = 0;
+    std::size_t last_slot = 0;
+    const auto cursor_for = [&](const PlayerId owner) -> OwnerCursor& {
+        if (owner_cache_size != 0 && owner_cache[last_slot].owner == owner) return owner_cache[last_slot];
+        for (std::size_t i = 0; i < owner_cache_size; ++i) {
+            if (owner_cache[i].owner == owner) {
+                last_slot = i;
+                return owner_cache[i];
+            }
+        }
+        if (owner_cache_size < owner_cache.size()) {
+            const auto slot = owner_cache_size++;
+            owner_cache[slot] = OwnerCursor{owner, &edit(owner, spare), 0};
+            last_slot = slot;
+            return owner_cache[slot];
+        }
+        // More than 8 distinct players: evict slot 0 (cursor resets safely, find_ordered falls back).
+        owner_cache[0] = OwnerCursor{owner, &edit(owner, spare), 0};
+        last_slot = 0;
+        return owner_cache[0];
+    };
     for (std::size_t index = 0; index < members.size(); ++index) {
+        const auto change = changes[index];
+        if (change == Change::none) continue;
         const auto& member = members[index];
-        if (changes[index] == Change::enter) {
+        auto& entry = cursor_for(member.owner);
+        if (change == Change::enter) {
             edit_owners().emplace(member.id, member.owner);
-            edit(member.owner, spare).add(member.id, member.bounds);
-        } else if (changes[index] == Change::moved) {
-            edit(member.owner, spare).moved(member.id, member.bounds);
+            entry.tree->add(member.id, member.bounds);
+        } else {
+            entry.tree->moved_ordered(member.id, member.bounds, entry.cursor);
         }
     }
     for (auto& [owner, tree] : trees_) {

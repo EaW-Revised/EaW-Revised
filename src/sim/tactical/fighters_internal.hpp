@@ -34,5 +34,10 @@ struct SquadronTargetCommit {
     CombatState& member, std::span<CombatState* const> roster, SquadronState& team,
     math::Vec3 team_position, math::Fixed divert, math::Vec3 anchor,
     const FormationAttackContext& formation, bool same_cell, bool scanning = true);
+[[nodiscard]] core::Result<SquadronTargetCommit> commit_squadron_target_scan(
+    const CombatWorld& world, const CombatUnit& unit, const TargetScan& scanned, EntityId selected,
+    CombatState& member, std::span<CombatState* const> roster, SquadronState& team,
+    math::Vec3 team_position, math::Fixed divert, math::Vec3 anchor,
+    const FormationAttackContext& formation, bool same_cell, bool scanning = true);
 
 } // namespace eawr::sim::tactical::detail

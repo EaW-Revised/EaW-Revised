@@ -219,10 +219,12 @@ core::Result<void> ProjectileDefenceRegistry::rebuild(std::vector<ProjectileDefe
 
 std::vector<std::size_t> ProjectileDefenceRegistry::candidates(const math::Vec3& position,
     std::uint64_t* const inspected) const {
+    if (sources.empty()) return {};
     std::vector<std::uint32_t> positions;
     index.box_positions(position, {query_radius, query_radius, query_radius}, positions, inspected);
     std::sort(positions.begin(), positions.end());
     std::vector<std::size_t> result;
+    result.reserve(positions.size());
     for (const auto ordinal : positions) result.push_back(ordinal);
     return result;
 }
@@ -600,41 +602,45 @@ core::Result<ProjectileStep> step_projectile(const CombatWorld& world, const Pro
             if (!calc.ok()) return core::Result<ProjectileStep>::failure(calc.error("rocket facing"));
         }
         const auto& registry = world.projectile_defences;
-        for (const auto slot : registry.candidates(*path_point, &scratch.defence_inspected)) {
-            ++scratch.defence_candidates;
-            const auto& source = registry.sources[slot];
-            if (players_allied(world.relationships, projectile.owner, source.owner)
-                || !(source.active_shield || source.passive_shield || source.sensor_jammed)
-                || !within_range(*path_point, source.position, source.radius(), RangeMetric::spatial)
-                || strictly_within_range(projectile.position, source.position, source.radius(), RangeMetric::spatial)) continue;
-            // RFL-07: entry is inclusive at both ends; each source keeps registration order.
-            // The current point is already chosen, while the new route serves later frames.
-            RocketPathWork work;
-            auto repathed = repath_rocket(result.projectile, source.position, projectile.step, &work, policy);
-            if (!repathed) return terminal_refusal(repathed.error());
-            note_estimate(work);
+        if (!registry.sources.empty()) {
+            for (const auto slot : registry.candidates(*path_point, &scratch.defence_inspected)) {
+                ++scratch.defence_candidates;
+                const auto& source = registry.sources[slot];
+                if (players_allied(world.relationships, projectile.owner, source.owner)
+                    || !(source.active_shield || source.passive_shield || source.sensor_jammed)
+                    || !within_range(*path_point, source.position, source.radius(), RangeMetric::spatial)
+                    || strictly_within_range(projectile.position, source.position, source.radius(), RangeMetric::spatial)) continue;
+                // RFL-07: entry is inclusive at both ends; each source keeps registration order.
+                // The current point is already chosen, while the new route serves later frames.
+                RocketPathWork work;
+                auto repathed = repath_rocket(result.projectile, source.position, projectile.step, &work, policy);
+                if (!repathed) return terminal_refusal(repathed.error());
+                note_estimate(work);
+            }
         }
     } else {
         const auto& registry = world.projectile_defences;
-        for (const auto slot : registry.candidates(projectile.position, &scratch.defence_inspected)) {
-            ++scratch.defence_candidates;
-            const auto& source = registry.sources[slot];
-            if (players_allied(world.relationships, projectile.owner, source.owner)
-                || !(source.active_shield || source.passive_shield || source.sensor_jammed)
-                || !strictly_within_range(projectile.position, source.adjusted_position,
-                    source.radius(), RangeMetric::spatial)) continue;
-            if (projectile.turn_rate.raw() == 0) break;
-            motion_detail::Calc calc;
-            auto away = math::Vec3{calc.sub(projectile.position.x, source.adjusted_position.x),
-                calc.sub(projectile.position.y, source.adjusted_position.y), calc.sub(projectile.position.z, source.adjusted_position.z)};
-            if (away == math::Vec3{}) away.x = whole(1); // WPJ-17: exact coincidence is world +X
-            const auto current = Facing{projectile.yaw, projectile.pitch};
-            // WPJ-17: deflection replaces desired guidance before one independent yaw/pitch turn.
-            const auto next = turned(calc, current, facing_toward(calc, {}, away), projectile.turn_rate);
-            result.projectile.yaw = next.yaw; result.projectile.pitch = next.pitch;
-            result.projectile.step = scaled(calc, direction(calc, next.yaw, next.pitch), speed);
-            if (!calc.ok()) return core::Result<ProjectileStep>::failure(calc.error("projectile defence steering"));
-            break;
+        if (!registry.sources.empty()) {
+            for (const auto slot : registry.candidates(projectile.position, &scratch.defence_inspected)) {
+                ++scratch.defence_candidates;
+                const auto& source = registry.sources[slot];
+                if (players_allied(world.relationships, projectile.owner, source.owner)
+                    || !(source.active_shield || source.passive_shield || source.sensor_jammed)
+                    || !strictly_within_range(projectile.position, source.adjusted_position,
+                        source.radius(), RangeMetric::spatial)) continue;
+                if (projectile.turn_rate.raw() == 0) break;
+                motion_detail::Calc calc;
+                auto away = math::Vec3{calc.sub(projectile.position.x, source.adjusted_position.x),
+                    calc.sub(projectile.position.y, source.adjusted_position.y), calc.sub(projectile.position.z, source.adjusted_position.z)};
+                if (away == math::Vec3{}) away.x = whole(1); // WPJ-17: exact coincidence is world +X
+                const auto current = Facing{projectile.yaw, projectile.pitch};
+                // WPJ-17: deflection replaces desired guidance before one independent yaw/pitch turn.
+                const auto next = turned(calc, current, facing_toward(calc, {}, away), projectile.turn_rate);
+                result.projectile.yaw = next.yaw; result.projectile.pitch = next.pitch;
+                result.projectile.step = scaled(calc, direction(calc, next.yaw, next.pitch), speed);
+                if (!calc.ok()) return core::Result<ProjectileStep>::failure(calc.error("projectile defence steering"));
+                break;
+            }
         }
     }
     const auto& step = result.projectile.step;
