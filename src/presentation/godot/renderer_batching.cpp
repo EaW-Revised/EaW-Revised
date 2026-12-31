@@ -57,8 +57,8 @@ bool GodotRenderer::Impl::batch_active() const noexcept {
 
 void GodotRenderer::Impl::batch_mark(const sim::EntityId entity) {
     if (!batch_active()) return;
-    const auto instance = instances_.find(entity);
-    if (instance == instances_.end() || instance->second.batch_dirty) return;
+    auto* const instance = instance_lookup_.find(instances_, entity);
+    if (instance == nullptr || instance->second.batch_dirty) return;
     instance->second.batch_dirty = true;
     batch_dirty_.push_back(entity);
 }
@@ -88,19 +88,20 @@ GodotRenderer::Impl::BatchReject GodotRenderer::Impl::batch_reject(const sim::En
     // and pose copy mark it, so a hidden or posed proxy leaves its group in the same submit (#8472).
     if (!instance.visible || (instance.shadow_only && !shown(instance, true))) return BatchReject::hidden;
     if (!instance.rid.is_valid()) return BatchReject::no_rid;
-    const auto found = resources_.find(instance.asset_id);
-    if (found == resources_.end()) return BatchReject::no_resource;
+    const auto* const found = const_cast<detail::InstanceLookup<decltype(resources_), 4096>&>(skin_resource_lookup_).find(
+        const_cast<decltype(resources_)&>(resources_), instance.asset_id);
+    if (found == nullptr) return BatchReject::no_resource;
     const Resource& resource = found->second;
     if (instance.translated_parameters || (batch_translated_asset(instance.asset_id)
-        && (!instance.translated_groupable || distance_fades_.contains(entity)))) return BatchReject::translated;
+        && (!instance.translated_groupable || (!distance_fades_.empty() && distance_fades_.contains(entity))))) return BatchReject::translated;
     // A silhouette overlay is per instance (its colour is the owner's), so such a piece never joins a shared multimesh.
-    if (silhouettes_.contains(entity)) return BatchReject::translated;
+    if (!silhouettes_.empty() && silhouettes_.contains(entity)) return BatchReject::translated;
     // A MultiMesh would share one UV phase across independent tracks.
-    if (tread_offsets_.contains(entity)) return BatchReject::posed;
+    if (!tread_offsets_.empty() && tread_offsets_.contains(entity)) return BatchReject::posed;
     if (!resource.mesh.is_valid() || !resource.batch_bounds) return BatchReject::no_mesh;
     if (resource.pass != RenderPass::opaque) return BatchReject::non_opaque;
     if (!resource.billboard_modes.empty()) return BatchReject::billboard;
-    if (opacities_.contains(entity)) return BatchReject::opacity;
+    if (!opacities_.empty() && opacities_.contains(entity)) return BatchReject::opacity;
     // A skeleton-free piece (its whole model on one bone) carries the bone in its group slot (object x bone), so a moved bone
     // does not keep it out of a group; every other piece must be at rest.
     if (instance.rigid_bone < 0 && !rest_pose(entity, instance, resource)) return BatchReject::posed;
@@ -120,13 +121,17 @@ std::optional<Key> GodotRenderer::Impl::batch_key(const sim::EntityId entity, co
     Key key;
     key.asset = instance.asset_id;
     key.casts = instance.created_casts && render_categories::engine_casts(true);
-    if (const auto colour = colorizations_.find(entity); colour != colorizations_.end()) {
-        key.has_colour = true;
-        key.colour = {bits(colour->second[0]), bits(colour->second[1]), bits(colour->second[2])};
+    if (!colorizations_.empty()) {
+        if (const auto colour = colorizations_.find(entity); colour != colorizations_.end()) {
+            key.has_colour = true;
+            key.colour = {bits(colour->second[0]), bits(colour->second[1]), bits(colour->second[2])};
+        }
     }
-    if (const auto light = light_scales_.find(entity); light != light_scales_.end()) {
-        key.has_light = true;
-        key.light = {bits(light->second[0]), bits(light->second[1]), bits(light->second[2])};
+    if (!light_scales_.empty()) {
+        if (const auto light = light_scales_.find(entity); light != light_scales_.end()) {
+            key.has_light = true;
+            key.light = {bits(light->second[0]), bits(light->second[1]), bits(light->second[2])};
+        }
     }
     return key;
 }
@@ -134,9 +139,14 @@ std::optional<Key> GodotRenderer::Impl::batch_key(const sim::EntityId entity, co
 void GodotRenderer::Impl::batch_write_transform(const sim::EntityId entity, Instance& instance) {
     static_cast<void>(entity);
     if (auto* const rendering = instance.shadow_only ? RenderingServer::get_singleton() : nullptr) place_caster(*rendering, instance);
-    const auto group = batch_groups_.find(instance.batch_group);
-    if (group == batch_groups_.end() || instance.batch_slot >= group->second.members) return;
-    auto& target = group->second;
+    BatchGroup* target_ptr = instance.batch_group_ptr;
+    if (target_ptr == nullptr) {
+        const auto group = batch_groups_.find(instance.batch_group);
+        if (group == batch_groups_.end()) return;
+        target_ptr = &group->second;
+    }
+    auto& target = *target_ptr;
+    if (instance.batch_slot >= target.members) return;
     const Transform3D world = world_transform(instance);
     store_transform(target.transforms.data() + static_cast<std::size_t>(instance.batch_slot) * 12, world);
     target.spheres[instance.batch_slot] = world_sphere(target.local_sphere, world);
@@ -187,8 +197,8 @@ void GodotRenderer::Impl::batch_apply(RenderingServer& rendering, std::vector<Ch
         }
         case Change::Kind::join: {
             const auto group = batch_groups_.find(change.group);
-            const auto instance = instances_.find(change.entity);
-            if (group == batch_groups_.end() || instance == instances_.end()) break;
+            auto* const instance = instance_lookup_.find(instances_, change.entity);
+            if (group == batch_groups_.end() || instance == nullptr) break;
             auto& target = group->second;
             if (change.slot >= target.capacity) {
                 target.capacity = std::max(target.capacity * 2, change.slot + 1);
@@ -200,6 +210,7 @@ void GodotRenderer::Impl::batch_apply(RenderingServer& rendering, std::vector<Ch
             }
             ++target.members;
             instance->second.batch_group = change.group;
+            instance->second.batch_group_ptr = &target;
             instance->second.batch_slot = change.slot;
             instance->second.batch_hidden = true;
             parked_.forget(instance->second); // drawn by the group from here on; leaving it sends the place again
@@ -209,14 +220,16 @@ void GodotRenderer::Impl::batch_apply(RenderingServer& rendering, std::vector<Ch
             break;
         }
         case Change::Kind::leave: {
-            const auto instance = instances_.find(change.entity);
-            if (instance != instances_.end() && !change.forgotten) {
+            auto* const instance = instance_lookup_.find(instances_, change.entity);
+            if (instance != nullptr && !change.forgotten) {
                 instance->second.batch_group = 0;
+                instance->second.batch_group_ptr = nullptr;
                 instance->second.batch_hidden = false;
                 send_place(rendering, instance->second);
                 apply_visibility(rendering, instance->second, instance->second.visible);
-            } else if (instance != instances_.end()) {
+            } else if (instance != nullptr) {
                 instance->second.batch_group = 0;
+                instance->second.batch_group_ptr = nullptr;
                 instance->second.batch_hidden = false;
             }
             const auto group = batch_groups_.find(change.group);
@@ -228,8 +241,8 @@ void GodotRenderer::Impl::batch_apply(RenderingServer& rendering, std::vector<Ch
                     target.transforms.data() + static_cast<std::size_t>(last) * 12, 12 * sizeof(float));
                 target.spheres[change.slot] = target.spheres[last];
                 if (last < target.casters.size()) target.casters[change.slot] = target.casters[last];
-                const auto moved = instances_.find(*change.moved);
-                if (moved != instances_.end()) moved->second.batch_slot = change.slot;
+                if (auto* const moved = instance_lookup_.find(instances_, *change.moved))
+                    moved->second.batch_slot = change.slot;
             }
             --target.members;
             target.dirty = true;
@@ -253,8 +266,8 @@ void GodotRenderer::Impl::batch_update(RenderingServer& rendering, const bool ad
     std::vector<sim::EntityId> dirty;
     dirty.swap(batch_dirty_);
     for (const auto entity : dirty) {
-        const auto instance = instances_.find(entity);
-        if (instance == instances_.end()) continue;
+        auto* const instance = instance_lookup_.find(instances_, entity);
+        if (instance == nullptr) continue;
         instance->second.batch_dirty = false;
         bool pose_exit = false;
         const auto key = batch_key(entity, instance->second, &pose_exit);
@@ -268,8 +281,8 @@ void GodotRenderer::Impl::batch_update(RenderingServer& rendering, const bool ad
         batch_registry_.each_group([&](std::uint32_t id, const Key& key, std::size_t) {
             const auto* members = batch_registry_.member_list(id);
             for (const auto entity : *members) {
-                const auto instance = instances_.find(entity);
-                if (instance == instances_.end()) continue;
+                auto* const instance = instance_lookup_.find(instances_, entity);
+                if (instance == nullptr) continue;
                 bool pose_exit = false;
                 const auto current = batch_key(entity, instance->second, &pose_exit);
                 if (!current || !(*current == key)) repairs.push_back({entity, current, pose_exit});
@@ -300,14 +313,31 @@ void GodotRenderer::Impl::batch_update(RenderingServer& rendering, const bool ad
         // A group is looked at again when a member moved or joined, or when the view or the light changed.
         const bool view_changed = (cull || caster_limit_) && group.cull_serial != view_serial_;
         if (!group.dirty && !view_changed) continue;
+        const bool was_dirty = group.dirty;
         group.dirty = false;
         group.cull_serial = view_serial_;
         ++batch_counters_.flushes;
+        const bool shadow_meshes = caster_limit_ && group.casters.size() >= group.members;
+        if (!was_dirty && cull && !shadow_meshes && group.drawn == group.members && group.members > 0) {
+            const std::array<float, 3> group_sweep = group.casts ? sweep : std::array<float, 3>{};
+            bool all_visible = true;
+            for (std::uint32_t slot = 0; slot < group.members; ++slot) {
+                const auto& sphere = group.spheres[slot];
+                if (!view_cull_->visible({sphere[0], sphere[1], sphere[2]}, sphere[3], group_sweep)) {
+                    all_visible = false;
+                    break;
+                }
+            }
+            if (all_visible) {
+                batch_counters_.slots_seen += group.members;
+                batch_counters_.slots_drawn += group.members;
+                continue;
+            }
+        }
         batch_rows_.resize(static_cast<std::size_t>(group.members) * 12);
         float* const out = batch_rows_.data();
         Vector3 low(1e30F, 1e30F, 1e30F), high(-1e30F, -1e30F, -1e30F);
         std::uint32_t drawn = 0;
-        const bool shadow_meshes = caster_limit_ && group.casters.size() >= group.members;
         if (cull || shadow_meshes) {
             // Only the members whose sphere (swept along the light when the group casts) reaches the widened frustum are
             // uploaded: the others cannot show a pixel of themselves or of their shadow, and the group's own box shrinks
@@ -538,6 +568,10 @@ void GodotRenderer::Impl::batch_forget(RenderingServer* rendering, const sim::En
 }
 
 void GodotRenderer::Impl::batch_shutdown(RenderingServer& rendering) {
+    for (auto& [entity, instance] : instances_) {
+        static_cast<void>(entity);
+        instance.batch_group_ptr = nullptr;
+    }
     for (auto& [id, group] : batch_groups_) {
         static_cast<void>(id);
         if (group.instance.is_valid()) rendering.free_rid(group.instance);

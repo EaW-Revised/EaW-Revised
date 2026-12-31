@@ -59,6 +59,7 @@
 #include <ostream>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <utility>
 
 using namespace godot;
@@ -210,6 +211,7 @@ public:
         bool band_hidden{};
         bool diagnostic_fighter{};
         bool empty_pending{};
+        std::size_t empty_slot{inactive_index};
         std::uint64_t empty_frame{};
         detail::ParticleRestoreRetry retry;
         std::string trace_effect;
@@ -237,10 +239,15 @@ public:
         std::vector<std::pair<float, float>> source_points;
         detail::ParticleSurfaceShape shape;
         detail::ParticleSurfaceShape prepared_shape;
-        PackedByteArray vertex_bytes;
-        PackedByteArray attribute_bytes;
-        PackedByteArray index_bytes;
+        std::array<PackedByteArray, 2> vertex_bytes;
+        std::array<PackedByteArray, 2> attribute_bytes;
+        std::array<PackedByteArray, 2> index_bytes;
+        detail::ParticleRegionCache regions;
+        bool changed_vertices{}, changed_attributes{};
+        bool prepacked_reuse{};
         std::vector<std::uint32_t> topology;
+        bool topology_pure_quads{};
+        std::size_t topology_size{};
         std::uint32_t vertex_stride{};
         std::uint32_t attribute_stride{};
         std::uint32_t colour_offset{};
@@ -670,11 +677,29 @@ public:
         auto* const attribute_out = emitter.merged.attributes();
         // prepare() set the bounds already when the stream carries them.
         const bool known_bounds = stream.bounds_valid;
-        for (std::size_t index = 0; index < stream.vertices.size(); ++index) {
-            const auto& vertex = stream.vertices[index];
-            detail::pack_particle_vertex(vertex, vertex_out + index * group.vertex_stride,
-                attribute_out + index * group.attribute_stride + group.colour_offset,
-                attribute_out + index * group.attribute_stride + group.uv_offset);
+        const auto* const vertices_data = stream.vertices.data();
+        const std::size_t vertex_count = stream.vertices.size();
+        particles::Color cached_color{};
+        std::array<std::uint8_t, 4> cached_rgba{};
+        bool has_cached_color = false;
+        for (std::size_t index = 0; index < vertex_count; ++index) {
+            const auto& vertex = vertices_data[index];
+            std::uint8_t* const pos_out = vertex_out + index * group.vertex_stride;
+            const std::array<float, 3> converted{vertex.position.x, vertex.position.z, -vertex.position.y};
+            std::memcpy(pos_out, converted.data(), sizeof(converted));
+            std::uint8_t* const col_out = attribute_out + index * group.attribute_stride + group.colour_offset;
+            if (!has_cached_color || vertex.color.x != cached_color.x || vertex.color.y != cached_color.y
+                || vertex.color.z != cached_color.z || vertex.color.w != cached_color.w) {
+                cached_color = vertex.color;
+                cached_rgba[0] = static_cast<std::uint8_t>(std::clamp(static_cast<double>(cached_color.x) * 255.0, 0.0, 255.0));
+                cached_rgba[1] = static_cast<std::uint8_t>(std::clamp(static_cast<double>(cached_color.y) * 255.0, 0.0, 255.0));
+                cached_rgba[2] = static_cast<std::uint8_t>(std::clamp(static_cast<double>(cached_color.z) * 255.0, 0.0, 255.0));
+                cached_rgba[3] = static_cast<std::uint8_t>(std::clamp(static_cast<double>(cached_color.w) * 255.0, 0.0, 255.0));
+                has_cached_color = true;
+            }
+            std::memcpy(col_out, cached_rgba.data(), sizeof(cached_rgba));
+            const std::array<float, 2> uv_coords{vertex.u, vertex.v};
+            std::memcpy(attribute_out + index * group.attribute_stride + group.uv_offset, uv_coords.data(), sizeof(uv_coords));
             if (!known_bounds) emitter.bounds.expand_to(axis_convert(vertex.position));
         }
         emitter.merged.end_pack(stream.indices);
@@ -1265,10 +1290,17 @@ public:
     }
 
     void cancel_empty(const std::uint64_t id, Emitter& emitter) {
+        static_cast<void>(id);
         if (!emitter.empty_pending) return;
-        const auto found = std::lower_bound(pending_empty_.begin(), pending_empty_.end(), id,
-            [](const auto& item, const auto wanted) { return item.first < wanted; });
-        if (found != pending_empty_.end() && found->first == id) pending_empty_.erase(found);
+        const std::size_t slot = emitter.empty_slot;
+        if (slot < pending_empty_.size() && pending_empty_[slot].second == &emitter) {
+            if (slot + 1U < pending_empty_.size()) {
+                pending_empty_[slot] = pending_empty_.back();
+                pending_empty_[slot].second->empty_slot = slot;
+            }
+            pending_empty_.pop_back();
+        }
+        emitter.empty_slot = inactive_index;
         emitter.empty_pending = false;
     }
 
@@ -1300,9 +1332,8 @@ public:
         if (emitter.empty_pending) return;
         emitter.empty_pending = true;
         emitter.empty_frame = current_frame();
-        const auto slot = std::lower_bound(pending_empty_.begin(), pending_empty_.end(), id,
-            [](const auto& item, const auto wanted) { return item.first < wanted; });
-        pending_empty_.insert(slot, {id, &emitter});
+        emitter.empty_slot = pending_empty_.size();
+        pending_empty_.emplace_back(id, &emitter);
     }
 
     void retire_empty(const std::uint64_t frame, RenderingServer* rendering) {
@@ -1314,7 +1345,12 @@ public:
         for (std::size_t index = 0; index < pending_empty_.size() && retired < retirement_budget;) {
             auto& emitter = *pending_empty_[index].second;
             if (frame < emitter.empty_frame || frame - emitter.empty_frame < dwell_frames) { ++index; continue; }
-            pending_empty_.erase(pending_empty_.begin() + static_cast<std::ptrdiff_t>(index));
+            if (index + 1U < pending_empty_.size()) {
+                pending_empty_[index] = pending_empty_.back();
+                pending_empty_[index].second->empty_slot = index;
+            }
+            pending_empty_.pop_back();
+            emitter.empty_slot = inactive_index;
             emitter.empty_pending = false;
             suspend(emitter, rendering);
             ++retired;
@@ -1484,33 +1520,134 @@ public:
         warm_program_budget_.clear();
     }
 
+    struct CachedSurfaceLayout final {
+        bool valid{};
+        std::uint32_t vertex_stride{};
+        std::uint32_t attribute_stride{};
+        std::uint32_t colour_offset{};
+        std::uint32_t uv_offset{};
+        std::uint32_t index_stride{};
+    };
+    std::array<CachedSurfaceLayout, 2> cached_surface_layouts_{};
+    std::atomic<bool> layout0_ready_{false};
+
+    const CachedSurfaceLayout& surface_layout_for(RenderingServer& rendering, const std::size_t vertices) {
+        // Godot's uncompressed particle surface layout depends only on whether vertex count uses 16-bit or 32-bit indices.
+        const std::size_t bucket = vertices > 65536U ? 1U : 0U;
+        CachedSurfaceLayout& layout = cached_surface_layouts_[bucket];
+        if (!layout.valid) {
+            const auto format = merged_format();
+            const auto count = static_cast<int32_t>(vertices);
+            layout.vertex_stride = rendering.mesh_surface_get_format_vertex_stride(format, count);
+            layout.attribute_stride = rendering.mesh_surface_get_format_attribute_stride(format, count);
+            layout.colour_offset = rendering.mesh_surface_get_format_offset(format, count, RenderingServer::ARRAY_COLOR);
+            layout.uv_offset = rendering.mesh_surface_get_format_offset(format, count, RenderingServer::ARRAY_TEX_UV);
+            layout.index_stride = rendering.mesh_surface_get_format_index_stride(format, count);
+            layout.valid = true;
+            if (bucket == 0U) layout0_ready_.store(true, std::memory_order_release);
+        }
+        return layout;
+    }
+
+    static void pack_vertex_attributes(const particles::VertexStream& stream,
+                                       const std::uint32_t vertex_stride, const std::uint32_t attribute_stride,
+                                       const std::uint32_t colour_offset, const std::uint32_t uv_offset,
+                                       PackedByteArray& vb, PackedByteArray& ab) {
+        const std::size_t count = stream.vertices.size();
+        vb.resize(static_cast<int64_t>(count * vertex_stride));
+        ab.resize(static_cast<int64_t>(count * attribute_stride));
+        auto* const vertex_out = vb.ptrw();
+        auto* const attribute_out = ab.ptrw();
+        const auto* const vertices_data = stream.vertices.data();
+        particles::Color cached_color{};
+        std::array<std::uint8_t, 4> cached_rgba{};
+        bool has_cached_color = false;
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto& vertex = vertices_data[index];
+            const std::array<float, 3> converted{vertex.position.x, vertex.position.z, -vertex.position.y};
+            std::memcpy(vertex_out + index * vertex_stride, converted.data(), sizeof(converted));
+            if (!has_cached_color || vertex.color.x != cached_color.x || vertex.color.y != cached_color.y
+                || vertex.color.z != cached_color.z || vertex.color.w != cached_color.w) {
+                cached_color = vertex.color;
+                cached_rgba[0] = static_cast<std::uint8_t>(std::clamp(static_cast<double>(cached_color.x) * 255.0, 0.0, 255.0));
+                cached_rgba[1] = static_cast<std::uint8_t>(std::clamp(static_cast<double>(cached_color.y) * 255.0, 0.0, 255.0));
+                cached_rgba[2] = static_cast<std::uint8_t>(std::clamp(static_cast<double>(cached_color.z) * 255.0, 0.0, 255.0));
+                cached_rgba[3] = static_cast<std::uint8_t>(std::clamp(static_cast<double>(cached_color.w) * 255.0, 0.0, 255.0));
+                has_cached_color = true;
+            }
+            std::memcpy(attribute_out + index * attribute_stride + colour_offset, cached_rgba.data(), sizeof(cached_rgba));
+            const std::array<float, 2> uv_coords{vertex.u, vertex.v};
+            std::memcpy(attribute_out + index * attribute_stride + uv_offset, uv_coords.data(), sizeof(uv_coords));
+        }
+    }
+
+    static void pack_indices_only(Emitter& emitter, const particles::VertexStream& stream) {
+        const auto slot = emitter.regions.pending();
+        const auto stride = emitter.index_stride;
+        auto& ib = emitter.index_bytes[slot];
+        ib.resize(static_cast<int64_t>(emitter.shape.indices * stride));
+        auto* const output = ib.ptrw();
+        const std::size_t live_count = stream.indices.size();
+        if (stride == sizeof(std::uint16_t)) {
+            auto* const out16 = reinterpret_cast<std::uint16_t*>(output);
+            for (std::size_t index = 0; index < live_count; ++index) {
+                out16[index] = static_cast<std::uint16_t>(stream.indices[index]);
+            }
+        } else {
+            if (live_count != 0) std::memcpy(output, stream.indices.data(), live_count * sizeof(std::uint32_t));
+        }
+        // Clear only the unused retained tail when the live stream shrinks.
+        if (live_count < emitter.shape.indices) {
+            std::memset(output + live_count * stride, 0, (emitter.shape.indices - live_count) * stride);
+        }
+    }
+
+    static void build_surface_arrays(const particles::VertexStream& stream,
+                                     const detail::ParticleSurfaceShape& shape,
+                                     Array& arrays) {
+        PackedVector3Array vertices;
+        PackedColorArray colors;
+        PackedVector2Array uv;
+        PackedInt32Array indices;
+        vertices.resize(static_cast<int64_t>(shape.vertices));
+        colors.resize(static_cast<int64_t>(shape.vertices));
+        uv.resize(static_cast<int64_t>(shape.vertices));
+        Vector3* const vertex_out = vertices.ptrw();
+        Color* const color_out = colors.ptrw();
+        Vector2* const uv_out = uv.ptrw();
+        for (std::size_t index = 0; index < stream.vertices.size(); ++index) {
+            const auto& vertex = stream.vertices[index];
+            vertex_out[index] = axis_convert(vertex.position);
+            color_out[index] = Color(vertex.color.x, vertex.color.y, vertex.color.z, vertex.color.w);
+            uv_out[index] = Vector2(vertex.u, vertex.v);
+        }
+        indices.resize(static_cast<int64_t>(shape.indices));
+        std::int32_t* const index_out = indices.ptrw();
+        for (std::size_t index = 0; index < shape.indices; ++index)
+            index_out[index] = index < stream.indices.size() ? static_cast<std::int32_t>(stream.indices[index]) : 0;
+        arrays.resize(RenderingServer::ARRAY_MAX);
+        arrays[RenderingServer::ARRAY_VERTEX] = vertices;
+        arrays[RenderingServer::ARRAY_COLOR] = colors;
+        arrays[RenderingServer::ARRAY_TEX_UV] = uv;
+        arrays[RenderingServer::ARRAY_INDEX] = indices;
+    }
+
     // The bytes of a stream for the emitter's existing surface: its vertices, and its indices when they changed.
     static void pack_regions(Emitter& emitter, const particles::VertexStream& stream) {
         const auto vertex_stride = emitter.vertex_stride;
         const auto attribute_stride = emitter.attribute_stride;
-        emitter.vertex_bytes.resize(static_cast<int64_t>(stream.vertices.size() * vertex_stride));
-        emitter.attribute_bytes.resize(static_cast<int64_t>(stream.vertices.size() * attribute_stride));
-        auto* const vertex_out = emitter.vertex_bytes.ptrw();
-        auto* const attribute_out = emitter.attribute_bytes.ptrw();
-        for (std::size_t index = 0; index < stream.vertices.size(); ++index) {
-            detail::pack_particle_vertex(stream.vertices[index], vertex_out + index * vertex_stride,
-                attribute_out + index * attribute_stride + emitter.colour_offset,
-                attribute_out + index * attribute_stride + emitter.uv_offset);
-        }
+        const auto slot = emitter.regions.pending();
+        auto& vb = emitter.vertex_bytes[slot];
+        auto& ab = emitter.attribute_bytes[slot];
+        pack_vertex_attributes(stream, vertex_stride, attribute_stride, emitter.colour_offset, emitter.uv_offset, vb, ab);
+        // A translating sprite can keep all its packed colours and UVs. Compare
+        // the actual server format, independently for each region, before commit.
+        emitter.changed_vertices = emitter.regions.changed(emitter.vertex_bytes, vb.ptr(),
+            stream.vertices.size(), vertex_stride);
+        emitter.changed_attributes = emitter.regions.changed(emitter.attribute_bytes, ab.ptr(),
+            stream.vertices.size(), attribute_stride);
         if (!emitter.changed_indices) return;
-        const auto stride = emitter.index_stride;
-        emitter.index_bytes.resize(static_cast<int64_t>(emitter.shape.indices * stride));
-        auto* const output = emitter.index_bytes.ptrw();
-        // Clear the complete retained tail when the live stream shrinks.
-        std::memset(output, 0, emitter.shape.indices * stride);
-        for (std::size_t index = 0; index < stream.indices.size(); ++index) {
-            if (stride == sizeof(std::uint16_t)) {
-                const auto value = static_cast<std::uint16_t>(stream.indices[index]);
-                std::memcpy(output + index * stride, &value, sizeof(value));
-            } else {
-                std::memcpy(output + index * stride, &stream.indices[index], sizeof(std::uint32_t));
-            }
-        }
+        pack_indices_only(emitter, stream);
     }
 
     void prepare(const std::uint64_t id, const particles::VertexStream& stream) {
@@ -1537,6 +1674,7 @@ public:
         emitter.preparation_ms = 0.0;
         UploadTimer timer(emitter.preparation_ms, measure_preparations.load(std::memory_order_relaxed));
         emitter.prepared = true;
+        emitter.prepacked_reuse = false;
         emitter.source_points.clear();
         emitter.census_identical = false;
         if (stream.vertices.empty()) {
@@ -1563,7 +1701,13 @@ public:
         }
         if (fog_.attenuation_at_source_xy) emitter.source_points.reserve(stream.vertices.size());
         emitter.replace_surface = !emitter.shape.matches(stream);
-        emitter.changed_indices = emitter.topology != stream.indices;
+        const bool stream_pure_quads = stream.triangles == 0U && stream.quads != 0U
+            && stream.indices.size() == stream.quads * 6U && stream.vertices.size() == stream.quads * 4U;
+        if (stream_pure_quads && emitter.topology_pure_quads && emitter.topology_size == stream.indices.size()) {
+            emitter.changed_indices = false;
+        } else {
+            emitter.changed_indices = emitter.topology != stream.indices;
+        }
         if (!emitter.replace_surface) {
             pack_regions(emitter, stream);
             if (!known_bounds)
@@ -1571,35 +1715,29 @@ public:
             if (fog_.attenuation_at_source_xy)
                 for (const auto& vertex : stream.vertices)
                     emitter.source_points.emplace_back(vertex.position.x, vertex.position.y);
+        } else if (!emitter.material.is_valid() && reuse_enabled_ && emitter.plan.blend != particles::Blend::opaque
+                   && !fog_.register_material && layout0_ready_.load(std::memory_order_acquire)
+                   && stream.vertices.size() <= 65536U) {
+            // Deferred spawn likely to hit the reuse cache: pre-pack vertex/attribute bytes in parallel on the
+            // worker using the cached 16-bit surface layout instead of building four throwaway Packed*Arrays.
+            emitter.prepared_shape.assign(stream);
+            const auto& layout = cached_surface_layouts_[0];
+            pack_vertex_attributes(stream, layout.vertex_stride, layout.attribute_stride,
+                layout.colour_offset, layout.uv_offset, emitter.vertex_bytes[0], emitter.attribute_bytes[0]);
+            emitter.prepacked_reuse = true;
+            if (!known_bounds)
+                for (const auto& vertex : stream.vertices) emitter.bounds.expand_to(axis_convert(vertex.position));
+            if (fog_.attenuation_at_source_xy)
+                for (const auto& vertex : stream.vertices)
+                    emitter.source_points.emplace_back(vertex.position.x, vertex.position.y);
         } else {
             emitter.prepared_shape.assign(stream);
-            PackedVector3Array vertices;
-            PackedColorArray colors;
-            PackedVector2Array uv;
-            PackedInt32Array indices;
-            vertices.resize(static_cast<int64_t>(emitter.prepared_shape.vertices));
-            colors.resize(static_cast<int64_t>(emitter.prepared_shape.vertices));
-            uv.resize(static_cast<int64_t>(emitter.prepared_shape.vertices));
-            Vector3* const vertex_out = vertices.ptrw();
-            Color* const color_out = colors.ptrw();
-            Vector2* const uv_out = uv.ptrw();
-            for (std::size_t index = 0; index < stream.vertices.size(); ++index) {
-                const auto& vertex = stream.vertices[index];
-                vertex_out[index] = axis_convert(vertex.position);
-                color_out[index] = Color(vertex.color.x, vertex.color.y, vertex.color.z, vertex.color.w);
-                uv_out[index] = Vector2(vertex.u, vertex.v);
-                if (!known_bounds) emitter.bounds.expand_to(vertex_out[index]);
-                if (fog_.attenuation_at_source_xy) emitter.source_points.emplace_back(vertex.position.x, vertex.position.y);
-            }
-            indices.resize(static_cast<int64_t>(emitter.prepared_shape.indices));
-            std::int32_t* const index_out = indices.ptrw();
-            for (std::size_t index = 0; index < emitter.prepared_shape.indices; ++index)
-                index_out[index] = index < stream.indices.size() ? static_cast<std::int32_t>(stream.indices[index]) : 0;
-            emitter.arrays.resize(RenderingServer::ARRAY_MAX);
-            emitter.arrays[RenderingServer::ARRAY_VERTEX] = vertices;
-            emitter.arrays[RenderingServer::ARRAY_COLOR] = colors;
-            emitter.arrays[RenderingServer::ARRAY_TEX_UV] = uv;
-            emitter.arrays[RenderingServer::ARRAY_INDEX] = indices;
+            build_surface_arrays(stream, emitter.prepared_shape, emitter.arrays);
+            if (!known_bounds)
+                for (const auto& vertex : stream.vertices) emitter.bounds.expand_to(axis_convert(vertex.position));
+            if (fog_.attenuation_at_source_xy)
+                for (const auto& vertex : stream.vertices)
+                    emitter.source_points.emplace_back(vertex.position.x, vertex.position.y);
         }
         emitter.bounds.size = emitter.bounds.size.max(Vector3(0.00001F, 0.00001F, 0.00001F));
     }
@@ -1660,25 +1798,66 @@ public:
                 return;
             }
             restored->retry.succeeded();
-            // The worker saw no surface and prepared full arrays. A cache hit may bring one that
-            // holds this stream: write into it. Otherwise the arrays make a new surface.
+            // The worker saw no surface and either pre-packed for a reuse hit or prepared full arrays.
             const bool fits = restored->shape.reusable_for(stream);
             const bool had_draw = emitter.had_draw;
+            const bool prepacked = emitter.prepacked_reuse;
             restored->topology.clear();
+            restored->topology_pure_quads = false;
+            restored->topology_size = 0;
             if (!fits) {
                 restored->shape = {};
                 restored->prepared_shape = emitter.prepared_shape;
-                restored->arrays = std::move(emitter.arrays);
+                if (prepacked) {
+                    build_surface_arrays(stream, restored->prepared_shape, restored->arrays);
+                } else {
+                    restored->arrays = std::move(emitter.arrays);
+                }
             }
             restored->bounds = emitter.bounds;
             restored->source_points = std::move(emitter.source_points);
-            emitter = std::move(*restored);
-            emitter.submission.reset(); // restored resource identity
-            emitter.replace_surface = !fits;
-            emitter.changed_indices = true;
-            if (fits) pack_regions(emitter, stream);
-            activate(emitter);
-            if (had_draw) ++recreations_; // the first draw of a deferred emitter is its creation
+            if (fits && prepacked) {
+                const auto& layout0 = cached_surface_layouts_[0];
+                const bool layout_matches = restored->vertex_stride == layout0.vertex_stride
+                    && restored->attribute_stride == layout0.attribute_stride
+                    && restored->colour_offset == layout0.colour_offset
+                    && restored->uv_offset == layout0.uv_offset;
+                if (layout_matches) {
+                    PackedByteArray pre_vb = std::move(emitter.vertex_bytes[0]);
+                    PackedByteArray pre_ab = std::move(emitter.attribute_bytes[0]);
+                    emitter = std::move(*restored);
+                    emitter.regions.reset();
+                    emitter.submission.reset();
+                    emitter.replace_surface = false;
+                    emitter.changed_vertices = true;
+                    emitter.changed_attributes = true;
+                    emitter.changed_indices = true;
+                    const auto slot = emitter.regions.pending();
+                    emitter.vertex_bytes[slot] = std::move(pre_vb);
+                    emitter.attribute_bytes[slot] = std::move(pre_ab);
+                    pack_indices_only(emitter, stream);
+                    activate(emitter);
+                    if (had_draw) ++recreations_;
+                } else {
+                    emitter = std::move(*restored);
+                    emitter.regions.reset();
+                    emitter.submission.reset();
+                    emitter.replace_surface = false;
+                    emitter.changed_indices = true;
+                    pack_regions(emitter, stream);
+                    activate(emitter);
+                    if (had_draw) ++recreations_;
+                }
+            } else {
+                emitter = std::move(*restored);
+                emitter.regions.reset();
+                emitter.submission.reset(); // restored resource identity
+                emitter.replace_surface = !fits;
+                emitter.changed_indices = true;
+                if (fits) pack_regions(emitter, stream);
+                activate(emitter);
+                if (had_draw) ++recreations_; // the first draw of a deferred emitter is its creation
+            }
         }
         if (emitter.active_index == inactive_index) {
             assert(emitter.plan.blend == particles::Blend::opaque || emitter.fog_handle != 0);
@@ -1726,11 +1905,16 @@ public:
         }
         UploadTimer timer(upload_work.submission_ms);
         if (!emitter.replace_surface) {
-            rendering->mesh_surface_update_vertex_region(emitter.mesh, 0, 0, emitter.vertex_bytes);
-            rendering->mesh_surface_update_attribute_region(emitter.mesh, 0, 0, emitter.attribute_bytes);
+            const auto slot = emitter.regions.pending();
+            if (emitter.changed_vertices)
+                rendering->mesh_surface_update_vertex_region(emitter.mesh, 0, 0, emitter.vertex_bytes[slot]);
+            if (emitter.changed_attributes)
+                rendering->mesh_surface_update_attribute_region(emitter.mesh, 0, 0, emitter.attribute_bytes[slot]);
             if (emitter.changed_indices)
-                rendering->mesh_surface_update_index_region(emitter.mesh, 0, 0, emitter.index_bytes);
+                rendering->mesh_surface_update_index_region(emitter.mesh, 0, 0, emitter.index_bytes[slot]);
+            emitter.regions.commit(stream.vertices.size());
         } else {
+            emitter.regions.reset();
             emitter.submission.reset(); // replacement surface
             if (!emitter.filled)
                 fill_material(*rendering, emitter, shaders_.at(emitter.shader_key).rid, textures_.at(emitter.texture_key).rid,
@@ -1741,19 +1925,20 @@ public:
             rendering->mesh_surface_set_material(emitter.mesh, 0, emitter.material);
             emitter.arrays.clear();
             emitter.shape = emitter.prepared_shape;
-            const auto format = BitField<RenderingServer::ArrayFormat>(
-                RenderingServer::ARRAY_FORMAT_VERTEX | RenderingServer::ARRAY_FORMAT_COLOR
-                | RenderingServer::ARRAY_FORMAT_TEX_UV | RenderingServer::ARRAY_FORMAT_INDEX
-                | RenderingServer::ARRAY_FLAG_USE_DYNAMIC_UPDATE | RenderingServer::ARRAY_FLAG_FORMAT_CURRENT_VERSION);
-            const auto count = static_cast<int32_t>(emitter.shape.vertices);
-            emitter.vertex_stride = rendering->mesh_surface_get_format_vertex_stride(format, count);
-            emitter.attribute_stride = rendering->mesh_surface_get_format_attribute_stride(format, count);
-            emitter.colour_offset = rendering->mesh_surface_get_format_offset(format, count, RenderingServer::ARRAY_COLOR);
-            emitter.uv_offset = rendering->mesh_surface_get_format_offset(format, count, RenderingServer::ARRAY_TEX_UV);
-            emitter.index_stride = rendering->mesh_surface_get_format_index_stride(format, count);
+            const auto& layout = surface_layout_for(*rendering, emitter.shape.vertices);
+            emitter.vertex_stride = layout.vertex_stride;
+            emitter.attribute_stride = layout.attribute_stride;
+            emitter.colour_offset = layout.colour_offset;
+            emitter.uv_offset = layout.uv_offset;
+            emitter.index_stride = layout.index_stride;
             if (measure_uploads) ++upload_work.replacements;
         }
-        if (emitter.replace_surface || emitter.changed_indices) emitter.topology = stream.indices;
+        if (emitter.replace_surface || emitter.changed_indices) {
+            emitter.topology = stream.indices;
+            emitter.topology_pure_quads = stream.triangles == 0U && stream.quads != 0U
+                && stream.indices.size() == stream.quads * 6U && stream.vertices.size() == stream.quads * 4U;
+            emitter.topology_size = stream.indices.size();
+        }
         // Bounds reflect live vertices only, never the retained surface's unused storage.
         submit_bounds(*rendering, emitter);
         if (render_categories::ablation.starts_with("particle-band-"))
@@ -1863,8 +2048,7 @@ public:
     void release_emitter(const Emitter& emitter, RenderingServer* rendering) {
         release_draw(emitter, rendering);
         if (rendering != nullptr) {
-            // destroy() keeps the group alive until its last member releases
-            // both references. Instanced programs are always nonempty.
+            // The group's CPU keys outlive its draw. Instanced programs are always nonempty.
             if (emitter.igroup != nullptr && emitter.shader_key.empty()) {
                 release_shader(*rendering, emitter.igroup->keys.shader);
                 release_texture(*rendering, emitter.igroup->keys.texture);
@@ -2111,7 +2295,7 @@ private:
     EmitterPrewarmWork warm_emitter_work_;
     detail::ParticleProgramWarmBudget warm_program_budget_;
     ProgramPrewarmWork warm_program_work_;
-    std::map<std::string, Shared> textures_;
+    std::unordered_map<std::string, Shared> textures_;
     detail::ParticleTextureHolds optional_textures_{detail::texture_budget(), [this](const std::string& name) {
         if (auto* rendering = RenderingServer::get_singleton()) release_texture(*rendering, name);
     }};
@@ -2123,7 +2307,7 @@ private:
     std::string spawn_effect_;
     std::uint64_t spawn_tick_{};
     detail::ParticleSpawnJournal spawn_journal_;
-    std::map<std::string, Shared> shaders_;
+    std::unordered_map<std::string, Shared> shaders_;
     std::uint64_t next_id_{1};
     std::uint64_t suspensions_{}, recreations_{}, draw_creations_{}, material_fills_{};
     std::size_t retained_identities_{};

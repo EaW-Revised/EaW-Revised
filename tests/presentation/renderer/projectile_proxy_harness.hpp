@@ -41,7 +41,6 @@ struct RenderingServer {
     RID instance_create() { return create(); }
     RID skeleton_create() { return create(); }
     void skeleton_allocate_data(RID rid, int count, bool) { bones[rid.value] = count; }
-    int skeleton_get_bone_count(RID rid) const { return bones.at(rid.value); }
     void instance_attach_skeleton(RID rid, RID skeleton) { assert(live.contains(rid.value) && bones.contains(skeleton.value)); }
     void skeleton_bone_set_transform(RID rid, int index, const Transform3D&) { assert(index < bones.at(rid.value)); }
     RID create() { ++serial; if (serial == fail_on) return {}; live.insert(serial); return {serial}; }
@@ -173,6 +172,13 @@ int main() {
     auto result = renderer.reserve_proxy_instances(proxies);
     assert(result.outcome == ProxyOutcome::refused_budget && result.bytes > 0 && server->live.empty());
     assert(budget.snapshot(ResourceKind::gpu_proxy).reserved_bytes == 0);
+    // A count that overflows Godot's 12-float stride never reaches the server.
+    budget.set_limit(ResourceKind::gpu_proxy, std::numeric_limits<std::size_t>::max(), true);
+    renderer.impl_->resources_[1].bone_count = std::numeric_limits<std::int32_t>::max() / 12U + 1U;
+    result = renderer.reserve_proxy_instances(proxies);
+    assert(result.outcome == ProxyOutcome::allocation_failed && server->live.empty());
+    assert(budget.snapshot(ResourceKind::gpu_proxy).reserved_bytes == 0);
+    renderer.impl_->resources_[1].bone_count = 3;
     budget.set_limit(ResourceKind::gpu_proxy, 1024 * 1024, true);
     // Refuse after a real instance and skeleton have already been created.
     int attempts = 0;

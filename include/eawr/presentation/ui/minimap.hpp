@@ -432,6 +432,7 @@ private:
     std::uint32_t height_{};
     std::uint32_t next_row_{};
     bool full_{true};
+    bool cleared_when_hidden_{false};
     std::uint64_t passes_{};
     std::vector<std::uint8_t> front_;
     std::vector<std::uint8_t> back_;

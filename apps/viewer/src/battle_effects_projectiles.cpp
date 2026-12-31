@@ -159,8 +159,15 @@ void BattleEffects::note_types(const tactical::TacticalSnapshot& previous, const
     spawned_projectile_types_.clear();
     for (const auto& spawn : previous.ability_spawns()) spawned_projectile_types_[spawn.id] = spawn.type;
     for (const auto& spawn : latest.ability_spawns()) spawned_projectile_types_[spawn.id] = spawn.type;
-    for (const tactical::TacticalInstance& instance : previous.instances()) entity_types_[instance.entity_id] = instance.type_id;
-    for (const tactical::TacticalInstance& instance : latest.instances()) entity_types_[instance.entity_id] = instance.type_id;
+    const auto prev_key = std::pair<const void*, std::uint64_t>{&previous, previous.completed_tick()};
+    const auto latest_key = std::pair<const void*, std::uint64_t>{&latest, latest.completed_tick()};
+    if (!noted_latest_ || *noted_latest_ != prev_key) {
+        for (const tactical::TacticalInstance& instance : previous.instances()) entity_types_[instance.entity_id] = instance.type_id;
+    }
+    if (!noted_latest_ || *noted_latest_ != latest_key) {
+        for (const tactical::TacticalInstance& instance : latest.instances()) entity_types_[instance.entity_id] = instance.type_id;
+        noted_latest_ = latest_key;
+    }
 }
 
 const BattleEffects::ProjectileLook* BattleEffects::look_of(const tactical::Projectile& projectile) const {
@@ -229,20 +236,28 @@ void BattleEffects::observe_projectiles(const tactical::TacticalSnapshot& previo
     const bool repeated = observed_pair_ == pair;
     observed_pair_ = pair;
     if (!repeated) noted_pair_.reset();
+    const auto prev_spawns = previous.ability_spawns();
+    const auto latest_spawns = latest.ability_spawns();
     const auto observe = [&](const tactical::Projectile& projectile, ProjectileVisibility& state, const bool historical) {
         const auto& snapshot = historical ? previous : latest;
         const double tick = historical ? static_cast<double>(previous.completed_tick()) : presented_tick;
-        if (!repeated || historical || !projectile.profile_key || state.look == nullptr
-            || state.look_profile != projectile.profile_key) {
+        // A keyed projectile whose launch profile already resolved its look depends only on profile_key
+        // and keeps its fixed owner; avoid re-querying snapshot instances and spawns every tick.
+        const bool keyed_resolved = projectile.profile_key && state.look != nullptr
+            && state.look_profile == projectile.profile_key;
+        if (!keyed_resolved && (!repeated || historical || !projectile.profile_key || state.look == nullptr
+            || state.look_profile != projectile.profile_key)) {
             // Historical observations need only this shot's metadata. Reuse the
             // snapshot's ordered indices, without traversing every unit per tick.
             if (const auto* shooter = space::find_instance(snapshot, projectile.shooter))
                 entity_types_[projectile.shooter] = shooter->type_id;
-            const auto spawns = snapshot.ability_spawns();
-            const auto spawn = std::lower_bound(spawns.begin(), spawns.end(), projectile.id,
-                [](const auto& item, const std::uint64_t id) { return item.id < id; });
-            if (spawn != spawns.end() && spawn->id == projectile.id)
-                spawned_projectile_types_[projectile.id] = spawn->type;
+            const auto spawns = historical ? prev_spawns : latest_spawns;
+            if (!spawns.empty()) {
+                const auto spawn = std::lower_bound(spawns.begin(), spawns.end(), projectile.id,
+                    [](const auto& item, const std::uint64_t id) { return item.id < id; });
+                if (spawn != spawns.end() && spawn->id == projectile.id)
+                    spawned_projectile_types_[projectile.id] = spawn->type;
+            }
             state.owner = projectile.owner;
             if (const auto* look = flight_look(projectile, state)) {
                 state.look = look;
@@ -349,7 +364,7 @@ void BattleEffects::pose_projectile_models(const tactical::TacticalSnapshot& pre
         static_cast<ModelPool*>(look->pool)->flights.push_back({&projectile,
             prior != earlier.end() && prior->id == projectile.id ? &*prior : nullptr, &visible->second, known});
     }
-    std::vector<std::uint64_t> ids;
+    auto& ids = model_flight_ids_;
     for (auto& [name, pool] : model_pools_) {
         ids.clear();
         ids.reserve(pool.flights.size());

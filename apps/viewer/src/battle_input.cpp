@@ -237,6 +237,34 @@ void BattleInput::collect_pick_units(const LiveSessionView& live, const BattleSc
             if (population.live_ship_box(visible.ship)) boxed.push_back(visible.entity);
         std::sort(boxed.begin(), boxed.end());
     }
+    struct PickShapeSlot {
+        sim::tactical::TypeId type{};
+        const PickShape* shape{};
+        bool occupied{};
+    };
+    std::array<PickShapeSlot, 128> shape_cache{};
+    const auto lookup_shape = [&](const sim::tactical::TypeId type) -> const PickShape* {
+        auto& slot = shape_cache[static_cast<std::size_t>((type ^ (type >> 7)) & 127U)];
+        if (slot.occupied && slot.type == type) return slot.shape;
+        const auto found = pick_shapes_.find(type);
+        slot.type = type;
+        slot.shape = found == pick_shapes_.end() ? nullptr : &found->second;
+        slot.occupied = true;
+        return slot.shape;
+    };
+    auto squadron_cursor = squadron_of.begin();
+    sim::EntityId last_squadron_query = 0;
+    const auto find_squadron = [&](const sim::EntityId id) {
+        if (id < last_squadron_query) return squadron_of.find(id);
+        last_squadron_query = id;
+        while (squadron_cursor != squadron_of.end() && squadron_cursor->first < id) ++squadron_cursor;
+        return (squadron_cursor != squadron_of.end() && squadron_cursor->first == id) ? squadron_cursor : squadron_of.end();
+    };
+    const bool has_pads = !live.economy().pads.capture.empty();
+    const bool view_only = live.view_only();
+    const bool local_reveal = live.local_reveal();
+    const bool reveal_all = live.reveal_all();
+    const auto& seen = live.snapshot_index().visible();
     for (const LiveSessionView::VisibleUnit& visible : live.visible_units()) {
         // TL-14 (unverified: whether the original still hit-tests a hidden model): a hidden unit is not pointable.
         if (live.snapshot_index().is_script_hidden(visible.entity)) continue;
@@ -252,24 +280,23 @@ void BattleInput::collect_pick_units(const LiveSessionView& live, const BattleSc
         ui::BattleUnit unit;
         unit.entity = visible.entity;
         unit.type = visible.type;
-        const auto pick_shape = pick_shapes_.find(visible.type);
-        if (pick_shape != pick_shapes_.end()) {
-            unit.mesh = pick_shape->second.mesh.get();
-            unit.sphere_radius = pick_shape->second.sphere_radius;
-            unit.selectable = pick_shape->second.selectable;
-            unit.selection_denied = pick_shape->second.selection_denied;
-            unit.mouse_sensitive = pick_shape->second.mouse_sensitive;
-            unit.locomotion = pick_shape->second.locomotion;
-            unit.decoration = pick_shape->second.decoration;
+        const PickShape* const pick_shape = lookup_shape(visible.type);
+        if (pick_shape != nullptr) {
+            unit.mesh = pick_shape->mesh.get();
+            unit.sphere_radius = pick_shape->sphere_radius;
+            unit.selectable = pick_shape->selectable;
+            unit.selection_denied = pick_shape->selection_denied;
+            unit.mouse_sensitive = pick_shape->mouse_sensitive;
+            unit.locomotion = pick_shape->locomotion;
+            unit.decoration = pick_shape->decoration;
         }
         // #424 (S-7): a craft is a pick volume of its squadron, the team container.
         // LC-27: a visible land member can be across the fog boundary from its
         // parent. Keep the member as the target if the parent is out of sight.
-        const auto& seen = live.snapshot_index().visible();
         // #10794: what only the multiplayer cheat reveal draws is not picked or ordered at.
-        if (live.local_reveal() && !std::binary_search(seen.begin(), seen.end(), visible.entity)) continue;
-        if (const auto squadron = squadron_of.find(visible.entity); squadron != squadron_of.end()
-            && (!land || !visible.hostile || (live.reveal_all() && !live.local_reveal())
+        if (local_reveal && !std::binary_search(seen.begin(), seen.end(), visible.entity)) continue;
+        if (const auto squadron = find_squadron(visible.entity); squadron != squadron_of.end()
+            && (!land || !visible.hostile || (reveal_all && !local_reveal)
                 || std::binary_search(seen.begin(), seen.end(), squadron->second))) {
             const auto* container = live.snapshot_index().instance(squadron->second);
             if (container == nullptr) continue;  // the squadron left the session
@@ -277,27 +304,31 @@ void BattleInput::collect_pick_units(const LiveSessionView& live, const BattleSc
             unit.type = container->type_id;
             unit.part = visible.entity;
             unit.part_type = visible.type;
-            if (const auto team_shape = pick_shapes_.find(container->type_id); team_shape != pick_shapes_.end())
-                unit.selection_denied = unit.selection_denied || team_shape->second.selection_denied;
+            if (const PickShape* const team_shape = lookup_shape(container->type_id); team_shape != nullptr)
+                unit.selection_denied = unit.selection_denied || team_shape->selection_denied;
         }
         // TL-15: Set_Selectable(false) refuses the unit (its squadron's flag for a craft).
         if (live.snapshot_index().script_unselectable_contains(unit.entity)) unit.selectable = false;
         unit.neutral = visible.neutral;
         // WSU-16: authored community stations are selectable by allies and retain their owner.
-        unit.own = !unit.neutral && !live.view_only() && (visible.own || (pick_shape != pick_shapes_.end()
-            && pick_shape->second.community_property && live.is_ally_of_local(visible.owner)));
+        unit.own = !unit.neutral && !view_only && (visible.own || (pick_shape != nullptr
+            && pick_shape->community_property && live.is_ally_of_local(visible.owner)));
         // WSU-16: community property is selectable by an ally without changing ownership.
-        if (const auto* instance = live.snapshot_index().instance(visible.entity)) {
+        if (const auto* instance = drawn ? drawn : live.snapshot_index().instance(visible.entity)) {
             unit.unloading = instance->unloading;
-            if (const auto* profile = live.economy().pads.point(instance->type_id)) {
-                unit.own = unit.own || (!unit.neutral && profile->community_property && live.is_ally_of_local(visible.owner));
+            if (has_pads) {
+                if (const auto* profile = live.economy().pads.point(instance->type_id)) {
+                    unit.own = unit.own || (!unit.neutral && profile->community_property && live.is_ally_of_local(visible.owner));
+                }
             }
         }
         unit.hostile = visible.hostile;
-        if (const auto* point = live.economy().pads.point(visible.type);
-            point != nullptr && (point->build_pad || point->community_property) && !unit.neutral && !live.view_only()
-                && live.is_ally_of_local(visible.owner)) {
-            unit.own = true; // WBP-08/09: allied pads enter the build UI before ordinary selection.
+        if (has_pads) {
+            if (const auto* point = live.economy().pads.point(visible.type);
+                point != nullptr && (point->build_pad || point->community_property) && !unit.neutral && !view_only
+                    && live.is_ally_of_local(visible.owner)) {
+                unit.own = true; // WBP-08/09: allied pads enter the build UI before ordinary selection.
+            }
         }
         unit.controlled = live.can_control(unit.entity);
         // #4919: ownership/alliance only, never a type name; ships and decorations are not inspected.

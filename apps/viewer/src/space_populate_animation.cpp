@@ -190,6 +190,27 @@ void SpacePopulation::pose_stale_idle(GodotRenderer& renderer, const particles::
     for (auto& ship : idle_stale_ships_) if (ship == 2) ship = 0;
 }
 
+void SpacePopulation::ensure_idle_instance_index() {
+    const std::size_t placements = idle_placements_.size();
+    if (!idle_instance_index_dirty_ && idle_instance_indexed_count_ == animated_instances_.size()
+        && idle_instance_offsets_.size() == placements + 1U) {
+        return;
+    }
+    idle_instance_offsets_.assign(placements + 1U, 0U);
+    for (const AnimatedInstance& instance : animated_instances_) {
+        if (instance.idle < placements) ++idle_instance_offsets_[instance.idle + 1U];
+    }
+    for (std::size_t i = 0; i < placements; ++i) idle_instance_offsets_[i + 1U] += idle_instance_offsets_[i];
+    idle_instance_indices_.resize(idle_instance_offsets_[placements]);
+    std::vector<std::uint32_t> cursor(idle_instance_offsets_.begin(), idle_instance_offsets_.begin() + static_cast<std::ptrdiff_t>(placements));
+    for (std::uint32_t idx = 0; idx < static_cast<std::uint32_t>(animated_instances_.size()); ++idx) {
+        const auto idle = animated_instances_[idx].idle;
+        if (idle < placements) idle_instance_indices_[cursor[idle]++] = idx;
+    }
+    idle_instance_indexed_count_ = animated_instances_.size();
+    idle_instance_index_dirty_ = false;
+}
+
 void SpacePopulation::pose_idle_rows(GodotRenderer& renderer, const std::uint32_t held_sample,
     const particles::StepExecutor* workers) {
     const bool skin_uploads_off = diagnostic_switches::active.skeletons;
@@ -206,7 +227,12 @@ void SpacePopulation::pose_idle_rows(GodotRenderer& renderer, const std::uint32_
     }
     idle_consumed_.assign(prepared.size(), 0);
     auto& consumed = idle_consumed_;
-    if (!skin_uploads_off) for (const auto& instance : animated_instances_) consumed[instance.idle] = 1;
+    if (!skin_uploads_off) {
+        ensure_idle_instance_index();
+        for (std::size_t i = 0; i < prepared.size(); ++i) {
+            if (idle_instance_offsets_[i + 1U] > idle_instance_offsets_[i]) consumed[i] = 1;
+        }
+    }
     const bool profile = trace_frames_ && PerfTrace::fine_particle_timings();
     FrameTimer sample_timer(trace_frames_ ? &idle_sample_ms_ : nullptr, true);
     const auto prepare = [&](const std::size_t index) {
@@ -267,24 +293,37 @@ void SpacePopulation::pose_idle_rows(GodotRenderer& renderer, const std::uint32_
     // A clean placement whose palette is byte-equal to its last upload has nothing to write: every instance
     // still holds it (the renderer reports otherwise), so its whole instance range is skipped.
     idle_bind_failed_.assign(prepared.size(), 0);
-    const auto uploads = [&](const AnimatedInstance& instance) {
-        const auto& row = prepared[instance.idle];
-        return idle_wanted_[instance.idle] && row.pose && !row.unchanged;
-    };
-    for (const AnimatedInstance& instance : animated_instances_) {
-        if (uploads(instance))
-            renderer.prepare_shared_idle_surface(static_cast<std::uint64_t>(instance.idle) + 1,
-                instance.entity, instance.asset);
+    idle_uploaded_indices_.clear();
+    for (std::uint32_t idle = 0; idle < static_cast<std::uint32_t>(prepared.size()); ++idle) {
+        const auto& row = prepared[idle];
+        if (idle_wanted_[idle] && row.pose && !row.unchanged
+            && idle_instance_offsets_[idle + 1U] > idle_instance_offsets_[idle]) {
+            idle_uploaded_indices_.push_back(idle);
+        }
     }
-    for (const AnimatedInstance& instance : animated_instances_) {
-        if (!uploads(instance)) continue;
-        ++idle_visited_;
-        const auto posed = renderer.set_prepared_skin_pose(instance.entity, instance.asset,
-            prepared[instance.idle].palette, static_cast<std::uint64_t>(instance.idle) + 1);
-        if (!posed) {
-            idle_bind_failed_[instance.idle] = 1;
-            upload_failures_.push_back("entity " + std::to_string(instance.entity) + " idle pose: "
-                                       + core::format_diagnostic(posed.error()));
+    for (const std::uint32_t idle : idle_uploaded_indices_) {
+        const std::uint64_t group = static_cast<std::uint64_t>(idle) + 1U;
+        const auto begin = idle_instance_offsets_[idle];
+        const auto end = idle_instance_offsets_[idle + 1U];
+        for (auto pos = begin; pos < end; ++pos) {
+            const AnimatedInstance& instance = animated_instances_[idle_instance_indices_[pos]];
+            renderer.prepare_shared_idle_surface(group, instance.entity, instance.asset);
+        }
+    }
+    for (const std::uint32_t idle : idle_uploaded_indices_) {
+        const std::uint64_t group = static_cast<std::uint64_t>(idle) + 1U;
+        const auto& palette = prepared[idle].palette;
+        const auto begin = idle_instance_offsets_[idle];
+        const auto end = idle_instance_offsets_[idle + 1U];
+        for (auto pos = begin; pos < end; ++pos) {
+            const AnimatedInstance& instance = animated_instances_[idle_instance_indices_[pos]];
+            ++idle_visited_;
+            const auto posed = renderer.set_prepared_skin_pose(instance.entity, instance.asset, palette, group);
+            if (!posed) {
+                idle_bind_failed_[idle] = 1;
+                upload_failures_.push_back("entity " + std::to_string(instance.entity) + " idle pose: "
+                                           + core::format_diagnostic(posed.error()));
+            }
         }
     }
     idle_skin_work_ = batch_guard.finish();
@@ -761,6 +800,7 @@ std::optional<animation::ClipPosition> SpacePopulation::capture_point_clip(const
 }
 
 const animation::Player* SpacePopulation::base_power_clip(const std::size_t ship, const std::size_t type) const noexcept {
+    if (base_power_clips_.empty()) return nullptr;
     const auto found = base_power_clips_.find(ship);
     if (found == base_power_clips_.end()) return nullptr;
     return (type == animation::clip_types::power_up ? found->second.up : found->second.down).get();
@@ -1319,7 +1359,17 @@ bool SpacePopulation::pose_live(const std::span<const LivePose> poses, const par
             return false;
         }
         live_transforms_[pose.ship] = *transform;
-        contact_live_ships_.insert_or_assign(pose.entity, pose.ship);
+        if (pose.ship >= contact_ship_entity_.size())
+            contact_ship_entity_.resize(live_shown_.size(), sim::invalid_entity_id);
+        if (contact_ship_entity_[pose.ship] != pose.entity) {
+            const auto [it, inserted] = contact_live_ships_.try_emplace(pose.entity, pose.ship);
+            if (!inserted && it->second != pose.ship) {
+                if (it->second < contact_ship_entity_.size() && contact_ship_entity_[it->second] == pose.entity)
+                    contact_ship_entity_[it->second] = sim::invalid_entity_id;
+                it->second = pose.ship;
+            }
+            contact_ship_entity_[pose.ship] = pose.entity;
+        }
         live_shown_[pose.ship] = true;
         live_pieces_later_[pose.ship] = pose.pieces_later;
         posed_ships_.push_back(pose.ship);
@@ -1364,7 +1414,7 @@ bool SpacePopulation::pose_live(const std::span<const LivePose> poses, const par
         return false;
     }
     compose_timer.finish();
-    refresh_instances(workers);
+    refresh_instances(workers, true);
     return true;
 }
 
@@ -1628,6 +1678,7 @@ void SpacePopulation::retire_live_ship(GodotRenderer& renderer, const std::size_
     std::vector<animation::BonePose>{}.swap(contact_bones_[ship]);
     live_transforms_[ship].reset();
     std::erase_if(contact_live_ships_, [&](const auto& entry) { return entry.second == ship; });
+    if (ship < contact_ship_entity_.size()) contact_ship_entity_[ship] = sim::invalid_entity_id;
     if (ship < live_script_hidden_meshes_.size()) live_script_hidden_meshes_[ship].clear();
     live_shown_[ship] = false;
     piece_index_.reset_opacity(ship);

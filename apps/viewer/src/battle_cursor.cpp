@@ -32,13 +32,12 @@ BattleCursor::~BattleCursor() {
     suspend();
 }
 void BattleCursor::suspend() {
-    if (installed_) {
-        if (holds_pointer()) {
-            if (auto* input = Input::get_singleton()) install(*input, Ref<Resource>{}, {});
-            pointer_holder = nullptr;
-        }
-        installed_ = false;
+    // A pending rescale invalidates the frame but still owns the OS pointer.
+    if (holds_pointer()) {
+        if (auto* input = Input::get_singleton()) install(*input, Ref<Resource>{}, {});
+        pointer_holder = nullptr;
     }
+    installed_ = false;
 }
 void BattleCursor::prepare(const vfs::Vfs& filesystem, const EnqueueLoadStep* enqueue) {
     auto loaded = data::ui::load_cursors(filesystem);
@@ -88,7 +87,6 @@ void BattleCursor::prepare_pointer(const vfs::Vfs& filesystem, const std::string
                 break;
             }
             pointer.images.push_back(image);
-            pointer.textures.push_back(ImageTexture::create_from_image(image));
         }
         if (pointer.images.empty()) problems_.push_back(name + ": no usable frames");
         pointers_.emplace(name, std::move(pointer));
@@ -106,7 +104,7 @@ void BattleCursor::fit(const Vector2 size) {
         static_cast<std::uint32_t>(std::max(0.0F, size.y))));
 }
 void BattleCursor::rescale(Pointer& pointer) const {
-    if (pointer.scaled_for == scale_ && pointer.scaled_textures.size() == pointer.images.size()) return;
+    if (pointer.scaled_for == scale_ && pointer.scaled_images.size() == pointer.images.size()) return;
     pointer.scaled_images.clear(); pointer.scaled_textures.clear();
     // A hardware pointer is at most 256 pixels on a side; the scale stops there.
     int largest = 1;
@@ -115,14 +113,12 @@ void BattleCursor::rescale(Pointer& pointer) const {
     for (std::size_t index = 0; index < pointer.images.size(); ++index) {
         if (scale == 1.0) {
             pointer.scaled_images.push_back(pointer.images[index]);
-            pointer.scaled_textures.push_back(pointer.textures[index]);
             continue;
         }
         Ref<Image> image = pointer.images[index]->duplicate();
         const auto pixels = ui::cursor_pixels(image->get_width(), image->get_height(), 0, 0, scale);
         image->resize(pixels.width, pixels.height, Image::INTERPOLATE_CUBIC);
         pointer.scaled_images.push_back(image);
-        pointer.scaled_textures.push_back(ImageTexture::create_from_image(image));
     }
     const auto& first = pointer.images.front();
     const auto hot = ui::cursor_pixels(first->get_width(), first->get_height(),
@@ -145,7 +141,7 @@ void BattleCursor::update_pointer(const std::string_view id, const double delta)
     if (found == pointers_.end() || found->second.images.empty()) {
         active_ = nullptr;
         frame_ = 0;
-        if (installed_) {
+        if (installed_ || holds_pointer()) {
             if (auto* input = Input::get_singleton()) {
                 if (holds_pointer()) { install(*input, Ref<Resource>{}, {}); pointer_holder = nullptr; }
                 installed_ = false;
@@ -162,7 +158,9 @@ void BattleCursor::update_pointer(const std::string_view id, const double delta)
     if (changed || !installed_ || next != frame_) {
         frame_ = next;
         if (auto* input = Input::get_singleton()) {
-            install(*input, pointer.scaled_textures[frame_], pointer.scaled_hot);
+            // CU-03, CU-13: the OS needs pixels for each shape. Passing a
+            // texture makes Godot read those same pixels back from the GPU.
+            install(*input, pointer.scaled_images[frame_], pointer.scaled_hot);
             pointer_holder = this;
             installed_ = true;
         }
@@ -206,9 +204,14 @@ void BattleCursor::capture_overlay(Node& host, const Vector2 point, const bool e
         capture_pointer_->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
         capture_layer_->add_child(capture_pointer_);
     }
-    const auto& pointer = *active_;
+    auto& pointer = *active_;
+    // Only the diagnostic overlay samples a GPU texture. Keep one per frame
+    // until rescale invalidates the entire set, including the old hotspot.
+    if (pointer.scaled_textures.empty()) pointer.scaled_textures.resize(pointer.scaled_images.size());
+    auto& texture = pointer.scaled_textures[frame_];
+    if (texture.is_null()) texture = ImageTexture::create_from_image(pointer.scaled_images[frame_]);
     capture_pointer_->show();
-    capture_pointer_->set_texture(pointer.scaled_textures[frame_]);
+    capture_pointer_->set_texture(texture);
     capture_pointer_->set_position(point - pointer.scaled_hot);
     capture_pointer_->set_size(Vector2(static_cast<real_t>(pointer.scaled_images[frame_]->get_width()),
         static_cast<real_t>(pointer.scaled_images[frame_]->get_height())));

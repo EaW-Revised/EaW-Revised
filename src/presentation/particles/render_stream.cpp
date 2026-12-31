@@ -38,8 +38,9 @@ void append_quad(VertexStream& stream, const Particle& particle, const Vec3 axis
     if (!std::isfinite(angle) || !finite(axis_x) || !finite(axis_y) ||
         !finite(particle.color) || !finite(particle.texcoords) ||
         stream.vertices.size() > std::numeric_limits<std::uint32_t>::max() - 3U) return;
-    const float c = std::cos(angle);
-    const float s = std::sin(angle);
+    // Kites and unrotated sprites need no trigonometry. Retain the sign of sin(-0).
+    const float c = angle == 0.0F ? 1.0F : std::cos(angle);
+    const float s = angle == 0.0F ? angle : std::sin(angle);
     const Vec4 uv = particle.texcoords;
     std::array<std::array<float, 2>, 4> texcoords{{
         {uv.x, uv.y}, {uv.x, uv.y + uv.w}, {uv.x + uv.z, uv.y}, {uv.x + uv.z, uv.y + uv.w},
@@ -79,10 +80,12 @@ void append_quad(VertexStream& stream, const Particle& particle, const Vec3 axis
     const auto base = static_cast<std::uint32_t>(stream.vertices.size());
     stream.vertices.insert(stream.vertices.end(), vertices.begin(), vertices.begin() + static_cast<std::ptrdiff_t>(count));
     if (triangle) {
-        for (const std::uint32_t offset : {0U, 1U, 2U}) stream.indices.push_back(base + offset);
+        const std::array<std::uint32_t, 3> tri{base, base + 1U, base + 2U};
+        stream.indices.insert(stream.indices.end(), tri.begin(), tri.end());
         ++stream.triangles;
     } else {
-        for (const std::uint32_t offset : {0U, 1U, 2U, 2U, 1U, 3U}) stream.indices.push_back(base + offset);
+        const std::array<std::uint32_t, 6> quad{base, base + 1U, base + 2U, base + 2U, base + 1U, base + 3U};
+        stream.indices.insert(stream.indices.end(), quad.begin(), quad.end());
         ++stream.quads;
     }
     stream.maximum_alpha = std::max(stream.maximum_alpha, color.w);
@@ -287,12 +290,6 @@ void build_stream_impl(const EmitterRenderPlan& plan, const std::size_t particle
                 stream.sorted_particles.push_back(&particle);
         }
         stream.sort_candidates = sorting ? stream.sorted_particles.size() : 0;
-        const auto distance = [&](const Particle* particle) {
-            const double x = static_cast<double>(particle->position.x) - camera.position.x;
-            const double y = static_cast<double>(particle->position.y) - camera.position.y;
-            const double z = static_cast<double>(particle->position.z) - camera.position.z;
-            return x*x + y*y + z*z;
-        };
         // PS-32: squared distance, farthest first. Stable IDs break equal-distance
         // ties deterministically without stable_sort's temporary allocation.
         // The MIT alo-viewer reference (same revision cited above),
@@ -303,17 +300,54 @@ void build_stream_impl(const EmitterRenderPlan& plan, const std::size_t particle
         // Birth-ID order instead puts young grey keys over older gold keys.
         const auto sort_start = timing != nullptr ? std::chrono::steady_clock::now()
             : std::chrono::steady_clock::time_point{};
-        std::sort(stream.sorted_particles.begin(), stream.sorted_particles.end(),
-            [&](const auto* a, const auto* b) {
-                if (slot_order) return a->draw_slot != b->draw_slot
-                    ? a->draw_slot > b->draw_slot : a->id < b->id;
-                const double da = distance(a), db = distance(b);
-                return da != db ? da > db : a->id < b->id;
+        if (slot_order) {
+            std::sort(stream.sorted_particles.begin(), stream.sorted_particles.end(),
+                [](const Particle* a, const Particle* b) noexcept {
+                    return a->draw_slot != b->draw_slot ? a->draw_slot > b->draw_slot : a->id < b->id;
+                });
+        } else if (stream.sorted_particles.size() == 2U) {
+            // A single comparison needs no key buffer or copy back (PS-32).
+            const auto distance = [&](const Particle* p) {
+                const double x = static_cast<double>(p->position.x) - camera.position.x;
+                const double y = static_cast<double>(p->position.y) - camera.position.y;
+                const double z = static_cast<double>(p->position.z) - camera.position.z;
+                return x * x + y * y + z * z;
+            };
+            auto& a = stream.sorted_particles[0];
+            auto& b = stream.sorted_particles[1];
+            const auto da = distance(a), db = distance(b);
+            if (da < db || (da == db && a->id > b->id)) std::swap(a, b);
+        } else if (stream.sorted_particles.size() > 2U) {
+            // Precompute squared camera distance once per particle (O(N)) so O(N log N) sort avoids
+            // repeated pointer chases and distance arithmetic while preserving exact double-precision order.
+            struct SortKey {
+                double dist_sq;
+                std::uint64_t id;
+                const Particle* particle;
+            };
+            thread_local std::vector<SortKey> keys;
+            keys.clear();
+            keys.reserve(stream.sorted_particles.size());
+            const double cx = camera.position.x;
+            const double cy = camera.position.y;
+            const double cz = camera.position.z;
+            for (const Particle* p : stream.sorted_particles) {
+                const double x = static_cast<double>(p->position.x) - cx;
+                const double y = static_cast<double>(p->position.y) - cy;
+                const double z = static_cast<double>(p->position.z) - cz;
+                keys.push_back({x * x + y * y + z * z, p->id, p});
+            }
+            std::sort(keys.begin(), keys.end(), [](const SortKey& a, const SortKey& b) noexcept {
+                return a.dist_sq != b.dist_sq ? a.dist_sq > b.dist_sq : a.id < b.id;
             });
+            for (std::size_t i = 0; i < keys.size(); ++i) stream.sorted_particles[i] = keys[i].particle;
+        }
         if (timing != nullptr) timing->sort_ms += std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - sort_start).count();
     }
     const auto count = sorting || slot_order ? stream.sorted_particles.size() : particle_count;
+    const Vec3 forward = kite && plan.legacy_kite_motion && count != 0
+        ? normalized(cross(camera.up, camera.right)) : Vec3{};
     for (std::size_t index = 0; index < count; ++index) {
         const Particle& particle = sorting || slot_order ? *stream.sorted_particles[index] : particle_at(index);
         if (particle.emitter_index != plan.emitter_index || !particle.draw_eligible) continue;
@@ -330,7 +364,6 @@ void build_stream_impl(const EmitterRenderPlan& plan, const std::size_t particle
                 const float speed = std::hypot(raw_x, raw_y);
                 // MD-08: perspective motion is tangent to this particle's sight ray.
                 // Keep MD-07's projected speed for tail length, independently of direction.
-                const Vec3 forward = normalized(cross(camera.up, camera.right));
                 const Vec3 ray = particle.position - camera.position;
                 const float depth = dot(ray, forward);
                 Vec3 tangent = particle.motion_velocity;

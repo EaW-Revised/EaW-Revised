@@ -22,6 +22,8 @@ ADAPTER = ROOT / 'src/presentation/godot'
 # The calls that remain, per file. They compare the adapter's bookkeeping with the engine's state (evidence reports and
 # the one-time prewarm check) or are the single reader that keeps the answer.
 ALLOWED = {
+    'skeleton_get_bone_count': {'renderer_instances.cpp': 2},
+    'skeleton_bone_get_transform': {'renderer_instances.cpp': 2},
     'mesh_get_surface_count': {'renderer_fog.cpp': 1, 'renderer_instances.cpp': 1, 'renderer_materials.cpp': 2},
     'get_shader_parameter_list': {'shader_parameter_list.hpp': 1},
     'shader_get_code': {'renderer_fog.cpp': 2, 'shader_parameter_list.hpp': 1},

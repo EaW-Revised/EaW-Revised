@@ -47,10 +47,9 @@ struct RenderingServer {
     std::map<int, int> transform_writes;
     int next{100};
     static RenderingServer* get_singleton() { static RenderingServer s; return &s; }
-    RID skeleton_create() { RID r{++next}; skeletons[r.id] = {}; return r; }
+    bool refuse_skeleton{};
+    RID skeleton_create() { if (refuse_skeleton) return {}; RID r{++next}; skeletons[r.id] = {}; return r; }
     void skeleton_allocate_data(RID r, int n, bool) { skeletons.at(r.id).resize(n); }
-    int skeleton_get_bone_count(RID r) { return static_cast<int>(skeletons.at(r.id).size()); }
-    Transform3D skeleton_bone_get_transform(RID r, int n) { return skeletons.at(r.id).at(n); }
     void skeleton_bone_set_transform(RID r, int n, const Transform3D& m) { skeletons.at(r.id).at(n) = m; }
     void instance_attach_skeleton(RID i, RID r) { attached[i.id] = r.id; }
     std::map<int, int> bases;
@@ -89,6 +88,16 @@ struct GodotRenderer { struct Impl {
     struct SharedIdleSkeleton { RID rid; std::uint64_t group{}; std::vector<animation::Matrix> palette;
         std::vector<std::uint8_t> valid_bones; ~SharedIdleSkeleton(); };
     struct SharedIdlePlan { std::size_t surfaces{}; std::vector<std::uint8_t> used; };
+    struct SharedIdleBatchEntry {
+        std::shared_ptr<SharedIdleSkeleton> skeleton;
+        const SkinPosePalette<Transform3D>* prev_prepared{};
+        std::vector<std::uint8_t> diff;
+    };
+    SharedIdlePlan& shared_idle_plan_slot(const std::uint64_t group) { return shared_idle_plans_[group]; }
+    const SharedIdlePlan* find_shared_idle_plan(const std::uint64_t group) const noexcept {
+        const auto found = shared_idle_plans_.find(group);
+        return found == shared_idle_plans_.end() ? nullptr : &found->second;
+    }
     struct TranslatedValues { Transform3D bone; };
     struct Instance { sim::AssetId asset_id{}; RID rid, skeleton; std::shared_ptr<SharedIdleSkeleton> shared_idle_skeleton; bool reserved_proxy{}, visible{true};
         bool applied_visible{true}, band_hidden{}, group_hidden{}, part_hidden{}, batch_hidden{}, faded_out{}, shadow_only{}; int category_role{}; std::uint64_t idle_group{};
@@ -110,16 +119,17 @@ struct GodotRenderer { struct Impl {
     struct Budget { void release(ResourceKind, std::size_t) {} };
     struct Proxy { std::map<sim::EntityId, std::size_t> charges; Budget* budget{}; } proxy_;
     std::map<sim::AssetId, Resource> resources_;
+    eawr::presentation::godot_backend::detail::InstanceLookup<std::map<sim::AssetId, Resource>, 4> skin_resource_lookup_;
     std::map<sim::EntityId, PendingPose> skin_poses_;
     std::map<sim::EntityId, render_categories::Owner> diagnostic_owners_;
     std::unordered_map<std::uint64_t, SharedIdlePlan> shared_idle_plans_;
-    std::unordered_map<const SkinPosePalette<Transform3D>*, std::shared_ptr<SharedIdleSkeleton>> shared_idle_batch_;
+    std::unordered_map<const SkinPosePalette<Transform3D>*, SharedIdleBatchEntry> shared_idle_batch_;
     std::vector<std::uint8_t> skin_changes_;
     SkinPoseWork skin_work_{}; SkinWriteCensus skin_census_{}; bool skin_profile_{}, skin_batch_active_{true};
     void prepare_shared_idle_surface(std::uint64_t, sim::EntityId, sim::AssetId);
     static void release_instance_skeleton(RenderingServer*, Instance&);
     static void retire_replaced_skeleton(RenderingServer&, Instance&);
-    static void detach_shared_idle(RenderingServer&, Instance&);
+    static bool detach_shared_idle(RenderingServer&, Instance&);
     void give_skeleton(RenderingServer&, Instance&, const std::vector<animation::Matrix>&);
     std::set<sim::AssetId> translated;
     bool batch_translated_asset(sim::AssetId asset) const { return translated.contains(asset); }
@@ -135,7 +145,7 @@ struct GodotRenderer { struct Impl {
         registers[entity] = world_transform(instance);
     }
     core::Result<void> bind_skin_pose(sim::EntityId, sim::AssetId, const Resource&, std::shared_ptr<const SkinPosePalette<Transform3D>>, std::uint64_t);
-    core::Result<void> bind_skin_pose_body(sim::EntityId, sim::AssetId, const Resource&, std::shared_ptr<const SkinPosePalette<Transform3D>>, std::uint64_t);
+    core::Result<void> bind_skin_pose_body(sim::EntityId, sim::AssetId, const Resource&, std::shared_ptr<const SkinPosePalette<Transform3D>>, std::uint64_t, bool&);
     std::vector<std::uint64_t> idle_disturbed_;
     std::array<std::uint64_t, 9> idle_reasons_{};
     void note_idle_unbound(Instance& instance, const IdleDisturbance reason) {
@@ -312,6 +322,11 @@ int main() {
     shared_idle_group = 1; begin(); plan(1); r.prepare_shared_idle_surface(1, 2, 2);
     bind(1, x); bind_asset(2, 2, x);
     const auto before_clear = r.instances_.at(1).skeleton;
+    s.refuse_skeleton = true;
+    r.clear_skin_pose(2);
+    assert(s.attached.at(2) == before_clear.id && r.skin_poses_.at(2).prepared == x);
+    assert(s.skeletons.at(before_clear.id) == x->palette);
+    s.refuse_skeleton = false;
     r.clear_skin_pose(2);
     attached(1); attached(2);
     assert(s.attached.at(2) != before_clear.id);
@@ -347,6 +362,8 @@ int main() {
     assert(!s.attached.contains(4));
     assert(s.skeletons.contains(union_skeleton.id));
     attached(5);
+    assert(r.detach_shared_idle(s, r.instances_.at(5)));
+    assert(!r.instances_.at(5).shared_idle_skeleton && r.instances_.at(5).skeleton == union_skeleton);
     r.remove_instance(&s, r.instances_.find(5));
     assert(r.forgot.size() == 2 && r.forgot[1].entity == 5 && r.forgot[1].rid_live && r.forgot[1].skeleton_live);
     assert(!s.attached.contains(5));
@@ -706,5 +723,9 @@ int main() {
     r.instances_.at(170).rigid_bone = -1;
     plan_pair(); bind_asset(170, 60, y); bind_asset(171, 60, y);
     assert(r.marks[170] == marks_refused + (hull_batching::enabled ? 1 : 0));
+    assert(s.skeletons.at(r.instances_.at(170).skeleton.id) == y->palette);
+    // Detachment itself preserves the shared output before any private writes.
+    assert(r.detach_shared_idle(s, r.instances_.at(170)));
+    assert(r.instances_.at(170).skeleton != r.instances_.at(171).skeleton);
     assert(s.skeletons.at(r.instances_.at(170).skeleton.id) == y->palette);
 }

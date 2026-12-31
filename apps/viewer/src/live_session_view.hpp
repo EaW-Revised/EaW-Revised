@@ -1500,6 +1500,8 @@ private:
     live::TickMemo<ComposedUnit> composed_memo_;
     // The last frame's unit poses: the next frame's poses take over their buffers.
     std::vector<BattleScene::LivePose> spent_poses_;
+    std::vector<sim::EntityId> fading_entities_;
+    std::shared_ptr<std::map<std::uint64_t, std::shared_ptr<const platform::LiveFog>>> projectile_fog_samples_;
     using PlacementClone = live_session::PlacementClone;
     std::vector<PlacementClone> placement_clones_;
     std::optional<sim::tactical::TypeId> preview_type_;

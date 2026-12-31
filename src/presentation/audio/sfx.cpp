@@ -791,12 +791,12 @@ EventQueue::Accepted EventQueue::admit(const Request& request, Random& random, c
         if (event->hud_vo && admission.tutorial_tactical) return refuse(Start::Result::tutorial_hud);
         if (event->hud_vo && admission.speech_stream) return refuse(Start::Result::hud_speech);
         if (event->max_instances == 0) return refuse(Start::Result::no_instances);
-        for (const auto& entry : entries_) {
-            if (entry.fading || entry.stage == Stage::done) continue;
-            if (entry.request.voice.event == event && request.attachment != 0
-                && entry.request.attachment == request.attachment
-                && (event->play_count == -1 || request.continuous_main)) {
-                return refuse(Start::Result::attached_loop);
+        if (request.attachment != 0 && (event->play_count == -1 || request.continuous_main)) {
+            for (const auto& entry : entries_) {
+                if (entry.fading || entry.stage == Stage::done) continue;
+                if (entry.request.voice.event == event && entry.request.attachment == request.attachment) {
+                    return refuse(Start::Result::attached_loop);
+                }
             }
         }
         if (!(event->is_3d && request.voice.position) && instances(event) >= static_cast<std::size_t>(event->max_instances)) {
@@ -912,6 +912,7 @@ std::vector<EventQueue::Chain> EventQueue::service(const double elapsed_ms, cons
     const Vec3& listener, Random& random, const SfxRegistry& registry, const Backend& backend) {
     sort_active(listener);
     std::vector<Chain> chains;
+    bool active_order_dirty = true;
     for (auto& entry : entries_) {
         const auto* event = entry.request.voice.event;
         const bool spatial = event->is_3d && entry.request.voice.position;
@@ -920,7 +921,10 @@ std::vector<EventQueue::Chain> EventQueue::service(const double elapsed_ms, cons
         if (entry.fading) {
             entry.fade_remaining_ms = std::max(0.0, entry.fade_remaining_ms - delta);
             if (entry.fade_remaining_ms == 0.0 || (entry.voice && !backend.playing(*entry.voice))) {
-                if (entry.voice) backend.stop(*entry.voice);
+                if (entry.voice) {
+                    backend.stop(*entry.voice);
+                    active_order_dirty = true;
+                }
                 entry.voice.reset();
                 entry.stage = Stage::done;
             }
@@ -930,6 +934,7 @@ std::vector<EventQueue::Chain> EventQueue::service(const double elapsed_ms, cons
             if (backend.playing(*entry.voice)) continue;
             backend.stop(*entry.voice);
             entry.voice.reset();
+            active_order_dirty = true;
             entry.stage = entry.stage == Stage::pre ? Stage::main
                 : entry.stage == Stage::main ? Stage::post : Stage::postdelay;
             if (entry.stage == Stage::postdelay) entry.delay_ms = entry.postdelay_ms;
@@ -975,13 +980,17 @@ std::vector<EventQueue::Chain> EventQueue::service(const double elapsed_ms, cons
             Sample selected{entry.handle, entry.request, entry.values, entry.stage, continuous};
             if (backend.ready && !backend.ready(selected)) break;
             entry.sample_pending = false;
-            active_order_.clear();
-            for (const auto& active : entries_) {
-                if (active.voice) active_order_.push_back(*active.voice);
+            if (active_order_dirty) {
+                active_order_.clear();
+                for (const auto& active : entries_) {
+                    if (active.voice) active_order_.push_back(*active.voice);
+                }
+                active_order_dirty = false;
             }
             selected.request.voice.active_order = active_order_;
             const auto start = backend.start(selected);
             if (start.stopped) {
+                active_order_dirty = true;
                 // SND-08/18: release the stolen slot, then complete its former event loop.
                 for (auto& previous : entries_) {
                     if (previous.handle != entry.handle && previous.voice == start.stopped) {
@@ -990,8 +999,10 @@ std::vector<EventQueue::Chain> EventQueue::service(const double elapsed_ms, cons
                     }
                 }
             }
-            if (start.result == Start::Result::playing) entry.voice = start.voice;
-            else {
+            if (start.result == Start::Result::playing) {
+                entry.voice = start.voice;
+                active_order_dirty = true;
+            } else {
                 // SND-08/09/18: admitted allocation failures retain completion and chain precedence.
                 entry.stage = Stage::complete;
             }

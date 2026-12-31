@@ -15,9 +15,9 @@ namespace eawr::presentation::godot_backend {
 // Local to one radar sync. Names and HUD looks are stable map values, and
 // the unit table is immutable during the pass. Resolve optional fields on
 // their first use only. No selection, visibility or colour is cached here.
-template <class Hud, class Tables, std::size_t Slots = 128>
+template <class Hud, class Tables, std::size_t Slots = 256>
 class MinimapFrameTypes final {
-    static_assert(Slots != 0);
+    static_assert(Slots != 0 && (Slots & (Slots - 1)) == 0);
     using Names = std::map<std::uint64_t, std::string>;
     using UnitPtr = decltype(std::declval<const Tables&>().find(std::string_view{}));
 
@@ -57,7 +57,7 @@ public:
 
 private:
     Entry& entry(const std::uint64_t id) {
-        Entry& row = slots_[static_cast<std::size_t>(id % Slots)];
+        Entry& row = slots_[static_cast<std::size_t>((id ^ (id >> 8)) & (Slots - 1))];
         if (!row.occupied || row.id != id) {
             const auto found = names_.find(id);
             row = {};

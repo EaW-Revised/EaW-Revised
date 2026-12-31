@@ -570,7 +570,7 @@ __CALL__
             'void GodotRenderer::Impl::prepare_shared_idle_surface(',
             'void GodotRenderer::Impl::release_instance_skeleton(',
             'void GodotRenderer::Impl::retire_replaced_skeleton(',
-            'void GodotRenderer::Impl::detach_shared_idle(',
+            'bool GodotRenderer::Impl::detach_shared_idle(',
             'void GodotRenderer::Impl::give_skeleton(',
             'core::Result<void> GodotRenderer::Impl::bind_skin_pose(',
             'void GodotRenderer::Impl::track_idle_binding(',
@@ -593,19 +593,19 @@ __CALL__
         mutants = {
             "last_owner_free": "if (auto* rendering = RenderingServer::get_singleton(); rendering && rid.is_valid()) rendering->free_rid(rid);",
             "detach_attach": "rendering.instance_attach_skeleton(instance.rid, replacement);",
-            "join_attach": "shared_rendering->instance_attach_skeleton(existing->second.rid, shared->second->rid);",
+            "join_attach": "shared_rendering->instance_attach_skeleton(existing->second.rid, shared->second.skeleton->rid);",
             "compose_mark": "if (pose_moved) batch_mark(entity_id);",
-            "used_bone_filter": "pose_moved = filter_skin_palette_changes(skin_changes_, resource.skin_used_bones)",
+            "used_bone_filter": "if (skin_changes_[bone] && used[bone]) { pose_moved = true; break; }",
             "replace_detach": "rendering.instance_attach_skeleton(instance.rid, RID());",
             "refused_bind_rollback": "pending.prepared = std::move(previous_prepared);",
             "forget_on_removal": "batch_forget(rendering, instance->first, instance->second);",
             "order_when_shown_again": "if (returns) fading_part_returned(entity);",
             "matrix_after_short_pose": "if (changed && translation_) follow_pose(entity_id, resource);",
-            "matrix_after_long_pose": "if (result && translation_) follow_pose(entity_id, resource);",
+            "matrix_after_long_pose": "if (result && translation_ && resource.rigid_bone >= 0) follow_pose(entity_id, resource);",
             "matrix_after_clearing": "follow_pose(entity_id, rested->second);",
             "matrix_of_a_skeleton": "if (saved && saved->bone == instance->second.bone_transform) return;",
         }
-        replacements = {"used_bone_filter": "pose_moved = true", "matrix_after_clearing": "{}",
+        replacements = {"used_bone_filter": "{ pose_moved = true; break; }", "matrix_after_clearing": "{}",
                         "matrix_of_a_skeleton": "if (instance->second.rigid_bone < 0) return;"}
         for name, statement in mutants.items():
             with self.subTest(mutant=name):
@@ -802,7 +802,7 @@ __DRAW__
     def test_fog_delay_and_ended_flights_do_not_request_slots(self):
         source = (ROOT / 'apps/viewer/src/battle_effects_projectiles.cpp').read_text()
         start = source.index('    for (auto& [name, pool] : model_pools_) pool.flights.clear();', source.index('void BattleEffects::pose_projectile_models'))
-        end = source.index('    std::vector<std::uint64_t> ids;', start)
+        end = source.index('    auto& ids = model_flight_ids_;', start)
         draw = function(source, 'bool BattleEffects::draw_flying_projectiles(')
         draw_start = draw[draw.index('    const auto earlier ='):draw.index('        const V now =')]
         draw_end = draw[draw.index('    live::retain_flying_projectiles('):draw.rindex('}')]

@@ -457,6 +457,7 @@ public:
         std::array<std::size_t, 5> refusals{};
         std::size_t requested_bytes{}, refused_bytes{};
         std::array<std::size_t, 4> allocation_failure_stages{};
+        std::size_t missing_mesh{}, invalid_capacity{}, no_drawable_plan{}, cached_refusals{};
     };
     // Deterministic fault injection for admission contracts; consumed once.
     void fail_next_admission(AdmissionStage stage) noexcept { fail_stage_ = stage; }
@@ -752,6 +753,15 @@ private:
     PayloadBudget default_budget_;
     PresentationBudget* budget_{&default_budget_};
     AdmissionStats admission_;
+    // Only unbound, immutable definitions can repeat a failed preflight.
+    // Never keep their assets alive, or confuse a reloaded object with the old one.
+    enum class DefinitionFailure : std::uint8_t { missing_mesh, invalid_capacity, no_drawable_plan };
+    struct RejectedDefinition final {
+        std::weak_ptr<const SystemDefinition> definition;
+        DefinitionFailure reason{};
+    };
+    std::array<RejectedDefinition, 16> rejected_{};
+    std::size_t next_rejected_{};
     AdmissionStage fail_stage_{AdmissionStage::none};
     std::vector<core::Diagnostic> diagnostics_;
     EffectHandle next_handle_{1};

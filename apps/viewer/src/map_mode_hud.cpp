@@ -1927,21 +1927,46 @@ void MapMode::State::sync_minimap() {
                 presentation::ui::minimap_point(view.extents, x, y), age);
         }
     }
-    const auto owner_colour = [&](const sim::tactical::PlayerId owner) {
+    const auto compute_owner_colour = [&](const sim::tactical::PlayerId owner) {
         if (const auto colour = live.player_colour(owner)) return data::ui::Rgba8{(*colour)[0], (*colour)[1], (*colour)[2], 255};
         return hud->faction_colour(live.player_faction(owner)).value_or(data::ui::Rgba8{100, 100, 100, 255});
+    };
+    struct CachedPlayerRadar {
+        sim::tactical::PlayerId player{};
+        data::ui::Rgba8 colour{};
+        bool hostile{};
+        presentation::ui::TacticalColourInput tactical;
+    };
+    std::vector<presentation::ui::MinimapPlayerColour> radar_players;
+    std::vector<CachedPlayerRadar> cached_players;
+    radar_players.reserve(latest->players().size());
+    cached_players.reserve(latest->players().size());
+    for (const auto& player : latest->players()) {
+        const auto col = compute_owner_colour(player.player_id);
+        radar_players.push_back({player.player_id, player.team_id, player.neutral, col});
+        cached_players.push_back({player.player_id, col,
+            sim::tactical::players_hostile(latest->players(), player.player_id, live.local_player()),
+            live.tactical_colour_input(player.player_id)});
+    }
+    const auto find_cached_player = [&](const sim::tactical::PlayerId owner) -> const CachedPlayerRadar* {
+        for (const auto& entry : cached_players) if (entry.player == owner) return &entry;
+        return nullptr;
+    };
+    const auto owner_colour = [&](const sim::tactical::PlayerId owner) {
+        if (const auto* entry = find_cached_player(owner)) return entry->colour;
+        return compute_owner_colour(owner);
     };
     // #8355: with per-player unit colours on, a blip wears the colour of its model (own faction colour, mates' shades).
     const auto participant_blip_colour = [&](const sim::tactical::TacticalInstance& instance, const std::string& type,
                                              presentation::ui::MinimapUnit& blip) {
         if (const auto colour = live.minimap_unit_colour(instance, type))
             blip.owner_colour = data::ui::Rgba8{(*colour)[0], (*colour)[1], (*colour)[2], 255};
-        blip = presentation::ui::tactical_radar_unit(std::move(blip), live.tactical_colour_input(instance.owner));
+        if (const auto* entry = find_cached_player(instance.owner)) {
+            blip = presentation::ui::tactical_radar_unit(std::move(blip), entry->tactical);
+        } else {
+            blip = presentation::ui::tactical_radar_unit(std::move(blip), live.tactical_colour_input(instance.owner));
+        }
     };
-    std::vector<presentation::ui::MinimapPlayerColour> radar_players;
-    for (const auto& player : latest->players()) {
-        radar_players.push_back({player.player_id, player.team_id, player.neutral, owner_colour(player.player_id)});
-    }
     MinimapFrameTypes frame_types(minimap_type_names, *hud, live.tables());
     // WHZ-70/72: all hazard flags share the static mask, regardless of radar visibility or fog.
     if (!terrain) for (const auto& instance : latest->instances()) {
@@ -2012,8 +2037,10 @@ void MapMode::State::sync_minimap() {
     };
     const auto physical_blip = [&](const sim::tactical::TacticalInstance& instance) {
         const auto entity = instance.entity_id;
-        auto blip = make_blip(entity, instance.type_id, instance.owner,
-            sim::tactical::players_hostile(latest->players(), instance.owner, live.local_player()));
+        const auto* cached_owner = find_cached_player(instance.owner);
+        const bool hostile = cached_owner ? cached_owner->hostile
+            : sim::tactical::players_hostile(latest->players(), instance.owner, live.local_player());
+        auto blip = make_blip(entity, instance.type_id, instance.owner, hostile);
         blip.radar = live.radar_state(entity);
         blip.radar.display_enemies = display_enemies;
         blip.in_nebula = instance.in_nebula;
@@ -2045,6 +2072,8 @@ void MapMode::State::sync_minimap() {
     const auto& visible = live.visible_units();
     MinimapOrderedKeys member_ids(live.squadron_of());
     MinimapOrderedKeys team_ids(live.squadron_members());
+    const bool has_pads = !live.economy().pads.capture.empty();
+    view.units.reserve(latest->instances().size() / 4U + minimap_squadrons.rows.size() + 16U);
     // WNO-41: candidates come from copied live snapshots, independently of model visibility.
     for (const auto& instance : latest->instances()) {
         const auto entity = instance.entity_id;
@@ -2052,7 +2081,7 @@ void MapMode::State::sync_minimap() {
         if (member_ids.contains(entity) || team_ids.contains(entity)) continue;
         auto blip = physical_blip(instance);
         participant_blip_colour(instance, blip.type, blip);
-        if (const auto* pad_profile = live.economy().pads.point(instance.type_id)) {
+        if (const auto* pad_profile = has_pads ? live.economy().pads.point(instance.type_id) : nullptr) {
             const auto capture_colour = [&](const sim::tactical::PlayerId owner) {
                 auto fallback = owner_colour(owner);
                 if (pad_profile->community_property) {

@@ -297,6 +297,7 @@ private:
     };
     std::optional<SnapshotPair> observed_pair_;  // the last observe_projectiles
     std::optional<SnapshotPair> noted_pair_;     // the last note_types, until something else touches what it notes
+    std::optional<std::pair<const void*, std::uint64_t>> noted_latest_; // last snapshot whose instances were inserted into entity_types_
     MuzzleLookup land_muzzle_lookup_;
     DeathCloneDraw death_clone_draw_;
     [[nodiscard]] std::optional<particles::Vec3> posed_land_launch(const sim::tactical::Projectile& projectile,
@@ -569,6 +570,7 @@ private:
         std::optional<double> birth;
     };
     core::FlatIdMap<EmitterSample> model_emitter_samples_;
+    std::vector<std::uint64_t> model_flight_ids_;
     std::vector<std::uint64_t> modelled_now_;  // ascending
     live::SettledFlights settled_flights_;     // the last pass that found nothing but models
     std::vector<PosedModel> posed_ships_;

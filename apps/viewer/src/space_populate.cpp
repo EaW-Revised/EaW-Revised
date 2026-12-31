@@ -182,12 +182,14 @@ bool SpacePopulation::hide_sub_object(const sim::EntityId entity, const std::str
 }
 
 void SpacePopulation::rebuild_piece_index() {
+    idle_instance_index_dirty_ = true;
     piece_index_.rebuild(live_decisions_.size(), pieces_, live_clip_instances_, [](const GatedInstance& piece) {
         return !piece.shield && !piece.cloak && (!piece.gate || piece.gate->art != HardpointGate::Art::attached_model);
     });
 }
 
 void SpacePopulation::append_piece_index(const std::size_t first_piece, const std::size_t first_clip) {
+    idle_instance_index_dirty_ = true;
     piece_index_.append(live_decisions_.size(), pieces_, first_piece, live_clip_instances_, first_clip,
         [](const GatedInstance& piece) {
             return !piece.shield && !piece.cloak && (!piece.gate || piece.gate->art != HardpointGate::Art::attached_model);
@@ -201,13 +203,13 @@ void SpacePopulation::gather_frame_pieces() {
         }, frame_pieces_);
 }
 
-void SpacePopulation::refresh_instances(const particles::StepExecutor* workers) {
+void SpacePopulation::refresh_instances(const particles::StepExecutor* workers, const bool pieces_gathered) {
     FrameTimer timer(trace_frames_ ? &refresh_ms_ : nullptr);
     instances_.clear();
     std::uint64_t shells = 0;
     std::uint64_t cloaks = 0;
     attachment_marks_.clear();
-    gather_frame_pieces();
+    if (!pieces_gathered) gather_frame_pieces();
     if (!workers) {
         for (const std::size_t index : frame_pieces_) {
             const GatedInstance& piece = pieces_[index];

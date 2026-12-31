@@ -627,7 +627,7 @@ private:
     void reuse_attachments(std::size_t ship, std::size_t source);
     void rebuild_piece_index();
     void append_piece_index(std::size_t first_piece, std::size_t first_clip);
-    void refresh_instances(const particles::StepExecutor* workers = nullptr);
+    void refresh_instances(const particles::StepExecutor* workers = nullptr, bool pieces_gathered = false);
     // Fills frame_pieces_ with the pieces the shown ships and the map own (PopulationIndex::gather).
     void gather_frame_pieces();
     [[nodiscard]] std::size_t hidden_decals(std::size_t decision) const;
@@ -741,6 +741,7 @@ private:
 
     std::map<std::size_t, std::size_t> idle_live_ships_;
     std::map<sim::EntityId, std::size_t> contact_live_ships_;
+    std::vector<sim::EntityId> contact_ship_entity_; // last entity recorded in contact_live_ships_ for each ship slot
     std::vector<std::vector<animation::BonePose>> contact_bones_;
     space::HeldPoses<sim::EntityId, sim::AssetId, GodotRenderer::PreparedSkinPose> held_poses_;
     std::vector<std::uint8_t> clip_effects_; // BP-78: ships posed by an attack clip in the last pose_live_clips()
@@ -771,6 +772,13 @@ private:
     space::ComposeSlotPages<std::map<std::uint32_t, TurretBinding>> hardpoint_turret_bindings_;
     space::ComposeSlotPages<std::optional<TurretBinding>> parent_hardpoint_turret_bindings_;
     std::vector<AnimatedInstance> animated_instances_;
+    // CSR index from idle placement index -> animated_instances_ indices (rebuilt lazily when animated_instances_ mutates).
+    std::vector<std::uint32_t> idle_instance_offsets_;
+    std::vector<std::uint32_t> idle_instance_indices_;
+    std::vector<std::uint32_t> idle_uploaded_indices_;
+    std::size_t idle_instance_indexed_count_{};
+    bool idle_instance_index_dirty_{true};
+    void ensure_idle_instance_index();
     std::map<std::string, animation::IdlePlayback> idle_playbacks_;
     // Object id -> the idle playback of a model projectile type, read whenever a slot of that type is classified.
     std::map<std::string, animation::IdlePlayback> projectile_idle_playbacks_;

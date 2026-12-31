@@ -181,16 +181,16 @@ GodotRenderer::Impl::SharedIdleSkeleton::~SharedIdleSkeleton() {
 
 void GodotRenderer::Impl::prepare_shared_idle_surface(const std::uint64_t group,
     const sim::EntityId entity, const sim::AssetId asset) {
-    const auto instance = instances_.find(entity);
-    if (instance == instances_.end()) {
+    const auto* const instance = instance_lookup_.find(instances_, entity);
+    if (instance == nullptr) {
         if (skin_batch_active_ && group) idle_misses_.record(entity, instances_.size());
         return;
     }
     if (instance->second.asset_id != asset || !instance->second.skeleton.is_valid()) return;
-    const auto resource = resources_.find(asset);
-    if (resource == resources_.end() || !resource->second.billboard_modes.empty()) return;
+    const auto* const resource = skin_resource_lookup_.find(resources_, asset);
+    if (resource == nullptr || !resource->second.billboard_modes.empty()) return;
     // Preparation can include a later failed bind; that only enlarges the union.
-    auto& plan = shared_idle_plans_[group];
+    auto& plan = shared_idle_plan_slot(group);
     const auto& used = resource->second.skin_used_bones;
     if (plan.surfaces == 0) plan.used.assign(used.size(), 0);
     if (plan.used.size() != used.size()) return;
@@ -229,17 +229,28 @@ void GodotRenderer::Impl::retire_replaced_skeleton(RenderingServer& rendering, I
     release_instance_skeleton(&rendering, instance);
 }
 
-void GodotRenderer::Impl::detach_shared_idle(RenderingServer& rendering, Instance& instance) {
-    if (!instance.shared_idle_skeleton) return;
-    const RID previous = instance.skeleton;
-    const auto count = rendering.skeleton_get_bone_count(previous);
+bool GodotRenderer::Impl::detach_shared_idle(RenderingServer& rendering, Instance& instance) {
+    if (!instance.shared_idle_skeleton) return true;
+    auto& group = *instance.shared_idle_skeleton;
+    // The batch also owns a reference while other surfaces can still join it.
+    if (instance.shared_idle_skeleton.use_count() == 1) {
+        group.rid = {};
+        instance.shared_idle_skeleton.reset();
+        return true;
+    }
+    // A sibling can have advanced this skeleton since our last bind. Copy the
+    // group's actual writes, not our retained pose or a synchronous server read.
+    // Bones outside every usage union start at rest until first written.
     const RID replacement = rendering.skeleton_create();
-    rendering.skeleton_allocate_data(replacement, static_cast<std::int32_t>(count), false);
-    for (std::int32_t bone = 0; bone < count; ++bone)
-        rendering.skeleton_bone_set_transform(replacement, bone, rendering.skeleton_bone_get_transform(previous, bone));
+    if (!replacement.is_valid()) return false;
+    rendering.skeleton_allocate_data(replacement, static_cast<std::int32_t>(group.palette.size()), false);
+    for (std::size_t bone = 0; bone < group.palette.size(); ++bone)
+        rendering.skeleton_bone_set_transform(replacement, static_cast<std::int32_t>(bone),
+            group.valid_bones[bone] ? transform_from(group.palette[bone]) : Transform3D());
     rendering.instance_attach_skeleton(instance.rid, replacement);
     instance.shared_idle_skeleton.reset();
     instance.skeleton = replacement;
+    return true;
 }
 
 void GodotRenderer::Impl::copy_instance_pose(const sim::EntityId source, const sim::EntityId target,
@@ -254,19 +265,19 @@ void GodotRenderer::Impl::copy_instance_pose(const sim::EntityId source, const s
     else {
         PendingPose saved = pose->second;
         saved.idle_group = 0;  // a copy is not an upload of the source's placement
+        const auto instance = instances_.find(target);
+        auto* rendering = RenderingServer::get_singleton();
+        const bool bind = instance != instances_.end() && instance->second.asset_id == saved.asset_id && rendering;
+        if (bind && !detach_shared_idle(*rendering, instance->second)) return;
         if (const auto old = skin_poses_.find(target); old != skin_poses_.end())
             note_idle_unposed(old->second, IdleDisturbance::copied);
         skin_poses_[target] = saved;
-        const auto instance = instances_.find(target);
         if (instance != instances_.end()) note_idle_unbound(instance->second, IdleDisturbance::copied);
-        if (instance != instances_.end() && instance->second.asset_id == saved.asset_id) {
-            if (auto* rendering = RenderingServer::get_singleton()) {
-                detach_shared_idle(*rendering, instance->second);
-                static_cast<void>(apply_skin_pose(*rendering, instance->second, saved, {}, nullptr,
-                    render_categories::enabled ? &skin_census_ : nullptr, 1));
-                if (const auto resource = resources_.find(saved.asset_id); translation_ && resource != resources_.end())
-                    follow_pose(target, resource->second);
-            }
+        if (bind) {
+            static_cast<void>(apply_skin_pose(*rendering, instance->second, saved, {}, nullptr,
+                render_categories::enabled ? &skin_census_ : nullptr, 1));
+            if (const auto resource = resources_.find(saved.asset_id); translation_ && resource != resources_.end())
+                follow_pose(target, resource->second);
         }
     }
     const auto light = light_scales_.find(source);
@@ -553,9 +564,10 @@ core::Result<void> GodotRenderer::Impl::bind_skin_pose(const sim::EntityId entit
             return core::Result<void>::success();
         }
     }
-    auto result = bind_skin_pose_body(entity_id, asset_id, resource, std::move(prepared), shared_idle_group);
-    track_idle_binding(entity_id, asset_id, resource, shared_idle_group, static_cast<bool>(result));
-    if (result && translation_) follow_pose(entity_id, resource);
+    bool idle_tracked = false;
+    auto result = bind_skin_pose_body(entity_id, asset_id, resource, std::move(prepared), shared_idle_group, idle_tracked);
+    if (!idle_tracked) track_idle_binding(entity_id, asset_id, resource, shared_idle_group, static_cast<bool>(result));
+    if (result && translation_ && resource.rigid_bone >= 0) follow_pose(entity_id, resource);
     return result;
 }
 
@@ -597,7 +609,7 @@ void GodotRenderer::Impl::track_idle_binding(const sim::EntityId entity_id, cons
 
 core::Result<void> GodotRenderer::Impl::bind_skin_pose_body(const sim::EntityId entity_id,
     const sim::AssetId asset_id, const Resource& resource, std::shared_ptr<const SkinPosePalette<Transform3D>> prepared,
-    const std::uint64_t shared_idle_group) {
+    const std::uint64_t shared_idle_group, bool& idle_tracked) {
     const auto owner = render_categories::fighter_experiment() ? diagnostic_owners_.find(entity_id) : diagnostic_owners_.end();
     const bool fighter = owner != diagnostic_owners_.end() && render_categories::authored_fighter(owner->second.categories);
     if (fighter) render_categories::begin_fighter_frame(static_cast<std::uint64_t>(Engine::get_singleton()->get_process_frames()));
@@ -605,46 +617,69 @@ core::Result<void> GodotRenderer::Impl::bind_skin_pose_body(const sim::EntityId 
     if (fighter) ++render_categories::fighter_work.bindings;
     SkinPoseTimer binding(skin_profile_ ? &skin_work_.binding_ms : nullptr);
     if (skin_profile_) ++skin_work_.bindings;
-    const auto plan = shared_idle_plans_.find(shared_idle_group);
-    const auto existing = instances_.find(entity_id);
+    const auto* const plan = shared_idle_group ? find_shared_idle_plan(shared_idle_group) : nullptr;
+    auto* const existing = instance_lookup_.find(instances_, entity_id);
     auto* shared_rendering = RenderingServer::get_singleton();
     // Hull batching composes with sharing: pieces it takes (bind pose) are hidden and drawn from a
     // multimesh, every other multi-surface idle piece keeps the shared skeleton.
     const bool shared_request = skin_batch_active_
-        && shared_idle_group && prepared && plan != shared_idle_plans_.end() && plan->second.surfaces > 1
-        && resource.billboard_modes.empty() && plan->second.used.size() == prepared->palette.size()
-        && resource.skin_used_bones.size() == plan->second.used.size()
-        && existing != instances_.end() && existing->second.asset_id == asset_id
+        && shared_idle_group && prepared && plan != nullptr && plan->surfaces > 1
+        && resource.billboard_modes.empty() && plan->used.size() == prepared->palette.size()
+        && resource.skin_used_bones.size() == plan->used.size()
+        && existing != nullptr && existing->second.asset_id == asset_id
         && existing->second.skeleton.is_valid() && shared_rendering;
     if (shared_request) {
         auto& pending = skin_poses_[entity_id];
+        auto shared = shared_idle_batch_.find(prepared.get());
+        const bool first = shared == shared_idle_batch_.end();
         // Batching keys on the retained palette, so ask whether this surface's used bones moved
         // before the shared palette replaces it (the same test the unshared path applies below).
         bool pose_moved = false;
+        const bool reuse_diff = !first && hull_batching::enabled && pending.asset_id == asset_id
+            && shared->second.prev_prepared != nullptr && pending.prepared.get() == shared->second.prev_prepared;
         if (hull_batching::enabled) {
-            skin_palette_changes(pending.active_palette(), prepared->palette, skin_changes_, pending.asset_id != asset_id);
-            pose_moved = filter_skin_palette_changes(skin_changes_, resource.skin_used_bones)
-                && std::any_of(skin_changes_.begin(), skin_changes_.end(),
-                    [](const std::uint8_t changed) { return changed != 0; });
+            if (reuse_diff) {
+                const auto& diff = shared->second.diff;
+                const auto& used = resource.skin_used_bones;
+                const std::size_t n = std::min(diff.size(), used.size());
+                for (std::size_t bone = 0; bone < n; ++bone) {
+                    if (diff[bone] && used[bone]) { pose_moved = true; break; }
+                }
+            } else {
+                skin_palette_changes(pending.active_palette(), prepared->palette, skin_changes_, pending.asset_id != asset_id);
+                const auto& used = resource.skin_used_bones;
+                const std::size_t n = std::min(skin_changes_.size(), used.size());
+                for (std::size_t bone = 0; bone < n; ++bone) {
+                    if (skin_changes_[bone] && used[bone]) { pose_moved = true; break; }
+                }
+            }
         }
+        if (first && existing->second.shared_idle_skeleton
+            && existing->second.shared_idle_skeleton->group != shared_idle_group
+            && !detach_shared_idle(*shared_rendering, existing->second))
+            return failure(diagnostic_codes::invalid_skin_pose, "could not detach shared idle skeleton");
         const auto previous_asset = std::exchange(pending.asset_id, asset_id);
         auto previous_prepared = std::exchange(pending.prepared, prepared);
-        auto shared = shared_idle_batch_.find(prepared.get());
-        const bool first = shared == shared_idle_batch_.end();
         if (first) {
-            if (!existing->second.shared_idle_skeleton || existing->second.shared_idle_skeleton->group != shared_idle_group) {
-                detach_shared_idle(*shared_rendering, existing->second);
+            if (!existing->second.shared_idle_skeleton) {
                 auto group = std::make_shared<SharedIdleSkeleton>();
                 group->rid = existing->second.skeleton;
                 group->group = shared_idle_group;
                 existing->second.shared_idle_skeleton = std::move(group);
             }
-            shared = shared_idle_batch_.emplace(prepared.get(), existing->second.shared_idle_skeleton).first;
-            auto& group = *shared->second;
+            SharedIdleBatchEntry batch_entry;
+            batch_entry.skeleton = existing->second.shared_idle_skeleton;
+            if (hull_batching::enabled && previous_asset == asset_id && previous_prepared) {
+                batch_entry.prev_prepared = previous_prepared.get();
+                batch_entry.diff = skin_changes_;
+            }
+            shared = shared_idle_batch_.emplace(prepared.get(), std::move(batch_entry)).first;
+            auto& group = *shared->second.skeleton;
             skin_palette_changes(group.palette, prepared->palette, skin_changes_, false);
             if (group.valid_bones.size() != skin_changes_.size()) group.valid_bones.assign(skin_changes_.size(), 0);
+            if (group.palette.size() != prepared->palette.size()) group.palette.resize(prepared->palette.size());
             for (std::size_t bone = 0; bone < skin_changes_.size(); ++bone) {
-                skin_changes_[bone] = plan->second.used[bone] && (skin_changes_[bone] || !group.valid_bones[bone]);
+                skin_changes_[bone] = plan->used[bone] && (skin_changes_[bone] || !group.valid_bones[bone]);
             }
             if (!apply_skin_pose(*shared_rendering, existing->second, pending, skin_changes_, skin_profile_ ? &skin_work_ : nullptr,
                     render_categories::enabled ? &skin_census_ : nullptr, 0)) {
@@ -655,28 +690,33 @@ core::Result<void> GodotRenderer::Impl::bind_skin_pose_body(const sim::EntityId 
                 pending.prepared = std::move(previous_prepared);
                 return failure(diagnostic_codes::invalid_skin_pose, "shared idle skeleton binding failed");
             }
-            if (group.palette.size() != prepared->palette.size()) group.palette.resize(prepared->palette.size());
             for (std::size_t bone = 0; bone < group.palette.size(); ++bone) {
-                if (plan->second.used[bone]) {
+                if (plan->used[bone]) {
                     group.palette[bone] = prepared->palette[bone];
                     group.valid_bones[bone] = 1;
                 }
             }
-        } else if (existing->second.shared_idle_skeleton != shared->second) {
-            shared_rendering->instance_attach_skeleton(existing->second.rid, shared->second->rid);
+        } else if (existing->second.shared_idle_skeleton != shared->second.skeleton) {
+            shared_rendering->instance_attach_skeleton(existing->second.rid, shared->second.skeleton->rid);
             release_instance_skeleton(shared_rendering, existing->second);
-            existing->second.shared_idle_skeleton = shared->second;
-            existing->second.skeleton = shared->second->rid;
+            existing->second.shared_idle_skeleton = shared->second.skeleton;
+            existing->second.skeleton = shared->second.skeleton->rid;
         }
         if (pose_moved) batch_mark(entity_id);
+        // Inline track_idle_binding using already-fetched pointers (avoids two hash/tree lookups per surface).
+        if (pending.idle_group != shared_idle_group) note_idle_unposed(pending, IdleDisturbance::other_bind);
+        pending.idle_group = shared_idle_group;
+        if (existing->second.idle_group != shared_idle_group) note_idle_unbound(existing->second, IdleDisturbance::other_bind);
+        existing->second.idle_group = shared_idle_group;
+        idle_tracked = true;
         return core::Result<void>::success();
     }
     bool detached = false;
     if (!shared_request) {
-        const auto existing = instances_.find(entity_id);
-        if (existing != instances_.end() && existing->second.shared_idle_skeleton) {
+        if (existing != nullptr && existing->second.shared_idle_skeleton) {
             if (auto* rendering = RenderingServer::get_singleton()) {
-                detach_shared_idle(*rendering, existing->second);
+                if (!detach_shared_idle(*rendering, existing->second))
+                    return failure(diagnostic_codes::invalid_skin_pose, "could not detach shared idle skeleton");
                 detached = true;
             }
         }
@@ -732,6 +772,7 @@ void GodotRenderer::Impl::set_tread_offset(const sim::EntityId entity_id, const 
 
 void GodotRenderer::Impl::set_light_scale(const sim::EntityId entity_id, const std::array<float, 3>& rgb) {
     const bool unit = rgb == std::array<float, 3>{1.0F, 1.0F, 1.0F};
+    if (unit && light_scales_.empty()) return;
     const auto current = light_scales_.find(entity_id);
     if (unit ? current == light_scales_.end() : current != light_scales_.end() && current->second == rgb) return;
     if (unit) light_scales_.erase(current);
@@ -1169,14 +1210,15 @@ core::Result<void> GodotRenderer::Impl::set_material_priority(const sim::AssetId
 void GodotRenderer::Impl::clear_skin_pose(const sim::EntityId entity_id) {
     const auto pose = skin_poses_.find(entity_id);
     if (pose == skin_poses_.end()) return;
+    const auto instance = instances_.find(entity_id);
+    RenderingServer* rendering = RenderingServer::get_singleton();
+    if (instance != instances_.end() && rendering && !detach_shared_idle(*rendering, instance->second)) return;
     note_idle_unposed(pose->second, IdleDisturbance::cleared);
     skin_poses_.erase(pose);
     batch_mark(entity_id);
     // A live instance returns to the rest palette it had before any pose,
     // exactly as bind_instance_skin leaves an unposed skeleton.
-    const auto instance = instances_.find(entity_id);
     if (instance != instances_.end()) note_idle_unbound(instance->second, IdleDisturbance::cleared);
-    RenderingServer* rendering = RenderingServer::get_singleton();
     if (instance != instances_.end() && rendering && instance->second.rigid_bone >= 0) {
         // Skeleton-free piece: the bone returns to rest and the instance to its object transform.
         instance->second.bone_transform = instance->second.light_turn.value_or(Transform3D());
@@ -1189,7 +1231,6 @@ void GodotRenderer::Impl::clear_skin_pose(const sim::EntityId entity_id) {
     if (instance == instances_.end() || !rendering || !instance->second.skeleton.is_valid()) return;
     const auto resource = resources_.find(instance->second.asset_id);
     if (resource == resources_.end()) return;
-    detach_shared_idle(*rendering, instance->second);
     const Transform3D identity;
     for (std::size_t index = 0; index < resource->second.bone_count; ++index) {
         rendering->skeleton_bone_set_transform(instance->second.skeleton,
@@ -1763,6 +1804,7 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
     const auto category_frame = render_categories::enabled
         ? static_cast<std::uint64_t>(Engine::get_singleton()->get_process_frames()) : 0;
     const auto instances_start = measure_submit_ ? SubmitClock::now() : SubmitClock::time_point{};
+    constexpr double fixed_inverse_scale = 1.0 / static_cast<double>(sim::math::Fixed::scale);
     for (std::size_t index = 0; index < pieces.size(); ++index) {
         const sim::RenderInstance& source = instances[pieces[index].source];
         Resource* const resource = order_.drawable(pieces[index]);
@@ -1878,7 +1920,16 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
         }
         const bool moved = detail::place_piece(instance->second.placement, rebound, source.fixed_transform);
         if (moved) {
-            instance->second.object_transform = transform_from(adapt_instance(source).column_major);
+            const auto& r = source.fixed_transform.rows;
+            const auto f = [](const sim::math::Fixed v) noexcept {
+                return static_cast<float>(static_cast<double>(v.raw()) * fixed_inverse_scale);
+            };
+            instance->second.object_transform = Transform3D(
+                Basis(
+                    Vector3(f(r[0][0]), f(r[1][0]), f(r[2][0])),
+                    Vector3(f(r[0][1]), f(r[1][1]), f(r[2][1])),
+                    Vector3(f(r[0][2]), f(r[1][2]), f(r[2][2]))),
+                Vector3(f(r[0][3]), f(r[1][3]), f(r[2][3])));
             if (resource->light_axis) static_cast<void>(turn_to_light(source.entity_id, instance->second, *resource));
             // A batched piece's hidden instance is resynced when it leaves its group.
             if (instance->second.batch_group) batch_write_transform(source.entity_id, instance->second);
@@ -2166,18 +2217,14 @@ void GodotRenderer::Impl::bind_instance_skin(
         }
         return;
     }
+    // Godot sizes the 3D palette in signed float slots. Its bone-count getter
+    // echoes the request even before GPU allocation and stalls the render queue.
+    // Reject overflow locally. An invalid RID still rolls back proxy admission.
+    if (resource.bone_count > std::numeric_limits<std::int32_t>::max() / 12U) return;
     instance.skeleton = rendering.skeleton_create();
     if (!instance.skeleton.is_valid()) return;
     rendering.skeleton_allocate_data(instance.skeleton,
         static_cast<std::int32_t>(resource.bone_count), false);
-    // Proxy reservation needs a typed allocation failure; retain the existing
-    // non-proxy skin path's behavior.
-    if (instance.reserved_proxy
-        && static_cast<std::size_t>(rendering.skeleton_get_bone_count(instance.skeleton)) != resource.bone_count) {
-        rendering.free_rid(instance.skeleton);
-        instance.skeleton = {};
-        return;
-    }
     rendering.instance_attach_skeleton(instance.rid, instance.skeleton);
     const Transform3D identity;
     for (std::size_t index = 0; index < resource.bone_count; ++index) {
